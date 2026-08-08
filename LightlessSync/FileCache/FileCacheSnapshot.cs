@@ -11,7 +11,8 @@ internal readonly record struct FileCacheSnapshotEntry(
     string PrefixedFilePath,
     long LastModifiedTicks,
     long Size,
-    long CompressedSize)
+    long CompressedSize,
+    FileGenerationIdentity? Generation)
 {
     public static FileCacheSnapshotEntry From(FileCacheEntity entry)
         => new(
@@ -20,7 +21,8 @@ internal readonly record struct FileCacheSnapshotEntry(
             entry.PrefixedFilePath,
             entry.LastModifiedTicks,
             entry.Size ?? long.MinValue,
-            entry.CompressedSize ?? long.MinValue);
+            entry.CompressedSize ?? long.MinValue,
+            entry.Generation);
 }
 
 internal static class FileCacheSnapshot
@@ -28,7 +30,7 @@ internal static class FileCacheSnapshot
     private const int ChecksumLength = 32;
     private const int ChecksumBufferSize = 64 * 1024;
     private const int HeaderLength = 16;
-    private const int Version = 1;
+    private const int Version = FileCacheBinaryCodec.CurrentEntryVersion;
 
     private static ReadOnlySpan<byte> Magic => "LLFCACHE"u8;
 
@@ -108,7 +110,7 @@ internal static class FileCacheSnapshot
 
         using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
         var version = reader.ReadInt32();
-        if (version != Version)
+        if (!FileCacheBinaryCodec.IsSupportedEntryVersion(version))
         {
             throw new InvalidDataException($"Unsupported file cache snapshot version {version}.");
         }
@@ -129,7 +131,7 @@ internal static class FileCacheSnapshot
                 cancellationToken.ThrowIfCancellationRequested();
             }
 
-            add(FileCacheBinaryCodec.ReadEntry(reader, payloadLength));
+            add(FileCacheBinaryCodec.ReadEntry(reader, payloadLength, version));
         }
 
         var trailingBytes = payloadLength - stream.Position;

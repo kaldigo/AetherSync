@@ -9,6 +9,7 @@ public class FileCacheEntity
     private const long NullSize = long.MinValue;
     private long _compressedSize = NullSize;
     private int _contentHashVerified;
+    private FileGenerationIdentity _generation;
     private long _lastModifiedDateTicks;
     private string _resolvedFilepath;
     private string _resolvedPathRoot;
@@ -34,10 +35,12 @@ public class FileCacheEntity
         long lastModifiedDateTicks,
         long? size = null,
         long? compressedSize = null,
-        string contentHash = null)
+        string contentHash = null,
+        FileGenerationIdentity generation = null)
         : this(hash, prefixedFilePath, size, compressedSize, contentHash)
     {
         _lastModifiedDateTicks = lastModifiedDateTicks;
+        Generation = generation is { IsValid: true } ? generation : null;
     }
 
     private FileCacheEntity(
@@ -64,6 +67,11 @@ public class FileCacheEntity
     }
     public string ContentHash { get; set; }
     public string Hash { get; set; }
+    internal FileGenerationIdentity Generation
+    {
+        get => Volatile.Read(ref _generation);
+        set => Volatile.Write(ref _generation, value);
+    }
     public bool IsCacheEntry => PrefixedFilePath.StartsWith(FileCacheManager.CachePrefix, StringComparison.OrdinalIgnoreCase);
     public bool PreservesLookupHashOnContentChange => IsCacheEntry;
     public string EffectiveContentHash => string.IsNullOrWhiteSpace(ContentHash) ? Hash : ContentHash;

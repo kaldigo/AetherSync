@@ -26,7 +26,7 @@ public sealed class FileCacheMutationService : IDisposable
     private const int HeaderLength = 12;
     private const int LegacyJournalVersion = 1;
     private const int MaxRecordLength = FileCacheBinaryCodec.MaxPathBytes + 256;
-    private const int JournalVersion = 1;
+    private const int JournalVersion = FileCacheBinaryCodec.CurrentEntryVersion;
     private const string LegacyJournalVersionHeader = "#lightless-file-cache-mutation-version:";
 
     private static ReadOnlySpan<byte> Magic => "LLJOURN1"u8;
@@ -38,6 +38,7 @@ public sealed class FileCacheMutationService : IDisposable
     private readonly MemoryStream _recordBuffer = new(1024);
     private readonly BinaryWriter _recordWriter;
     private FileStream? _appendStream;
+    private int _appendVersion = JournalVersion;
     private bool _disposed;
 
     public FileCacheMutationService(
@@ -64,9 +65,10 @@ public sealed class FileCacheMutationService : IDisposable
         {
             try
             {
+                var stream = GetAppendStream();
                 BeginRecord(FileCacheMutationType.Upsert);
-                FileCacheBinaryCodec.WriteEntry(_recordWriter, entity);
-                AppendRecord();
+                FileCacheBinaryCodec.WriteEntry(_recordWriter, entity, _appendVersion);
+                AppendRecord(stream);
                 return true;
             }
             catch (Exception ex)
@@ -88,10 +90,11 @@ public sealed class FileCacheMutationService : IDisposable
         {
             try
             {
+                var stream = GetAppendStream();
                 BeginRecord(FileCacheMutationType.Delete);
                 FileCacheBinaryCodec.WriteHash(_recordWriter, FileCacheKey.NormalizeHash(hash));
                 FileCacheBinaryCodec.WriteUtf8(_recordWriter, prefixedFilePath);
-                AppendRecord();
+                AppendRecord(stream);
                 return true;
             }
             catch (Exception ex)
@@ -162,7 +165,7 @@ public sealed class FileCacheMutationService : IDisposable
         _recordWriter.Write((byte)type);
     }
 
-    private void AppendRecord()
+    private void AppendRecord(FileStream stream)
     {
         using var profile = LightlessProfiler.Measure(ProfileZone.FileCacheJournalAppend);
         _recordWriter.Flush();
@@ -171,7 +174,6 @@ public sealed class FileCacheMutationService : IDisposable
             throw new InvalidDataException($"Invalid file cache journal record length: {_recordBuffer.Length}");
         }
 
-        var stream = GetAppendStream();
         var recordStart = stream.Position;
         try
         {
@@ -226,11 +228,12 @@ public sealed class FileCacheMutationService : IDisposable
                 if (stream.Length == 0)
                 {
                     WriteHeader(stream);
+                    _appendVersion = JournalVersion;
                 }
                 else
                 {
                     using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
-                    if (!ReadHeader(stream, reader))
+                    if (!ReadHeader(stream, reader, out _appendVersion))
                     {
                         throw new InvalidDataException("The file cache journal header is invalid.");
                     }
@@ -266,7 +269,7 @@ public sealed class FileCacheMutationService : IDisposable
             64 * 1024,
             FileOptions.SequentialScan);
         using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
-        if (!ReadHeader(stream, reader))
+        if (!ReadHeader(stream, reader, out var version))
         {
             throw new InvalidDataException("The file cache journal header is invalid.");
         }
@@ -274,7 +277,7 @@ public sealed class FileCacheMutationService : IDisposable
         while (stream.Position < stream.Length)
         {
             var recordStart = stream.Position;
-            if (TryReadRecord(stream, reader, out var operation))
+            if (TryReadRecord(stream, reader, version, out var operation))
             {
                 operations.Add(operation);
                 continue;
@@ -399,8 +402,9 @@ public sealed class FileCacheMutationService : IDisposable
         writer.Flush();
     }
 
-    private static bool ReadHeader(FileStream stream, BinaryReader reader)
+    private static bool ReadHeader(FileStream stream, BinaryReader reader, out int version)
     {
+        version = 0;
         if (stream.Length < HeaderLength)
         {
             return false;
@@ -409,12 +413,14 @@ public sealed class FileCacheMutationService : IDisposable
         stream.Position = 0;
         Span<byte> magic = stackalloc byte[8];
         stream.ReadExactly(magic);
-        return magic.SequenceEqual(Magic) && reader.ReadInt32() == JournalVersion;
+        version = reader.ReadInt32();
+        return magic.SequenceEqual(Magic) && FileCacheBinaryCodec.IsSupportedEntryVersion(version);
     }
 
     private static bool TryReadRecord(
         FileStream stream,
         BinaryReader reader,
+        int version,
         out FileCacheMutationOperation operation)
     {
         operation = default;
@@ -445,7 +451,7 @@ public sealed class FileCacheMutationService : IDisposable
             var type = (FileCacheMutationType)payloadReader.ReadByte();
             operation = type switch
             {
-                FileCacheMutationType.Upsert => CreateUpsertOperation(payloadReader, length),
+                FileCacheMutationType.Upsert => CreateUpsertOperation(payloadReader, length, version),
                 FileCacheMutationType.Delete => CreateDeleteOperation(payloadReader, length),
                 _ => default,
             };
@@ -463,9 +469,9 @@ public sealed class FileCacheMutationService : IDisposable
         }
     }
 
-    private static FileCacheMutationOperation CreateUpsertOperation(BinaryReader reader, long endPosition)
+    private static FileCacheMutationOperation CreateUpsertOperation(BinaryReader reader, long endPosition, int version)
     {
-        var entity = FileCacheBinaryCodec.ReadEntry(reader, endPosition);
+        var entity = FileCacheBinaryCodec.ReadEntry(reader, endPosition, version);
         return new FileCacheMutationOperation(
             FileCacheMutationType.Upsert,
             entity,
@@ -484,6 +490,7 @@ public sealed class FileCacheMutationService : IDisposable
     {
         _appendStream?.Dispose();
         _appendStream = null;
+        _appendVersion = JournalVersion;
     }
 
     private bool TryBackupUnreadableJournal()

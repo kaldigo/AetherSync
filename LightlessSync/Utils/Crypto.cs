@@ -93,17 +93,26 @@ public static class Crypto
     /// <exception cref="ArgumentOutOfRangeException">Not a valid HashAlgo or Filepath</exception>
     public static string ComputeFileHash(string filePath, HashAlgo algo)
     {
-        return algo switch
-        {
-            HashAlgo.Blake3 => ComputeFileHashBlake3(filePath),
-            HashAlgo.Sha1 => ComputeFileHashSha1(filePath),
-            _ => throw new ArgumentOutOfRangeException(nameof(algo), algo, null)
-        };
+        using var stream = OpenFileForHashing(filePath, asynchronous: false);
+        return ComputeStreamHash(stream, algo);
     }
 
     internal static FileHashes ComputeFileHashes(string filePath)
     {
         using var stream = OpenFileForHashing(filePath, asynchronous: false);
+        return ComputeStreamHashes(stream);
+    }
+
+    internal static string ComputeStreamHash(Stream stream, HashAlgo algo)
+        => algo switch
+        {
+            HashAlgo.Blake3 => ComputeStreamHashBlake3(stream),
+            HashAlgo.Sha1 => ComputeStreamHashSha1(stream),
+            _ => throw new ArgumentOutOfRangeException(nameof(algo), algo, null),
+        };
+
+    internal static FileHashes ComputeStreamHashes(Stream stream)
+    {
         using var sha1 = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
         using var blake3 = CreateBlake3Hasher();
         var buffer = ArrayPool<byte>.Shared.Rent(_bufferSize);
@@ -154,9 +163,8 @@ public static class Crypto
     /// </summary>
     /// <param name="filePath">Filepath that has to be computed</param>
     /// <returns>Hashed file in hex string</returns>
-    private static string ComputeFileHashSha1(string filePath)
+    private static string ComputeStreamHashSha1(Stream stream)
     {
-        using var stream = OpenFileForHashing(filePath, asynchronous: false);
         using var sha1 = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
         var buffer = ArrayPool<byte>.Shared.Rent(_bufferSize);
 
@@ -212,9 +220,8 @@ public static class Crypto
     /// </summary>
     /// <param name="filePath">Filepath that has to be computed</param>
     /// <returns>Hashed file in hex string hashed in Blake3</returns>
-    private static string ComputeFileHashBlake3(string filePath)
+    private static string ComputeStreamHashBlake3(Stream stream)
     {
-        using var stream = OpenFileForHashing(filePath, asynchronous: false);
         using var hasher = CreateBlake3Hasher();
         var buffer = ArrayPool<byte>.Shared.Rent(_bufferSize);
 
