@@ -157,6 +157,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         {
             Logger.LogDebug("Disconnected from server, clearing in-flight downloads");
             ClearDownload();
+            _directThrottle.Reset();
             _downloadDecodeLimiter.ResetMetrics();
             _sessionStats.Reset();
             _downloadDeduplicator.CompleteAll(false);
@@ -1429,7 +1430,6 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                     await Task.Delay(throttleWait, ct).ConfigureAwait(false);
                 }
                 reportServerBackoff?.Invoke(null);
-                _directThrottle.RecordRequest();
 
                 Logger.LogDebug("Attempt {attempt} - Downloading {requestUrl}", retryCount + 1, requestUrl);
                 var responseHeadersStarted = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -1455,7 +1455,9 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                     "download.http_response_headers",
                     responseHeadersStarted);
 
-                if (response.StatusCode == HttpStatusCode.TooManyRequests)
+                var wasRateLimited = response.StatusCode == HttpStatusCode.TooManyRequests;
+                _directThrottle.RecordResponse(wasRateLimited);
+                if (wasRateLimited)
                 {
                     var wait = DownloadBackoff.ForRetry(
                         response.Headers.RetryAfter,
@@ -1475,7 +1477,6 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 }
 
                 response.EnsureSuccessStatusCode();
-                _directThrottle.RecordAccept();
                 if (response.Headers.TryGetValues("cf-cache-status", out var cfValues))
                     _sessionStats.RecordCfCacheStatus(cfValues.FirstOrDefault());
                 if (allowResume && response.Headers.ETag is { } responseEtag && !string.IsNullOrWhiteSpace(etagPath))
