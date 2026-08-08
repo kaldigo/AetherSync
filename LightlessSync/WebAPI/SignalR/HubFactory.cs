@@ -88,11 +88,12 @@ public class HubFactory : MediatorSubscriberBase
             _ => HttpTransportType.WebSockets | HttpTransportType.ServerSentEvents | HttpTransportType.LongPolling
         };
 
-        Logger.LogDebug("Building new HubConnection using transport {transport}", transportType);
+        string serviceUri = _serverConfigurationManager.CurrentApiUrl.Trim().TrimEnd('/');
+        Logger.LogDebug("Building new HubConnection for {ServiceUri} using transport {transport}", serviceUri, transportType);
         var msgpackOptions = MessagePackSerializerOptions.Standard.WithCompression(MessagePackCompression.Lz4Block).WithResolver(ContractlessStandardResolver.Instance);
 
         _instance = new HubConnectionBuilder()
-            .WithUrl(_serverConfigurationManager.CurrentApiUrl + ILightlessHub.Path, options =>
+            .WithUrl(serviceUri + ILightlessHub.Path, options =>
             {
                 options.AccessTokenProvider = () => _tokenProvider.GetOrUpdateToken(ct);
                 options.Transports = transportType;

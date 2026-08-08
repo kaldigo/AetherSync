@@ -196,6 +196,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             ["transferConcurrency"] = new
             {
                 logicalProcessorCount = Environment.ProcessorCount,
+                availablePhysicalCoreCount = TransferConcurrencyLimits.AvailablePhysicalCoreCount,
+                physicalCoreCountEstimated = TransferConcurrencyLimits.IsPhysicalCoreCountEstimated,
                 configuredParallelDownloads = TransferConcurrencyLimits.ClampParallelDownloads(
                     _configService.Current.ParallelDownloads),
                 configuredProcessingWorkers = limiter.Limit,
