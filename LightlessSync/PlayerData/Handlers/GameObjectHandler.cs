@@ -14,6 +14,16 @@ namespace LightlessSync.PlayerData.Handlers;
 
 public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighPriorityMediatorSubscriber
 {
+    internal readonly record struct ObjectIdentity(
+        nint Address,
+        ulong GameObjectId,
+        uint EntityId,
+        ushort ObjectIndex,
+        int Generation)
+    {
+        public bool IsPresent => Address != nint.Zero;
+    }
+
     private const int ActiveFrameworkCheckIntervalMs = 100;
     private const int ActiveFrameworkCheckDurationMs = 3000;
     private const int IdleFrameworkCheckIntervalMs = 1000;
@@ -129,6 +139,18 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
     private byte[] EquipSlotData { get; set; } = new byte[40];
     private ushort[] MainHandData { get; set; } = new ushort[3];
     private ushort[] OffHandData { get; set; } = new ushort[3];
+
+    internal ObjectIdentity CaptureIdentity()
+    {
+        _dalamudUtil.EnsureIsOnFramework();
+        return new ObjectIdentity(Address, GameObjectId, EntityId, ObjectIndex, Volatile.Read(ref _generation));
+    }
+
+    internal bool MatchesIdentity(ObjectIdentity identity)
+    {
+        _dalamudUtil.EnsureIsOnFramework();
+        return identity == CaptureIdentity();
+    }
 
     public Dalamud.Game.ClientState.Objects.Types.IGameObject? GetGameObject()
     {

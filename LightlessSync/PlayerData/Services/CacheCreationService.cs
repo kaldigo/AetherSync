@@ -5,6 +5,7 @@ using LightlessSync.Interop.Ipc;
 using LightlessSync.PlayerData.Data;
 using LightlessSync.PlayerData.Factories;
 using LightlessSync.PlayerData.Handlers;
+using LightlessSync.PlayerData.Outbound;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UtilsEnum.Enum;
@@ -40,7 +41,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
     private readonly SemaphoreSlim _directUpdateLock = new(1, 1);
     private readonly HashSet<ObjectKind> _cachesToCreate = [];
     private readonly HashSet<Task> _workers = [];
-    private readonly PlayerDataFactory _characterDataFactory;
+    private readonly OutboundCharacterDataBuilder _characterDataBuilder;
     private readonly IpcManager _ipcManager;
     private readonly LocalPairModStateCache _localPairModStateCache;
     private readonly TransientResourceManager _transientResourceManager;
@@ -62,10 +63,10 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
     private int _activeSourceUpdateWorkers;
 
     internal CacheCreationService(ILogger<CacheCreationService> logger, LightlessMediator mediator, GameObjectHandlerFactory gameObjectHandlerFactory,
-        PlayerDataFactory characterDataFactory, DalamudUtilService dalamudUtil, IpcManager ipcManager,
+        OutboundCharacterDataBuilder characterDataBuilder, DalamudUtilService dalamudUtil, IpcManager ipcManager,
         LocalPairModStateCache localPairModStateCache, TransientResourceManager transientResourceManager) : base(logger, mediator)
     {
-        _characterDataFactory = characterDataFactory;
+        _characterDataBuilder = characterDataBuilder;
         _ipcManager = ipcManager;
         _localPairModStateCache = localPairModStateCache;
         _transientResourceManager = transientResourceManager;
@@ -1017,20 +1018,11 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
 
     private async Task<PairOutboundLiveDelta?> RefreshPenumbraStateAsync(CancellationToken token)
     {
-        Dictionary<ObjectKind, HashSet<FileReplacement>> nextFileReplacements = [];
+        IReadOnlyDictionary<ObjectKind, HashSet<FileReplacement>> nextFileReplacements = await _characterDataBuilder
+            .BuildFileReplacementsAsync(_playerRelatedObjects, _playerRelatedObjects.Keys.ToArray(), token)
+            .ConfigureAwait(false);
         Dictionary<ObjectKind, List<ApiFileReplacementData>> modChanges = [];
         Dictionary<ObjectKind, List<LocalFileReplacementData>> localFileReplacements = [];
-
-        foreach (ObjectKind objectKind in Enum.GetValues<ObjectKind>())
-        {
-            token.ThrowIfCancellationRequested();
-            if (!_playerRelatedObjects.TryGetValue(objectKind, out var handler))
-            {
-                continue;
-            }
-
-            nextFileReplacements[objectKind] = await _characterDataFactory.BuildCurrentFileReplacementsAsync(handler, token).ConfigureAwait(false);
-        }
 
         var nextManipulationData = _ipcManager.Penumbra.GetMetaManipulations();
         foreach (var (objectKind, nextReplacements) in nextFileReplacements)
@@ -1284,21 +1276,16 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
 
     private static bool AreFileReplacementSetsEqual(HashSet<FileReplacement>? currentReplacements, HashSet<FileReplacement> newReplacements)
     {
-        var currentCount = currentReplacements?.Count ?? 0;
-        if (currentCount != newReplacements.Count)
-        {
+        if (currentReplacements is null)
+            return newReplacements.Count == 0;
+
+        if (currentReplacements.Count != newReplacements.Count)
             return false;
-        }
 
-        if (currentCount == 0)
+        foreach (FileReplacement replacement in newReplacements)
         {
-            return true;
-        }
-
-        HashSet<FileReplacementStateKey> currentKeys = [.. currentReplacements!.Select(BuildFileReplacementStateKey)];
-        foreach (var replacement in newReplacements)
-        {
-            if (!currentKeys.Contains(BuildFileReplacementStateKey(replacement)))
+            if (!currentReplacements.TryGetValue(replacement, out FileReplacement? current)
+                || !string.Equals(current.Hash, replacement.Hash, StringComparison.OrdinalIgnoreCase))
             {
                 return false;
             }
@@ -1307,27 +1294,16 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
         return true;
     }
 
-    private static FileReplacementStateKey BuildFileReplacementStateKey(FileReplacement replacement)
-        => new(
-            replacement.Hash.ToLowerInvariant(),
-            replacement.ResolvedPath,
-            replacement.IsFileSwap,
-            string.Join("\n", replacement.GamePaths.OrderBy(static path => path, StringComparer.OrdinalIgnoreCase)));
-
-    private readonly record struct FileReplacementStateKey(
-        string Hash,
-        string ResolvedPath,
-        bool IsFileSwap,
-        string GamePaths);
-
     private async Task<API.Data.CharacterData> RebuildFullOutboundCharacterDataAsync(
         IReadOnlyCollection<ObjectKind> objectKinds,
         CancellationToken cancellationToken)
     {
-        foreach (var objectKind in objectKinds)
+        IReadOnlyDictionary<ObjectKind, CharacterDataFragment?> fragments = await _characterDataBuilder
+            .BuildFragmentsAsync(_playerRelatedObjects, objectKinds, cancellationToken)
+            .ConfigureAwait(false);
+        foreach (ObjectKind objectKind in objectKinds)
         {
-            var fragment = await _characterDataFactory.BuildCharacterData(_playerRelatedObjects[objectKind], cancellationToken).ConfigureAwait(false);
-            _playerData.SetFragment(objectKind, fragment);
+            _playerData.SetFragment(objectKind, fragments.GetValueOrDefault(objectKind));
             SyncLocalModStateCache(objectKind);
         }
 

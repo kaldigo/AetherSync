@@ -10,6 +10,7 @@ using LightlessSync.Interop.Ipc.Penumbra;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.PlayerData.Factories;
+using LightlessSync.PlayerData.Outbound;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.PlayerData.Services;
 using LightlessSync.PlayerData.Sound;
@@ -264,7 +265,7 @@ internal static class PluginHostFactory
             sp.GetRequiredService<DalamudUtilService>(),
             sp.GetRequiredService<GposeActorService>(),
             sp.GetRequiredService<GameObjectHandlerFactory>(),
-            sp.GetRequiredService<PlayerDataFactory>(),
+            sp.GetRequiredService<OutboundCharacterDataBuilder>(),
             sp.GetRequiredService<NotificationService>()));
         services.AddSingleton<CharaDataCharacterHandler>();
         services.AddSingleton<CharaDataNearbyManager>();
@@ -671,15 +672,20 @@ internal static class PluginHostFactory
                 sp.GetRequiredService<LightlessProfileManager>(),
                 sp.GetRequiredService<ImageAssetService>()));
 
-        services.AddScoped(sp => new PlayerDataFactory(
-            sp.GetRequiredService<ILogger<PlayerDataFactory>>(),
+        services.AddScoped(sp => new OutboundFileReplacementBuilder(
+            sp.GetRequiredService<ILogger<OutboundFileReplacementBuilder>>(),
+            sp.GetRequiredService<IpcManager>(),
+            sp.GetRequiredService<TransientResourceManager>(),
+            sp.GetRequiredService<FileCacheManager>()));
+        services.AddScoped(sp => new OutboundCharacterDataBuilder(
+            sp.GetRequiredService<ILogger<OutboundCharacterDataBuilder>>(),
             sp.GetRequiredService<DalamudUtilService>(),
             sp.GetRequiredService<IpcManager>(),
+            sp.GetRequiredService<OutboundFileReplacementBuilder>(),
             sp.GetRequiredService<TransientResourceManager>(),
             sp.GetRequiredService<DrawObjectTrackingService>(),
             sp.GetRequiredService<ActorDrawReadinessService>(),
             sp.GetRequiredService<FileCacheManager>(),
-            sp.GetRequiredService<PerformanceCollectorService>(),
             sp.GetRequiredService<AnimationRuntimeCacheManager>(),
             sp.GetRequiredService<PapAnimationService>(),
             sp.GetRequiredService<LightlessMediator>(),
@@ -689,7 +695,7 @@ internal static class PluginHostFactory
             sp.GetRequiredService<ILogger<CacheCreationService>>(),
             sp.GetRequiredService<LightlessMediator>(),
             sp.GetRequiredService<GameObjectHandlerFactory>(),
-            sp.GetRequiredService<PlayerDataFactory>(),
+            sp.GetRequiredService<OutboundCharacterDataBuilder>(),
             sp.GetRequiredService<DalamudUtilService>(),
             sp.GetRequiredService<IpcManager>(),
             sp.GetRequiredService<LocalPairModStateCache>(),
@@ -752,6 +758,8 @@ internal static class PluginHostFactory
 #if LIGHTLESS_TRACY
         services.AddHostedService(sp => sp.GetRequiredService<TracyProfilerService>());
 #endif
+        // begin cache loading before synchronous hook initialization
+        services.AddHostedService(sp => sp.GetRequiredService<FileCacheManager>());
         services.AddHostedService(sp => sp.GetRequiredService<ConfigurationSaveService>());
         services.AddHostedService(sp => sp.GetRequiredService<ActorObjectService>());
         services.AddHostedService(sp => sp.GetRequiredService<DrawObjectTrackingService>());
@@ -760,7 +768,6 @@ internal static class PluginHostFactory
         services.AddHostedService(sp => sp.GetRequiredService<TemporarySyncCoordinator>());
         services.AddHostedService(sp => sp.GetRequiredService<ZoneChatService>());
         services.AddHostedService(sp => sp.GetRequiredService<NotificationService>());
-        services.AddHostedService(sp => sp.GetRequiredService<FileCacheManager>());
         services.AddHostedService(sp => sp.GetRequiredService<CacheSizeTracker>());
         services.AddHostedService(sp => sp.GetRequiredService<CacheMonitor>());
         services.AddHostedService(sp => sp.GetRequiredService<ConfigurationMigrator>());

@@ -68,7 +68,7 @@ public class CharacterData
 
     public static List<FileReplacementData> BuildApiFileReplacementList(IEnumerable<FileReplacement> replacements)
     {
-        Dictionary<string, FileReplacementData> groupedReplacements = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, HashSet<string>> groupedReplacements = new(StringComparer.OrdinalIgnoreCase);
         List<FileReplacementData> fileSwaps = [];
 
         foreach (FileReplacement replacement in replacements)
@@ -84,30 +84,21 @@ public class CharacterData
                 continue;
             }
 
-            if (!groupedReplacements.TryGetValue(replacement.Hash, out FileReplacementData? existing))
-            {
-                HashSet<string> gamePaths = new(replacement.GamePaths, StringComparer.OrdinalIgnoreCase);
-                groupedReplacements[replacement.Hash] = new FileReplacementData
-                {
-                    GamePaths = [.. gamePaths.OrderBy(static path => path, StringComparer.OrdinalIgnoreCase)],
-                    Hash = replacement.Hash,
-                };
-                continue;
-            }
-
-            HashSet<string> mergedGamePaths = new(existing.GamePaths, StringComparer.OrdinalIgnoreCase);
+            if (!groupedReplacements.TryGetValue(replacement.Hash, out HashSet<string>? mergedGamePaths))
+                groupedReplacements[replacement.Hash] = mergedGamePaths = new(StringComparer.OrdinalIgnoreCase);
             foreach (string gamePath in replacement.GamePaths)
-            {
                 mergedGamePaths.Add(gamePath);
-            }
-
-            existing.GamePaths = [.. mergedGamePaths];
-            Array.Sort(existing.GamePaths, StringComparer.OrdinalIgnoreCase);
         }
 
         return
         [
-            .. groupedReplacements.Values.OrderBy(static replacement => replacement.Hash, StringComparer.OrdinalIgnoreCase),
+            .. groupedReplacements
+                .OrderBy(static entry => entry.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(static entry => new FileReplacementData
+                {
+                    GamePaths = [.. entry.Value.OrderBy(static path => path, StringComparer.OrdinalIgnoreCase)],
+                    Hash = entry.Key,
+                }),
             .. fileSwaps.OrderBy(static replacement => replacement.FileSwapPath, StringComparer.OrdinalIgnoreCase),
         ];
     }

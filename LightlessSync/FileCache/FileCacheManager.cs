@@ -3759,27 +3759,37 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
                     FileOptions.SequentialScan);
 
                 var duplicateEntries = 0;
-                var totalEntries = FileCacheSnapshot.Read(
-                    stream,
-                    _fileCacheIndex.PrepareForLoad,
-                    AddEntry,
-                    cancellationToken);
+                FileCacheIndex.LoadSession? loadSession = null;
+                int totalEntries;
+                try
+                {
+                    totalEntries = FileCacheSnapshot.Read(
+                        stream,
+                        expectedEntries => loadSession = _fileCacheIndex.BeginLoad(expectedEntries),
+                        AddEntry,
+                        cancellationToken);
+                    loadSession?.Commit();
+                }
+                finally
+                {
+                    loadSession?.Dispose();
+                }
+
                 return new FileCacheSnapshotLoadResult(totalEntries - duplicateEntries, duplicateEntries);
 
                 void AddEntry(FileCacheEntity entity)
                 {
-                    var normalizedPath = NormalizePrefixedPathKey(entity.PrefixedFilePath);
-                    if (_fileCacheIndex.ContainsPath(normalizedPath))
+                    entity = ReplacePathPrefixes(entity);
+                    if (loadSession is null || !loadSession.TryAdd(entity))
                     {
                         duplicateEntries++;
                         return;
                     }
 
-                    AddHashedFileInternal(
-                        ReplacePathPrefixes(entity),
-                        persistMutation: false,
-                        notificationBatch,
-                        invalidateLookupHints: false);
+                    if (entity.IsCacheEntry)
+                    {
+                        notificationBatch.CompleteWithDirty();
+                    }
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

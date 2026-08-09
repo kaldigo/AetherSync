@@ -83,6 +83,18 @@ public sealed class PenumbraResource : PenumbraBase
         }).ConfigureAwait(false);
     }
 
+    public async Task<Dictionary<string, HashSet<string>>?[]> GetGameObjectResourcePathsAsync(ushort[] objectIndices)
+    {
+        if (!IsAvailable || objectIndices.Length == 0)
+        {
+            return [];
+        }
+
+        return await DalamudUtil
+            .RunOnFrameworkThread(() => _gameObjectResourcePaths.Invoke(objectIndices))
+            .ConfigureAwait(false);
+    }
+
     public string GetMetaManipulations()
         => IsAvailable ? _getPlayerMetaManipulations.Invoke() : string.Empty;
 

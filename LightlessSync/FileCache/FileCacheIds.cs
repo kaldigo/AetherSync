@@ -1,24 +1,21 @@
 namespace LightlessSync.FileCache;
 
-internal readonly struct FileCacheIds
+internal sealed class FileCacheIds
 {
-    private readonly int _single;
-    private readonly int[]? _multiple;
+    private int _single;
+    private List<int>? _multiple;
 
-    private FileCacheIds(int single, int[]? multiple)
-    {
-        _single = single;
-        _multiple = multiple;
-    }
+    private FileCacheIds(int single)
+        => _single = single;
 
-    public int Count => _multiple?.Length ?? 1;
+    public int Count => _multiple?.Count ?? 1;
 
     public int this[int index] => _multiple is null
         ? index == 0 ? _single : throw new ArgumentOutOfRangeException(nameof(index))
         : _multiple[index];
 
     public static FileCacheIds FromSingle(int id)
-        => new(id, null);
+        => new(id);
 
     public int IndexOf(int id)
     {
@@ -27,47 +24,36 @@ internal readonly struct FileCacheIds
             return _single == id ? 0 : -1;
         }
 
-        return Array.IndexOf(_multiple, id);
+        return _multiple.IndexOf(id);
     }
 
-    public FileCacheIds Add(int id)
+    public void Add(int id)
     {
         if (_multiple is null)
         {
-            return new FileCacheIds(0, [_single, id]);
+            _multiple = new List<int>(4) { _single };
         }
 
-        var replacement = new int[_multiple.Length + 1];
-        _multiple.CopyTo(replacement, 0);
-        replacement[^1] = id;
-        return new FileCacheIds(0, replacement);
+        _multiple.Add(id);
     }
 
-    public FileCacheIds RemoveAt(int index)
+    public void RemoveAt(int index)
     {
         if (_multiple is null)
         {
-            if (index != 0)
-            {
-                throw new ArgumentOutOfRangeException(nameof(index));
-            }
-
-            return default;
+            throw new InvalidOperationException("The only file cache id cannot be removed from a shared hash group.");
         }
 
-        if ((uint)index >= (uint)_multiple.Length)
+        if ((uint)index >= (uint)_multiple.Count)
         {
             throw new ArgumentOutOfRangeException(nameof(index));
         }
 
-        if (_multiple.Length == 2)
+        _multiple.RemoveAt(index);
+        if (_multiple.Count == 1)
         {
-            return FromSingle(_multiple[index == 0 ? 1 : 0]);
+            _single = _multiple[0];
+            _multiple = null;
         }
-
-        var replacement = new int[_multiple.Length - 1];
-        _multiple.AsSpan(0, index).CopyTo(replacement);
-        _multiple.AsSpan(index + 1).CopyTo(replacement.AsSpan(index));
-        return new FileCacheIds(0, replacement);
     }
 }

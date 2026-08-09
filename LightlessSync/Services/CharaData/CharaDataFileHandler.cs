@@ -6,6 +6,7 @@ using LightlessSync.FileCache;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Factories;
 using LightlessSync.PlayerData.Handlers;
+using LightlessSync.PlayerData.Outbound;
 using LightlessSync.Services.CharaData;
 using LightlessSync.Services.CharaData.Models;
 using LightlessSync.Services.Mediator;
@@ -29,12 +30,12 @@ internal sealed class CharaDataFileHandler
     private readonly GposeActorService _gposeActors;
     private readonly ILogger<CharaDataFileHandler> _logger;
     private readonly LightlessCharaFileDataFactory _lightlessCharaFileDataFactory;
-    private readonly PlayerDataFactory _playerDataFactory;
+    private readonly OutboundCharacterDataBuilder _characterDataBuilder;
     private readonly NotificationService _notificationService;
 
     internal CharaDataFileHandler(ILogger<CharaDataFileHandler> logger, FileDownloadManager fileDownloadManager, FileUploadManager fileUploadManager, FileCacheManager fileCacheManager,
         DalamudUtilService dalamudUtilService, GposeActorService gposeActors, GameObjectHandlerFactory gameObjectHandlerFactory,
-        PlayerDataFactory playerDataFactory, NotificationService notificationService)
+        OutboundCharacterDataBuilder characterDataBuilder, NotificationService notificationService)
     {
         _fileDownloadManager = fileDownloadManager;
         _logger = logger;
@@ -43,7 +44,7 @@ internal sealed class CharaDataFileHandler
         _dalamudUtilService = dalamudUtilService;
         _gposeActors = gposeActors;
         _gameObjectHandlerFactory = gameObjectHandlerFactory;
-        _playerDataFactory = playerDataFactory;
+        _characterDataBuilder = characterDataBuilder;
         _notificationService = notificationService;
         _lightlessCharaFileDataFactory = new(fileCacheManager);
     }
@@ -98,7 +99,7 @@ internal sealed class CharaDataFileHandler
         using var tempHandler = await _gameObjectHandlerFactory.CreateAsync(ObjectKind.Player,
             () => _gposeActors.ResolveAddress(actor.Value), isPlayerRelated: false).ConfigureAwait(false);
         PlayerData.Data.CharacterData newCdata = new();
-        var fragment = await _playerDataFactory.BuildCharacterData(tempHandler, CancellationToken.None).ConfigureAwait(false);
+        var fragment = await _characterDataBuilder.BuildFragmentAsync(tempHandler, CancellationToken.None).ConfigureAwait(false);
         newCdata.SetFragment(ObjectKind.Player, fragment);
         if (newCdata.FileReplacements.TryGetValue(ObjectKind.Player, out var playerData) && playerData != null)
         {

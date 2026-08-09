@@ -23,6 +23,8 @@ internal sealed class PluginLifecycle(
 
     private IHost? _host;
     private LightlessPlugin? _lightlessPlugin;
+    private readonly CancellationTokenSource _traceCleanupCancellation = new();
+    private Task? _traceCleanupTask;
     private int _disposeStarted;
     private bool _hostStartRequested;
     private bool _nativeModulesInitialized;
@@ -38,12 +40,13 @@ internal sealed class PluginLifecycle(
         {
             InitializeNativeModules();
             var traceDirectory = EnsureTraceDirectory();
-            await CleanupOldTraceFilesAsync(traceDirectory, cancellationToken).ConfigureAwait(false);
-
             _host = hostFactory(traceDirectory, TrackLightlessPlugin);
 
             _hostStartRequested = true;
             await _host.StartAsync(cancellationToken).ConfigureAwait(false);
+            _traceCleanupTask = Task.Run(
+                () => RunTraceCleanupAsync(traceDirectory, _traceCleanupCancellation.Token),
+                CancellationToken.None);
         }
         catch
         {
@@ -68,6 +71,7 @@ internal sealed class PluginLifecycle(
         }
 
         Exception? failure = null;
+        await StopTraceCleanupAsync().ConfigureAwait(false);
 
         if (_hostStartRequested && _host is not null)
         {
@@ -98,6 +102,7 @@ internal sealed class PluginLifecycle(
         failure = await DisposeFrameworkBoundServicesAsync(failure).ConfigureAwait(false);
         failure = CaptureFailure(failure, () => PairAnimationPolicy.CleanupAllPapRebuildTempFiles(null));
         failure = CaptureFailure(failure, UnloadNativeModules);
+        _traceCleanupCancellation.Dispose();
 
         ThrowIfFailed(failure);
     }
@@ -171,6 +176,31 @@ internal sealed class PluginLifecycle(
                      .Skip(TraceFileRetentionCount))
         {
             await DeleteTraceFileWithRetryAsync(file, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task RunTraceCleanupAsync(string traceDirectory, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await CleanupOldTraceFilesAsync(traceDirectory, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // shutting down
+        }
+        catch
+        {
+            // trace retention is best effort
+        }
+    }
+
+    private async Task StopTraceCleanupAsync()
+    {
+        _traceCleanupCancellation.Cancel();
+        if (_traceCleanupTask is not null)
+        {
+            await _traceCleanupTask.ConfigureAwait(false);
         }
     }
 
