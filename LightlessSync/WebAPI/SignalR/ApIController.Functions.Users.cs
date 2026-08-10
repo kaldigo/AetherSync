@@ -164,13 +164,13 @@ public partial class ApiController
 
     public async Task<UserProfileDto> UserGetProfile(UserDto dto)
     {
-        if (!IsConnected) return new UserProfileDto(dto.User, Disabled: false, IsNSFW: null, ProfilePictureBase64: null, Description: null, BannerPictureBase64: null, Tags: null);
+        CheckConnection();
         return await _lightlessHub!.InvokeAsync<UserProfileDto>(nameof(UserGetProfile), dto).ConfigureAwait(false);
     }
 
     public async Task<UserProfileDto?> UserGetLightfinderProfile(string hashedCid)
     {
-        if (!IsConnected) return null;
+        CheckConnection();
         return await _lightlessHub!.InvokeAsync<UserProfileDto?>(nameof(UserGetLightfinderProfile), hashedCid).ConfigureAwait(false);
     }
 
@@ -400,13 +400,13 @@ public partial class ApiController
 
     public async Task UserSetProfile(UserProfileDto userDescription)
     {
-        if (!IsConnected) return;
+        CheckConnection();
         await _lightlessHub!.InvokeAsync(nameof(UserSetProfile), userDescription).ConfigureAwait(false);
     }
 
     public async Task UserUpdateVanityColors(UserVanityColorsDto dto)
     {
-        if (!IsConnected) return;
+        CheckConnection();
         await _lightlessHub!.InvokeAsync(nameof(UserUpdateVanityColors), dto).ConfigureAwait(false);
     }
 

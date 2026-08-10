@@ -32,6 +32,9 @@ internal sealed record ImageAssetSource(
     public static ImageAssetSource Embedded(Func<byte[]> loadBytes)
         => new(null, false, ImageAsset.Empty, ImageAssetLimits.Default, loadBytes, true);
 
+    public static ImageAssetSource InMemory(Func<byte[]> loadBytes, ImageAssetLimits limits)
+        => new(null, false, ImageAsset.Empty, limits, loadBytes, false);
+
     public static ImageAssetSource Remote(
         Uri uri,
         bool authenticate,

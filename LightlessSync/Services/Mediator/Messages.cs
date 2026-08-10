@@ -172,7 +172,7 @@ public record ActiveServerChangedMessage(string ServerUrl) : MessageBase;
 public record LightlessConfigurationSavedMessage : MessageBase;
 public record OpenSelfProfilePreviewMessage(UserData User) : MessageBase;
 public record CloseSelfProfilePreviewMessage(UserData User) : MessageBase;
-public record OpenLightfinderProfileMessage(UserData User, LightlessProfileData ProfileData, string HashedCid) : MessageBase;
+public record OpenLightfinderProfileMessage(UserData User, string HashedCid) : MessageBase;
 public record RemoveWindowMessage(WindowMediatorSubscriberBase Window) : MessageBase;
 public record RefreshUiMessage : MessageBase;
 public record PairListFolderStyleChangedMessage : MessageBase;

@@ -53,6 +53,18 @@ public sealed class ImageAssetService : IDisposable
         return new ImageAsset(assetKey);
     }
 
+    /// <summary> registers replaceable in memory image data owned by the caller's scope </summary>
+    public ImageAsset GetTransient(string scope, byte[] bytes, ImageAssetLimits limits)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(scope);
+        ArgumentNullException.ThrowIfNull(bytes);
+        limits.Validate();
+
+        string assetKey = $"memory:{scope}";
+        RegisterSource(assetKey, ImageAssetSource.InMemory(() => bytes, limits), replace: true);
+        return new ImageAsset(assetKey);
+    }
+
     /// <summary> registers a remote image and returns its stable cache handle </summary>
     public ImageAsset GetRemote(
         string scope,
@@ -179,7 +191,7 @@ public sealed class ImageAssetService : IDisposable
     public async Task LoadAsync(ImageAsset asset, CancellationToken cancellationToken = default)
         => _ = await GetBytesAsync(asset, cancellationToken).ConfigureAwait(false);
 
-    /// <summary> releases a remote image and its cached data </summary>
+    /// <summary> releases a non pinned image and its cached data </summary>
     public void Remove(ImageAsset asset)
     {
         if (asset.IsEmpty)

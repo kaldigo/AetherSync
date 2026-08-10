@@ -223,12 +223,14 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
 
         var layout = ApplyProfileLayout(linked, viewport.WorkPos, scale);
 
-        var profile = _lightlessProfileManager.GetLightlessProfile(userData);
+        LightlessUserProfileData profile = _isLightfinderContext && _lightfinderCid is not null
+            ? _lightlessProfileManager.GetLightfinderProfile(_lightfinderCid)
+            : _lightlessProfileManager.GetLightlessUserProfile(userData);
         IReadOnlyList<ProfileTagDefinition> profileTags = ProfileTagService.ResolveTags(profile.Tags);
         Vector4? customBackgroundColor = UIColors.HexToRgbaOrNull(profile.Colors?.BackgroundColorHex);
         Vector4? customAccentColor = UIColors.HexToRgbaOrNull(profile.Colors?.AccentColorHex);
 
-        UpdateTextures(profile.ProfileImage, profile.BannerImage, profile.SupporterImage);
+        UpdateTextures(profile.AvatarImage, profile.BannerImage, profile.SupporterImage);
 
         string? noteText = null;
         var isSelfProfile = !_isLightfinderContext
@@ -392,7 +394,7 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             UseVanityColors: useVanityColors,
             VanityTextColor: vanityTextColor,
             VanityGlowColor: vanityGlowColor,
-            Description: profile.Description,
+            Description: ResolveProfileDescription(profile.Description, profile.State),
             DescriptionPlaceholder: UserDescriptionPlaceholder,
             DescriptionChildId: "##StandaloneProfileDescription",
             PresenceTokens: presenceTokens,
@@ -565,12 +567,18 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
 
         if (context.ProfileTexture != null)
         {
+            Vector2 portraitImageSize = portraitFrameMax - portraitFrameMin - new Vector2(portraitBorder * 2f);
+            (Vector2 uvMin, Vector2 uvMax) = ProfileMediaLayout.Cover(
+                context.ProfileTexture.Width,
+                context.ProfileTexture.Height,
+                portraitImageSize.X,
+                portraitImageSize.Y);
             drawList.AddImageRounded(
                 context.ProfileTexture.Handle,
                 portraitFrameMin + new Vector2(portraitBorder, portraitBorder),
                 portraitFrameMax - new Vector2(portraitBorder, portraitBorder),
-                Vector2.Zero,
-                Vector2.One,
+                uvMin,
+                uvMax,
                 0xFFFFFFFF,
                 portraitRounding);
         }
@@ -706,7 +714,6 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
 
         var descriptionEndLocal = ImGui.GetCursorPos();
         var descriptionBlockBottom = windowPos.Y + descriptionEndLocal.Y;
-        aliasAndTagsBottomLocal = MathF.Max(aliasAndTagsBottomLocal, descriptionEndLocal.Y);
         aliasAndTagsBlockBottom = MathF.Max(aliasAndTagsBlockBottom, descriptionBlockBottom);
 
         var presenceLabelSpacing = style.ItemSpacing.Y * 0.35f;
@@ -1000,12 +1007,12 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
 
         var layout = ApplyProfileLayout(linked, viewport.WorkPos, scale);
 
-        var profile = _lightlessProfileManager.GetLightlessGroupProfile(_groupData);
+        var profile = _lightlessProfileManager.GetLightlessGroupProfile(_groupData, allowNsfw: linked);
         IReadOnlyList<ProfileTagDefinition> profileTags = ProfileTagService.ResolveTags(profile.Tags);
         Vector4? customBackgroundColor = UIColors.HexToRgbaOrNull(profile.Colors?.BackgroundColorHex);
         Vector4? customAccentColor = UIColors.HexToRgbaOrNull(profile.Colors?.AccentColorHex);
 
-        UpdateTextures(profile.ProfileImage, profile.BannerImage);
+        UpdateTextures(profile.AvatarImage, profile.BannerImage);
 
         var noteText = _serverManager.GetNoteForGid(_groupData.GID);
 
@@ -1014,7 +1021,7 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             new(profile.IsDisabled ? "Disabled" : "Active", profile.IsDisabled)
         };
 
-        if (profile.IsNsfw)
+        if (profile.IsNSFW)
             presenceTokens.Add(new PresenceToken("NSFW", Emphasis: true));
 
         int memberCount = 0;
@@ -1102,7 +1109,7 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             UseVanityColors: false,
             VanityTextColor: null,
             VanityGlowColor: null,
-            Description: profile.Description,
+            Description: ResolveProfileDescription(profile.Description, profile.State),
             DescriptionPlaceholder: GroupDescriptionPlaceholder,
             DescriptionChildId: "##StandaloneGroupDescription",
             PresenceTokens: presenceTokens,
@@ -1116,6 +1123,14 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
 
         RenderProfileWindow(context, layout);
     }
+
+    private static string ResolveProfileDescription(string description, ProfileDataState state)
+        => state switch
+        {
+            ProfileDataState.Loading => "Loading profile information...",
+            ProfileDataState.Unavailable => "Profile information is temporarily unavailable.",
+            _ => description,
+        };
 
     private static bool IsWindowBeingDragged()
     {
@@ -1360,38 +1375,13 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
     {
         if (bannerTexture != null)
         {
-            // Banners can be any aspect ratio with width<=840 and height<=260
-            var areaW = bannerMax.X - bannerMin.X;
-            var areaH = bannerMax.Y - bannerMin.Y;
-            var texW = (float)bannerTexture.Width;
-            var texH = (float)bannerTexture.Height;
-
-            var fitScale = areaW / texW;
-            var renderedH = texH * fitScale;
-
-            if (renderedH >= areaH)
-            {
-                // Image is taller than area: crop top/bottom
-                var visibleH = areaH / fitScale;
-                var uvYMin = (texH - visibleH) * 0.5f / texH;
-                var uvYMax = (texH + visibleH) * 0.5f / texH;
-                drawList.AddImage(bannerTexture.Handle, bannerMin, bannerMax,
-                    new Vector2(0f, uvYMin), new Vector2(1f, uvYMax));
-            }
-            else
-            {
-                // Image is shorter than area: center vertically, fill background behind
-                if (backgroundColor.HasValue)
-                {
-                    var bg = backgroundColor.Value;
-                    drawList.AddRectFilled(bannerMin, bannerMax, ImGui.GetColorU32(bg));
-                }
-
-                var yOffset = (areaH - renderedH) * 0.5f;
-                var imgMin = new Vector2(bannerMin.X, bannerMin.Y + yOffset);
-                var imgMax = new Vector2(bannerMax.X, bannerMin.Y + yOffset + renderedH);
-                drawList.AddImage(bannerTexture.Handle, imgMin, imgMax);
-            }
+            Vector2 area = bannerMax - bannerMin;
+            (Vector2 uvMin, Vector2 uvMax) = ProfileMediaLayout.Cover(
+                bannerTexture.Width,
+                bannerTexture.Height,
+                area.X,
+                area.Y);
+            drawList.AddImage(bannerTexture.Handle, bannerMin, bannerMax, uvMin, uvMax);
             return;
         }
 

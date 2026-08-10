@@ -30,7 +30,7 @@ internal sealed class SyncshellCardCache
     {
         LightlessGroupProfileData profile = _profileManager.GetLightlessGroupProfile(group);
         long useSequence = ++_useSequence;
-        if (ReferenceEquals(profile, _profileManager.LoadingProfileGroupData))
+        if (profile.State == ProfileDataState.Loading)
             return _loading ??= Create(profile, useSequence, isLoading: true);
 
         if (_entries.TryGetValue(group.GID, out SyncshellCardData? cached))

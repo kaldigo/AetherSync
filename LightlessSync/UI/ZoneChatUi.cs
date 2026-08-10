@@ -3043,7 +3043,6 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
 
     private Task OpenStandardProfileAsync(UserData user)
     {
-        _profileManager.GetLightlessProfile(user);
         _profileManager.GetLightlessUserProfile(user);
         Mediator.Publish(new OpenUserProfileMessage(user));
         return Task.CompletedTask;
@@ -3212,20 +3211,14 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
 
     private async Task OpenLightfinderProfileInternalAsync(string hashedCid)
     {
-        var profile = await _profileManager.GetLightfinderProfileAsync(hashedCid).ConfigureAwait(false);
-        if (profile is null)
+        UserData? profileUser = await _profileManager.LoadLightfinderProfileAsync(hashedCid).ConfigureAwait(false);
+        if (profileUser is null)
         {
             Mediator.Publish(new NotificationMessage("Zone Chat", "Unable to load Lightfinder profile information.", NotificationType.Warning, TimeSpan.FromSeconds(3)));
             return;
         }
 
-        var sanitizedUser = profile.Value.User with
-        {
-            UID = "Lightfinder User",
-            Alias = "Lightfinder User"
-        };
-
-        Mediator.Publish(new OpenLightfinderProfileMessage(sanitizedUser, profile.Value.ProfileData, hashedCid));
+        Mediator.Publish(new OpenLightfinderProfileMessage(profileUser, hashedCid));
     }
 
     private void EnsureSelectedChannel(IReadOnlyList<ChatChannelSnapshot> channels)

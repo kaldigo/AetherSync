@@ -419,7 +419,7 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         }
 
         var profile = _lightlessProfileManager.GetLightlessUserProfile(notification.ProfileUser);
-        return profile.ProfileImage.IsEmpty ? null : _imageAssets.GetTexture(profile.ProfileImage);
+        return profile.AvatarImage.IsEmpty ? null : _imageAssets.GetTexture(profile.AvatarImage);
     }
 
     private Vector4 CalculateBackgroundColor(LightlessNotification notification, float alpha, bool isHovered, Vector4 accentColor)

@@ -279,14 +279,14 @@ internal class ContextMenuService : IHostedService
             return;
         }
 
-        var result = await _lightlessProfileManager.GetLightfinderProfileAsync(hashedCid).ConfigureAwait(false);
-        if (result == null)
+        var profileUser = await _lightlessProfileManager.LoadLightfinderProfileAsync(hashedCid).ConfigureAwait(false);
+        if (profileUser is null)
         {
             Notify("Profile unavailable", "Unable to load Lightless profile for that player.", NotificationType.Error, 6);
             return;
         }
 
-        _mediator.Publish(new OpenLightfinderProfileMessage(result.Value.User, result.Value.ProfileData, hashedCid));
+        _mediator.Publish(new OpenLightfinderProfileMessage(profileUser, hashedCid));
     }
 
     private void Notify(string title, string message, NotificationType type, double durationSeconds)

@@ -3,7 +3,6 @@ using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Mediator;
-using LightlessSync.Services.Profiles;
 using LightlessSync.WebAPI;
 using Microsoft.Extensions.Logging;
 
@@ -90,8 +89,8 @@ public sealed class LightFinderPlayerService : DisposableMediatorSubscriberBase
             return;
         }
 
-        var profile = await _profileManager.GetLightfinderProfileAsync(player.HashedCid).ConfigureAwait(false);
-        if (profile is null)
+        var profileUser = await _profileManager.LoadLightfinderProfileAsync(player.HashedCid).ConfigureAwait(false);
+        if (profileUser is null)
         {
             Mediator.Publish(new NotificationMessage(
                 "Lightfinder",
@@ -101,7 +100,7 @@ public sealed class LightFinderPlayerService : DisposableMediatorSubscriberBase
             return;
         }
 
-        Mediator.Publish(new OpenLightfinderProfileMessage(profile.Value.User, profile.Value.ProfileData, player.HashedCid));
+        Mediator.Publish(new OpenLightfinderProfileMessage(profileUser, player.HashedCid));
     }
 
     public async Task SendPairRequestAsync(LightFinderPlayer player)

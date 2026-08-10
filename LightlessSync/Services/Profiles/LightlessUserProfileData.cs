@@ -5,7 +5,7 @@ namespace LightlessSync.Services.Profiles;
 public record LightlessUserProfileData(
     bool IsFlagged,
     bool IsNSFW,
-    ImageAsset ProfileImage,
+    ImageAsset AvatarImage,
     ImageAsset SupporterImage,
     ImageAsset BannerImage,
     string Description,
@@ -13,4 +13,5 @@ public record LightlessUserProfileData(
     ProfileColorsInfo? Colors = null,
     ProfileHousingAddress? HousingAddress = null,
     ProfileWorldInfo? WorldInfo = null,
-    ProfileTimeInfo? TimeInfo = null);
+    ProfileTimeInfo? TimeInfo = null,
+    ProfileDataState State = ProfileDataState.Ready);

@@ -12,7 +12,6 @@ using FFXIVClientStructs.FFXIV.Client.Game;
 using Lifestream.Enums;
 using LightlessSync.API.Data;
 using LightlessSync.API.Dto.Group;
-using LightlessSync.API.Dto.User;
 using LightlessSync.Services;
 using LightlessSync.Services.Images;
 using LightlessSync.Services.Mediator;
@@ -22,7 +21,6 @@ using LightlessSync.UI.Tags;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI;
 using Microsoft.Extensions.Logging;
-using SixLabors.ImageSharp.Formats;
 using System.Globalization;
 using System.Numerics;
 
@@ -37,20 +35,11 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
     private readonly DalamudUtilService _dalamudUtilService;
     private readonly NotificationService _notificationService;
     private readonly ImageAssetService _imageAssets;
-    private const string LoadingProfileDescription = "Loading Profile Data from server...";
     private const int MaxDescriptionLength = 1500;
     private static readonly Vector4 TooltipHeaderColor = new(0.85f, 0.85f, 0.9f, 1f);
     private static readonly Vector4 TooltipMacroColor = new(0.52f, 0.78f, 1f, 1f);
     private static readonly Vector4 TooltipAccentColor = new(0.98f, 0.74f, 0.36f, 1f);
 
-    private static readonly HashSet<string> _supportedImageExtensions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "png",
-        "jpg",
-        "jpeg",
-        "webp",
-        "bmp"
-    };
     private static readonly string[] _descriptionStyleOptions =
     {
         "Bold",
@@ -144,6 +133,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
     private bool _groupServerIsNsfw;
     private bool _groupServerIsDisabled;
     private bool _groupVisibilityInitialized;
+    private bool _groupProfileInitialized;
     private bool _groupColorsInitialized;
     private bool _groupHousingInitialized;
     private bool _groupWorldInitialized;
@@ -172,8 +162,6 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
     private bool _groupTimeDaysEnabled;
     private byte _groupTimeDaysMask = ProfileTimeInfo.AllDaysMask;
     private ProfileTimeInfo? _savedGroupTime;
-    private byte[]? _queuedProfileImage;
-    private byte[]? _queuedBannerImage;
     private readonly Vector4 _tagBackgroundColor = new(0.18f, 0.18f, 0.18f, 0.95f);
     private readonly Vector4 _tagBorderColor = DefaultProfileAccentColor;
     private const int _maxProfileTags = 12;
@@ -182,11 +170,9 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
     private readonly Dictionary<string, string> _tagSearchFilters = new(StringComparer.Ordinal);
     private UserData? _selfProfileUserData;
     private string _descriptionText = string.Empty;
-    private IDalamudTextureWrap? _pfpTextureWrap;
-    private IDalamudTextureWrap? _bannerTextureWrap;
+    private IDalamudTextureWrap? _avatarTexture;
+    private IDalamudTextureWrap? _bannerTexture;
     private string _profileDescription = string.Empty;
-    private byte[] _profileImage = [];
-    private byte[] _bannerImage = [];
     private bool _showProfileImageError = false;
     private bool _showBannerImageError = false;
     private bool _descriptionEditorOpen;
@@ -210,6 +196,9 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
     private string _descriptionMacroLinkUrl = "https://";
     private string _descriptionMacroLinkText = string.Empty;
     private bool _wasOpen;
+    private bool _temporarilyHiddenForGpose;
+    private bool _resumeAfterGpose;
+    private bool _editorSessionActive;
     private bool _userServerIsNsfw;
     private bool _isNsfwInitialized;
     private bool _isNsfw;
@@ -256,6 +245,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
     private VanityState? _savedVanity;
     private sealed record ProfileColorState(bool BackgroundEnabled, Vector4 BackgroundColor, bool AccentEnabled, Vector4 AccentColor);
     private ProfileColorState? _savedProfileColors;
+    private readonly SemaphoreSlim _profileUpdateLock = new(1, 1);
 
     public EditProfileUi(ILogger<EditProfileUi> logger, LightlessMediator mediator,
         ApiController apiController, UiSharedService uiSharedService, FileDialogManager fileDialogManager,
@@ -283,24 +273,41 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         _imageAssets = imageAssets;
         _tagEditorSelection = new List<int>(_maxProfileTags);
 
-        Mediator.Subscribe<GposeStartMessage>(this, (_) => { _wasOpen = IsOpen; IsOpen = false; });
-        Mediator.Subscribe<GposeEndMessage>(this, (_) => IsOpen = _wasOpen);
-        Mediator.Subscribe<DisconnectedMessage>(this, (_) =>
+        Mediator.Subscribe<GposeStartMessage>(this, _ => DispatchToFramework(() =>
         {
+            _wasOpen = IsOpen;
+            _temporarilyHiddenForGpose = _wasOpen;
             IsOpen = false;
-            _selfProfileUserData = null;
-        });
-        Mediator.Subscribe<ClearProfileUserDataMessage>(this, (msg) =>
+        }));
+        Mediator.Subscribe<GposeEndMessage>(this, _ => DispatchToFramework(() =>
         {
-            if (msg.UserData == null || string.Equals(msg.UserData.UID, _apiController.UID, StringComparison.Ordinal))
+            if (!_temporarilyHiddenForGpose)
+                return;
+
+            _temporarilyHiddenForGpose = false;
+            _resumeAfterGpose = true;
+            if (_profileImageEditorSession is not null)
+                _profileImageEditorModal.Open();
+            IsOpen = _wasOpen;
+        }));
+        Mediator.Subscribe<DisconnectedMessage>(this, _ => DispatchToFramework(() =>
+        {
+            _wasOpen = false;
+            _temporarilyHiddenForGpose = false;
+            _resumeAfterGpose = false;
+            CloseEditorSession();
+            IsOpen = false;
+        }));
+        Mediator.Subscribe<ClearProfileUserDataMessage>(this, msg => DispatchToFramework(() =>
+        {
+            if (_mode == ProfileEditorMode.User
+                && (msg.UserData is null || string.Equals(msg.UserData.UID, _apiController.UID, StringComparison.Ordinal)))
             {
-                _pfpTextureWrap?.Dispose();
-                _pfpTextureWrap = null;
-                _bannerTextureWrap?.Dispose();
-                _bannerTextureWrap = null;
+                _avatarTexture = null;
+                _bannerTexture = null;
             }
-        });
-        Mediator.Subscribe<ConnectedMessage>(this, msg =>
+        }));
+        Mediator.Subscribe<ConnectedMessage>(this, msg => DispatchToFramework(() =>
         {
             _selfProfileUserData = msg.Connection.User with
             {
@@ -311,19 +318,20 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
                 TextGlowColorHex = msg.Connection.TextGlowColorHex
             };
             LoadVanity();
-        });
-        Mediator.Subscribe<UserDecorationUpdatedMessage>(this, msg =>
+        }));
+        Mediator.Subscribe<UserDecorationUpdatedMessage>(this, msg => DispatchToFramework(() =>
         {
             if (!string.Equals(msg.UserData.UID, _apiController.UID, StringComparison.Ordinal))
-            {
                 return;
-            }
 
             _selfProfileUserData = msg.UserData;
             LoadVanity();
-        });
-        Mediator.Subscribe<OpenGroupProfileEditorMessage>(this, msg => OpenGroupEditor(msg.Group));
+        }));
+        Mediator.Subscribe<OpenGroupProfileEditorMessage>(this, msg => DispatchToFramework(() => OpenGroupEditor(msg.Group)));
     }
+
+    private void DispatchToFramework(Action action)
+        => _ = _dalamudUtilService.RunOnFrameworkThread(action);
 
     private void LoadVanity()
     {
@@ -338,6 +346,13 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
 
     public override void OnOpen()
     {
+        if (_resumeAfterGpose)
+        {
+            _resumeAfterGpose = false;
+            return;
+        }
+
+        _editorSessionActive = true;
         if (_mode == ProfileEditorMode.Group)
         {
             if (_groupInfo is not null)
@@ -349,6 +364,13 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             return;
         }
 
+        ResetUserEditorState();
+
+        _ = OpenSelfProfileAsync(++_profileOpenVersion);
+    }
+
+    private void ResetUserEditorState()
+    {
         _selectedTopSection = EditorTopSection.Profile;
         _selectedProfileSection = ProfileSection.Preview;
         _isNsfwInitialized = false;
@@ -356,8 +378,30 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         _profileHousingInitialized = false;
         _profileWorldInitialized = false;
         _profileTimeInitialized = false;
+        _profileDescription = string.Empty;
+        _descriptionText = string.Empty;
+        _profileTagIds = [];
+        _tagEditorSelection.Clear();
+        _avatarTexture = null;
+        _bannerTexture = null;
+        _showProfileImageError = false;
+        _showBannerImageError = false;
+        _availableTagPage = 0;
+        RestoreVanityState();
+    }
 
-        _ = OpenSelfProfileAsync(++_profileOpenVersion);
+    private void RestoreVanityState()
+    {
+        if (_savedVanity is not { } saved)
+        {
+            LoadVanity();
+            return;
+        }
+
+        _textEnabled = saved.TextEnabled;
+        _glowEnabled = saved.GlowEnabled;
+        _textColor = saved.TextColor;
+        _glowColor = saved.GlowColor;
     }
 
     private async Task OpenSelfProfileAsync(int openVersion)
@@ -392,23 +436,46 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
 
     public override void OnClose()
     {
+        if (_temporarilyHiddenForGpose)
+            return;
+
+        CloseEditorSession();
+    }
+
+    private void CloseEditorSession()
+    {
+        if (!_editorSessionActive)
+            return;
+
+        CloseProfileImageEditor(releaseImmediately: true);
+        _editorSessionActive = false;
         _profileOpenVersion++;
         _descriptionEditorOpen = false;
-        if (_mode == ProfileEditorMode.Group)
+        bool wasGroupEditor = _mode == ProfileEditorMode.Group;
+        CloseCurrentProfilePreview();
+        if (wasGroupEditor)
         {
-            if (_groupInfo is not null)
-            {
-                ProfileEditorLayoutCoordinator.Disable(_groupInfo.Group.GID);
-                Mediator.Publish(new CloseGroupProfilePreviewMessage(_groupInfo));
-            }
-
             ResetGroupEditorState();
             _mode = ProfileEditorMode.User;
+        }
+    }
+
+    private void CloseCurrentProfilePreview()
+    {
+        if (_mode == ProfileEditorMode.Group)
+        {
+            if (_groupInfo is null)
+                return;
+
+            RestoreGroupProfilePreview(_groupInfo.Group);
+            ProfileEditorLayoutCoordinator.Disable(_groupInfo.Group.GID);
+            Mediator.Publish(new CloseGroupProfilePreviewMessage(_groupInfo));
             return;
         }
 
         if (_selfProfileUserData is not null)
         {
+            RestoreUserProfilePreview(_selfProfileUserData);
             ProfileEditorLayoutCoordinator.Disable(_selfProfileUserData.UID);
             Mediator.Publish(new CloseSelfProfilePreviewMessage(_selfProfileUserData));
         }
@@ -459,6 +526,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
                 clearTooltip: "Remove the profile description.",
                 onClear: () => _ = SubmitGroupDescription(string.Empty),
                 scale: scale);
+            DrawProfileImageEditor(scale);
             return;
         }
 
@@ -495,7 +563,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         var accentBorder = new Vector4(accent.X, accent.Y, accent.Z, 0.07f);
 
         using var panelBg = ImRaii.PushColor(ImGuiCol.ChildBg, accentBg);
-        using var panelBorder = ImRaii.PushColor(ImGuiCol.ChildBg, accentBorder);
+        using var panelBorder = ImRaii.PushColor(ImGuiCol.Border, accentBorder);
         using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 4f * scale))
         using (var canvas = ImRaii.Child("##ProfileEditorCanvas", -Vector2.One, true))
         {
@@ -516,29 +584,20 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             saveTooltip: "Apply the text above to your profile.",
             onSave: () =>
             {
-                _ = _apiController.UserSetProfile(new UserProfileDto(
-                    new UserData(_apiController.UID),
-                    Disabled: false,
-                    IsNSFW: null,
-                    ProfilePictureBase64: null,
-                    BannerPictureBase64: null,
-                    _descriptionText,
-                    Tags: GetServerTagPayload()));
+                _ = SubmitUserUpdateAsync(
+                    new ProfileUpdate(Description: _descriptionText),
+                    "update profile description");
             },
             clearTooltip: "Remove the description from your profile.",
             onClear: () =>
             {
                 _descriptionText = string.Empty;
-                _ = _apiController.UserSetProfile(new UserProfileDto(
-                    new UserData(_apiController.UID),
-                    Disabled: false,
-                    IsNSFW: null,
-                    ProfilePictureBase64: null,
-                    BannerPictureBase64: null,
-                    Description: string.Empty,
-                    Tags: GetServerTagPayload()));
+                _ = SubmitUserUpdateAsync(
+                    new ProfileUpdate(Description: string.Empty),
+                    "clear profile description");
             },
             scale: scale);
+        DrawProfileImageEditor(scale);
     }
 
     private void DrawGuidelinesSection(float scale)
@@ -589,6 +648,9 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             UiSharedService.ColorTextWrapped(profile.Description, ImGuiColors.DalamudRed);
             return;
         }
+
+        if (!DrawProfileAvailability(profile.State, scale))
+            return;
 
         SyncProfileState(profile);
 
@@ -643,11 +705,11 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
     private void DrawProfileSnapshot(LightlessUserProfileData profile, float scale)
     {
         var bannerHeight = 140f * scale;
-        DrawBannerPreviewCore("##ProfileBannerPreview", _bannerTextureWrap, bannerHeight, "No Profile Banner", scale);
+        DrawBannerPreviewCore("##ProfileBannerPreview", _bannerTexture, bannerHeight, "No Profile Banner", scale);
 
         ImGui.Dummy(new Vector2(0f, 6f * scale));
 
-        DrawProfileImagePreviewCore("##ProfileImagePlaceholder", _pfpTextureWrap, 150f, "No Profile Picture", scale);
+        DrawProfileImagePreviewCore("##ProfileImagePlaceholder", _avatarTexture, 150f, "No Profile Picture", scale);
 
         ImGui.Dummy(new Vector2(0f, 4f * scale));
         DrawDescriptionPreviewCore(
@@ -668,24 +730,9 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             {
                 if (texture != null)
                 {
-                    var childSize = ImGui.GetWindowSize();
-                    var padding = ImGui.GetStyle().WindowPadding;
-                    var contentSize = new Vector2(
-                        MathF.Max(childSize.X - padding.X * 2f, 1f),
-                        MathF.Max(childSize.Y - padding.Y * 2f, 1f));
-
-                    var imageSize = ImGuiHelpers.ScaledVector2(texture.Width, texture.Height);
-                    if (imageSize.X > contentSize.X || imageSize.Y > contentSize.Y)
-                    {
-                        var ratio = MathF.Min(contentSize.X / MathF.Max(imageSize.X, 1f), contentSize.Y / MathF.Max(imageSize.Y, 1f));
-                        imageSize *= ratio;
-                    }
-
-                    var offset = new Vector2(
-                        MathF.Max((contentSize.X - imageSize.X) * 0.5f, 0f),
-                        MathF.Max((contentSize.Y - imageSize.Y) * 0.5f, 0f));
-                    ImGui.SetCursorPos(padding + offset);
-                    ImGui.Image(texture.Handle, imageSize);
+                    Vector2 size = ImGui.GetContentRegionAvail();
+                    (Vector2 uvMin, Vector2 uvMax) = ProfileMediaLayout.Cover(texture.Width, texture.Height, size.X, size.Y);
+                    ImGui.Image(texture.Handle, size, uvMin, uvMax);
                 }
                 else
                 {
@@ -699,15 +746,10 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
     {
         if (texture != null)
         {
-            var size = ImGuiHelpers.ScaledVector2(texture.Width, texture.Height);
-            var scaledMaxEdge = maxEdge * scale;
-            if (size.X > scaledMaxEdge || size.Y > scaledMaxEdge)
-            {
-                var ratio = MathF.Min(scaledMaxEdge / MathF.Max(size.X, 1f), scaledMaxEdge / MathF.Max(size.Y, 1f));
-                size *= ratio;
-            }
-
-            ImGui.Image(texture.Handle, size);
+            float edge = maxEdge * scale;
+            Vector2 size = new(edge, edge);
+            (Vector2 uvMin, Vector2 uvMax) = ProfileMediaLayout.Cover(texture.Width, texture.Height, edge, edge);
+            ImGui.Image(texture.Handle, size, uvMin, uvMax);
         }
         else
         {
@@ -886,93 +928,43 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
     private void DrawProfileImageControls()
     {
         DrawImageControlsCore(
-            "Profile pictures must be 512x512 and under 2 MiB.", "Upload new profile picture",
-            "Select an image up to 512x512 pixels and <= 2 MiB (PNG/JPG/JPEG/WEBP/BMP).",
+            "Choose an image, then crop and position it before upload.", "Upload new profile picture",
+            "Select a PNG/JPG/JPEG/WEBP/BMP image up to 4096x4096 pixels and 16 MiB.",
             "Clear profile picture", "Remove your current profile picture.",
             _showProfileImageError,
-            "Your profile picture must be no larger than 512x512 pixels and under 2 MiB.",
+            "Choose a valid PNG/JPG/JPEG/WEBP/BMP image up to 4096x4096 pixels and 16 MiB.",
             () =>
             {
+                int openVersion = _profileOpenVersion;
                 _fileDialogManager.OpenFileDialog("Select new Profile picture", _imageFileDialogFilter, (success, file) =>
                 {
-                    if (!success)
+                    if (!success || string.IsNullOrEmpty(file) || !IsCurrentUserEditor(openVersion))
                         return;
-                    _ = Task.Run(async () =>
-                    {
-                        var fileContent = await TryReadValidatedImageAsync(file, 512, 512, () => _showProfileImageError = true).ConfigureAwait(false);
-                        if (fileContent is null)
-                            return;
-
-                        _showProfileImageError = false;
-                        var currentTags = GetServerTagPayload();
-                        await _apiController.UserSetProfile(new UserProfileDto(
-                            new UserData(_apiController.UID),
-                            Disabled: false,
-                            IsNSFW: null,
-                            ProfilePictureBase64: Convert.ToBase64String(fileContent),
-                            BannerPictureBase64: null,
-                            Description: null,
-                            Tags: currentTags)).ConfigureAwait(false);
-                    });
+                    BeginUserImageEdit(file, ProfileImageKind.Avatar, openVersion);
                 });
             },
-            () =>
-            {
-                _ = _apiController.UserSetProfile(new UserProfileDto(
-                    new UserData(_apiController.UID),
-                    Disabled: false,
-                    IsNSFW: null,
-                    ProfilePictureBase64: string.Empty,
-                    BannerPictureBase64: null,
-                    Description: null,
-                    Tags: GetServerTagPayload()));
-            });
+            () => _ = SubmitUserImageClearAsync(isBanner: false, openVersion: _profileOpenVersion));
     }
 
     private void DrawProfileBannerControls()
     {
         DrawImageControlsCore(
-            "Profile banners must be 840x260 and under 2 MiB.", "Upload new profile banner",
-            "Select an image up to 840x260 pixels and <= 2 MiB (PNG/JPG/JPEG/WEBP/BMP).",
+            "Choose an image, then crop and position it before upload.", "Upload new profile banner",
+            "Select a PNG/JPG/JPEG/WEBP/BMP image up to 4096x4096 pixels and 16 MiB.",
             "Clear profile banner", "Remove your current profile banner.",
             _showBannerImageError,
-            "Your banner image must be no larger than 840x260 pixels and under 2 MiB.",
+            "Choose a valid PNG/JPG/JPEG/WEBP/BMP image up to 4096x4096 pixels and 16 MiB.",
             () =>
             {
+                int openVersion = _profileOpenVersion;
                 _fileDialogManager.OpenFileDialog("Select new Profile banner", _imageFileDialogFilter, (success, file) =>
                 {
-                    if (!success)
+                    if (!success || string.IsNullOrEmpty(file) || !IsCurrentUserEditor(openVersion))
                         return;
-                    _ = Task.Run(async () =>
-                    {
-                        var fileContent = await TryReadValidatedImageAsync(file, 840, 260, () => _showBannerImageError = true).ConfigureAwait(false);
-                        if (fileContent is null)
-                            return;
-
-                        _showBannerImageError = false;
-                        var currentTags = GetServerTagPayload();
-                        await _apiController.UserSetProfile(new UserProfileDto(
-                            new UserData(_apiController.UID),
-                            Disabled: false,
-                            IsNSFW: null,
-                            ProfilePictureBase64: null,
-                            BannerPictureBase64: Convert.ToBase64String(fileContent),
-                            Description: null,
-                            Tags: currentTags)).ConfigureAwait(false);
-                    });
+                    BeginUserImageEdit(file, ProfileImageKind.Banner, openVersion);
                 });
             },
-            () =>
-            {
-                _ = _apiController.UserSetProfile(new UserProfileDto(
-                    new UserData(_apiController.UID),
-                    Disabled: false,
-                    IsNSFW: null,
-                    ProfilePictureBase64: null,
-                    BannerPictureBase64: string.Empty,
-                    Description: null,
-                    Tags: GetServerTagPayload()));
-            });
+            () => _ = SubmitUserImageClearAsync(isBanner: true, openVersion: _profileOpenVersion));
     }
 
     private void DrawProfileDescriptionEditor(float scale)
@@ -997,16 +989,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             scale,
             contextPrefix: "user",
             saveTooltip: "Apply the selected tags to your profile.",
-            submitAction: payload => _apiController.UserSetProfile(new UserProfileDto(
-                new UserData(_apiController.UID),
-                Disabled: false,
-                IsNSFW: null,
-                ProfilePictureBase64: null,
-                BannerPictureBase64: null,
-                Description: null,
-                Tags: payload)),
-            allowReorder: true,
-            sortPayloadBeforeSubmit: false);
+            submitAction: payload => SubmitUserUpdateAsync(new ProfileUpdate(Tags: payload), "update profile tags"));
     }
 
     private void DrawProfileColorControls(float scale)
@@ -1079,15 +1062,9 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             ? new LightlessSync.API.Dto.Profile.ProfileWorldDto(worldInfo.Value.DataCenterId, worldInfo.Value.WorldId)
             : new LightlessSync.API.Dto.Profile.ProfileWorldDto(null, null);
 
-        _ = _apiController.UserSetProfile(new UserProfileDto(
-            new UserData(_apiController.UID),
-            Disabled: false,
-            IsNSFW: null,
-            ProfilePictureBase64: null,
-            BannerPictureBase64: null,
-            Description: null,
-            Tags: null,
-            World: payload));
+        _ = SubmitUserUpdateAsync(
+            new ProfileUpdate(World: payload),
+            "update profile world");
     }
 
     private void SubmitProfileTimeInfo(ProfileTimeInfo? timeInfo)
@@ -1106,15 +1083,9 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
                 timeInfo.Value.AvailableDaysMask)
             : new LightlessSync.API.Dto.Profile.ProfileTimeDto();
 
-        _ = _apiController.UserSetProfile(new UserProfileDto(
-            new UserData(_apiController.UID),
-            Disabled: false,
-            IsNSFW: null,
-            ProfilePictureBase64: null,
-            BannerPictureBase64: null,
-            Description: null,
-            Tags: null,
-            Time: payload));
+        _ = SubmitUserUpdateAsync(
+            new ProfileUpdate(Time: payload),
+            "update profile time");
     }
 
     private void SubmitProfileHousingAddress(ProfileHousingAddress? address)
@@ -1130,15 +1101,26 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
                 address.Value.IsLocked)
             : new LightlessSync.API.Dto.Profile.ProfileHousingDto();
 
-        _ = _apiController.UserSetProfile(new UserProfileDto(
-            new UserData(_apiController.UID),
-            Disabled: false,
-            IsNSFW: null,
-            ProfilePictureBase64: null,
-            BannerPictureBase64: null,
-            Description: null,
-            Tags: null,
-            Housing: payload));
+        _ = SubmitUserUpdateAsync(
+            new ProfileUpdate(Housing: payload),
+            "update profile housing");
+    }
+
+    private void RestoreUserProfilePreview(UserData user)
+    {
+        if (_profileColorsInitialized && _savedProfileColors is { } colors)
+        {
+            string? backgroundHex = colors.BackgroundEnabled ? UIColors.RgbaToHex(colors.BackgroundColor) : null;
+            string? accentHex = colors.AccentEnabled ? UIColors.RgbaToHex(colors.AccentColor) : null;
+            _lightlessProfileManager.UpdateProfileColors(user, backgroundHex, accentHex);
+        }
+
+        if (_profileHousingInitialized)
+            _lightlessProfileManager.UpdateProfileHousingAddress(user, _savedProfileHousing);
+        if (_profileWorldInitialized)
+            _lightlessProfileManager.UpdateProfileWorldInfo(user, _savedProfileWorld);
+        if (_profileTimeInitialized)
+            _lightlessProfileManager.UpdateProfileTimeInfo(user, _savedProfileTime);
     }
 
     private void UpdateLiveProfileWorldInfo(ProfileWorldInfo? worldInfo)
@@ -1266,9 +1248,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
 
         ImGui.EndDisabled();
 
-        var currentInfo = enabled && dataCenterId != 0 && worldId != 0
-            ? new ProfileWorldInfo(dataCenterId, worldId)
-            : (ProfileWorldInfo?)null;
+        ProfileWorldInfo? currentInfo = CreateWorldInfo(enabled, dataCenterId, worldId);
 
         bool hasChanges = savedInfo != currentInfo;
         if (liveChanged)
@@ -1280,7 +1260,6 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
 
         if (_uiSharedService.IconTextButton(FontAwesomeIcon.Save, "Save World/Server"))
         {
-            savedInfo = currentInfo;
             liveUpdateAction(currentInfo);
             saveAction(currentInfo);
         }
@@ -1289,7 +1268,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             ImGui.EndDisabled();
 
         ImGui.SameLine();
-        if (savedInfo is null)
+        if (!hasChanges)
             ImGui.BeginDisabled();
 
         if (_uiSharedService.IconTextButton(FontAwesomeIcon.SyncAlt, "Reset World/Server"))
@@ -1298,7 +1277,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             liveUpdateAction(savedInfo);
         }
 
-        if (savedInfo is null)
+        if (!hasChanges)
             ImGui.EndDisabled();
     }
 
@@ -1424,9 +1403,15 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
 
         ImGui.EndDisabled();
 
-        var currentInfo = enabled
-            ? new ProfileTimeInfo(utcOffsetMinutes, use24Hour, playWindowEnabled, playWindowStartMinutes, playWindowEndMinutes, daysEnabled, ProfileTimeInfo.NormalizeDaysMask(daysMask))
-            : (ProfileTimeInfo?)null;
+        ProfileTimeInfo? currentInfo = CreateTimeInfo(
+            enabled,
+            utcOffsetMinutes,
+            use24Hour,
+            playWindowEnabled,
+            playWindowStartMinutes,
+            playWindowEndMinutes,
+            daysEnabled,
+            daysMask);
 
         bool hasChanges = savedInfo != currentInfo;
         if (liveChanged)
@@ -1438,7 +1423,6 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
 
         if (_uiSharedService.IconTextButton(FontAwesomeIcon.Save, "Save Time Zone"))
         {
-            savedInfo = currentInfo;
             liveUpdateAction(currentInfo);
             saveAction(currentInfo);
         }
@@ -1447,7 +1431,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             ImGui.EndDisabled();
 
         ImGui.SameLine();
-        if (savedInfo is null)
+        if (!hasChanges)
             ImGui.BeginDisabled();
 
         if (_uiSharedService.IconTextButton(FontAwesomeIcon.SyncAlt, "Reset Time Zone"))
@@ -1456,7 +1440,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             liveUpdateAction(savedInfo);
         }
 
-        if (savedInfo is null)
+        if (!hasChanges)
             ImGui.EndDisabled();
     }
 
@@ -1532,6 +1516,26 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             daysMask = ProfileTimeInfo.AllDaysMask;
         }
     }
+
+    private static ProfileTimeInfo? CreateTimeInfo(
+        bool enabled,
+        int utcOffsetMinutes,
+        bool use24Hour,
+        bool playWindowEnabled,
+        int playWindowStartMinutes,
+        int playWindowEndMinutes,
+        bool daysEnabled,
+        byte daysMask)
+        => enabled
+            ? new ProfileTimeInfo(
+                utcOffsetMinutes,
+                use24Hour,
+                playWindowEnabled,
+                playWindowStartMinutes,
+                playWindowEndMinutes,
+                daysEnabled,
+                ProfileTimeInfo.NormalizeDaysMask(daysMask))
+            : null;
 
     private static int ClampTimeIndex(int minutes)
     {
@@ -2476,7 +2480,6 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         if (ImGui.DragInt("Plot", ref plot, 1f, 1, 60))
         {
             plot = Math.Clamp(plot, 1, 60);
-            size = ProfileHousingAddress.GetSize(district, plot);
             liveChanged = true;
         }
 
@@ -2516,9 +2519,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
 
         ImGui.EndDisabled();
 
-        var currentAddress = enabled
-            ? new ProfileHousingAddress(district, ward, plot, size, isLocked)
-            : (ProfileHousingAddress?)null;
+        ProfileHousingAddress? currentAddress = CreateHousingAddress(enabled, district, ward, plot, isLocked);
 
         bool hasChanges = savedAddress != currentAddress;
         if (liveChanged)
@@ -2530,7 +2531,6 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
 
         if (_uiSharedService.IconTextButton(FontAwesomeIcon.Save, "Save House Address"))
         {
-            savedAddress = currentAddress;
             liveUpdateAction(currentAddress);
             saveAction(currentAddress);
         }
@@ -2539,7 +2539,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             ImGui.EndDisabled();
 
         ImGui.SameLine();
-        if (savedAddress is null)
+        if (!hasChanges)
             ImGui.BeginDisabled();
 
         if (_uiSharedService.IconTextButton(FontAwesomeIcon.SyncAlt, "Reset House Address"))
@@ -2548,7 +2548,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             liveUpdateAction(savedAddress);
         }
 
-        if (savedAddress is null)
+        if (!hasChanges)
             ImGui.EndDisabled();
     }
 
@@ -2571,6 +2571,11 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             worldId = 0;
         }
     }
+
+    private static ProfileWorldInfo? CreateWorldInfo(bool enabled, uint dataCenterId, ushort worldId)
+        => enabled && dataCenterId != 0 && worldId != 0
+            ? new ProfileWorldInfo(dataCenterId, worldId)
+            : null;
 
     private static void ApplyHousingState(
         ProfileHousingAddress? address,
@@ -2597,6 +2602,16 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             isLocked = false;
         }
     }
+
+    private static ProfileHousingAddress? CreateHousingAddress(
+        bool enabled,
+        ProfileHousingDistrict district,
+        int ward,
+        int plot,
+        bool isLocked)
+        => enabled
+            ? new ProfileHousingAddress(district, ward, plot, ProfileHousingAddress.GetSize(district, plot), isLocked)
+            : null;
 
     private static bool DrawHousingDistrictSelector(string id, ref ProfileHousingDistrict district)
     {
@@ -2674,18 +2689,9 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         var payloadBackground = _profileBackgroundEnabled ? backgroundHex : string.Empty;
         var payloadAccent = _profileAccentEnabled ? accentHex : string.Empty;
 
-        await _apiController.UserSetProfile(new UserProfileDto(
-            new UserData(_apiController.UID),
-            Disabled: false,
-            IsNSFW: null,
-            ProfilePictureBase64: null,
-            BannerPictureBase64: null,
-            Description: null,
-            Tags: null,
-            Colors: new LightlessSync.API.Dto.Profile.ProfileColorsDto(payloadBackground, payloadAccent))).ConfigureAwait(false);
-
-        _savedProfileColors = BuildProfileColorState(_profileBackgroundEnabled, _profileBackgroundColor, _profileAccentEnabled, _profileAccentColor);
-        _lightlessProfileManager.UpdateProfileColors(new UserData(_apiController.UID), backgroundHex, accentHex);
+        await SubmitUserUpdateAsync(
+            new ProfileUpdate(Colors: new LightlessSync.API.Dto.Profile.ProfileColorsDto(payloadBackground, payloadAccent)),
+            "update profile colors").ConfigureAwait(false);
     }
 
     private void UpdateLiveProfileColors(bool backgroundEnabled, Vector4 backgroundColor, bool accentEnabled, Vector4 accentColor)
@@ -2704,6 +2710,13 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         var normalizedBackground = backgroundEnabled ? backgroundColor : GetDefaultProfileBackgroundColor();
         var normalizedAccent = accentEnabled ? accentColor : DefaultProfileAccentColor;
         return new ProfileColorState(backgroundEnabled, normalizedBackground, accentEnabled, normalizedAccent);
+    }
+
+    private ProfileColorState BuildProfileColorState(ProfileColorsInfo? colors)
+    {
+        bool backgroundEnabled = UIColors.TryHexToRgba(colors?.BackgroundColorHex, out Vector4 backgroundColor);
+        bool accentEnabled = UIColors.TryHexToRgba(colors?.AccentColorHex, out Vector4 accentColor);
+        return BuildProfileColorState(backgroundEnabled, backgroundColor, accentEnabled, accentColor);
     }
 
     private Vector4 GetDefaultProfileBackgroundColor()
@@ -2827,10 +2840,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         float scale,
         string contextPrefix,
         string saveTooltip,
-        Func<int[], Task> submitAction,
-        bool allowReorder,
-        bool sortPayloadBeforeSubmit,
-        Action<int[]>? onPayloadPrepared = null)
+        Func<int[], Task> submitAction)
     {
         var tagLibrary = ProfileTagService.GetTagLibrary();
         if (tagLibrary.Count == 0)
@@ -2867,13 +2877,10 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         {
             var selectedFlags = ImGuiTableFlags.RowBg | ImGuiTableFlags.Borders | ImGuiTableFlags.SizingStretchSame;
             var selectedTableId = $"##{contextPrefix}SelectedTagsTable";
-            var columnCount = allowReorder ? 3 : 2;
-
-            if (ImGui.BeginTable(selectedTableId, columnCount, selectedFlags))
+            if (ImGui.BeginTable(selectedTableId, 3, selectedFlags))
             {
-                ImGui.TableSetupColumn("Preview", ImGuiTableColumnFlags.WidthStretch, allowReorder ? 0.55f : 0.75f);
-                if (allowReorder)
-                    ImGui.TableSetupColumn("##order", ImGuiTableColumnFlags.WidthStretch, 0.1f);
+                ImGui.TableSetupColumn("Preview", ImGuiTableColumnFlags.WidthStretch, 0.55f);
+                ImGui.TableSetupColumn("##order", ImGuiTableColumnFlags.WidthStretch, 0.1f);
                 ImGui.TableSetupColumn("Actions", ImGuiTableColumnFlags.WidthFixed, 90f);
                 ImGui.TableHeadersRow();
 
@@ -2901,11 +2908,8 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
                         ImGui.EndTooltip();
                     }
 
-                    if (allowReorder)
-                    {
-                        ImGui.TableNextColumn();
-                        DrawReorderCell(contextPrefix, tagId, i, _tagEditorSelection.Count, rowHeight, scale, ref moveUpRequest, ref moveDownRequest);
-                    }
+                    ImGui.TableNextColumn();
+                    DrawReorderCell(contextPrefix, tagId, i, _tagEditorSelection.Count, rowHeight, scale, ref moveUpRequest, ref moveDownRequest);
 
                     ImGui.TableNextColumn();
                     DrawFullCellButton("Remove", UIColors.Get("DimRed"), ref tagToRemove, tagId, false, scale, rowHeight, $"{contextPrefix}-remove-{tagId}-{i}");
@@ -2915,19 +2919,16 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             }
         }
 
-        if (allowReorder)
+        if (moveUpRequest.HasValue && moveUpRequest.Value > 0)
         {
-            if (moveUpRequest.HasValue && moveUpRequest.Value > 0)
-            {
-                var idx = moveUpRequest.Value;
-                (_tagEditorSelection[idx - 1], _tagEditorSelection[idx]) = (_tagEditorSelection[idx], _tagEditorSelection[idx - 1]);
-            }
+            var idx = moveUpRequest.Value;
+            (_tagEditorSelection[idx - 1], _tagEditorSelection[idx]) = (_tagEditorSelection[idx], _tagEditorSelection[idx - 1]);
+        }
 
-            if (moveDownRequest.HasValue && moveDownRequest.Value < _tagEditorSelection.Count - 1)
-            {
-                var idx = moveDownRequest.Value;
-                (_tagEditorSelection[idx], _tagEditorSelection[idx + 1]) = (_tagEditorSelection[idx + 1], _tagEditorSelection[idx]);
-            }
+        if (moveDownRequest.HasValue && moveDownRequest.Value < _tagEditorSelection.Count - 1)
+        {
+            var idx = moveDownRequest.Value;
+            (_tagEditorSelection[idx], _tagEditorSelection[idx + 1]) = (_tagEditorSelection[idx + 1], _tagEditorSelection[idx]);
         }
 
         if (tagToRemove.HasValue)
@@ -3051,9 +3052,6 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         if (_uiSharedService.IconTextButton(FontAwesomeIcon.Save, $"Save Tags##{contextPrefix}"))
         {
             var payload = _tagEditorSelection.Count == 0 ? Array.Empty<int>() : _tagEditorSelection.ToArray();
-            if (sortPayloadBeforeSubmit && payload.Length > 1)
-                Array.Sort(payload);
-            onPayloadPrepared?.Invoke(payload);
             _ = submitAction(payload);
         }
 
@@ -3082,18 +3080,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             ImGui.BeginDisabled();
 
         if (_uiSharedService.IconTextButton(FontAwesomeIcon.Save, "Apply Visibility Changes"))
-        {
-            _userServerIsNsfw = _isNsfw;
-
-            _ = _apiController.UserSetProfile(new UserProfileDto(
-                new UserData(_apiController.UID),
-                Disabled: false,
-                IsNSFW: _isNsfw,
-                ProfilePictureBase64: null,
-                BannerPictureBase64: null,
-                Description: null,
-                Tags: null));
-        }
+            _ = SubmitUserVisibilityAsync(_isNsfw);
 
         UiSharedService.AttachToolTip("Apply the visibility toggles above.");
 
@@ -3103,20 +3090,6 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         ImGui.SameLine();
         if (_uiSharedService.IconTextButton(FontAwesomeIcon.SyncAlt, "Reset") && _isNsfwInitialized)
             _isNsfw = _userServerIsNsfw;
-    }
-
-    private static bool IsSupportedImageFormat(IImageFormat? format)
-    {
-        if (format is null)
-            return false;
-
-        foreach (var ext in format.FileExtensions)
-        {
-            if (_supportedImageExtensions.Contains(ext))
-                return true;
-        }
-
-        return false;
     }
 
     private static void DrawCenteredTagCell(
@@ -3243,16 +3216,6 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         return displayName.Contains(filter, StringComparison.OrdinalIgnoreCase);
     }
 
-    private int[] GetServerTagPayload()
-    {
-        if (_profileTagIds.Length == 0)
-            return Array.Empty<int>();
-
-        var copy = new int[_profileTagIds.Length];
-        Array.Copy(_profileTagIds, copy, _profileTagIds.Length);
-        return copy;
-    }
-
     private static bool TagsEqual(IReadOnlyList<int>? current, IReadOnlyList<int>? reference)
     {
         if (ReferenceEquals(current, reference))
@@ -3344,13 +3307,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             ImGui.BeginDisabled();
 
         if (_uiSharedService.IconTextButton(FontAwesomeIcon.Save, "Save Vanity Changes"))
-        {
-            string? newText = _textEnabled ? UIColors.RgbaToHex(_textColor) : string.Empty;
-            string? newGlow = _glowEnabled ? UIColors.RgbaToHex(_glowColor) : string.Empty;
-
-            _ = _apiController.UserUpdateVanityColors(new UserVanityColorsDto(newText, newGlow));
-            _savedVanity = new VanityState(_textEnabled, _glowEnabled, _textColor, _glowColor);
-        }
+            _ = SubmitVanityColorsAsync(new VanityState(_textEnabled, _glowEnabled, _textColor, _glowColor));
 
         if (!changed)
             ImGui.EndDisabled();
@@ -3364,6 +3321,23 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         ImGui.TextUnformatted(title);
         ImGui.Separator();
         ImGui.Dummy(new Vector2(0f, 4f * scale));
+    }
+
+    private static bool DrawProfileAvailability(ProfileDataState state, float scale)
+    {
+        if (state == ProfileDataState.Ready)
+            return true;
+
+        string title = state == ProfileDataState.Loading ? "Loading Profile" : "Profile Unavailable";
+        string message = state switch
+        {
+            ProfileDataState.Loading => "Loading profile information...",
+            ProfileDataState.Blocked => "This profile is hidden by your content settings.",
+            _ => "The profile could not be loaded. Lightless will retry automatically.",
+        };
+        DrawSectionHeader(title, scale);
+        ImGui.TextDisabled(message);
+        return false;
     }
 
     private static void DrawSectionRowSeparator(float scale)
@@ -3395,107 +3369,61 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
 
     private void SyncProfileState(LightlessUserProfileData profile)
     {
-        if (string.Equals(profile.Description, LoadingProfileDescription, StringComparison.Ordinal))
-        {
-            _isNsfwInitialized = false;
-            _profileColorsInitialized = false;
-            return;
-        }
+        _avatarTexture = _imageAssets.GetTexture(profile.AvatarImage);
+        _bannerTexture = _imageAssets.GetTexture(profile.BannerImage);
 
-        if (!_isNsfwInitialized)
-        {
-            _userServerIsNsfw = profile.IsNSFW;
+        if (profile.State != ProfileDataState.Ready)
+            return;
+
+        if (!_isNsfwInitialized || _isNsfw == _userServerIsNsfw)
             _isNsfw = profile.IsNSFW;
-            _isNsfwInitialized = true;
-        }
+        _userServerIsNsfw = profile.IsNSFW;
+        _isNsfwInitialized = true;
 
-        if (!_profileColorsInitialized)
-        {
-            if (UIColors.TryHexToRgba(profile.Colors?.BackgroundColorHex, out var backgroundColor))
-            {
-                _profileBackgroundEnabled = true;
-                _profileBackgroundColor = backgroundColor;
-            }
-            else
-            {
-                _profileBackgroundEnabled = false;
-                _profileBackgroundColor = GetDefaultProfileBackgroundColor();
-            }
+        ProfileColorState serverColors = BuildProfileColorState(profile.Colors);
+        ProfileColorState currentColors = BuildProfileColorState(
+            _profileBackgroundEnabled,
+            _profileBackgroundColor,
+            _profileAccentEnabled,
+            _profileAccentColor);
+        if (!_profileColorsInitialized || Equals(currentColors, _savedProfileColors))
+            ApplyProfileColorState(serverColors);
+        _savedProfileColors = serverColors;
+        _profileColorsInitialized = true;
 
-            if (UIColors.TryHexToRgba(profile.Colors?.AccentColorHex, out var accentColor))
-            {
-                _profileAccentEnabled = true;
-                _profileAccentColor = accentColor;
-            }
-            else
-            {
-                _profileAccentEnabled = false;
-                _profileAccentColor = DefaultProfileAccentColor;
-            }
+        ProfileHousingAddress? currentHousing = CreateHousingAddress(
+            _profileHousingEnabled,
+            _profileHousingDistrict,
+            _profileHousingWard,
+            _profileHousingPlot,
+            _profileHousingLocked);
+        if (!_profileHousingInitialized || currentHousing == _savedProfileHousing)
+            ApplyHousingState(profile.HousingAddress, ref _profileHousingEnabled, ref _profileHousingDistrict, ref _profileHousingWard, ref _profileHousingPlot, ref _profileHousingLocked);
+        _savedProfileHousing = profile.HousingAddress;
+        _profileHousingInitialized = true;
 
-            _savedProfileColors = BuildProfileColorState(_profileBackgroundEnabled, _profileBackgroundColor, _profileAccentEnabled, _profileAccentColor);
-            _profileColorsInitialized = true;
-        }
+        ProfileWorldInfo? currentWorld = CreateWorldInfo(_profileWorldEnabled, _profileWorldDataCenterId, _profileWorldId);
+        if (!_profileWorldInitialized || currentWorld == _savedProfileWorld)
+            ApplyWorldState(profile.WorldInfo, ref _profileWorldEnabled, ref _profileWorldDataCenterId, ref _profileWorldId);
+        _savedProfileWorld = profile.WorldInfo;
+        _profileWorldInitialized = true;
 
-        if (!_profileHousingInitialized)
-        {
-            _savedProfileHousing = profile.HousingAddress;
-            ApplyHousingState(_savedProfileHousing, ref _profileHousingEnabled, ref _profileHousingDistrict, ref _profileHousingWard, ref _profileHousingPlot, ref _profileHousingLocked);
-            _profileHousingInitialized = true;
-        }
+        ProfileTimeInfo? currentTime = CreateTimeInfo(
+            _profileTimeEnabled,
+            _profileTimeOffsetMinutes,
+            _profileTimeUse24Hour,
+            _profilePlayWindowEnabled,
+            _profilePlayWindowStartMinutes,
+            _profilePlayWindowEndMinutes,
+            _profileTimeDaysEnabled,
+            _profileTimeDaysMask);
+        if (!_profileTimeInitialized || currentTime == _savedProfileTime)
+            ApplyTimeState(profile.TimeInfo, ref _profileTimeEnabled, ref _profileTimeOffsetMinutes, ref _profileTimeUse24Hour, ref _profilePlayWindowEnabled, ref _profilePlayWindowStartMinutes, ref _profilePlayWindowEndMinutes, ref _profileTimeDaysEnabled, ref _profileTimeDaysMask);
+        _savedProfileTime = profile.TimeInfo;
+        _profileTimeInitialized = true;
 
-        if (!_profileWorldInitialized)
-        {
-            _savedProfileWorld = profile.WorldInfo;
-            ApplyWorldState(_savedProfileWorld, ref _profileWorldEnabled, ref _profileWorldDataCenterId, ref _profileWorldId);
-            _profileWorldInitialized = true;
-        }
-
-        if (!_profileTimeInitialized)
-        {
-            _savedProfileTime = profile.TimeInfo;
-            ApplyTimeState(_savedProfileTime, ref _profileTimeEnabled, ref _profileTimeOffsetMinutes, ref _profileTimeUse24Hour, ref _profilePlayWindowEnabled, ref _profilePlayWindowStartMinutes, ref _profilePlayWindowEndMinutes, ref _profileTimeDaysEnabled, ref _profileTimeDaysMask);
-            _profileTimeInitialized = true;
-        }
-
-        UpdateImagePreview(profile.ProfileImage, ref _profileImage, ref _pfpTextureWrap);
-        UpdateImagePreview(profile.BannerImage, ref _bannerImage, ref _bannerTextureWrap);
-
-        if (!string.Equals(_profileDescription, profile.Description, StringComparison.Ordinal))
-        {
-            _profileDescription = profile.Description;
-            _descriptionText = _profileDescription;
-            _descriptionSelectionStart = _descriptionText.Length;
-            _descriptionSelectionEnd = _descriptionText.Length;
-            _descriptionCursorPos = _descriptionText.Length;
-        }
-
-        var serverTags = profile.Tags ?? [];
-        if (!TagsEqual(serverTags, _profileTagIds))
-        {
-            var previous = _profileTagIds;
-            _profileTagIds = serverTags.Count == 0 ? [] : [.. serverTags];
-
-            if (TagsEqual(_tagEditorSelection, previous))
-            {
-                _tagEditorSelection.Clear();
-                if (_profileTagIds.Length > 0)
-                    _tagEditorSelection.AddRange(_profileTagIds);
-            }
-        }
-    }
-
-    private void UpdateImagePreview(ImageAsset asset, ref byte[] bytes, ref IDalamudTextureWrap? texture)
-    {
-        if (!_imageAssets.TryGetBytes(asset, out ReadOnlyMemory<byte> cached)
-            || texture is not null && bytes.AsSpan().SequenceEqual(cached.Span))
-        {
-            return;
-        }
-
-        bytes = cached.ToArray();
-        texture?.Dispose();
-        texture = _uiSharedService.LoadImageOrNull(bytes);
+        SyncDescription(profile.Description);
+        SyncTagSelection(profile.Tags);
     }
 
     private static bool IsWindowBeingDragged()
@@ -3503,10 +3431,4 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         return ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows) && ImGui.GetIO().MouseDown[0];
     }
 
-    protected override void Dispose(bool disposing)
-    {
-        base.Dispose(disposing);
-        _pfpTextureWrap?.Dispose();
-        _bannerTextureWrap?.Dispose();
-    }
 }

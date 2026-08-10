@@ -7,6 +7,7 @@ using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services;
 using LightlessSync.Services.Images;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.Profiles;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI.Services;
 using LightlessSync.PlayerData.Pairs;
@@ -17,6 +18,8 @@ namespace LightlessSync.UI;
 
 public class PopoutProfileUi : WindowMediatorSubscriberBase
 {
+    private const string DescriptionPlaceholder = "-- User has no description set --";
+
     private readonly LightlessProfileManager _lightlessProfileManager;
     private readonly PairUiService _pairUiService;
     private readonly ServerConfigurationManager _serverManager;
@@ -83,7 +86,7 @@ public class PopoutProfileUi : WindowMediatorSubscriberBase
 
             var lightlessProfile = _lightlessProfileManager.GetLightlessUserProfile(_pair.UserData);
 
-            IDalamudTextureWrap? texture = _imageAssets.GetTexture(lightlessProfile.ProfileImage);
+            IDalamudTextureWrap? texture = _imageAssets.GetTexture(lightlessProfile.AvatarImage);
             IDalamudTextureWrap? supporterTexture = _imageAssets.GetTexture(lightlessProfile.SupporterImage);
             if (texture is null)
                 return;
@@ -145,7 +148,13 @@ public class PopoutProfileUi : WindowMediatorSubscriberBase
             ImGui.Separator();
             using var font = _uiSharedService.GameFont.Push();
             var remaining = ImGui.GetWindowContentRegionMax().Y - ImGui.GetCursorPosY();
-            var descText = lightlessProfile.Description;
+            string descText = lightlessProfile.State switch
+            {
+                ProfileDataState.Loading => "Loading profile information...",
+                ProfileDataState.Unavailable => "Profile information is temporarily unavailable.",
+                _ when string.IsNullOrEmpty(lightlessProfile.Description) => DescriptionPlaceholder,
+                _ => lightlessProfile.Description
+            };
             var textSize = ImGui.CalcTextSize(descText, wrapWidth: 256f * ImGuiHelpers.GlobalScale);
             bool trimmed = textSize.Y > remaining;
             while (textSize.Y > remaining && descText.Contains(' '))
@@ -155,14 +164,11 @@ public class PopoutProfileUi : WindowMediatorSubscriberBase
             }
             UiSharedService.TextWrapped(trimmed ? descText + $"...{Environment.NewLine}[Open Full Profile for complete description]" : lightlessProfile.Description);
             var padding = ImGui.GetStyle().WindowPadding.X / 2;
-            bool tallerThanWide = texture.Height >= texture.Width;
-            var stretchFactor = tallerThanWide ? 256f * ImGuiHelpers.GlobalScale / texture.Height : 256f * ImGuiHelpers.GlobalScale / texture.Width;
-            var newWidth = texture.Width * stretchFactor;
-            var newHeight = texture.Height * stretchFactor;
-            var remainingWidth = (256f * ImGuiHelpers.GlobalScale - newWidth) / 2f;
-            var remainingHeight = (256f * ImGuiHelpers.GlobalScale - newHeight) / 2f;
-            drawList.AddImage(texture.Handle, new Vector2(rectMin.X + padding + remainingWidth, rectMin.Y + spacing.Y + imagePos.Y + remainingHeight),
-                new Vector2(rectMin.X + padding + remainingWidth + newWidth, rectMin.Y + spacing.Y + imagePos.Y + remainingHeight + newHeight));
+            float edge = 256f * ImGuiHelpers.GlobalScale;
+            Vector2 imageMin = new(rectMin.X + padding, rectMin.Y + spacing.Y + imagePos.Y);
+            Vector2 imageMax = imageMin + new Vector2(edge, edge);
+            (Vector2 uvMin, Vector2 uvMax) = ProfileMediaLayout.Cover(texture.Width, texture.Height, edge, edge);
+            drawList.AddImage(texture.Handle, imageMin, imageMax, uvMin, uvMax);
             if (supporterTexture != null)
             {
                 const float iconSize = 38;

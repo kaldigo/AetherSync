@@ -157,7 +157,7 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
             GroupFullInfo = updatedInfo;
         }
 
-        _profileData = _lightlessProfileManager.GetLightlessGroupProfile(GroupFullInfo.Group);
+        _profileData = _lightlessProfileManager.GetLightlessGroupProfile(GroupFullInfo.Group, allowNsfw: true);
         using var id = ImRaii.PushId("syncshell_admin_" + GroupFullInfo.GID);
 
         DrawAdminHeader();
@@ -537,7 +537,7 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
 
             ImGuiHelpers.ScaledDummy(2f);
             ImGui.TextDisabled("Profile Flags");
-            ImGui.BulletText(_profileData.IsNsfw ? "Marked as NSFW" : "Marked as SFW");
+            ImGui.BulletText(_profileData.IsNSFW ? "Marked as NSFW" : "Marked as SFW");
             ImGui.BulletText(_profileData.IsDisabled ? "Profile disabled for viewers" : "Profile active");
 
             ImGuiHelpers.ScaledDummy(2f);

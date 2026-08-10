@@ -1,17 +1,12 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
-using Dalamud.Interface.Colors;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.API.Data;
 using LightlessSync.API.Dto.Group;
+using LightlessSync.Services.Images;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.Profiles;
-using LightlessSync.UI.Tags;
-using LightlessSync.Utils;
-using Microsoft.Extensions.Logging;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.PixelFormats;
 using System.Numerics;
 
 namespace LightlessSync.UI;
@@ -20,6 +15,14 @@ public partial class EditProfileUi
 {
     private void OpenGroupEditor(GroupFullInfoDto groupInfo)
     {
+        if (_temporarilyHiddenForGpose)
+            return;
+
+        CloseProfileImageEditor();
+        if (IsOpen)
+            CloseCurrentProfilePreview();
+
+        ResetGroupEditorState();
         _profileOpenVersion++;
         _mode = ProfileEditorMode.Group;
         _groupInfo = groupInfo;
@@ -31,8 +34,8 @@ public partial class EditProfileUi
         _groupWorldInitialized = false;
         _groupTimeInitialized = false;
 
-        var profile = _lightlessProfileManager.GetLightlessGroupProfile(groupInfo.Group);
-        SyncGroupProfileState(profile, resetSelection: true);
+        LightlessGroupProfileData profile = _lightlessProfileManager.GetLightlessGroupProfile(groupInfo.Group, allowNsfw: true);
+        SyncGroupProfileState(profile);
 
         var scale = ImGuiHelpers.GlobalScale;
         var viewport = ImGui.GetMainViewport();
@@ -40,6 +43,7 @@ public partial class EditProfileUi
         ProfileEditorLayoutCoordinator.EnsureAnchor(viewport.WorkPos, scale);
         Mediator.Publish(new GroupProfileOpenStandaloneMessage(groupInfo.Group));
 
+        _editorSessionActive = true;
         IsOpen = true;
         _wasOpen = true;
     }
@@ -80,20 +84,15 @@ public partial class EditProfileUi
         _groupTimeDaysEnabled = false;
         _groupTimeDaysMask = ProfileTimeInfo.AllDaysMask;
         _savedGroupTime = null;
+        _groupProfileInitialized = false;
         _selectedGroupTopSection = EditorTopSection.Profile;
         _selectedGroupProfileSection = ProfileSection.Preview;
-        _queuedProfileImage = null;
-        _queuedBannerImage = null;
-        _profileImage = Array.Empty<byte>();
-        _bannerImage = Array.Empty<byte>();
         _profileDescription = string.Empty;
         _descriptionText = string.Empty;
         _profileTagIds = Array.Empty<int>();
         _tagEditorSelection.Clear();
-        _pfpTextureWrap?.Dispose();
-        _pfpTextureWrap = null;
-        _bannerTextureWrap?.Dispose();
-        _bannerTextureWrap = null;
+        _avatarTexture = null;
+        _bannerTexture = null;
         _showProfileImageError = false;
         _showBannerImageError = false;
         _groupVisibilityInitialized = false;
@@ -133,20 +132,15 @@ public partial class EditProfileUi
             ImGui.SetWindowPos(defaultEditorPos, ImGuiCond.FirstUseEver);
         }
 
-        if (_queuedProfileImage is not null)
-            ApplyQueuedGroupProfileImage();
-        if (_queuedBannerImage is not null)
-            ApplyQueuedGroupBannerImage();
-
-        var profile = _lightlessProfileManager.GetLightlessGroupProfile(_groupInfo.Group);
-        SyncGroupProfileState(profile, resetSelection: false);
+        LightlessGroupProfileData profile = _lightlessProfileManager.GetLightlessGroupProfile(_groupInfo.Group, allowNsfw: true);
+        SyncGroupProfileState(profile);
 
         var accent = UIColors.Get("LightlessPurple");
         var accentBg = new Vector4(accent.X, accent.Y, accent.Z, 0.015f);
         var accentBorder = new Vector4(accent.X, accent.Y, accent.Z, 0.07f);
 
         using var panelBg = ImRaii.PushColor(ImGuiCol.ChildBg, accentBg);
-        using var panelBorder = ImRaii.PushColor(ImGuiCol.ChildBg, accentBorder);
+        using var panelBorder = ImRaii.PushColor(ImGuiCol.Border, accentBorder);
         using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 4f * scale))
         using (var canvas = ImRaii.Child("##GroupProfileEditorCanvas", -Vector2.One, true))
         {
@@ -200,6 +194,9 @@ public partial class EditProfileUi
 
     private void DrawGroupProfileSectionInterface(LightlessGroupProfileData profile, float scale)
     {
+        if (!DrawProfileAvailability(profile.State, scale))
+            return;
+
         var section = _selectedGroupProfileSection;
         UiSharedService.Tab("##GroupProfileEditorProfileSections", ProfileSectionOptions, ref section);
         _selectedGroupProfileSection = section;
@@ -273,19 +270,12 @@ public partial class EditProfileUi
         string? accentHex = _groupAccentEnabled ? UIColors.RgbaToHex(_groupAccentColor) : null;
         var payloadBackground = _groupBackgroundEnabled ? backgroundHex : string.Empty;
         var payloadAccent = _groupAccentEnabled ? accentHex : string.Empty;
+        GroupData group = _groupInfo.Group;
 
-        await _apiController.GroupSetProfile(new GroupProfileDto(
-            _groupInfo.Group,
-            Description: null,
-            Tags: null,
-            PictureBase64: null,
-            BannerBase64: null,
-            IsNsfw: null,
-            IsDisabled: null,
-            Colors: new LightlessSync.API.Dto.Profile.ProfileColorsDto(payloadBackground, payloadAccent))).ConfigureAwait(false);
-
-        _savedGroupColors = BuildProfileColorState(_groupBackgroundEnabled, _groupBackgroundColor, _groupAccentEnabled, _groupAccentColor);
-        _lightlessProfileManager.UpdateGroupProfileColors(_groupInfo.Group, backgroundHex, accentHex);
+        await SubmitGroupUpdateAsync(
+            group,
+            new ProfileUpdate(Colors: new LightlessSync.API.Dto.Profile.ProfileColorsDto(payloadBackground, payloadAccent)),
+            "update syncshell profile colors").ConfigureAwait(false);
     }
 
     private void UpdateLiveGroupProfileColors(bool backgroundEnabled, Vector4 backgroundColor, bool accentEnabled, Vector4 accentColor)
@@ -384,25 +374,24 @@ public partial class EditProfileUi
         if (_groupInfo is null)
             return;
 
+        GroupData group = _groupInfo.Group;
+
         var payload = worldInfo.HasValue
             ? new LightlessSync.API.Dto.Profile.ProfileWorldDto(worldInfo.Value.DataCenterId, worldInfo.Value.WorldId)
             : new LightlessSync.API.Dto.Profile.ProfileWorldDto(null, null);
 
-        _ = _apiController.GroupSetProfile(new GroupProfileDto(
-            _groupInfo.Group,
-            Description: null,
-            Tags: null,
-            PictureBase64: null,
-            BannerBase64: null,
-            IsNsfw: null,
-            IsDisabled: null,
-            World: payload));
+        _ = SubmitGroupUpdateAsync(
+            group,
+            new ProfileUpdate(World: payload),
+            "update syncshell profile world");
     }
 
     private void SubmitGroupTimeInfo(ProfileTimeInfo? timeInfo)
     {
         if (_groupInfo is null)
             return;
+
+        GroupData group = _groupInfo.Group;
 
         var payload = timeInfo.HasValue
             ? new LightlessSync.API.Dto.Profile.ProfileTimeDto(
@@ -415,21 +404,18 @@ public partial class EditProfileUi
                 timeInfo.Value.AvailableDaysMask)
             : new LightlessSync.API.Dto.Profile.ProfileTimeDto();
 
-        _ = _apiController.GroupSetProfile(new GroupProfileDto(
-            _groupInfo.Group,
-            Description: null,
-            Tags: null,
-            PictureBase64: null,
-            BannerBase64: null,
-            IsNsfw: null,
-            IsDisabled: null,
-            Time: payload));
+        _ = SubmitGroupUpdateAsync(
+            group,
+            new ProfileUpdate(Time: payload),
+            "update syncshell profile time");
     }
 
     private void SubmitGroupHousingAddress(ProfileHousingAddress? address)
     {
         if (_groupInfo is null)
             return;
+
+        GroupData group = _groupInfo.Group;
 
         var payload = address.HasValue
             ? new LightlessSync.API.Dto.Profile.ProfileHousingDto(
@@ -439,25 +425,37 @@ public partial class EditProfileUi
                 address.Value.IsLocked)
             : new LightlessSync.API.Dto.Profile.ProfileHousingDto();
 
-        _ = _apiController.GroupSetProfile(new GroupProfileDto(
-            _groupInfo.Group,
-            Description: null,
-            Tags: null,
-            PictureBase64: null,
-            BannerBase64: null,
-            IsNsfw: null,
-            IsDisabled: null,
-            Housing: payload));
+        _ = SubmitGroupUpdateAsync(
+            group,
+            new ProfileUpdate(Housing: payload),
+            "update syncshell profile housing");
+    }
+
+    private void RestoreGroupProfilePreview(GroupData group)
+    {
+        if (_groupColorsInitialized && _savedGroupColors is { } colors)
+        {
+            string? backgroundHex = colors.BackgroundEnabled ? UIColors.RgbaToHex(colors.BackgroundColor) : null;
+            string? accentHex = colors.AccentEnabled ? UIColors.RgbaToHex(colors.AccentColor) : null;
+            _lightlessProfileManager.UpdateGroupProfileColors(group, backgroundHex, accentHex);
+        }
+
+        if (_groupHousingInitialized)
+            _lightlessProfileManager.UpdateGroupProfileHousingAddress(group, _savedGroupHousing);
+        if (_groupWorldInitialized)
+            _lightlessProfileManager.UpdateGroupProfileWorldInfo(group, _savedGroupWorld);
+        if (_groupTimeInitialized)
+            _lightlessProfileManager.UpdateGroupProfileTimeInfo(group, _savedGroupTime);
     }
 
     private void DrawGroupProfileSnapshot(LightlessGroupProfileData profile, float scale)
     {
         var bannerHeight = 140f * scale;
-        DrawBannerPreviewCore("##GroupProfileBannerPreview", _bannerTextureWrap, bannerHeight, "No profile banner uploaded.", scale);
+        DrawBannerPreviewCore("##GroupProfileBannerPreview", _bannerTexture, bannerHeight, "No profile banner uploaded.", scale);
 
         ImGui.Dummy(new Vector2(0f, 6f * scale));
 
-        DrawProfileImagePreviewCore("##GroupProfileImagePlaceholder", _pfpTextureWrap, 160f, "No profile picture uploaded.", scale);
+        DrawProfileImagePreviewCore("##GroupProfileImagePlaceholder", _avatarTexture, 160f, "No profile picture uploaded.", scale);
 
         ImGui.SameLine();
         ImGui.BeginGroup();
@@ -479,50 +477,60 @@ public partial class EditProfileUi
     private void DrawGroupProfileImageControls()
     {
         DrawImageControlsCore(
-            "Profile pictures must be 512x512 and under 2 MiB.",
+            "Choose an image, then crop and position it before upload.",
             "Upload new profile picture",
-            "Select an image up to 512x512 pixels and <= 2 MiB (PNG/JPG/JPEG/WEBP/BMP).",
+            "Select a PNG/JPG/JPEG/WEBP/BMP image up to 4096x4096 pixels and 16 MiB.",
             "Clear profile picture",
             "Remove the current profile picture from this syncshell.",
             _showProfileImageError,
-            "Image must be no larger than 512x512 pixels and under 2 MiB.",
+            "Choose a valid PNG/JPG/JPEG/WEBP/BMP image up to 4096x4096 pixels and 16 MiB.",
             () =>
             {
+                if (_groupInfo is not { } groupInfo)
+                    return;
+
+                GroupData group = groupInfo.Group;
+                int openVersion = _profileOpenVersion;
                 _fileDialogManager.OpenFileDialog("Select syncshell profile picture", _imageFileDialogFilter, (success, file) =>
                 {
-                    if (!success || string.IsNullOrEmpty(file))
+                    if (!success || string.IsNullOrEmpty(file) || !IsCurrentGroupEditor(group, openVersion))
                         return;
-                    _showProfileImageError = false;
-                    _ = SubmitGroupProfilePicture(file);
+                    BeginGroupImageEdit(file, ProfileImageKind.Avatar, group, openVersion);
                 });
             },
             () =>
             {
-                _ = ClearGroupProfilePicture();
+                if (_groupInfo is { } groupInfo)
+                    _ = SubmitGroupImageClearAsync(groupInfo.Group, isBanner: false, openVersion: _profileOpenVersion);
             });
     }
 
     private void DrawGroupProfileBannerControls()
     {
         DrawImageControlsCore(
-            "Profile banners must be 840x260 and under 2 MiB.", "Upload new profile banner",
-            "Select an image up to 840x260 pixels and <= 2 MiB (PNG/JPG/JPEG/WEBP/BMP).",
+            "Choose an image, then crop and position it before upload.", "Upload new profile banner",
+            "Select a PNG/JPG/JPEG/WEBP/BMP image up to 4096x4096 pixels and 16 MiB.",
             "Clear profile banner", "Remove the current profile banner.",
             _showBannerImageError,
-            "Banner must be no larger than 840x260 pixels and under 2 MiB.",
+            "Choose a valid PNG/JPG/JPEG/WEBP/BMP image up to 4096x4096 pixels and 16 MiB.",
             () =>
             {
+                if (_groupInfo is not { } groupInfo)
+                    return;
+
+                GroupData group = groupInfo.Group;
+                int openVersion = _profileOpenVersion;
                 _fileDialogManager.OpenFileDialog("Select syncshell profile banner", _imageFileDialogFilter, (success, file) =>
                 {
-                    if (!success || string.IsNullOrEmpty(file))
+                    if (!success || string.IsNullOrEmpty(file) || !IsCurrentGroupEditor(group, openVersion))
                         return;
-                    _showBannerImageError = false;
-                    _ = SubmitGroupProfileBanner(file);
+                    BeginGroupImageEdit(file, ProfileImageKind.Banner, group, openVersion);
                 });
             },
             () =>
             {
-                _ = ClearGroupProfileBanner();
+                if (_groupInfo is { } groupInfo)
+                    _ = SubmitGroupImageClearAsync(groupInfo.Group, isBanner: true, openVersion: _profileOpenVersion);
             });
     }
 
@@ -549,15 +557,7 @@ public partial class EditProfileUi
             scale,
             contextPrefix: "group",
             saveTooltip: "Apply the selected tags to this syncshell profile.",
-            submitAction: payload => SubmitGroupTagChanges(payload),
-            allowReorder: true,
-            sortPayloadBeforeSubmit: false,
-            onPayloadPrepared: payload =>
-            {
-                _tagEditorSelection.Clear();
-                if (payload.Length > 0)
-                    _tagEditorSelection.AddRange(payload);
-            });
+            submitAction: SubmitGroupTagChanges);
     }
 
     private void DrawGroupProfileVisibilityControls()
@@ -592,176 +592,16 @@ public partial class EditProfileUi
         }
     }
 
-    private string? GetCurrentGroupProfileImageBase64()
-    {
-        if (_queuedProfileImage is not null && _queuedProfileImage.Length > 0)
-            return Convert.ToBase64String(_queuedProfileImage);
-
-        return _profileImage.Length > 0 ? Convert.ToBase64String(_profileImage) : null;
-    }
-
-    private string? GetCurrentGroupBannerBase64()
-    {
-        if (_queuedBannerImage is not null && _queuedBannerImage.Length > 0)
-            return Convert.ToBase64String(_queuedBannerImage);
-
-        return _bannerImage.Length > 0 ? Convert.ToBase64String(_bannerImage) : null;
-    }
-
-    private async Task SubmitGroupProfilePicture(string filePath)
-    {
-        if (_groupInfo is null)
-            return;
-
-        try
-        {
-            var fileContent = await TryReadValidatedImageAsync(filePath, 512, 512, () => _showProfileImageError = true).ConfigureAwait(false);
-            if (fileContent is null)
-                return;
-
-            await _apiController.GroupSetProfile(new GroupProfileDto(
-                _groupInfo.Group,
-                Description: null,
-                Tags: null,
-                PictureBase64: Convert.ToBase64String(fileContent),
-                BannerBase64: null,
-                IsNsfw: null,
-                IsDisabled: null)).ConfigureAwait(false);
-
-            _showProfileImageError = false;
-            _queuedProfileImage = fileContent;
-            Mediator.Publish(new ClearProfileGroupDataMessage(_groupInfo.Group));
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to upload syncshell profile picture.");
-        }
-    }
-
-    private Task ClearGroupProfilePicture()
-    {
-        return ClearGroupProfileAsset(
-            payloadFactory: group => new GroupProfileDto(
-                group,
-                Description: null,
-                Tags: null,
-                PictureBase64: null,
-                BannerBase64: null,
-                IsNsfw: null,
-                IsDisabled: null),
-            onCleared: () => _queuedProfileImage = Array.Empty<byte>(),
-            logMessage: "Failed to clear syncshell profile picture.");
-    }
-
-    private async Task SubmitGroupProfileBanner(string filePath)
-    {
-        if (_groupInfo is null)
-            return;
-
-        try
-        {
-            var fileContent = await TryReadValidatedImageAsync(filePath, 840, 260, () => _showBannerImageError = true).ConfigureAwait(false);
-            if (fileContent is null)
-                return;
-
-            await _apiController.GroupSetProfile(new GroupProfileDto(
-                _groupInfo.Group,
-                Description: null,
-                Tags: null,
-                PictureBase64: null,
-                BannerBase64: Convert.ToBase64String(fileContent),
-                IsNsfw: null,
-                IsDisabled: null)).ConfigureAwait(false);
-
-            _showBannerImageError = false;
-            _queuedBannerImage = fileContent;
-            Mediator.Publish(new ClearProfileGroupDataMessage(_groupInfo.Group));
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to upload syncshell profile banner.");
-        }
-    }
-
-    private async Task<byte[]?> TryReadValidatedImageAsync(string filePath, int maxWidth, int maxHeight, Action onInvalid)
-    {
-        var fileContent = await File.ReadAllBytesAsync(filePath).ConfigureAwait(false);
-        var stream = new MemoryStream(fileContent);
-        await using (stream.ConfigureAwait(false))
-        {
-            var format = await Image.DetectFormatAsync(stream).ConfigureAwait(false);
-            if (!IsSupportedImageFormat(format))
-            {
-                onInvalid();
-                return null;
-            }
-        }
-
-        using var image = Image.Load<Rgba32>(fileContent);
-        if (image.Width > maxWidth || image.Height > maxHeight || fileContent.Length > 2000 * 1024)
-        {
-            onInvalid();
-            return null;
-        }
-
-        return fileContent;
-    }
-
-    private Task ClearGroupProfileBanner()
-    {
-        return ClearGroupProfileAsset(
-            payloadFactory: group => new GroupProfileDto(
-                group,
-                Description: null,
-                Tags: null,
-                PictureBase64: null,
-                BannerBase64: null,
-                IsNsfw: null,
-                IsDisabled: null),
-            onCleared: () => _queuedBannerImage = Array.Empty<byte>(),
-            logMessage: "Failed to clear syncshell profile banner.");
-    }
-
-    private async Task ClearGroupProfileAsset(Func<GroupData, GroupProfileDto> payloadFactory, Action onCleared, string logMessage)
-    {
-        if (_groupInfo is null)
-            return;
-
-        try
-        {
-            await _apiController.GroupSetProfile(payloadFactory(_groupInfo.Group)).ConfigureAwait(false);
-            onCleared();
-            Mediator.Publish(new ClearProfileGroupDataMessage(_groupInfo.Group));
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, logMessage);
-        }
-    }
-
     private async Task SubmitGroupDescription(string description)
     {
         if (_groupInfo is null)
             return;
 
-        try
-        {
-            await _apiController.GroupSetProfile(new GroupProfileDto(
-                _groupInfo.Group,
-                Description: description,
-                Tags: null,
-                PictureBase64: GetCurrentGroupProfileImageBase64(),
-                BannerBase64: GetCurrentGroupBannerBase64(),
-                IsNsfw: null,
-                IsDisabled: null)).ConfigureAwait(false);
-
-            _profileDescription = description;
-            Mediator.Publish(new ClearProfileGroupDataMessage(_groupInfo.Group));
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to update syncshell profile description.");
-        }
+        GroupData group = _groupInfo.Group;
+        await SubmitGroupUpdateAsync(
+            group,
+            new ProfileUpdate(Description: description),
+            "update syncshell profile description").ConfigureAwait(false);
     }
 
     private void EnsureGroupVisibilityStateInitialised()
@@ -779,24 +619,11 @@ public partial class EditProfileUi
         if (_groupInfo is null)
             return;
 
-        try
-        {
-            await _apiController.GroupSetProfile(new GroupProfileDto(
-                _groupInfo.Group,
-                Description: null,
-                Tags: payload,
-                PictureBase64: GetCurrentGroupProfileImageBase64(),
-                BannerBase64: GetCurrentGroupBannerBase64(),
-                IsNsfw: null,
-                IsDisabled: null)).ConfigureAwait(false);
-
-            _profileTagIds = payload.Length == 0 ? [] : [.. payload];
-            Mediator.Publish(new ClearProfileGroupDataMessage(_groupInfo.Group));
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to update syncshell profile tags.");
-        }
+        GroupData group = _groupInfo.Group;
+        await SubmitGroupUpdateAsync(
+            group,
+            new ProfileUpdate(Tags: payload),
+            "update syncshell profile tags").ConfigureAwait(false);
     }
 
     private async Task SubmitGroupVisibilityChanges(bool isNsfw, bool isDisabled)
@@ -804,136 +631,124 @@ public partial class EditProfileUi
         if (_groupInfo is null)
             return;
 
-        try
-        {
-            await _apiController.GroupSetProfile(new GroupProfileDto(
-                _groupInfo.Group,
-                Description: null,
-                Tags: null,
-                PictureBase64: GetCurrentGroupProfileImageBase64(),
-                BannerBase64: GetCurrentGroupBannerBase64(),
-                IsNsfw: isNsfw,
-                IsDisabled: isDisabled)).ConfigureAwait(false);
-
-            _groupServerIsNsfw = isNsfw;
-            _groupServerIsDisabled = isDisabled;
-            Mediator.Publish(new ClearProfileGroupDataMessage(_groupInfo.Group));
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to update syncshell profile visibility.");
-        }
+        GroupData group = _groupInfo.Group;
+        await SubmitGroupUpdateAsync(
+            group,
+            new ProfileUpdate(IsNSFW: isNsfw, IsDisabled: isDisabled),
+            "update syncshell profile visibility").ConfigureAwait(false);
     }
 
-    private void ApplyQueuedGroupProfileImage()
+    private void SyncGroupProfileState(LightlessGroupProfileData profile)
     {
-        if (_queuedProfileImage is null)
+        _avatarTexture = _imageAssets.GetTexture(profile.AvatarImage);
+        _bannerTexture = _imageAssets.GetTexture(profile.BannerImage);
+
+        if (profile.State != ProfileDataState.Ready)
             return;
 
-        _profileImage = _queuedProfileImage;
-        _pfpTextureWrap?.Dispose();
-        _pfpTextureWrap = _uiSharedService.LoadImageOrNull(_profileImage);
-        _queuedProfileImage = null;
-    }
-
-    private void ApplyQueuedGroupBannerImage()
-    {
-        if (_queuedBannerImage is null)
-            return;
-
-        _bannerImage = _queuedBannerImage;
-        _bannerTextureWrap?.Dispose();
-        _bannerTextureWrap = _uiSharedService.LoadImageOrNull(_bannerImage);
-        _queuedBannerImage = null;
-    }
-
-    private void SyncGroupProfileState(LightlessGroupProfileData profile, bool resetSelection)
-    {
-        if (ReferenceEquals(profile, _lightlessProfileManager.LoadingProfileGroupData))
-            return;
-
-        UpdateImagePreview(profile.ProfileImage, ref _profileImage, ref _pfpTextureWrap);
-        UpdateImagePreview(profile.BannerImage, ref _bannerImage, ref _bannerTextureWrap);
-
-        if (!string.Equals(_profileDescription, profile.Description, StringComparison.Ordinal))
+        if (!_groupProfileInitialized)
         {
             _profileDescription = profile.Description;
             _descriptionText = _profileDescription;
             _descriptionSelectionStart = _descriptionText.Length;
             _descriptionSelectionEnd = _descriptionText.Length;
             _descriptionCursorPos = _descriptionText.Length;
+            _profileTagIds = profile.Tags.Count == 0 ? [] : [.. profile.Tags];
+            SetTagEditorSelection(_profileTagIds);
+            _groupProfileInitialized = true;
         }
-
-        var tags = profile.Tags ?? Array.Empty<int>();
-        if (!TagsEqual(tags, _profileTagIds))
+        else
         {
-            _profileTagIds = tags.Count == 0 ? Array.Empty<int>() : tags.ToArray();
-            if (resetSelection)
-            {
-                _tagEditorSelection.Clear();
-                if (_profileTagIds.Length > 0)
-                    _tagEditorSelection.AddRange(_profileTagIds);
-            }
+            SyncDescription(profile.Description);
+            SyncTagSelection(profile.Tags);
         }
 
-        if (!_groupColorsInitialized)
-        {
-            if (UIColors.TryHexToRgba(profile.Colors?.BackgroundColorHex, out var backgroundColor))
-            {
-                _groupBackgroundEnabled = true;
-                _groupBackgroundColor = backgroundColor;
-            }
-            else
-            {
-                _groupBackgroundEnabled = false;
-                _groupBackgroundColor = GetDefaultProfileBackgroundColor();
-            }
+        ProfileColorState serverColors = BuildProfileColorState(profile.Colors);
+        ProfileColorState currentColors = BuildProfileColorState(
+            _groupBackgroundEnabled,
+            _groupBackgroundColor,
+            _groupAccentEnabled,
+            _groupAccentColor);
+        if (!_groupColorsInitialized || Equals(currentColors, _savedGroupColors))
+            ApplyGroupProfileColorState(serverColors);
+        _savedGroupColors = serverColors;
+        _groupColorsInitialized = true;
 
-            if (UIColors.TryHexToRgba(profile.Colors?.AccentColorHex, out var accentColor))
-            {
-                _groupAccentEnabled = true;
-                _groupAccentColor = accentColor;
-            }
-            else
-            {
-                _groupAccentEnabled = false;
-                _groupAccentColor = DefaultProfileAccentColor;
-            }
+        ProfileHousingAddress? currentHousing = CreateHousingAddress(
+            _groupHousingEnabled,
+            _groupHousingDistrict,
+            _groupHousingWard,
+            _groupHousingPlot,
+            _groupHousingLocked);
+        if (!_groupHousingInitialized || currentHousing == _savedGroupHousing)
+            ApplyHousingState(profile.HousingAddress, ref _groupHousingEnabled, ref _groupHousingDistrict, ref _groupHousingWard, ref _groupHousingPlot, ref _groupHousingLocked);
+        _savedGroupHousing = profile.HousingAddress;
+        _groupHousingInitialized = true;
 
-            _savedGroupColors = BuildProfileColorState(_groupBackgroundEnabled, _groupBackgroundColor, _groupAccentEnabled, _groupAccentColor);
-            _groupColorsInitialized = true;
-        }
+        ProfileWorldInfo? currentWorld = CreateWorldInfo(_groupWorldEnabled, _groupWorldDataCenterId, _groupWorldId);
+        if (!_groupWorldInitialized || currentWorld == _savedGroupWorld)
+            ApplyWorldState(profile.WorldInfo, ref _groupWorldEnabled, ref _groupWorldDataCenterId, ref _groupWorldId);
+        _savedGroupWorld = profile.WorldInfo;
+        _groupWorldInitialized = true;
 
-        if (!_groupHousingInitialized)
-        {
-            _savedGroupHousing = profile.HousingAddress;
-            ApplyHousingState(_savedGroupHousing, ref _groupHousingEnabled, ref _groupHousingDistrict, ref _groupHousingWard, ref _groupHousingPlot, ref _groupHousingLocked);
-            _groupHousingInitialized = true;
-        }
+        ProfileTimeInfo? currentTime = CreateTimeInfo(
+            _groupTimeEnabled,
+            _groupTimeOffsetMinutes,
+            _groupTimeUse24Hour,
+            _groupPlayWindowEnabled,
+            _groupPlayWindowStartMinutes,
+            _groupPlayWindowEndMinutes,
+            _groupTimeDaysEnabled,
+            _groupTimeDaysMask);
+        if (!_groupTimeInitialized || currentTime == _savedGroupTime)
+            ApplyTimeState(profile.TimeInfo, ref _groupTimeEnabled, ref _groupTimeOffsetMinutes, ref _groupTimeUse24Hour, ref _groupPlayWindowEnabled, ref _groupPlayWindowStartMinutes, ref _groupPlayWindowEndMinutes, ref _groupTimeDaysEnabled, ref _groupTimeDaysMask);
+        _savedGroupTime = profile.TimeInfo;
+        _groupTimeInitialized = true;
 
-        if (!_groupWorldInitialized)
-        {
-            _savedGroupWorld = profile.WorldInfo;
-            ApplyWorldState(_savedGroupWorld, ref _groupWorldEnabled, ref _groupWorldDataCenterId, ref _groupWorldId);
-            _groupWorldInitialized = true;
-        }
-
-        if (!_groupTimeInitialized)
-        {
-            _savedGroupTime = profile.TimeInfo;
-            ApplyTimeState(_savedGroupTime, ref _groupTimeEnabled, ref _groupTimeOffsetMinutes, ref _groupTimeUse24Hour, ref _groupPlayWindowEnabled, ref _groupPlayWindowStartMinutes, ref _groupPlayWindowEndMinutes, ref _groupTimeDaysEnabled, ref _groupTimeDaysMask);
-            _groupTimeInitialized = true;
-        }
-
-        _groupServerIsNsfw = profile.IsNsfw;
+        bool unchangedVisibility = !_groupVisibilityInitialized
+            || (_groupIsNsfw == _groupServerIsNsfw && _groupIsDisabled == _groupServerIsDisabled);
+        _groupServerIsNsfw = profile.IsNSFW;
         _groupServerIsDisabled = profile.IsDisabled;
-
-        if (!_groupVisibilityInitialized)
+        if (unchangedVisibility)
         {
-            _groupIsNsfw = _groupServerIsNsfw;
-            _groupIsDisabled = _groupServerIsDisabled;
-            _groupVisibilityInitialized = true;
+            _groupIsNsfw = profile.IsNSFW;
+            _groupIsDisabled = profile.IsDisabled;
         }
+        _groupVisibilityInitialized = true;
+    }
+
+    private void SyncDescription(string description)
+    {
+        if (string.Equals(_profileDescription, description, StringComparison.Ordinal))
+            return;
+
+        bool unchangedDraft = string.Equals(_descriptionText, _profileDescription, StringComparison.Ordinal);
+        _profileDescription = description;
+        if (!unchangedDraft)
+            return;
+
+        _descriptionText = description;
+        _descriptionSelectionStart = description.Length;
+        _descriptionSelectionEnd = description.Length;
+        _descriptionCursorPos = description.Length;
+    }
+
+    private void SyncTagSelection(IReadOnlyList<int> tags)
+    {
+        if (TagsEqual(tags, _profileTagIds))
+            return;
+
+        int[] previous = _profileTagIds;
+        _profileTagIds = tags.Count == 0 ? [] : [.. tags];
+        if (TagsEqual(_tagEditorSelection, previous))
+            SetTagEditorSelection(_profileTagIds);
+    }
+
+    private void SetTagEditorSelection(IReadOnlyList<int> tags)
+    {
+        _tagEditorSelection.Clear();
+        if (tags.Count > 0)
+            _tagEditorSelection.AddRange(tags);
     }
 }
 
