@@ -15,6 +15,10 @@ public sealed class ShardHealthTracker
 {
     public static readonly TimeSpan HostBlacklistDuration = TimeSpan.FromMinutes(3);
 
+    private static readonly TimeSpan MinimumBandwidthSampleDuration = TimeSpan.FromMilliseconds(50);
+    private const long MinimumBandwidthSampleBytes = 128 * 1024;
+    private const double BandwidthSampleWeight = 0.5;
+
     private sealed class HostHealth
     {
         public double SmoothedBytesPerSecond;
@@ -56,16 +60,17 @@ public sealed class ShardHealthTracker
         if (string.IsNullOrEmpty(hostKey))
             return;
 
-        var rate = bytes / duration.TotalSeconds;
-        if (rate <= 0)
-            return;
-
         var health = _hostHealth.GetOrAdd(hostKey, _ => new HostHealth());
         lock (health.SyncRoot)
         {
-            health.SmoothedBytesPerSecond = health.SmoothedBytesPerSecond <= 0
-                ? rate
-                : (health.SmoothedBytesPerSecond * 0.7) + (rate * 0.3);
+            if (bytes >= MinimumBandwidthSampleBytes && duration >= MinimumBandwidthSampleDuration)
+            {
+                var rate = bytes / duration.TotalSeconds;
+                health.SmoothedBytesPerSecond = health.SmoothedBytesPerSecond <= 0
+                    ? rate
+                    : (health.SmoothedBytesPerSecond * (1 - BandwidthSampleWeight)) + (rate * BandwidthSampleWeight);
+            }
+
             health.FailureCount = 0;
             health.LastFailureUtc = default;
             health.LastFailureReason = null;
