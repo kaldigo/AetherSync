@@ -820,7 +820,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
     private async Task ApplyDataAsync(Guid applicationId, ActorIdentity actor, GameObjectHandler tempHandler,
         bool isSelf, bool autoRevert, bool spawnedByLightless,
         CharaDataMetaInfoExtendedDto metaInfo, Dictionary<string, string> modPaths, string? manipData, string? glamourerData, string? customizeData,
-        CancellationToken token, bool releasePenumbraCollectionAfterApply = false)
+        CancellationToken token, bool releasePenumbraCollectionAfterApply)
     {
         Guid? cPlusId = null;
         Guid penumbraCollection = Guid.Empty;
@@ -874,7 +874,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
             if (releasePenumbraCollectionAfterApply)
             {
                 DataApplicationProgress = "Restoring actor Penumbra collection";
-                Logger.LogTrace("[{appId}] Releasing MCDF temporary collection", applicationId);
+                Logger.LogTrace("[{appId}] Releasing character data temporary collection", applicationId);
                 var removeResult = await _ipcManager.Penumbra
                     .RemoveTemporaryCollectionAsync(Logger, applicationId, penumbraCollection, token)
                     .ConfigureAwait(false);
@@ -885,7 +885,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
                 else
                 {
                     Logger.LogWarning(
-                        "[{appId}] Could not release MCDF temporary collection after apply: {result}",
+                        "[{appId}] Could not release character data temporary collection after apply: {result}",
                         applicationId,
                         removeResult);
                 }
@@ -1025,7 +1025,8 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
 
         await ApplyDataAsync(applicationId, target, tempHandler, isSelf, autoRevert, spawnedByLightless,
             extendedMetaInfo, modPaths, charaDataDownloadDto.ManipulationData, charaDataDownloadDto.GlamourerData,
-            charaDataDownloadDto.CustomizeData, token).ConfigureAwait(false);
+            charaDataDownloadDto.CustomizeData, token,
+            !autoRevert && _configService.Current.ReleaseMcdoCollectionAfterApply).ConfigureAwait(false);
     }
 
     private Task<bool> WaitForSpawnedActorAsync(GameObjectHandler handler, Guid applicationId, CancellationToken token)

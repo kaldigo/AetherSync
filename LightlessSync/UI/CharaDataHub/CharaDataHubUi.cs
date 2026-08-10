@@ -598,6 +598,22 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
 
         ImGuiHelpers.ScaledDummy(4f);
 
+        if (_selectedDataApplicationTab != DataApplicationTab.FromMcdf)
+        {
+            bool releaseMcdoCollection = _configService.Current.ReleaseMcdoCollectionAfterApply;
+            if (ImGui.Checkbox("Use actor's Penumbra collection after applying MCDO", ref releaseMcdoCollection))
+            {
+                _configService.Current.ReleaseMcdoCollectionAfterApply = releaseMcdoCollection;
+                _configService.Save();
+            }
+            UiSharedService.AttachToolTip(
+                "Allows the actor's assigned Penumbra collection and custom animations to work after the MCDO appearance is loaded."
+                + UiSharedService.TooltipSeparator
+                + "A later redraw can remove the loaded MCDO appearance. Disable this to keep Lightless's temporary collection assigned instead.");
+
+            ImGuiHelpers.ScaledDummy(4f);
+        }
+
         switch (_selectedDataApplicationTab)
         {
             // Favorites tab, where users can see and apply their favorited codes, as well as manage them by adding custom descriptions or removing them from favorites
@@ -929,7 +945,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                             ImGuiHelpers.ScaledDummy(5);
 
                             bool releaseMcdfCollection = _configService.Current.ReleaseMcdfCollectionAfterApply;
-                            if (ImGui.Checkbox("Use actor's Penumbra collection after applying", ref releaseMcdfCollection))
+                            if (ImGui.Checkbox("Use actor's Penumbra collection after applying MCDF", ref releaseMcdfCollection))
                             {
                                 _configService.Current.ReleaseMcdfCollectionAfterApply = releaseMcdfCollection;
                                 _configService.Save();
