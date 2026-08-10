@@ -1,0 +1,132 @@
+using System.Collections.Concurrent;
+
+namespace LightlessSync.Utils;
+
+internal sealed class KeyedSerialTaskQueue<TKey, TItem> where TKey : notnull
+{
+    private readonly ConcurrentDictionary<TKey, QueueState> _queues;
+    private readonly Func<TItem, Task> _processor;
+    private readonly Action<TItem, Exception> _failureHandler;
+    private int _workCount;
+
+    public KeyedSerialTaskQueue(
+        Func<TItem, Task> processor,
+        Action<TItem, Exception> failureHandler,
+        IEqualityComparer<TKey>? comparer = null)
+    {
+        _processor = processor;
+        _failureHandler = failureHandler;
+        _queues = new ConcurrentDictionary<TKey, QueueState>(comparer ?? EqualityComparer<TKey>.Default);
+    }
+
+    public bool HasWork => Volatile.Read(ref _workCount) > 0;
+
+    public void Enqueue(TKey key, TItem item)
+    {
+        while (true)
+        {
+            QueueState queue = _queues.GetOrAdd(key, static _ => new QueueState());
+            bool startProcessor;
+
+            lock (queue.SyncRoot)
+            {
+                if (!_queues.TryGetValue(key, out QueueState? current) || !ReferenceEquals(current, queue))
+                {
+                    continue;
+                }
+
+                queue.Items.Enqueue(item);
+                Interlocked.Increment(ref _workCount);
+                startProcessor = !queue.IsRunning;
+                queue.IsRunning = true;
+            }
+
+            if (startProcessor)
+            {
+                _ = ProcessAsync(key, queue);
+            }
+
+            return;
+        }
+    }
+
+    public List<TItem> RemoveAllPending()
+        => RemovePending(static _ => true);
+
+    public List<TItem> RemovePending(Predicate<TItem> predicate)
+    {
+        List<TItem> removed = [];
+        foreach (KeyValuePair<TKey, QueueState> entry in _queues)
+        {
+            QueueState queue = entry.Value;
+            lock (queue.SyncRoot)
+            {
+                int pendingCount = queue.Items.Count;
+                for (int i = 0; i < pendingCount; i++)
+                {
+                    TItem item = queue.Items.Dequeue();
+                    if (predicate(item))
+                    {
+                        removed.Add(item);
+                        Interlocked.Decrement(ref _workCount);
+                    }
+                    else
+                    {
+                        queue.Items.Enqueue(item);
+                    }
+                }
+            }
+        }
+
+        return removed;
+    }
+
+    private async Task ProcessAsync(TKey key, QueueState queue)
+    {
+        while (TryTakeNext(key, queue, out TItem? item))
+        {
+            try
+            {
+                await _processor(item).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    _failureHandler(item, ex);
+                }
+                catch
+                {
+                    // keep later work moving if failure reporting also fails
+                }
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _workCount);
+            }
+        }
+    }
+
+    private bool TryTakeNext(TKey key, QueueState queue, out TItem item)
+    {
+        lock (queue.SyncRoot)
+        {
+            if (queue.Items.TryDequeue(out item!))
+            {
+                return true;
+            }
+
+            queue.IsRunning = false;
+            _queues.TryRemove(new KeyValuePair<TKey, QueueState>(key, queue));
+            item = default!;
+            return false;
+        }
+    }
+
+    private sealed class QueueState
+    {
+        public Lock SyncRoot { get; } = new();
+        public Queue<TItem> Items { get; } = new();
+        public bool IsRunning { get; set; }
+    }
+}

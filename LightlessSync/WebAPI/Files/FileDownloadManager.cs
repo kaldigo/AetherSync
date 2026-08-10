@@ -46,9 +46,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
     private readonly ConcurrentDictionary<string, TaskCompletionSource<DownloadFileDto?>> _downloadMetadataInFlight = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly ConcurrentDictionary<string, DownloadSession> _activeSessions = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, ConcurrentQueue<DownloadRequest>> _downloadQueues = new(StringComparer.Ordinal);
+    private readonly KeyedSerialTaskQueue<string, DownloadRequest> _downloadQueue;
     private readonly AdaptiveThrottle _directThrottle = new();
-    private readonly TaskRegistry<string> _downloadQueueWaiters = new();
     private readonly ConcurrentDictionary<ThrottledStream, byte> _activeDownloadStreams;
     private readonly ShardHealthTracker _shardHealthTracker;
     private readonly DownloadSessionStats _sessionStats;
@@ -139,6 +138,10 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         _downloadDecodeLimiter = downloadDecodeLimiter;
         _blacklist = blacklist;
         _activeDownloadStreams = new();
+        _downloadQueue = new KeyedSerialTaskQueue<string, DownloadRequest>(
+            ExecuteDownloadRequestAsync,
+            HandleDownloadQueueFailure,
+            StringComparer.Ordinal);
 
         Mediator.Subscribe<DownloadLimitChangedMessage>(this, _ =>
         {
@@ -168,7 +171,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
     public List<DownloadFileTransfer> CurrentDownloads => [.. _activeSessions.Values.SelectMany(s => s.Downloads)];
     public int ForbiddenTransferCount => _orchestrator.ForbiddenTransferCount;
     public bool IsReady => _orchestrator.IsInitialized;
-    public bool IsDownloading => !_activeSessions.IsEmpty || _downloadQueues.Any(kvp => !kvp.Value.IsEmpty);
+    public bool IsDownloading => !_activeSessions.IsEmpty || _downloadQueue.HasWork;
     public DownloadPreparationMetrics GetPreparationMetrics()
         => new(
             Volatile.Read(ref _metadataCacheHits),
@@ -498,16 +501,11 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             clearedAnything = true;
         }
 
-        foreach (var (sessionKey, queue) in _downloadQueues.Snapshot())
+        foreach (DownloadRequest request in _downloadQueue.RemoveAllPending())
         {
-            while (queue.TryDequeue(out var request))
-            {
-                ClearDownload(request.Session);
-                request.Completion.TrySetCanceled();
-                clearedAnything = true;
-            }
-
-            _downloadQueues.TryRemove(sessionKey, out _);
+            ClearDownload(request.Session);
+            request.Completion.TrySetCanceled();
+            clearedAnything = true;
         }
 
         if (clearedAnything)
@@ -538,36 +536,17 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             clearedAnything = true;
         }
 
-        foreach (var (sessionKey, queue) in _downloadQueues.Snapshot())
+        foreach (DownloadRequest request in _downloadQueue.RemovePending(
+            request => MatchesOwnerKey(request.Session.OwnerUid, ownerKey)))
         {
-            var keptRequests = new Queue<DownloadRequest>();
-
-            while (queue.TryDequeue(out var request))
+            if (request.Session.Handler is not null)
             {
-                if (MatchesOwnerKey(request.Session.OwnerUid, ownerKey))
-                {
-                    if (request.Session.Handler is not null)
-                    {
-                        clearedHandlers.Add(request.Session.Handler);
-                    }
-
-                    ClearDownload(request.Session);
-                    request.Completion.TrySetCanceled();
-                    clearedAnything = true;
-                    continue;
-                }
-
-                keptRequests.Enqueue(request);
+                clearedHandlers.Add(request.Session.Handler);
             }
 
-            if (keptRequests.Count == 0)
-            {
-                _downloadQueues.TryRemove(sessionKey, out _);
-                continue;
-            }
-
-            var rebuiltQueue = new ConcurrentQueue<DownloadRequest>(keptRequests);
-            _downloadQueues[sessionKey] = rebuiltQueue;
+            ClearDownload(request.Session);
+            request.Completion.TrySetCanceled();
+            clearedAnything = true;
         }
 
         foreach (var handler in clearedHandlers)
@@ -718,30 +697,16 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             return request.Completion.Task;
         }
 
-        var queue = _downloadQueues.GetOrAdd(sessionKey, _ => new ConcurrentQueue<DownloadRequest>());
-        queue.Enqueue(request);
-
-        _ = _downloadQueueWaiters.GetOrStart(sessionKey, () => ProcessDownloadQueueAsync(sessionKey));
+        _downloadQueue.Enqueue(sessionKey, request);
 
         return request.Completion.Task;
     }
 
-    private async Task ProcessDownloadQueueAsync(string sessionKey)
+    private void HandleDownloadQueueFailure(DownloadRequest request, Exception exception)
     {
-        if (!_downloadQueues.TryGetValue(sessionKey, out var queue))
-            return;
-
-        while (true)
-        {
-            while (queue.TryDequeue(out var request))
-            {
-                await ExecuteDownloadRequestAsync(request).ConfigureAwait(false);
-            }
-
-            await Task.Yield();
-            if (queue.IsEmpty)
-                return;
-        }
+        Logger.LogError(exception, "Unexpected failure while processing the download queue for {sessionKey}", request.Session.SessionKey);
+        ClearDownload(request.Session);
+        request.Completion.TrySetException(exception);
     }
 
     private async Task ExecuteDownloadRequestAsync(DownloadRequest request)
@@ -3993,16 +3958,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         string? validatedContentHash)
     {
         using var persistProfile = OperationTimingProfile.MeasureCurrent("download.persist");
-        var fi = new FileInfo(stagingPath);
         var persisted = false;
-
-        using (LightlessProfiler.Measure(ProfileZone.DownloadFileMetadata))
-        {
-            var accessTimeUtc = GetNextCacheAccessTimeUtc();
-            fi.CreationTime = GetRandomDayInThePast();
-            fi.LastAccessTimeUtc = accessTimeUtc;
-            fi.LastWriteTime = GetRandomDayInThePast();
-        }
 
         try
         {
@@ -4040,6 +3996,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 .AcquireMutationLeaseAsync(fileHash, replacement.Extension, cancellationToken)
                 .ConfigureAwait(false))
             {
+                SetCacheFileTimestamps(stagingPath);
                 using var cacheWrite = _fileDbManager.BeginManagedCacheWrite(filePath);
                 File.Move(stagingPath, filePath, overwrite: true);
 
@@ -4080,6 +4037,25 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             Logger.LogWarning(ex, "Error creating cache entry");
         }
         return persisted;
+    }
+
+    private void SetCacheFileTimestamps(string path)
+    {
+        using var profile = LightlessProfiler.Measure(ProfileZone.DownloadFileMetadata);
+        try
+        {
+            FileInfo file = new(path);
+            file.CreationTime = GetRandomDayInThePast();
+            file.LastAccessTimeUtc = GetNextCacheAccessTimeUtc();
+            file.LastWriteTime = GetRandomDayInThePast();
+        }
+        catch (Exception ex) when (ex is IOException
+            or UnauthorizedAccessException
+            or ArgumentOutOfRangeException
+            or PlatformNotSupportedException)
+        {
+            Logger.LogDebug(ex, "Could not update cache file timestamps for {path}", path);
+        }
     }
 
     private static string CreateCacheStagingPath(string destinationPath)
