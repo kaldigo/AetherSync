@@ -472,6 +472,12 @@ public sealed partial class TextureDownscaleService : IDisposable
     }
 
     public string GetPreferredPath(string hash, string originalPath)
+        => GetPreferredPathCore(hash, originalPath, null);
+
+    internal string GetPreferredPath(string hash, string originalPath, Func<string, bool> pathExists)
+        => GetPreferredPathCore(hash, originalPath, pathExists);
+
+    private string GetPreferredPathCore(string hash, string originalPath, Func<string, bool>? pathExists)
     {
         // force original path when pair requested original assets
         if (_suppressedHashes.ContainsKey(hash))
@@ -479,7 +485,7 @@ public sealed partial class TextureDownscaleService : IDisposable
             return originalPath;
         }
 
-        return _downscaledPaths.GetPreferredPath(hash, originalPath, () => GetExistingDownscaledPath(hash));
+        return _downscaledPaths.GetPreferredPath(hash, originalPath, () => GetExistingDownscaledPath(hash), pathExists);
     }
 
     internal long GetOutputVersion(string hash)

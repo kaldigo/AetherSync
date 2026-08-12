@@ -184,7 +184,7 @@ public class Pair
         {
             UiSharedService.AddContextMenuItem(args, name: "Open Profile", prefixChar: 'L', colorMenuItem: _lightlessPrefixColor, onClick: () =>
             {
-                _mediator.Publish(new ProfileOpenStandaloneMessage(this));
+                _mediator.Publish(new ProfileOpenRequestedMessage(this));
                 return Task.CompletedTask;
             });
 

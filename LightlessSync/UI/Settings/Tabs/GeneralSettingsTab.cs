@@ -165,8 +165,8 @@ public sealed class GeneralSettingsTab
             ],
             "Profiles" =>
             [
-                SettingsSearchTarget.Create("Show Lightless Profiles on Hover", "profiles hover profile"),
-                SettingsSearchTarget.Create("Popout profiles on the right", "profiles popout right side layout"),
+                SettingsSearchTarget.Create("Show quick profiles on hover", "profiles hover profile quick portrait"),
+                SettingsSearchTarget.Create("Quick profiles on the right", "profiles popout quick portrait right side layout"),
                 SettingsSearchTarget.ForSection("Profiles", "Show profiles marked as NSFW", "profile nsfw show hidden"),
             ],
             "Colors" =>
@@ -1653,17 +1653,17 @@ public sealed class GeneralSettingsTab
 
     private void DrawProfilesSection(string? unifiedSection = null)
     {
-        var showProfiles = _ctx.ConfigService.Current.ProfilesShow;
+        var showQuickProfilesOnHover = _ctx.ConfigService.Current.ShowQuickProfilesOnHover;
         var showNsfwProfiles = _ctx.ConfigService.Current.ProfilesAllowNsfw;
-        var profileDelay = _ctx.ConfigService.Current.ProfileDelay;
-        var profileOnRight = _ctx.ConfigService.Current.ProfilePopoutRight;
+        var quickProfileHoverDelay = _ctx.ConfigService.Current.QuickProfileHoverDelay;
+        var quickProfileOnRight = _ctx.ConfigService.Current.QuickProfileOnRight;
 
         using var profilesSection = BeginGeneralSection("Profiles", unifiedSection);
         if (profilesSection.Visible)
         {
-            DrawProfileHoverCard(ref showProfiles, ref profileDelay);
+            DrawQuickProfileHoverCard(ref showQuickProfilesOnHover, ref quickProfileHoverDelay);
 
-            DrawProfilePopoutCard(ref profileOnRight, showProfiles);
+            DrawQuickProfilePlacementCard(ref quickProfileOnRight);
 
             if (UiSharedService.ToggleSwitch("Show profiles marked as NSFW", ref showNsfwProfiles))
             {
@@ -1678,31 +1678,35 @@ public sealed class GeneralSettingsTab
         }
     }
 
-    private void DrawProfileHoverCard(ref bool showProfiles, ref float profileDelay)
+    private void DrawQuickProfileHoverCard(ref bool showQuickProfilesOnHover, ref float quickProfileHoverDelay)
     {
-        const string title = "Show Lightless Profiles on Hover";
-        const string hoverHelpText = "This will show the configured user profile after a set delay";
+        const string title = "Show quick profiles on hover";
+        const string hoverHelpText = "Shows the configured quick profile after a set delay";
         const string hoverDelayHelpText = "Delay until the profile should be displayed";
 
         var accent = UIColors.Get("LightlessPurple");
         var layout = BeginSettingsCard(title);
 
-        if (UiSharedService.ToggleSwitch("##profiles-show-on-hover", ref showProfiles))
+        if (UiSharedService.ToggleSwitch("##profiles-show-on-hover", ref showQuickProfilesOnHover))
         {
             _ctx.Mediator.Publish(new ClearProfileUserDataMessage());
-            _ctx.ConfigService.Current.ProfilesShow = showProfiles;
+            _ctx.ConfigService.Current.ShowQuickProfilesOnHover = showQuickProfilesOnHover;
             _ctx.ConfigService.Save();
         }
 
         DrawSettingsCardInfoCallout(layout.ContentStartX, layout.ContentWidth, hoverHelpText);
 
         AddSettingsCardSectionSpacing(layout.ContentStartX);
-        using (ImRaii.Disabled(!showProfiles))
+        using (ImRaii.Disabled(!showQuickProfilesOnHover))
         {
             ImGui.SetCursorPosX(layout.ContentStartX);
-            if (UiSharedService.SliderFloat("Hover Delay", ref profileDelay, 1, 10))
+            if (UiSharedService.SliderFloat(
+                    "Hover Delay",
+                    ref quickProfileHoverDelay,
+                    QuickProfileHoverSettings.MinimumDelaySeconds,
+                    QuickProfileHoverSettings.MaximumDelaySeconds))
             {
-                _ctx.ConfigService.Current.ProfileDelay = profileDelay;
+                _ctx.ConfigService.Current.QuickProfileHoverDelay = quickProfileHoverDelay;
                 _ctx.ConfigService.Save();
             }
 
@@ -1712,25 +1716,22 @@ public sealed class GeneralSettingsTab
         EndSettingsCard(title, accent, layout);
     }
 
-    private void DrawProfilePopoutCard(ref bool profileOnRight, bool parentEnabled)
+    private void DrawQuickProfilePlacementCard(ref bool quickProfileOnRight)
     {
-        const string title = "Popout profiles on the right";
-        const string popoutHelpText = "Will show profiles on the right side of the main UI";
+        const string title = "Quick profiles on the right";
+        const string placementHelpText = "Shows quick profiles on the right side of the main UI";
 
         var accent = UIColors.Get("LightlessPurple");
         var layout = BeginSettingsCard(title);
 
-        using (ImRaii.Disabled(!parentEnabled))
+        if (UiSharedService.ToggleSwitch("##quick-profiles-right", ref quickProfileOnRight))
         {
-            if (UiSharedService.ToggleSwitch("##profiles-popout-right", ref profileOnRight))
-            {
-                _ctx.ConfigService.Current.ProfilePopoutRight = profileOnRight;
-                _ctx.ConfigService.Save();
-                _ctx.Mediator.Publish(new CompactUiChange(Vector2.Zero, Vector2.Zero));
-            }
-
-            DrawSettingsCardInfoCallout(layout.ContentStartX, layout.ContentWidth, popoutHelpText);
+            _ctx.ConfigService.Current.QuickProfileOnRight = quickProfileOnRight;
+            _ctx.ConfigService.Save();
+            _ctx.Mediator.Publish(new QuickProfilePlacementChangedMessage());
         }
+
+        DrawSettingsCardInfoCallout(layout.ContentStartX, layout.ContentWidth, placementHelpText);
 
         EndSettingsCard(title, accent, layout);
     }

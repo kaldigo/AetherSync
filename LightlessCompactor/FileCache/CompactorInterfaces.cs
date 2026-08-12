@@ -26,14 +26,14 @@ public interface ICompactorContext
     IAssetMutationLeaseCoordinator? MutationLeaseCoordinator { get; }
 }
 
-/// <summary> executes file compaction outside the plugin process when available </summary>
+/// <summary> executes optional file compaction outside the plugin process </summary>
 public interface ICompactionExecutor
 {
-    /// <summary> compacts one file or returns an unavailable result so the caller can use its local engine </summary>
+    /// <summary> compacts one file or returns an unavailable result when compaction should be skipped </summary>
     FileCompactionResult Compact(string filePath, CancellationToken token);
 }
 
-/// <summary> disables external compaction while preserving the local fallback </summary>
+/// <summary> disables optional file compaction </summary>
 public sealed class NoopCompactionExecutor : ICompactionExecutor
 {
     /// <inheritdoc/>

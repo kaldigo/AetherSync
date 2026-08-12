@@ -123,7 +123,9 @@
     <ProjectReference Include="..\LightlessAPI\LightlessSyncAPI\LightlessSync.API.csproj" />
     <ProjectReference Include="..\ASCF\src\ASCF\ASCF.csproj" />
     <ProjectReference Include="..\LightlessCompactor\LightlessCompactor.csproj" />
-    <ProjectReference Include="..\LightlessCompactorWorker\LightlessCompactorWorker.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\LightlessCompactorWorker\LightlessCompactorWorker.csproj"
+                      ReferenceOutputAssembly="false"
+                      GlobalPropertiesToRemove="OutputPath" />
     <ProjectReference Include="..\Penumbra.Api\Penumbra.Api.csproj" />
     <ProjectReference Include="..\Penumbra.GameData\Penumbra.GameData.csproj" />
     <ProjectReference Include="..\Penumbra.String\Penumbra.String.csproj" />
@@ -161,10 +163,20 @@
     <PackageReference Update="DotNet.ReproducibleBuilds" Version="2.0.2" />
   </ItemGroup>
 
-  <Target Name="CopyCompactorWorker" AfterTargets="Build">
+  <Target Name="CopyCompactorWorker"
+          BeforeTargets="DefaultDalamudPackagerDebug;DefaultDalamudPackagerRelease">
+    <PropertyGroup>
+      <CompactorWorkerOutputPath>$(MSBuildProjectDirectory)\..\LightlessCompactorWorker\bin\$(Platform)\$(Configuration)\net10.0\win-x64</CompactorWorkerOutputPath>
+    </PropertyGroup>
   <ItemGroup>
-    <CompactorWorkerFiles Include="..\LightlessCompactorWorker\bin\$(Configuration)\net10.0\*.*" />
+      <CompactorWorkerRequiredFiles Include="$(CompactorWorkerOutputPath)\LightlessCompactorWorker.exe;
+                                             $(CompactorWorkerOutputPath)\LightlessCompactorWorker.dll;
+                                             $(CompactorWorkerOutputPath)\LightlessCompactorWorker.deps.json;
+                                             $(CompactorWorkerOutputPath)\LightlessCompactorWorker.runtimeconfig.json" />
+      <CompactorWorkerFiles Include="$(CompactorWorkerOutputPath)\*.*" />
   </ItemGroup>
+    <Error Condition="!Exists('%(CompactorWorkerRequiredFiles.Identity)')"
+           Text="The compactor worker output is missing %(CompactorWorkerRequiredFiles.Filename)%(CompactorWorkerRequiredFiles.Extension) from $(CompactorWorkerOutputPath)." />
     <Copy SourceFiles="@(CompactorWorkerFiles)" DestinationFolder="$(OutputPath)" SkipUnchangedFiles="true" />
   </Target>
 

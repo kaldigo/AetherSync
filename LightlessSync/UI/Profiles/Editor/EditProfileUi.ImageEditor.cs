@@ -5,8 +5,9 @@ using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.API.Data;
+using LightlessSync.API.Dto.Profile;
 using LightlessSync.Services.Images;
-using LightlessSync.Services.Profiles;
+using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Components.Selection;
 using Microsoft.Extensions.Logging;
 using SixLabors.ImageSharp;
@@ -17,7 +18,9 @@ namespace LightlessSync.UI;
 public partial class EditProfileUi
 {
     private const string ProfileImagePreviewScope = "profile-editor-preview";
+    private const string ProfilePortraitLocalPreviewScope = "profile-editor-local-portrait";
     private readonly CenteredModal _profileImageEditorModal = new();
+    private readonly Lock _profileImageLoadLock = new();
     private ProfileImageEditorSession? _profileImageEditorSession;
     private CancellationTokenSource? _profileImageLoadCts;
     private int _profileImageLoadVersion;
@@ -38,7 +41,7 @@ public partial class EditProfileUi
         public ImageAsset PreviewAsset { get; } = previewAsset;
         public CancellationTokenSource WorkCts { get; } = new();
         public ProfileImageCrop Crop { get; set; } = ProfileImageCrop.Centered;
-        public bool IsApplying { get; set; }
+        public bool IsProcessing { get; set; }
         public string Error { get; set; } = string.Empty;
     }
 
@@ -55,9 +58,10 @@ public partial class EditProfileUi
 
         CancelProfileImageLoad();
         CancellationTokenSource loadCts = new();
-        _profileImageLoadCts = loadCts;
+        lock (_profileImageLoadLock)
+            _profileImageLoadCts = loadCts;
         int loadVersion = ++_profileImageLoadVersion;
-        SetImageError(target.Kind == ProfileImageKind.Banner, false);
+        SetImageError(target.Kind, false);
         _ = PrepareProfileImageEditorAsync(path, target, loadVersion, loadCts);
     }
 
@@ -103,9 +107,12 @@ public partial class EditProfileUi
         }
         finally
         {
-            if (ReferenceEquals(_profileImageLoadCts, loadCts))
-                _profileImageLoadCts = null;
-            loadCts.Dispose();
+            lock (_profileImageLoadLock)
+            {
+                if (ReferenceEquals(_profileImageLoadCts, loadCts))
+                    _profileImageLoadCts = null;
+                loadCts.Dispose();
+            }
         }
     }
 
@@ -113,7 +120,7 @@ public partial class EditProfileUi
         => _dalamudUtilService.RunOnFrameworkThread(() =>
         {
             if (loadVersion == _profileImageLoadVersion && IsCurrentImageEditorTarget(target))
-                SetImageError(target.Kind == ProfileImageKind.Banner, true);
+                SetImageError(target.Kind, true);
         });
 
     private void DrawProfileImageEditor(float scale)
@@ -124,9 +131,7 @@ public partial class EditProfileUi
         if (!_profileImageEditorCloseRequested && !IsCurrentImageEditorTarget(session.Target))
             CloseProfileImageEditor();
 
-        string title = session.Target.Kind == ProfileImageKind.Avatar
-            ? "Edit Profile Picture###LightlessSyncProfileImageEditor"
-            : "Edit Profile Banner###LightlessSyncProfileImageEditor";
+        string title = $"Edit Profile {GetProfileImageName(session.Target.Kind)}###LightlessSyncProfileImageEditor";
         Size target = ProfileImageProcessor.GetTargetSize(session.Target.Kind);
         Vector2 previewSize = GetProfileImageEditorPreviewSize(target, scale);
         Vector2 minimumSize = new(680f * scale, previewSize.Y + 150f * scale);
@@ -157,8 +162,7 @@ public partial class EditProfileUi
         Vector2 previewSize,
         float scale)
     {
-        bool isBanner = session.Target.Kind == ProfileImageKind.Banner;
-        ImGui.TextColored(UIColors.Get("LightlessBlue"), isBanner ? "Crop profile banner" : "Crop profile picture");
+        ImGui.TextColored(UIColors.Get("LightlessBlue"), $"Crop profile {GetProfileImageName(session.Target.Kind)}");
         ImGui.TextDisabled("Drag the image to position it. Use zoom for a tighter crop.");
         ImGuiHelpers.ScaledDummy(6f);
 
@@ -168,7 +172,7 @@ public partial class EditProfileUi
         ImGuiHelpers.ScaledDummy(6f);
         float zoom = session.Crop.Zoom;
         ImGui.SetNextItemWidth(-1f);
-        using (ImRaii.Disabled(session.IsApplying || texture is null))
+        using (ImRaii.Disabled(session.IsProcessing || texture is null))
         {
             if (ImGui.SliderFloat("Zoom", ref zoom, ProfileImageCrop.MinZoom, ProfileImageCrop.MaxZoom, "%.1fx"))
             {
@@ -184,7 +188,7 @@ public partial class EditProfileUi
         if (!string.IsNullOrEmpty(session.Error))
             UiSharedService.ColorTextWrapped(session.Error, ImGuiColors.DalamudRed);
 
-        using (ImRaii.Disabled(session.IsApplying || texture is null))
+        using (ImRaii.Disabled(session.IsProcessing || texture is null))
         {
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.Undo, "Reset"))
                 session.Crop = ProfileImageCrop.Centered;
@@ -198,12 +202,27 @@ public partial class EditProfileUi
             return;
         }
 
-        ImGui.SameLine();
-        using (ImRaii.Disabled(session.IsApplying || texture is null))
+#if DEBUG
+        if (IsSelfPortraitTarget(session.Target) && _profileMediaClient.UnavailableReason is not null)
         {
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Check, session.IsApplying ? "Applying..." : "Apply"))
+            ImGui.SameLine();
+            using (ImRaii.Disabled(session.IsProcessing || texture is null))
+            {
+                if (_uiSharedService.IconTextButton(FontAwesomeIcon.Check, "Use Locally"))
+                    _ = UsePortraitLocallyAsync(session);
+            }
+        }
+#endif
+
+        ImGui.SameLine();
+        string? unavailableReason = _profileMediaClient.UnavailableReason;
+        using (ImRaii.Disabled(session.IsProcessing || texture is null || unavailableReason is not null))
+        {
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Check, session.IsProcessing ? "Working..." : "Apply"))
                 _ = ApplyProfileImageEditAsync(session);
         }
+        if (unavailableReason is not null)
+            UiSharedService.AttachToolTip(unavailableReason);
     }
 
     private static Vector2 GetProfileImageEditorPreviewSize(Size target, float scale)
@@ -223,7 +242,7 @@ public partial class EditProfileUi
         float scale)
     {
         Vector2 imageMin = ImGui.GetCursorScreenPos();
-        using (ImRaii.Disabled(session.IsApplying || texture is null))
+        using (ImRaii.Disabled(session.IsProcessing || texture is null))
         {
             ImGui.InvisibleButton("##ProfileImageCropCanvas", previewSize);
         }
@@ -242,7 +261,7 @@ public partial class EditProfileUi
                 target.Height);
             drawList.AddImage(texture.Handle, imageMin, imageMax, uvMin, uvMax);
 
-            if (!session.IsApplying && active)
+            if (!session.IsProcessing && active)
             {
                 Vector2 mouseDelta = ImGui.GetIO().MouseDelta;
                 if (mouseDelta != Vector2.Zero)
@@ -257,7 +276,7 @@ public partial class EditProfileUi
                 }
             }
 
-            if (!session.IsApplying && hovered)
+            if (!session.IsProcessing && hovered)
             {
                 ImGui.SetMouseCursor(ImGuiMouseCursor.ResizeAll);
                 float wheel = ImGui.GetIO().MouseWheel;
@@ -283,12 +302,24 @@ public partial class EditProfileUi
         drawList.AddRect(imageMin, imageMax, ImGui.GetColorU32(ImGuiCol.Border), 4f * scale);
     }
 
-    private async Task ApplyProfileImageEditAsync(ProfileImageEditorSession session)
-    {
-        if (session.IsApplying || !IsCurrentImageEditorTarget(session.Target))
-            return;
+    private Task ApplyProfileImageEditAsync(ProfileImageEditorSession session)
+        => ProcessProfileImageEditAsync(session);
 
-        session.IsApplying = true;
+#if DEBUG
+    private Task UsePortraitLocallyAsync(ProfileImageEditorSession session)
+        => ProcessProfileImageEditAsync(session, useLocally: true);
+#endif
+
+    private async Task ProcessProfileImageEditAsync(ProfileImageEditorSession session, bool useLocally = false)
+    {
+        if (session.IsProcessing || !IsCurrentImageEditorTarget(session.Target))
+            return;
+#if DEBUG
+        if (useLocally && !IsSelfPortraitTarget(session.Target))
+            return;
+#endif
+
+        session.IsProcessing = true;
         session.Error = string.Empty;
         try
         {
@@ -303,18 +334,30 @@ public partial class EditProfileUi
             if (!isCurrent)
                 return;
 
-            bool isBanner = session.Target.Kind == ProfileImageKind.Banner;
-            ProfileUpdate update = isBanner ? ProfileUpdate.ReplaceBanner(bytes) : ProfileUpdate.ReplaceAvatar(bytes);
-            bool updated = session.Target.Group is { } group
-                ? await SubmitGroupUpdateAsync(
-                    group,
-                    update,
-                    isBanner ? "update syncshell profile banner" : "update syncshell profile picture",
-                    session.WorkCts.Token).ConfigureAwait(false)
-                : await SubmitUserUpdateAsync(
-                    update,
-                    isBanner ? "update profile banner" : "update profile picture",
-                    session.WorkCts.Token).ConfigureAwait(false);
+#if DEBUG
+            if (useLocally)
+            {
+                await _dalamudUtilService.RunOnFrameworkThread(() => UsePortraitLocally(session, bytes)).ConfigureAwait(false);
+                return;
+            }
+#endif
+
+            string imageName = GetProfileImageName(session.Target.Kind);
+            bool updated = await SubmitProfileMediaAsync(
+                session.Target.Group is { } group
+                    ? () => _profileMediaClient.UploadGroupImageAsync(
+                        group,
+                        session.Target.Kind,
+                        bytes,
+                        session.WorkCts.Token)
+                    : () => _profileMediaClient.UploadUserImageAsync(
+                        session.Target.Kind,
+                        bytes,
+                        session.WorkCts.Token),
+                session.Target.Group is null
+                    ? $"update profile {imageName}"
+                    : $"update syncshell profile {imageName}",
+                session.WorkCts.Token).ConfigureAwait(false);
 
             await _dalamudUtilService.RunOnFrameworkThread(() =>
             {
@@ -324,14 +367,19 @@ public partial class EditProfileUi
                     return;
                 }
 
-                session.IsApplying = false;
+                session.IsProcessing = false;
                 if (!updated)
                 {
                     session.Error = "Could not apply this image. Please try again.";
                     return;
                 }
 
-                SetImageError(isBanner, false);
+                if (session.Target.Kind == ProfileImageKind.Portrait && session.Target.Group is null)
+                {
+                    ReleaseLocalPortraitPreview();
+                    UpdateProfilePresentationPreview();
+                }
+                SetImageError(session.Target.Kind, false);
                 CloseProfileImageEditor();
             }).ConfigureAwait(false);
         }
@@ -355,13 +403,34 @@ public partial class EditProfileUi
         }
     }
 
+#if DEBUG
+    private void UsePortraitLocally(ProfileImageEditorSession session, byte[] bytes)
+    {
+        if (!ReferenceEquals(_profileImageEditorSession, session)
+            || !IsCurrentImageEditorTarget(session.Target))
+        {
+            return;
+        }
+
+        _localPortraitPreviewAsset = _imageAssets.GetTransient(
+            ProfilePortraitLocalPreviewScope,
+            bytes,
+            ImageAssetLimits.Portrait);
+        _profileLayout = ProfileLayoutMode.Portrait;
+        UpdateProfilePresentationPreview();
+        session.IsProcessing = false;
+        SetImageError(ProfileImageKind.Portrait, false);
+        CloseProfileImageEditor();
+    }
+#endif
+
     private Task ShowProfileImageProcessingErrorAsync(ProfileImageEditorSession session)
         => _dalamudUtilService.RunOnFrameworkThread(() =>
         {
             if (!ReferenceEquals(_profileImageEditorSession, session))
                 return;
 
-            session.IsApplying = false;
+            session.IsProcessing = false;
             session.Error = "Could not process this image. Choose another file and try again.";
         });
 
@@ -369,6 +438,9 @@ public partial class EditProfileUi
         => target.Group is { } group
             ? IsCurrentGroupEditor(group, target.OpenVersion)
             : IsCurrentUserEditor(target.OpenVersion);
+
+    private static bool IsSelfPortraitTarget(ProfileImageEditorTarget target)
+        => target.Kind == ProfileImageKind.Portrait && target.Group is null;
 
     private void CloseProfileImageEditor(bool releaseImmediately = false)
     {
@@ -393,7 +465,7 @@ public partial class EditProfileUi
         if (_profileImageEditorSession is { } session)
         {
             session.WorkCts.Cancel();
-            if (!session.IsApplying)
+            if (!session.IsProcessing)
                 session.WorkCts.Dispose();
             _imageAssets.Remove(session.PreviewAsset);
         }
@@ -403,14 +475,23 @@ public partial class EditProfileUi
 
     private void CancelProfileImageLoad()
     {
-        _profileImageLoadCts?.Cancel();
-        _profileImageLoadCts = null;
+        lock (_profileImageLoadLock)
+        {
+            _profileImageLoadCts?.Cancel();
+            _profileImageLoadCts = null;
+        }
     }
 
     protected override void Dispose(bool disposing)
     {
         if (disposing)
+        {
             CloseProfileImageEditor(releaseImmediately: true);
+            if (_selfProfileUserData is { } user)
+                ProfileEditorLayoutCoordinator.Disable(user.UID);
+            ReleaseLocalPortraitPreview();
+            ReleaseLocalPortraitFramePreview();
+        }
         base.Dispose(disposing);
     }
 }

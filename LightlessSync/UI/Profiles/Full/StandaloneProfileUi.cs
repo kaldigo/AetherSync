@@ -5,6 +5,7 @@ using Dalamud.Interface.Utility.Raii;
 using LightlessSync.API.Data;
 using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto.Group;
+using LightlessSync.API.Dto.Profile;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Images;
@@ -17,7 +18,6 @@ using LightlessSync.UI.Tags;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI;
 using Microsoft.Extensions.Logging;
-using System.Globalization;
 using System.Numerics;
 
 namespace LightlessSync.UI;
@@ -28,6 +28,7 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
     private readonly PairUiService _pairUiService;
     private readonly ServerConfigurationManager _serverManager;
     private readonly ApiController _apiController;
+    private readonly DalamudUtilService _dalamudUtilService;
     private readonly UiSharedService _uiSharedService;
     private readonly ImageAssetService _imageAssets;
     private UserData? _userData;
@@ -38,6 +39,8 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
     private IDalamudTextureWrap? _supporterTextureWrap;
     private IDalamudTextureWrap? _textureWrap;
     private IDalamudTextureWrap? _bannerTextureWrap;
+    private IDalamudTextureWrap? _portraitTextureWrap;
+    private IDalamudTextureWrap? _portraitFrameTextureWrap;
     private Vector4 _tagBackgroundColor = new(0.18f, 0.18f, 0.18f, 0.95f);
     private Vector4 _tagBorderColor = new(0.35f, 0.35f, 0.35f, 0.4f);
     private readonly List<SeStringUtils.SeStringSegment> _seResolvedSegments = new();
@@ -79,9 +82,11 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         ApiController apiController,
         ImageAssetService imageAssets)
         : base(logger, mediator, BuildWindowTitle(
+            pair,
             userData,
             groupData,
             isLightfinderContext,
+            lightfinderCid,
             isLightfinderContext ? ResolveLightfinderDisplayName(dalamudUtilService, lightfinderCid) : null),
             performanceCollector)
     {
@@ -89,6 +94,7 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         _imageAssets = imageAssets;
         _serverManager = serverManager;
         _lightlessProfileManager = lightlessProfileManager;
+        _dalamudUtilService = dalamudUtilService;
         Pair = pair;
         _pairUiService = pairUiService;
         _userData = userData;
@@ -114,14 +120,7 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         _apiController = apiController;
 
         Mediator.Subscribe<UserDecorationUpdatedMessage>(this, message =>
-        {
-            if (_isGroupProfile || _userData == null || !string.Equals(_userData.UID, message.UserData.UID, StringComparison.Ordinal))
-            {
-                return;
-            }
-
-            _userData = message.UserData;
-        });
+            _ = _dalamudUtilService.RunOnFrameworkThread(() => UpdateProfileUserData(message.UserData)));
     }
 
     public Pair? Pair { get; }
@@ -130,6 +129,50 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
     public bool IsLightfinderContext => _isLightfinderContext;
     public string? LightfinderCid => _lightfinderCid;
     public UserData ProfileUserData => _userData ?? throw new InvalidOperationException("ProfileUserData is only available for user profiles.");
+
+    internal void UpdateProfileUserData(UserData data)
+    {
+        if (!_isGroupProfile
+            && !_isLightfinderContext
+            && _userData is not null
+            && string.Equals(_userData.UID, data.UID, StringComparison.Ordinal))
+        {
+            _userData = data;
+            WindowName = BuildWindowTitle(
+                Pair,
+                data,
+                groupData: null,
+                isLightfinderContext: false,
+                lightfinderCid: null,
+                lightfinderDisplayName: null);
+        }
+    }
+
+    public override void PreDraw()
+    {
+        base.PreDraw();
+
+        float scale = ImGuiHelpers.GlobalScale;
+        Vector2 viewportOrigin = ImGui.GetMainViewport().WorkPos;
+        _ = CalculateProfileWindowLayout(scale, out Vector2 desiredSize);
+        Size = desiredSize / scale;
+        ImGui.SetNextWindowSize(desiredSize, ImGuiCond.Always);
+
+        if (IsLinkedProfile())
+        {
+            Vector2 position = ProfileEditorLayoutCoordinator.PrepareWindowPosition(
+                LinkedProfileWindow.Profile,
+                viewportOrigin,
+                scale,
+                ImGui.GetFrameCount(),
+                ImGui.IsMouseDown(ImGuiMouseButton.Left),
+                ImGui.GetIO().MouseDelta);
+            ImGui.SetNextWindowPos(position, ImGuiCond.Always);
+            return;
+        }
+
+        ImGui.SetNextWindowPos(viewportOrigin + new Vector2(50f, 70f) * scale, ImGuiCond.FirstUseEver);
+    }
 
     public void SetTagColorTheme(Vector4? background, Vector4? border)
     {
@@ -153,20 +196,31 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         return fallback;
     }
 
-    private static string BuildWindowTitle(UserData? userData, GroupData? groupData, bool isLightfinderContext, string? lightfinderDisplayName)
+    private static string BuildWindowTitle(
+        Pair? pair,
+        UserData? userData,
+        GroupData? groupData,
+        bool isLightfinderContext,
+        string? lightfinderCid,
+        string? lightfinderDisplayName)
     {
         if (groupData is not null)
         {
             var alias = groupData.AliasOrGID;
-            return $"Syncshell Profile of {alias}##LightlessSyncStandaloneGroupProfileUI{groupData.GID}";
+            return $"Syncshell Profile of {alias}###LightlessSyncStandaloneGroupProfileUI-{groupData.GID}";
         }
 
         if (userData is null)
-            return "Lightless Profile##LightlessSyncStandaloneProfileUI";
+            return "Lightless Profile###LightlessSyncStandaloneProfileUI";
 
         var name = isLightfinderContext ? lightfinderDisplayName ?? LightfinderDisplayName : userData.AliasOrUID;
         var suffix = isLightfinderContext ? " (Lightfinder)" : string.Empty;
-        return $"Lightless Profile of {name}{suffix}##LightlessSyncStandaloneProfileUI{name}";
+        string contextId = isLightfinderContext
+            ? $"Lightfinder-{lightfinderCid ?? userData.UID}"
+            : pair is not null
+                ? $"Pair-{pair.UniqueIdent}"
+                : $"User-{userData.UID}";
+        return $"Lightless Profile of {name}{suffix}###LightlessSyncStandaloneProfileUI-{contextId}";
     }
 
     private static string ResolveLightfinderDisplayName(DalamudUtilService dalamudUtilService, string? hashedCid)
@@ -196,12 +250,14 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             if (_isGroupProfile)
             {
                 DrawGroupProfileWindow();
-                return;
+            }
+            else if (_userData is not null)
+            {
+                DrawUserProfileWindow();
             }
 
-            if (_userData is null)
-                return;
-            DrawUserProfileWindow();
+            if (IsLinkedProfile())
+                ProfileEditorLayoutCoordinator.CaptureWindowDrag();
         }
         catch (Exception ex)
         {
@@ -215,22 +271,26 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             return;
 
         var userData = _userData;
-        var scale = ImGuiHelpers.GlobalScale;
-        var viewport = ImGui.GetMainViewport();
-        var linked = !_isLightfinderContext
-                     && Pair is null
-                     && ProfileEditorLayoutCoordinator.IsActive(userData.UID);
-
-        var layout = ApplyProfileLayout(linked, viewport.WorkPos, scale);
+        float scale = ImGuiHelpers.GlobalScale;
+        bool linked = IsLinkedProfile();
+        ProfileWindowLayout layout = CalculateProfileWindowLayout(scale, out _);
 
         LightlessUserProfileData profile = _isLightfinderContext && _lightfinderCid is not null
             ? _lightlessProfileManager.GetLightfinderProfile(_lightfinderCid)
             : _lightlessProfileManager.GetLightlessUserProfile(userData);
+        if (linked)
+            profile = ProfileEditorLayoutCoordinator.ApplyUserPreview(userData.UID, profile);
         IReadOnlyList<ProfileTagDefinition> profileTags = ProfileTagService.ResolveTags(profile.Tags);
         Vector4? customBackgroundColor = UIColors.HexToRgbaOrNull(profile.Colors?.BackgroundColorHex);
         Vector4? customAccentColor = UIColors.HexToRgbaOrNull(profile.Colors?.AccentColorHex);
 
-        UpdateTextures(profile.AvatarImage, profile.BannerImage, profile.SupporterImage);
+        UpdateTextures(
+            profile.AvatarImage,
+            profile.BannerImage,
+            _lightlessProfileManager.GetVanityIcon(userData),
+            profile.PortraitImage,
+            profile.PortraitFrameImage);
+        bool portraitLayout = profile.Layout == ProfileLayoutMode.Portrait && !profile.PortraitImage.IsEmpty;
 
         string? noteText = null;
         var isSelfProfile = !_isLightfinderContext
@@ -369,9 +429,9 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
 
         if (profile.TimeInfo is { } timeInfo)
         {
-            var timeLine = FormatTimeInfo(timeInfo);
+            var timeLine = ProfileLocationText.FormatTime(timeInfo);
             if (!string.IsNullOrWhiteSpace(timeLine))
-                secondaryHeaderLines.Add(new ProfileHeaderLine(timeLine, false, true, null, ProfileLocationText.TimeIconId, IconTooltip: FormatTimeIconTooltip(timeInfo, isGroup: false)));
+                secondaryHeaderLines.Add(new ProfileHeaderLine(timeLine, false, true, null, ProfileLocationText.TimeIconId, IconTooltip: ProfileLocationText.FormatTimeTooltip(timeInfo, isGroup: false)));
 
             if (timeInfo.HasDayAvailability)
             {
@@ -385,7 +445,8 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         var context = new ProfileRenderContext(
             BackgroundColor: customBackgroundColor,
             AccentColor: customAccentColor,
-            ProfileTexture: _textureWrap,
+            ProfileTexture: portraitLayout ? _portraitTextureWrap : _textureWrap,
+            PortraitFrameTexture: portraitLayout ? _portraitFrameTextureWrap : null,
             SupporterTexture: _supporterTextureWrap,
             BannerTexture: bannerTexture,
             Tags: profileTags,
@@ -404,53 +465,38 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             DescriptionSeparatorSpacingFactor: 0.5f,
             DescriptionExtraOffsetFactor: 0f,
             DrawPortraitFrameOutline: false,
-            DrawSupporterIcon: _supporterTextureWrap != null);
+            DrawSupporterIcon: _supporterTextureWrap != null,
+            PortraitLayout: portraitLayout);
 
         RenderProfileWindow(context, layout);
     }
 
-    private ProfileWindowLayout ApplyProfileLayout(bool linked, Vector2 viewportOrigin, float scale)
+    private ProfileWindowLayout CalculateProfileWindowLayout(float scale, out Vector2 desiredSize)
     {
-        var baseSize = ProfileEditorLayoutCoordinator.GetProfileSize(scale);
-        var baseWidth = baseSize.X;
-        var minHeight = baseSize.Y;
-        var maxAllowedHeight = minHeight * MaxHeightMultiplier;
-        var targetHeight = _lastComputedWindowHeight > 0f
+        Vector2 baseSize = ProfileEditorLayoutCoordinator.GetProfileSize(scale);
+        float baseWidth = baseSize.X;
+        float minHeight = baseSize.Y;
+        float maxAllowedHeight = minHeight * MaxHeightMultiplier;
+        float targetHeight = _lastComputedWindowHeight > 0f
             ? Math.Clamp(_lastComputedWindowHeight, minHeight, maxAllowedHeight)
             : minHeight;
-        var desiredSize = new Vector2(baseWidth, targetHeight);
-        Size = desiredSize / scale;
-
-        if (linked)
-        {
-            ProfileEditorLayoutCoordinator.EnsureAnchor(viewportOrigin, scale);
-
-            var currentPos = ImGui.GetWindowPos();
-            if (IsWindowBeingDragged())
-                ProfileEditorLayoutCoordinator.UpdateAnchorFromProfile(currentPos);
-
-            var desiredPos = ProfileEditorLayoutCoordinator.GetProfilePosition(scale);
-            if (!ProfileEditorLayoutCoordinator.NearlyEquals(currentPos, desiredPos))
-                ImGui.SetWindowPos(desiredPos, ImGuiCond.Always);
-
-            if (!ProfileEditorLayoutCoordinator.NearlyEquals(ImGui.GetWindowSize(), desiredSize))
-                ImGui.SetWindowSize(desiredSize, ImGuiCond.Always);
-        }
-        else
-        {
-            var defaultPosition = viewportOrigin + (new Vector2(50f, 70f) * scale);
-            ImGui.SetWindowPos(defaultPosition, ImGuiCond.FirstUseEver);
-            ImGui.SetWindowSize(desiredSize, ImGuiCond.Always);
-        }
+        desiredSize = new Vector2(baseWidth, targetHeight);
 
         return new ProfileWindowLayout(scale, baseWidth, minHeight, maxAllowedHeight);
     }
 
-    private void UpdateTextures(ImageAsset profile, ImageAsset banner, ImageAsset supporter = default)
+    private void UpdateTextures(
+        ImageAsset profile,
+        ImageAsset banner,
+        ImageAsset supporter = default,
+        ImageAsset portrait = default,
+        ImageAsset portraitFrame = default)
     {
         _textureWrap = _imageAssets.GetTexture(profile);
         _supporterTextureWrap = _imageAssets.GetTexture(supporter);
         _bannerTextureWrap = _imageAssets.GetTexture(banner);
+        _portraitTextureWrap = _imageAssets.GetTexture(portrait);
+        _portraitFrameTextureWrap = _imageAssets.GetTexture(portraitFrame);
     }
 
     private void RenderProfileWindow(ProfileRenderContext context, ProfileWindowLayout layout)
@@ -462,41 +508,66 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         var windowSize = ImGui.GetWindowSize();
         var bannerTexture = context.BannerTexture;
         var bannerHeight = 260f * scale;
-        var portraitSize = new Vector2(180f, 180f) * scale;
-        var portraitBorder = 1.5f * scale;
+        var portraitSize = (context.PortraitLayout ? new Vector2(220f, 330f) : new Vector2(180f, 180f)) * scale;
+        IDalamudTextureWrap? portraitFrameTexture = context.PortraitFrameTexture;
+        bool hasPortraitFrame = context.PortraitLayout && portraitFrameTexture is not null;
+        var portraitBorder = hasPortraitFrame ? 0f : 1.5f * scale;
         var portraitRounding = 1f * scale;
         var portraitFrameSize = portraitSize + new Vector2(portraitBorder * 2f);
-        var portraitOverlap = portraitSize.Y * 0.35f;
-        var portraitOffsetX = 35f * scale;
+        var portraitOverlap = context.PortraitLayout ? 166f * scale : portraitSize.Y * 0.35f;
+        var portraitOffsetX = (context.PortraitLayout ? 28f : 35f) * scale;
         var infoOffsetX = portraitOffsetX + portraitFrameSize.X + style.ItemSpacing.X * 2f;
 
-        if (context.BackgroundColor.HasValue)
-            DrawProfileBackground(drawList, windowPos, windowSize, style, context.BackgroundColor.Value);
+        float windowBorder = MathF.Max(style.WindowBorderSize, 0f);
+        Vector2 visualMin = windowPos + new Vector2(windowBorder);
+        Vector2 visualMax = windowPos + windowSize - new Vector2(windowBorder);
+        float contentTop = windowPos.Y + MathF.Max(0f, ImGui.GetWindowContentRegionMin().Y - style.WindowPadding.Y);
+        Vector2 visualClipMin = new(windowPos.X, contentTop);
+        Vector2 visualClipMax = windowPos + windowSize;
 
-        var bannerScrollOffset = new Vector2(ImGui.GetScrollX(), ImGui.GetScrollY());
-        var bannerMin = windowPos - bannerScrollOffset;
-        var bannerMax = bannerMin + new Vector2(windowSize.X, bannerHeight);
-        DrawBannerArea(drawList, bannerMin, bannerMax, bannerTexture, context.BackgroundColor);
-
-        if (context.DrawSupporterIcon && context.SupporterTexture != null)
+        drawList.PushClipRect(visualClipMin, visualClipMax, false);
+        try
         {
-            const float iconBaseSize = 40f;
-            var iconPadding = new Vector2(style.WindowPadding.X + 18f * scale, style.WindowPadding.Y + 18f * scale);
-            var textureWidth = MathF.Max(1f, context.SupporterTexture.Width);
-            var textureHeight = MathF.Max(1f, context.SupporterTexture.Height);
-            var textureMaxEdge = MathF.Max(textureWidth, textureHeight);
-            var iconScale = (iconBaseSize * scale) / textureMaxEdge;
-            var iconSize = new Vector2(textureWidth * iconScale, textureHeight * iconScale);
-            var iconMax = bannerMax - iconPadding;
-            var iconMin = iconMax - iconSize;
-            var backgroundPadding = 6f * scale;
-            var iconBackgroundMin = iconMin - new Vector2(backgroundPadding);
-            var iconBackgroundMax = iconMax + new Vector2(backgroundPadding);
-            var backgroundColor = new Vector4(0f, 0f, 0f, 0.65f);
-            var cornerRadius = MathF.Max(4f * scale, iconSize.Y * 0.25f);
+            if (context.BackgroundColor.HasValue)
+            {
+                DrawProfileBackground(
+                    drawList,
+                    visualMin,
+                    visualMax,
+                    MathF.Max(0f, style.WindowRounding - windowBorder),
+                    context.BackgroundColor.Value);
+            }
 
-            drawList.AddRectFilled(iconBackgroundMin, iconBackgroundMax, ImGui.GetColorU32(backgroundColor), cornerRadius);
-            drawList.AddImage(context.SupporterTexture.Handle, iconMin, iconMax);
+            var bannerScrollOffset = new Vector2(ImGui.GetScrollX(), ImGui.GetScrollY());
+            var bannerMin = new Vector2(visualMin.X - bannerScrollOffset.X, windowPos.Y - bannerScrollOffset.Y);
+            var bannerMax = new Vector2(visualMax.X - bannerScrollOffset.X, bannerMin.Y + bannerHeight);
+            DrawBannerArea(drawList, bannerMin, bannerMax, bannerTexture, context.BackgroundColor);
+
+            if (context.DrawSupporterIcon && context.SupporterTexture != null)
+            {
+                const float iconBaseSize = 34f;
+                var iconPadding = new Vector2(style.WindowPadding.X + 18f * scale, style.WindowPadding.Y + 18f * scale);
+                var textureWidth = MathF.Max(1f, context.SupporterTexture.Width);
+                var textureHeight = MathF.Max(1f, context.SupporterTexture.Height);
+                var textureMaxEdge = MathF.Max(textureWidth, textureHeight);
+                var iconScale = (iconBaseSize * scale) / textureMaxEdge;
+                var iconSize = new Vector2(textureWidth * iconScale, textureHeight * iconScale);
+                var iconMax = bannerMax - iconPadding;
+                var iconMin = iconMax - iconSize;
+                var backgroundPadding = 4f * scale;
+                var iconBackgroundMin = iconMin - new Vector2(backgroundPadding);
+                var iconBackgroundMax = iconMax + new Vector2(backgroundPadding);
+                var profileBackground = context.BackgroundColor ?? style.Colors[(int)ImGuiCol.WindowBg];
+                var iconBackgroundColor = ResolveBackgroundFill(profileBackground, style);
+                var cornerRadius = MathF.Max(4f * scale, iconSize.Y * 0.25f);
+
+                drawList.AddRectFilled(iconBackgroundMin, iconBackgroundMax, ImGui.GetColorU32(iconBackgroundColor), cornerRadius);
+                drawList.AddImage(context.SupporterTexture.Handle, iconMin, iconMax);
+            }
+        }
+        finally
+        {
+            drawList.PopClipRect();
         }
 
         var contentStartY = MathF.Max(style.WindowPadding.Y, bannerHeight - portraitOverlap);
@@ -591,8 +662,26 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
                 portraitRounding);
         }
 
-        if (context.DrawPortraitFrameOutline || context.BackgroundColor.HasValue)
+        if (!hasPortraitFrame && (context.DrawPortraitFrameOutline || context.BackgroundColor.HasValue))
             drawList.AddRect(portraitFrameMin, portraitFrameMax, ImGui.GetColorU32(portraitFrameBorder), portraitRounding);
+
+        if (context.PortraitLayout && portraitFrameTexture is not null)
+        {
+            Vector2 portraitImageSize = portraitFrameMax - portraitFrameMin - new Vector2(portraitBorder * 2f);
+            (Vector2 uvMin, Vector2 uvMax) = ProfileMediaLayout.Cover(
+                portraitFrameTexture.Width,
+                portraitFrameTexture.Height,
+                portraitImageSize.X,
+                portraitImageSize.Y);
+            drawList.AddImageRounded(
+                portraitFrameTexture.Handle,
+                portraitFrameMin + new Vector2(portraitBorder, portraitBorder),
+                portraitFrameMax - new Vector2(portraitBorder, portraitBorder),
+                uvMin,
+                uvMax,
+                uint.MaxValue,
+                portraitRounding);
+        }
 
         var portraitAreaLocalMax = portraitAreaMax - windowPos;
         var portraitFrameLocalMin = portraitFrameMin - windowPos;
@@ -1001,13 +1090,13 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         if (_groupData is null)
             return;
 
-        var scale = ImGuiHelpers.GlobalScale;
-        var viewport = ImGui.GetMainViewport();
-        var linked = ProfileEditorLayoutCoordinator.IsActive(_groupData.GID);
-
-        var layout = ApplyProfileLayout(linked, viewport.WorkPos, scale);
+        float scale = ImGuiHelpers.GlobalScale;
+        bool linked = IsLinkedProfile();
+        ProfileWindowLayout layout = CalculateProfileWindowLayout(scale, out _);
 
         var profile = _lightlessProfileManager.GetLightlessGroupProfile(_groupData, allowNsfw: linked);
+        if (linked)
+            profile = ProfileEditorLayoutCoordinator.ApplyGroupPreview(_groupData.GID, profile);
         IReadOnlyList<ProfileTagDefinition> profileTags = ProfileTagService.ResolveTags(profile.Tags);
         Vector4? customBackgroundColor = UIColors.HexToRgbaOrNull(profile.Colors?.BackgroundColorHex);
         Vector4? customAccentColor = UIColors.HexToRgbaOrNull(profile.Colors?.AccentColorHex);
@@ -1024,23 +1113,17 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         if (profile.IsNSFW)
             presenceTokens.Add(new PresenceToken("NSFW", Emphasis: true));
 
-        int memberCount = 0;
         var snapshot = _pairUiService.GetSnapshot();
         GroupFullInfoDto? groupInfo = null;
         if (snapshot.GroupsByGid.TryGetValue(_groupData.GID, out var refreshedGroupInfo))
             groupInfo = refreshedGroupInfo;
 
-        if (groupInfo is not null && snapshot.GroupPairs.TryGetValue(groupInfo, out var pairsForGroup))
+        int? memberCount = groupInfo?.GroupUserCount ?? profile.MemberCount;
+        if (memberCount.HasValue)
         {
-            memberCount = pairsForGroup.Count;
+            string memberLabel = memberCount == 1 ? "1 Member" : $"{memberCount} Members";
+            presenceTokens.Add(new PresenceToken(memberLabel, false));
         }
-        else if (groupInfo?.GroupPairUserInfos is { Count: > 0 })
-        {
-            memberCount = groupInfo.GroupPairUserInfos.Count;
-        }
-
-        string memberLabel = memberCount == 1 ? "1 Member" : $"{memberCount} Members";
-        presenceTokens.Add(new PresenceToken(memberLabel, false));
 
         if (groupInfo?.GroupPermissions.IsDisableInvites() ?? false)
         {
@@ -1083,9 +1166,9 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
 
         if (profile.TimeInfo is { } timeInfo)
         {
-            var timeLine = FormatTimeInfo(timeInfo);
+            var timeLine = ProfileLocationText.FormatTime(timeInfo);
             if (!string.IsNullOrWhiteSpace(timeLine))
-                secondaryHeaderLines.Add(new ProfileHeaderLine(timeLine, false, true, null, ProfileLocationText.TimeIconId, IconTooltip: FormatTimeIconTooltip(timeInfo, isGroup: true)));
+                secondaryHeaderLines.Add(new ProfileHeaderLine(timeLine, false, true, null, ProfileLocationText.TimeIconId, IconTooltip: ProfileLocationText.FormatTimeTooltip(timeInfo, isGroup: true)));
 
             if (timeInfo.HasDayAvailability)
             {
@@ -1101,6 +1184,7 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             BackgroundColor: customBackgroundColor,
             AccentColor: customAccentColor,
             ProfileTexture: _textureWrap,
+            PortraitFrameTexture: null,
             SupporterTexture: null,
             BannerTexture: bannerTexture,
             Tags: profileTags,
@@ -1119,7 +1203,8 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             DescriptionSeparatorSpacingFactor: 0.35f,
             DescriptionExtraOffsetFactor: descriptionExtraOffsetFactor,
             DrawPortraitFrameOutline: true,
-            DrawSupporterIcon: false);
+            DrawSupporterIcon: false,
+            PortraitLayout: false);
 
         RenderProfileWindow(context, layout);
     }
@@ -1132,9 +1217,15 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             _ => description,
         };
 
-    private static bool IsWindowBeingDragged()
+    private bool IsLinkedProfile()
     {
-        return ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows) && ImGui.GetIO().MouseDown[0];
+        if (_isGroupProfile)
+            return _groupData is not null && ProfileEditorLayoutCoordinator.IsActive(_groupData.GID);
+
+        return !_isLightfinderContext
+               && Pair is null
+               && _userData is not null
+               && ProfileEditorLayoutCoordinator.IsActive(_userData.UID);
     }
 
     private static string NormalizeDescriptionForMeasurement(string description)
@@ -1178,101 +1269,6 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         return resolved;
     }
 
-    private static string FormatTimeInfo(ProfileTimeInfo info)
-    {
-        if (!info.IsValid)
-            return string.Empty;
-
-        var utcLabel = FormatUtcOffset(info.UtcOffsetMinutes);
-        if (!info.HasValidPlayWindow)
-            return utcLabel;
-
-        var start = FormatTimeLabel(info.PlayWindowStartMinutes, info.Use24Hour);
-        var end = FormatTimeLabel(info.PlayWindowEndMinutes, info.Use24Hour);
-        return $"{utcLabel} \u00B7 {start}\u2013{end}";
-    }
-
-    private static string FormatTimeIconTooltip(ProfileTimeInfo info, bool isGroup)
-    {
-        if (info.HasValidPlayWindow)
-        {
-            var label = isGroup ? "Opening time" : "Play time";
-            var localLine = FormatLocalPlayWindowTooltip(info);
-            return string.IsNullOrWhiteSpace(localLine)
-                ? $"Timezone \u00B7 {label}"
-                : $"Timezone \u00B7 {label}\n{localLine}";
-        }
-
-        return "Timezone";
-    }
-
-    private static string? FormatLocalPlayWindowTooltip(ProfileTimeInfo info)
-    {
-        if (!info.HasValidPlayWindow || !info.IsValid)
-            return null;
-
-        int localOffsetMinutes = GetLocalUtcOffsetMinutes();
-        int deltaMinutes = localOffsetMinutes - info.UtcOffsetMinutes;
-        int localStart = NormalizeTimeMinutes(info.PlayWindowStartMinutes + deltaMinutes);
-        int localEnd = NormalizeTimeMinutes(info.PlayWindowEndMinutes + deltaMinutes);
-        bool use24Hour = UseLocal24HourTimeFormat();
-
-        var start = FormatTimeLabel(localStart, use24Hour);
-        var end = FormatTimeLabel(localEnd, use24Hour);
-        var offsetLabel = FormatUtcOffset(localOffsetMinutes);
-        return $"Your time ({offsetLabel}): {start}\u2013{end}";
-    }
-
-    private static int GetLocalUtcOffsetMinutes()
-    {
-        var offset = TimeZoneInfo.Local.GetUtcOffset(DateTime.UtcNow);
-        return (int)Math.Round(offset.TotalMinutes);
-    }
-
-    private static bool UseLocal24HourTimeFormat()
-    {
-        var formatInfo = DateTimeFormatInfo.CurrentInfo ?? CultureInfo.CurrentCulture.DateTimeFormat;
-        return formatInfo.ShortTimePattern.Contains('H');
-    }
-
-    private static int NormalizeTimeMinutes(int minutes)
-    {
-        int maxMinutes = ProfileTimeInfo.MaxTimeMinutes + 1;
-        int wrapped = minutes % maxMinutes;
-        if (wrapped < 0)
-            wrapped += maxMinutes;
-        return wrapped;
-    }
-
-    private static string FormatUtcOffset(int offsetMinutes)
-    {
-        var sign = offsetMinutes >= 0 ? "+" : "-";
-        var totalMinutes = Math.Abs(offsetMinutes);
-        var hours = totalMinutes / 60;
-        var minutes = totalMinutes % 60;
-        if (minutes == 0)
-            return $"UTC{sign}{hours}";
-
-        return $"UTC{sign}{hours}:{minutes:00}";
-    }
-
-    private static string FormatTimeLabel(int totalMinutes, bool use24Hour)
-    {
-        totalMinutes = Math.Clamp(totalMinutes, 0, ProfileTimeInfo.MaxTimeMinutes);
-        var hours = totalMinutes / 60;
-        var minutes = totalMinutes % 60;
-
-        if (use24Hour)
-            return $"{hours:00}:{minutes:00}";
-
-        var period = hours >= 12 ? "PM" : "AM";
-        var hour12 = hours % 12;
-        if (hour12 == 0)
-            hour12 = 12;
-
-        return $"{hour12}:{minutes:00} {period}";
-    }
-
     private static Vector4 ResolveContrastText(Vector4 backgroundColor, Vector4 baseTextColor)
     {
         float bgBrightness = Brightness(backgroundColor);
@@ -1298,24 +1294,6 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
 
     private static float Brightness(Vector4 color)
         => MathF.Max(color.X, MathF.Max(color.Y, color.Z));
-
-    internal static Vector4 BlendTint(Vector4 baseColor, Vector4 accentColor, float t)
-    {
-        var accentTint = new Vector4(accentColor.X, accentColor.Y, accentColor.Z, baseColor.W);
-        var blended = Vector4.Lerp(baseColor, accentTint, t);
-        blended.W = baseColor.W;
-        return blended;
-    }
-
-    internal static float BoostBlend(Vector4 accentColor, float baseT)
-    {
-        var brightness = MathF.Max(accentColor.X, MathF.Max(accentColor.Y, accentColor.Z));
-        if (brightness <= 0.5f)
-            return baseT;
-
-        var weight = Math.Clamp((brightness - 0.5f) / 0.5f, 0f, 1f);
-        return MathF.Min(1f, baseT + (1f - baseT) * weight * weight);
-    }
 
     private static Vector4 AdjustBrightness(Vector4 color, float factor)
     {
@@ -1353,13 +1331,13 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
 
         var accent = accentColor.Value;
 
-        var tagBackground = BlendTint(tagBackgroundFallback, accent, BoostBlend(accent, 0.35f));
-        var tagBorder = BlendTint(tagBorderFallback, accent, BoostBlend(accent, 0.6f));
-        var presenceBackground = BlendTint(presenceBase, accent, BoostBlend(accent, 0.35f));
-        var presenceBorderTint = BlendTint(presenceBorder, accent, BoostBlend(accent, 0.55f));
-        var presenceAlertBackground = BlendTint(presenceAlert, accent, BoostBlend(accent, 0.25f));
-        var presenceAlertBorderTint = BlendTint(presenceAlertBorder, accent, BoostBlend(accent, 0.5f));
-        var separatorTint = BlendTint(separatorFallback, accent, BoostBlend(accent, 0.55f));
+        var tagBackground = ProfileColorMath.BlendTint(tagBackgroundFallback, accent, ProfileColorMath.BoostBlend(accent, 0.35f));
+        var tagBorder = ProfileColorMath.BlendTint(tagBorderFallback, accent, ProfileColorMath.BoostBlend(accent, 0.6f));
+        var presenceBackground = ProfileColorMath.BlendTint(presenceBase, accent, ProfileColorMath.BoostBlend(accent, 0.35f));
+        var presenceBorderTint = ProfileColorMath.BlendTint(presenceBorder, accent, ProfileColorMath.BoostBlend(accent, 0.55f));
+        var presenceAlertBackground = ProfileColorMath.BlendTint(presenceAlert, accent, ProfileColorMath.BoostBlend(accent, 0.25f));
+        var presenceAlertBorderTint = ProfileColorMath.BlendTint(presenceAlertBorder, accent, ProfileColorMath.BoostBlend(accent, 0.5f));
+        var separatorTint = ProfileColorMath.BlendTint(separatorFallback, accent, ProfileColorMath.BoostBlend(accent, 0.55f));
 
         return new ProfileAccentPalette(
             tagBackground,
@@ -1413,18 +1391,15 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
 
     private static void DrawProfileBackground(
         ImDrawListPtr drawList,
-        Vector2 windowPos,
-        Vector2 windowSize,
-        ImGuiStylePtr style,
+        Vector2 min,
+        Vector2 max,
+        float rounding,
         Vector4 backgroundColor)
     {
-        var border = MathF.Max(style.WindowBorderSize, 0f);
-        var min = windowPos + new Vector2(border);
-        var max = windowPos + windowSize - new Vector2(border);
         if (max.X <= min.X || max.Y <= min.Y)
             return;
 
-        drawList.AddRectFilled(min, max, ImGui.GetColorU32(backgroundColor), style.WindowRounding);
+        drawList.AddRectFilled(min, max, ImGui.GetColorU32(backgroundColor), rounding);
     }
 
     private void RenderPresenceTokens(IReadOnlyList<PresenceToken> tokens, float scale, ProfileAccentPalette palette, float? maxWidth = null)
@@ -1525,20 +1500,6 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
 
     public override void OnClose()
     {
-        if (!_isGroupProfile
-            && !_isLightfinderContext
-            && Pair is null
-            && _userData is not null
-            && ProfileEditorLayoutCoordinator.IsActive(_userData.UID))
-        {
-            ProfileEditorLayoutCoordinator.Disable(_userData.UID);
-        }
-        else if (_isGroupProfile
-                 && _groupData is not null
-                 && ProfileEditorLayoutCoordinator.IsActive(_groupData.GID))
-        {
-            ProfileEditorLayoutCoordinator.Disable(_groupData.GID);
-        }
         Mediator.Publish(new RemoveWindowMessage(this));
     }
 
@@ -1561,6 +1522,7 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         Vector4? BackgroundColor,
         Vector4? AccentColor,
         IDalamudTextureWrap? ProfileTexture,
+        IDalamudTextureWrap? PortraitFrameTexture,
         IDalamudTextureWrap? SupporterTexture,
         IDalamudTextureWrap? BannerTexture,
         IReadOnlyList<ProfileTagDefinition> Tags,
@@ -1579,7 +1541,8 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         float DescriptionSeparatorSpacingFactor,
         float DescriptionExtraOffsetFactor,
         bool DrawPortraitFrameOutline,
-        bool DrawSupporterIcon);
+        bool DrawSupporterIcon,
+        bool PortraitLayout);
 
     private readonly record struct ProfileAccentPalette(
         Vector4 TagBackground,

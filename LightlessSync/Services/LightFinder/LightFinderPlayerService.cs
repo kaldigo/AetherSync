@@ -85,7 +85,7 @@ public sealed class LightFinderPlayerService : DisposableMediatorSubscriberBase
     {
         if (player.Pair is { } pair)
         {
-            Mediator.Publish(new ProfileOpenStandaloneMessage(pair));
+            Mediator.Publish(new ProfileOpenRequestedMessage(pair));
             return;
         }
 
@@ -100,7 +100,7 @@ public sealed class LightFinderPlayerService : DisposableMediatorSubscriberBase
             return;
         }
 
-        Mediator.Publish(new OpenLightfinderProfileMessage(profileUser, player.HashedCid));
+        Mediator.Publish(new ProfileOpenRequestedMessage(profileUser, LightfinderCid: player.HashedCid));
     }
 
     public async Task SendPairRequestAsync(LightFinderPlayer player)

@@ -188,6 +188,7 @@ internal static class PluginHostFactory
         services.AddSingleton<XivDataAnalyzer>();
         services.AddSingleton<CharacterAnalyzer>();
         services.AddSingleton<TokenProvider>();
+        services.AddSingleton<ProfileMediaClient>();
         services.AddSingleton<PluginWarningNotificationService>();
         services.AddSingleton<ICompactorContext, PluginCompactorContext>();
         services.AddSingleton<ICompactionExecutor, ExternalCompactionExecutor>();
@@ -630,7 +631,7 @@ internal static class PluginHostFactory
         services.AddScoped<WindowMediatorSubscriberBase, CompactUi>();
         services.AddScoped<WindowMediatorSubscriberBase, IntroUi>();
         services.AddScoped<WindowMediatorSubscriberBase, DownloadUi>();
-        services.AddScoped<WindowMediatorSubscriberBase, PopoutProfileUi>();
+        services.AddScoped<WindowMediatorSubscriberBase, QuickProfileUi>();
         services.AddScoped<WindowMediatorSubscriberBase, DataAnalysisUi>();
         services.AddScoped<WindowMediatorSubscriberBase, AnimationValidationExplorerWindow>();
         services.AddScoped<WindowMediatorSubscriberBase>(sp => sp.GetRequiredService<JoinSyncshellUI>());
@@ -656,7 +657,9 @@ internal static class PluginHostFactory
             sp.GetRequiredService<PerformanceCollectorService>(),
             sp.GetRequiredService<DalamudUtilService>(),
             sp.GetRequiredService<NotificationService>(),
-            sp.GetRequiredService<ImageAssetService>()));
+            sp.GetRequiredService<ImageAssetService>(),
+            sp.GetRequiredService<ProfileMediaClient>()));
+        services.AddScoped<WindowMediatorSubscriberBase, ProfilePreviewBarUi>();
 
         services.AddScoped<WindowMediatorSubscriberBase, PopupHandler>();
 
@@ -719,6 +722,7 @@ internal static class PluginHostFactory
             sp.GetServices<WindowMediatorSubscriberBase>(),
             sp.GetRequiredService<UiFactory>(),
             sp.GetRequiredService<FileDialogManager>(),
+            sp.GetRequiredService<LightlessProfileManager>(),
             sp.GetRequiredService<LightlessMediator>()));
 
         services.AddScoped(sp => new CommandManagerService(

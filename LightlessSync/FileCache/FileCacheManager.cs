@@ -1858,7 +1858,9 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
             return refreshedHash;
         }
 
-        var fileCache = GetValidatedFileCache(existing);
+        var fileCache = _fileCacheIndex.TryGetByPath(existing.PrefixedFilePath, out var current)
+            ? GetValidatedFileCache(current)
+            : null;
         if (fileCache == null)
         {
             fileCache = CreateFileEntry(originalPath) ?? CreateCacheEntry(originalPath);
@@ -1895,16 +1897,24 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
                 return false;
             }
 
+            current = ReplacePathPrefixes(current);
+            var resolvedPath = current.ResolvedFilepath;
+            if (string.IsNullOrEmpty(resolvedPath))
+            {
+                hash = string.Empty;
+                return false;
+            }
+
             try
             {
-                if (!FileCacheHashService.TryComputeStableRawFileHashes(current.ResolvedFilepath, out var snapshot))
+                if (!FileCacheHashService.TryComputeStableRawFileHashes(resolvedPath, out var snapshot))
                 {
                     _logger.LogDebug(
                         "Deferring file cache identity refresh while Penumbra file is changing: {Path}",
-                        current.ResolvedFilepath);
+                        resolvedPath);
                     RemoveHashedFile(current.Hash, current.PrefixedFilePath, removeDerivedFiles: false);
                     hash = string.Empty;
-                    return true;
+                    return false;
                 }
 
                 var expectedHash = snapshot.Hashes.Get(Crypto.DetectAlgo(current.EffectiveContentHash));
@@ -1912,7 +1922,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
                 {
                     _logger.LogWarning(
                         "Penumbra file {Path} no longer matches cached hash {Hash}; updating its file cache entry",
-                        current.ResolvedFilepath,
+                        resolvedPath,
                         current.Hash);
                 }
 
@@ -1927,11 +1937,19 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
                 hash = current.Hash;
                 return true;
             }
+            catch (FileNotFoundException)
+            {
+                _logger.LogDebug("Removing stale Penumbra file cache entry for missing file: {Path}", resolvedPath);
+                RemoveHashedFile(current.Hash, current.PrefixedFilePath, removeDerivedFiles: false);
+                hash = string.Empty;
+                return false;
+            }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Could not refresh Penumbra file identity for {Path}", current.ResolvedFilepath);
+                _logger.LogWarning(ex, "Could not refresh Penumbra file identity for {Path}", resolvedPath);
+                RemoveHashedFile(current.Hash, current.PrefixedFilePath, removeDerivedFiles: false);
                 hash = string.Empty;
-                return true;
+                return false;
             }
         }
     }
@@ -3113,16 +3131,12 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
 
     private FileCacheEntity? GetValidatedFileCache(FileCacheEntity fileCache)
     {
-        if (string.IsNullOrEmpty(fileCache.ResolvedFilepath))
-            fileCache = ReplacePathPrefixes(fileCache);
-        return Validate(fileCache);
+        return Validate(ReplacePathPrefixes(fileCache));
     }
 
     private Task<FileCacheEntity?> GetValidatedFileCacheAsync(FileCacheEntity fileCache)
     {
-        if (string.IsNullOrEmpty(fileCache.ResolvedFilepath))
-            fileCache = ReplacePathPrefixes(fileCache);
-        return Task.FromResult(Validate(fileCache));
+        return Task.FromResult(Validate(ReplacePathPrefixes(fileCache)));
     }
 
     private FileCacheEntity ReplacePathPrefixes(FileCacheEntity fileCache)
@@ -3143,7 +3157,6 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     {
         if (string.IsNullOrWhiteSpace(fileCache.ResolvedFilepath))
         {
-            RemoveHashedFile(fileCache.Hash, fileCache.PrefixedFilePath);
             return null;
         }
 

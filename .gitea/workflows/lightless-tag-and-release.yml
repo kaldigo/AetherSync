@@ -44,6 +44,17 @@ jobs:
     - name: Lets Build Lightless!
       run: | 
         dotnet publish --configuration Release
+        unzip -Z1 LightlessSync/bin/x64/Release/LightlessSync/latest.zip > /tmp/lightless-package-entries.txt
+        for required_file in \
+          LightlessCompactorWorker.exe \
+          LightlessCompactorWorker.dll \
+          LightlessCompactorWorker.deps.json \
+          LightlessCompactorWorker.runtimeconfig.json; do
+          grep -Fx "$required_file" /tmp/lightless-package-entries.txt > /dev/null || {
+            echo "Missing required package file: $required_file"
+            exit 1
+          }
+        done
         mv LightlessSync/bin/x64/Release/LightlessSync/latest.zip LightlessClient.zip
 
     - name: Get version

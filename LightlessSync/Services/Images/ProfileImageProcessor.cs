@@ -9,7 +9,8 @@ namespace LightlessSync.Services.Images;
 internal enum ProfileImageKind
 {
     Avatar,
-    Banner
+    Banner,
+    Portrait
 }
 
 internal sealed record ProfileImageSource(byte[] OriginalBytes, byte[] PreviewBytes, int Width, int Height);
@@ -24,6 +25,7 @@ internal static class ProfileImageProcessor
         {
             ProfileImageKind.Avatar => new Size(512, 512),
             ProfileImageKind.Banner => new Size(840, 260),
+            ProfileImageKind.Portrait => new Size(512, 768),
             _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null)
         };
 
@@ -102,12 +104,6 @@ internal static class ProfileImageProcessor
             byte[] output = EncodePng(image, cancellationToken);
             if (output.Length > OutputMaxBytes)
                 throw new InvalidDataException($"Processed profile image exceeds {OutputMaxBytes} bytes");
-
-            (int width, int height) = ImageAssetLoader.Validate(
-                output,
-                new ImageAssetLimits(OutputMaxBytes, target.Width, target.Height));
-            if (width != target.Width || height != target.Height)
-                throw new InvalidDataException("Processed profile image has unexpected dimensions");
 
             return output;
         }

@@ -4,6 +4,25 @@ namespace LightlessSync.UI;
 
 internal static class ProfileMediaLayout
 {
+    /// <summary> scales a logical size uniformly to fit physical bounds </summary>
+    public static Vector2 ScaleToFit(
+        Vector2 baseSize,
+        Vector2 physicalBounds,
+        float globalScale,
+        float minimumScale,
+        float maximumScale)
+    {
+        if (physicalBounds.X <= 0f || physicalBounds.Y <= 0f || globalScale <= 0f)
+            return baseSize;
+
+        Vector2 logicalBounds = physicalBounds / globalScale;
+        float scale = Math.Clamp(
+            MathF.Min(logicalBounds.X / baseSize.X, logicalBounds.Y / baseSize.Y),
+            minimumScale,
+            maximumScale);
+        return baseSize * scale;
+    }
+
     /// <summary> returns centered UV coordinates that fill the target without distortion </summary>
     public static (Vector2 Min, Vector2 Max) Cover(int sourceWidth, int sourceHeight, float targetWidth, float targetHeight)
     {

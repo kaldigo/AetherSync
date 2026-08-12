@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 
@@ -11,7 +12,8 @@ internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposa
     private static readonly TimeSpan _disposeConnectTimeout = TimeSpan.FromMilliseconds(250);
     private static readonly Encoding _pipeEncoding = new UTF8Encoding(false);
     private static readonly TimeSpan _workerConnectTimeout = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan _workerResponseTimeout = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan _workerExitTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan _workerResponseTimeout = TimeSpan.FromSeconds(30);
 
     private readonly ILogger<ExternalCompactionExecutor> _logger;
     private readonly ICompactorContext _context;
@@ -37,9 +39,10 @@ internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposa
         if (Volatile.Read(ref _disposeState) != 0)
             return FileCompactionResult.Unavailable;
 
+        Process? workerProcess = null;
         try
         {
-            if (!EnsureWorkerRunning(token))
+            if (!EnsureWorkerRunning(token, out workerProcess))
                 return FileCompactionResult.Unavailable;
 
             var request = new CompactionWorkerRequest
@@ -48,16 +51,25 @@ internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposa
                 Path = filePath
             };
 
-            return SendRequest(request, token, out CompactionWorkerResponse? response) && response?.Success == true
-                ? response.Result
-                : FileCompactionResult.Unavailable;
+            if (!SendRequest(request, token, out CompactionWorkerResponse? response))
+                throw new IOException("The compactor worker did not complete the request");
+
+            if (response?.Success == true)
+                return response.Result;
+
+            _logger.LogWarning("Compactor worker rejected {file}: {error}", filePath, response?.Error ?? "unknown error");
+            return FileCompactionResult.Unavailable;
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
+            if (workerProcess is not null)
+                StopWorker(workerProcess);
             throw;
         }
         catch (Exception ex)
         {
+            if (workerProcess is not null)
+                StopWorker(workerProcess);
             _logger.LogWarning(ex, "External compactor failed for {file}", filePath);
             return FileCompactionResult.Unavailable;
         }
@@ -89,12 +101,23 @@ internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposa
             _logger.LogDebug(ex, "External compactor shutdown request failed during dispose.");
         }
 
-        TryKill(workerProcess);
-        workerProcess.Dispose();
+        try
+        {
+            TerminateWorker(workerProcess);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "External compactor could not be terminated cleanly during dispose.");
+        }
+        finally
+        {
+            workerProcess.Dispose();
+        }
     }
 
-    private bool EnsureWorkerRunning(CancellationToken token)
+    private bool EnsureWorkerRunning(CancellationToken token, out Process? workerProcess)
     {
+        workerProcess = null;
         token.ThrowIfCancellationRequested();
         if (Volatile.Read(ref _disposeState) != 0)
             return false;
@@ -106,7 +129,10 @@ internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposa
                 return false;
 
             if (_workerProcess is { HasExited: false })
+            {
+                workerProcess = _workerProcess;
                 return true;
+            }
 
             _workerProcess?.Dispose();
             _workerProcess = null;
@@ -115,7 +141,7 @@ internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposa
             if (!File.Exists(workerPath))
             {
                 if (Interlocked.Exchange(ref _missingWorkerLogged, 1) == 0)
-                    _logger.LogWarning("Compactor worker was not found at {path}; using in-process compaction", workerPath);
+                    _logger.LogWarning("Compactor worker was not found at {path}; new files will remain uncompressed", workerPath);
                 return false;
             }
 
@@ -127,6 +153,7 @@ internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposa
                 RedirectStandardOutput = true,
                 RedirectStandardError = true
             };
+            ConfigureRuntimeEnvironment(startInfo);
             startInfo.ArgumentList.Add("--pipe");
             startInfo.ArgumentList.Add(_pipeName);
             startInfo.ArgumentList.Add("--parent");
@@ -143,6 +170,7 @@ internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposa
             _ = DrainAsync(process.StandardError, "stderr");
 
             _workerProcess = process;
+            workerProcess = process;
             _logger.LogDebug("Started compactor worker from {path}", workerPath);
             return true;
         }
@@ -234,6 +262,39 @@ internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposa
         return Path.Combine(_context.InstallationDirectory, exeName);
     }
 
+    private static void ConfigureRuntimeEnvironment(ProcessStartInfo startInfo)
+    {
+        var runtimeDirectory = new DirectoryInfo(RuntimeEnvironment.GetRuntimeDirectory());
+        string? dotnetRoot = runtimeDirectory.Parent?.Parent?.Parent?.FullName;
+        if (string.IsNullOrWhiteSpace(dotnetRoot)
+            || !Directory.Exists(Path.Combine(dotnetRoot, "host", "fxr")))
+        {
+            return;
+        }
+
+        startInfo.Environment["DOTNET_ROOT"] = dotnetRoot;
+        startInfo.Environment["DOTNET_ROOT_X64"] = dotnetRoot;
+    }
+
+    private void StopWorker(Process workerProcess)
+    {
+        lock (_sync)
+        {
+            if (!ReferenceEquals(_workerProcess, workerProcess))
+                return;
+
+            _workerProcess = null;
+            try
+            {
+                TerminateWorker(workerProcess);
+            }
+            finally
+            {
+                workerProcess.Dispose();
+            }
+        }
+    }
+
     private static void TrySetLowPriority(Process process)
     {
         try
@@ -264,16 +325,20 @@ internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposa
         }
     }
 
-    private static void TryKill(Process process)
+    private static void TerminateWorker(Process process)
     {
         try
         {
-            process.Kill(entireProcessTree: true);
+            if (!process.HasExited)
+                process.Kill(entireProcessTree: true);
         }
-        catch
+        catch (InvalidOperationException)
         {
-            // ignore
+            return;
         }
+
+        if (!process.WaitForExit((int)_workerExitTimeout.TotalMilliseconds))
+            throw new TimeoutException("The compactor worker did not terminate");
     }
 
 }

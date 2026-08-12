@@ -1049,7 +1049,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
             if (info.Pair is not null)
             {
                 canViewProfile = true;
-                viewProfileAction = () => Mediator.Publish(new ProfileOpenStandaloneMessage(info.Pair));
+                viewProfileAction = () => Mediator.Publish(new ProfileOpenRequestedMessage(info.Pair));
             }
             else if (info.UserData is not null)
             {
@@ -2883,7 +2883,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
                             FontAwesomeIcon.User,
                             "View Profile",
                             true,
-                            () => Mediator.Publish(new ProfileOpenStandaloneMessage(pair)));
+                            () => Mediator.Publish(new ProfileOpenRequestedMessage(pair)));
                         return true;
                     }
 
@@ -3043,8 +3043,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
 
     private Task OpenStandardProfileAsync(UserData user)
     {
-        _profileManager.GetLightlessUserProfile(user);
-        Mediator.Publish(new OpenUserProfileMessage(user));
+        Mediator.Publish(new ProfileOpenRequestedMessage(user));
         return Task.CompletedTask;
     }
 
@@ -3218,7 +3217,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
             return;
         }
 
-        Mediator.Publish(new OpenLightfinderProfileMessage(profileUser, hashedCid));
+        Mediator.Publish(new ProfileOpenRequestedMessage(profileUser, LightfinderCid: hashedCid));
     }
 
     private void EnsureSelectedChannel(IReadOnlyList<ChatChannelSnapshot> channels)

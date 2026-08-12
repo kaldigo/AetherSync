@@ -162,17 +162,44 @@ public record UserDecorationUpdatedMessage(UserData UserData) : MessageBase;
 public record CyclePauseMessage(UserData UserData) : MessageBase;
 public record PauseMessage(UserData UserData) : MessageBase;
 public record UnpauseMessage(UserData UserData) : MessageBase;
-public record ProfilePopoutToggle(Pair? Pair) : MessageBase;
-public record CompactUiChange(Vector2 Size, Vector2 Position) : MessageBase;
-public record ProfileOpenStandaloneMessage(Pair Pair) : MessageBase;
+public record ShowQuickProfileOnHoverMessage(Pair Pair) : SameThreadMessage;
+public record HideQuickProfileOnHoverMessage(string Uid) : SameThreadMessage;
+public record CompactUiBoundsChangedMessage(Vector2 Size, Vector2 Position) : SameThreadMessage;
+public record QuickProfilePlacementChangedMessage : SameThreadMessage;
+
+public enum ProfileOpenIntent
+{
+    Preferred,
+    QuickProfile,
+    FullProfile
+}
+
+public record ProfileOpenRequestedMessage(
+    UserData User,
+    Pair? Pair = null,
+    string? LightfinderCid = null,
+    ProfileOpenIntent Intent = ProfileOpenIntent.Preferred) : MessageBase
+{
+    public ProfileOpenRequestedMessage(Pair pair, ProfileOpenIntent intent = ProfileOpenIntent.Preferred)
+        : this(pair.UserData, pair, Intent: intent)
+    {
+    }
+}
+public record QuickProfileOpenMessage(UserData User, Pair? Pair = null, string? LightfinderCid = null) : SameThreadMessage;
 public record GroupProfileOpenStandaloneMessage(GroupData Group) : MessageBase;
+public record OpenGroupProfilePreviewMessage(GroupData Group) : MessageBase;
 public record OpenGroupProfileEditorMessage(GroupFullInfoDto Group) : MessageBase;
 public record CloseGroupProfilePreviewMessage(GroupFullInfoDto Group) : MessageBase;
 public record ActiveServerChangedMessage(string ServerUrl) : MessageBase;
 public record LightlessConfigurationSavedMessage : MessageBase;
 public record OpenSelfProfilePreviewMessage(UserData User) : MessageBase;
 public record CloseSelfProfilePreviewMessage(UserData User) : MessageBase;
-public record OpenLightfinderProfileMessage(UserData User, string HashedCid) : MessageBase;
+public record ProfileEditorQuickPreviewStateMessage(
+    UserData User,
+    bool HasPortrait,
+    Vector2 EditorPosition,
+    Vector2 EditorSize) : SameThreadMessage;
+public record ProfileEditorQuickPreviewRequestedMessage(UserData User) : SameThreadMessage;
 public record RemoveWindowMessage(WindowMediatorSubscriberBase Window) : MessageBase;
 public record RefreshUiMessage : MessageBase;
 public record PairListFolderStyleChangedMessage : MessageBase;
@@ -223,7 +250,6 @@ public record VisibilityChange : MessageBase;
 public record ChatChannelsUpdated : MessageBase;
 public record ChatChannelMessageAdded(string ChannelKey, ChatMessageEntry Message) : MessageBase;
 public record GroupCollectionChangedMessage : MessageBase;
-public record OpenUserProfileMessage(UserData User) : MessageBase;
 public record LocationSharingMessage(UserData User, LocationInfo LocationInfo, DateTimeOffset ExpireAt) : MessageBase;
 public record LocationShareStateChangedMessage : MessageBase;
 public record MapChangedMessage(uint MapId) : MessageBase;

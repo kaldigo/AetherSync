@@ -1,8 +1,12 @@
 using Dalamud.Interface;
 using Dalamud.Interface.ImGuiFileDialog;
 using Dalamud.Interface.Windowing;
+using LightlessSync.API.Data;
+using LightlessSync.API.Dto.Profile;
 using LightlessSync.LightlessConfiguration;
+using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.Profiles;
 using LightlessSync.UI;
 using LightlessSync.UI.CommunityBoard;
 using LightlessSync.UI.Style;
@@ -14,7 +18,6 @@ public sealed class UiService : DisposableMediatorSubscriberBase
 {
     private readonly List<WindowMediatorSubscriberBase> _createdWindows = [];
     private readonly List<WindowMediatorSubscriberBase> _registeredWindows = [];
-    private readonly HashSet<WindowMediatorSubscriberBase> _uiHiddenWindows = [];
     private readonly IUiBuilder _uiBuilder;
     private readonly FileDialogManager _fileDialogManager;
     private readonly ILogger<UiService> _logger;
@@ -22,12 +25,18 @@ public sealed class UiService : DisposableMediatorSubscriberBase
     private readonly DalamudUtilService _dalamudUtilService;
     private readonly WindowSystem _windowSystem;
     private readonly UiFactory _uiFactory;
+    private readonly LightlessProfileManager _profileManager;
+    private readonly CancellationTokenSource _disposeCts = new();
+    private readonly CancellationToken _disposeToken;
+    private ProfilePreviewLease? _editorPreviewLease;
     private bool _uiHideActive;
+    private long _latestProfileOpenRequest;
 
     public UiService(ILogger<UiService> logger, IUiBuilder uiBuilder,
         LightlessConfigService lightlessConfigService, DalamudUtilService dalamudUtilService, WindowSystem windowSystem,
         IEnumerable<WindowMediatorSubscriberBase> windows,
         UiFactory uiFactory, FileDialogManager fileDialogManager,
+        LightlessProfileManager profileManager,
         LightlessMediator lightlessMediator) : base(logger, lightlessMediator)
     {
         _logger = logger;
@@ -38,6 +47,8 @@ public sealed class UiService : DisposableMediatorSubscriberBase
         _windowSystem = windowSystem;
         _uiFactory = uiFactory;
         _fileDialogManager = fileDialogManager;
+        _profileManager = profileManager;
+        _disposeToken = _disposeCts.Token;
 
         _uiBuilder.DisableGposeUiHide = true;
         _uiBuilder.Draw += Draw;
@@ -48,18 +59,7 @@ public sealed class UiService : DisposableMediatorSubscriberBase
             _windowSystem.AddWindow(window);
         }
 
-        Mediator.Subscribe<ProfileOpenStandaloneMessage>(this, (msg) => RunOnFramework(() =>
-        {
-            var resolvedPair = msg.Pair;
-            if (!_createdWindows.Exists(p => p is StandaloneProfileUi ui
-                && ui.Pair != null
-                && ui.Pair.UniqueIdent == resolvedPair.UniqueIdent))
-            {
-                var window = _uiFactory.CreateStandaloneProfileUi(resolvedPair);
-                _createdWindows.Add(window);
-                _windowSystem.AddWindow(window);
-            }
-        }));
+        Mediator.Subscribe<ProfileOpenRequestedMessage>(this, HandleProfileOpenRequest);
 
         Mediator.Subscribe<GroupProfileOpenStandaloneMessage>(this, msg => RunOnFramework(() =>
         {
@@ -71,83 +71,53 @@ public sealed class UiService : DisposableMediatorSubscriberBase
             if (existingWindow is StandaloneProfileUi existing)
             {
                 existing.IsOpen = true;
+                existing.BringToFront();
+                ClaimEditorPreview(existing);
             }
             else
             {
-                var window = _uiFactory.CreateStandaloneGroupProfileUi(msg.Group);
-                _createdWindows.Add(window);
-                _windowSystem.AddWindow(window);
+                AddCreatedWindow(_uiFactory.CreateStandaloneGroupProfileUi(msg.Group));
             }
         }));
 
+        Mediator.Subscribe<OpenGroupProfilePreviewMessage>(this, msg => RunOnFramework(() =>
+            OpenGroupProfilePreview(msg.Group)));
+
         Mediator.Subscribe<CloseGroupProfilePreviewMessage>(this, msg => RunOnFramework(() =>
         {
-            var window = _createdWindows.Find(p => p is StandaloneProfileUi ui
-                && ui.IsGroupProfile
-                && ui.ProfileGroupData is not null
-                && string.Equals(ui.ProfileGroupData.GID, msg.Group.Group.GID, StringComparison.Ordinal));
-
-            if (window is not null)
-            {
-                _windowSystem.RemoveWindow(window);
-                _createdWindows.Remove(window);
-                window.Dispose();
-            }
+            CloseEditorPreview(window => window.IsGroupProfile
+                && window.ProfileGroupData is not null
+                && string.Equals(window.ProfileGroupData.GID, msg.Group.Group.GID, StringComparison.Ordinal));
         }));
 
         Mediator.Subscribe<OpenSelfProfilePreviewMessage>(this, msg => RunOnFramework(() =>
         {
-            if (!_createdWindows.Exists(p => p is StandaloneProfileUi ui
-                && ui.Pair is null
-                && !ui.IsGroupProfile
-                && !ui.IsLightfinderContext
-                && string.Equals(ui.ProfileUserData.UID, msg.User.UID, StringComparison.Ordinal)))
-            {
-                var window = _uiFactory.CreateStandaloneProfileUi(msg.User);
-                _createdWindows.Add(window);
-                _windowSystem.AddWindow(window);
-            }
-        }));
-
-        Mediator.Subscribe<CloseSelfProfilePreviewMessage>(this, msg => RunOnFramework(() =>
-        {
             var window = _createdWindows.Find(p => p is StandaloneProfileUi ui
                 && ui.Pair is null
                 && !ui.IsGroupProfile
                 && !ui.IsLightfinderContext
-                && string.Equals(ui.ProfileUserData.UID, msg.User.UID, StringComparison.Ordinal));
-
-            if (window is not null)
+                && string.Equals(ui.ProfileUserData.UID, msg.User.UID, StringComparison.Ordinal)) as StandaloneProfileUi;
+            bool createdForEditor = _editorPreviewLease is { } currentLease
+                && currentLease.Window == window
+                && currentLease.CreatedForEditor;
+            if (window is null)
             {
-                _windowSystem.RemoveWindow(window);
-                _createdWindows.Remove(window);
-                window.Dispose();
+                window = _uiFactory.CreateStandaloneProfileUi(msg.User);
+                AddCreatedWindow(window);
+                createdForEditor = true;
             }
+
+            window.UpdateProfileUserData(msg.User);
+            window.IsOpen = true;
+            _editorPreviewLease = new ProfilePreviewLease(window, createdForEditor);
         }));
 
-        Mediator.Subscribe<OpenLightfinderProfileMessage>(this, msg => RunOnFramework(() =>
+        Mediator.Subscribe<CloseSelfProfilePreviewMessage>(this, msg => RunOnFramework(() =>
         {
-            if (!_createdWindows.Exists(p => p is StandaloneProfileUi ui && ui.IsLightfinderContext && string.Equals(ui.LightfinderCid, msg.HashedCid, StringComparison.Ordinal)))
-            {
-                var window = _uiFactory.CreateLightfinderProfileUi(msg.User, msg.HashedCid);
-                _createdWindows.Add(window);
-                _windowSystem.AddWindow(window);
-            }
-        }));
-
-        Mediator.Subscribe<OpenUserProfileMessage>(this, msg => RunOnFramework(() =>
-        {
-            if (!_createdWindows.Exists(p => p is StandaloneProfileUi ui
-                && !ui.IsLightfinderContext
-                && !ui.IsGroupProfile
-                && ui.Pair is null
-                && ui.ProfileUserData is not null
-                && string.Equals(ui.ProfileUserData.UID, msg.User.UID, StringComparison.Ordinal)))
-            {
-                var window = _uiFactory.CreateStandaloneProfileUi(msg.User);
-                _createdWindows.Add(window);
-                _windowSystem.AddWindow(window);
-            }
+            CloseEditorPreview(window => window.Pair is null
+                && !window.IsGroupProfile
+                && !window.IsLightfinderContext
+                && string.Equals(window.ProfileUserData.UID, msg.User.UID, StringComparison.Ordinal));
         }));
 
         Mediator.Subscribe<OpenSyncshellAdminPanel>(this, (msg) => RunOnFramework(() =>
@@ -155,9 +125,7 @@ public sealed class UiService : DisposableMediatorSubscriberBase
             if (!_createdWindows.Exists(p => p is SyncshellAdminUI ui
                 && string.Equals(ui.GroupFullInfo.GID, msg.GroupInfo.GID, StringComparison.Ordinal)))
             {
-                var window = _uiFactory.CreateSyncshellAdminUi(msg.GroupInfo);
-                _createdWindows.Add(window);
-                _windowSystem.AddWindow(window);
+                AddCreatedWindow(_uiFactory.CreateSyncshellAdminUi(msg.GroupInfo));
             }
         }));
 
@@ -168,9 +136,7 @@ public sealed class UiService : DisposableMediatorSubscriberBase
                 && ui.Pair is not null
                 && ui.Pair.UniqueIdent == resolvedPair.UniqueIdent))
             {
-                var window = _uiFactory.CreatePermissionPopupUi(resolvedPair);
-                _createdWindows.Add(window);
-                _windowSystem.AddWindow(window);
+                AddCreatedWindow(_uiFactory.CreatePermissionPopupUi(resolvedPair));
             }
         }));
 
@@ -183,18 +149,12 @@ public sealed class UiService : DisposableMediatorSubscriberBase
                 return;
             }
 
-            var window = _uiFactory.CreatePostingDetailUi(msg.Posting);
-            _createdWindows.Add(window);
-            _windowSystem.AddWindow(window);
+            AddCreatedWindow(_uiFactory.CreatePostingDetailUi(msg.Posting));
         }));
 
         Mediator.Subscribe<RemoveWindowMessage>(this, (msg) => RunOnFramework(() =>
         {
-            _windowSystem.RemoveWindow(msg.Window);
-            _createdWindows.Remove(msg.Window);
-            _registeredWindows.Remove(msg.Window);
-            _uiHiddenWindows.Remove(msg.Window);
-            msg.Window.Dispose();
+            RemoveManagedWindow(msg.Window);
         }));
     }
 
@@ -224,6 +184,8 @@ public sealed class UiService : DisposableMediatorSubscriberBase
             return;
         }
 
+        _disposeCts.Cancel();
+        _uiBuilder.Draw -= Draw;
         _windowSystem.RemoveAllWindows();
 
         foreach (var window in _createdWindows)
@@ -231,11 +193,152 @@ public sealed class UiService : DisposableMediatorSubscriberBase
             window.Dispose();
         }
 
-        _uiBuilder.Draw -= Draw;
+        _createdWindows.Clear();
+        _registeredWindows.Clear();
+        _editorPreviewLease = null;
+        _disposeCts.Dispose();
     }
 
     private void RunOnFramework(Action action)
-        => _ = _dalamudUtilService.RunOnFrameworkThread(action);
+    {
+        if (_disposeToken.IsCancellationRequested)
+            return;
+
+        _ = RunOnFrameworkAsync(action);
+    }
+
+    private async Task RunOnFrameworkAsync(Action action)
+    {
+        try
+        {
+            await _dalamudUtilService.RunOnFrameworkThread(action, _disposeToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (_disposeToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to process queued UI action");
+        }
+    }
+
+    private void HandleProfileOpenRequest(ProfileOpenRequestedMessage request)
+    {
+        long requestVersion = Interlocked.Increment(ref _latestProfileOpenRequest);
+        switch (request.Intent)
+        {
+            case ProfileOpenIntent.QuickProfile:
+                RunOnFramework(() =>
+                {
+                    if (requestVersion == Volatile.Read(ref _latestProfileOpenRequest))
+                        Mediator.Publish(new QuickProfileOpenMessage(request.User, request.Pair, request.LightfinderCid));
+                });
+                break;
+            case ProfileOpenIntent.FullProfile:
+                RunOnFramework(() => OpenFullProfile(request));
+                break;
+            default:
+                _ = OpenRequestedProfileAsync(request, requestVersion, _disposeToken);
+                break;
+        }
+    }
+
+    private async Task OpenRequestedProfileAsync(
+        ProfileOpenRequestedMessage request,
+        long requestVersion,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            LightlessUserProfileData profile = request.LightfinderCid is { } hashedCid
+                ? await _profileManager
+                    .GetLightfinderProfileAsync(hashedCid, cancellationToken)
+                    .ConfigureAwait(false)
+                : await _profileManager
+                    .GetLightlessUserProfileAsync(request.User, cancellationToken)
+                    .ConfigureAwait(false);
+            profile = ProfileEditorLayoutCoordinator.ApplyUserPreview(request.User.UID, profile);
+            cancellationToken.ThrowIfCancellationRequested();
+            RunOnFramework(() =>
+            {
+                if (cancellationToken.IsCancellationRequested)
+                    return;
+                if (requestVersion != Volatile.Read(ref _latestProfileOpenRequest))
+                    return;
+
+                if (profile.OpenMode == ProfileOpenMode.QuickPortrait && !profile.PortraitImage.IsEmpty)
+                    Mediator.Publish(new QuickProfileOpenMessage(request.User, request.Pair, request.LightfinderCid));
+                else
+                    OpenFullProfile(request);
+            });
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to open profile for {uid}", request.User.UID);
+        }
+    }
+
+    private void OpenFullProfile(ProfileOpenRequestedMessage request)
+    {
+        if (request.Pair is { } pair)
+            OpenFullProfile(pair);
+        else if (request.LightfinderCid is { } hashedCid)
+            OpenLightfinderProfile(request.User, hashedCid);
+        else
+            OpenUserProfile(request.User);
+    }
+
+    private void OpenFullProfile(Pair pair)
+    {
+        var existing = _createdWindows.Find(p => p is StandaloneProfileUi ui
+            && ui.Pair != null
+            && ui.Pair.UniqueIdent == pair.UniqueIdent) as StandaloneProfileUi;
+        if (existing is not null)
+        {
+            existing.IsOpen = true;
+            existing.BringToFront();
+            return;
+        }
+
+        AddCreatedWindow(_uiFactory.CreateStandaloneProfileUi(pair));
+    }
+
+    private void OpenUserProfile(UserData user)
+    {
+        var existing = _createdWindows.Find(p => p is StandaloneProfileUi ui
+            && !ui.IsLightfinderContext
+            && !ui.IsGroupProfile
+            && ui.Pair is null
+            && string.Equals(ui.ProfileUserData.UID, user.UID, StringComparison.Ordinal)) as StandaloneProfileUi;
+        if (existing is not null)
+        {
+            existing.UpdateProfileUserData(user);
+            existing.IsOpen = true;
+            existing.BringToFront();
+            ClaimEditorPreview(existing);
+            return;
+        }
+
+        AddCreatedWindow(_uiFactory.CreateStandaloneProfileUi(user));
+    }
+
+    private void OpenLightfinderProfile(UserData user, string hashedCid)
+    {
+        var existing = _createdWindows.Find(p => p is StandaloneProfileUi ui
+            && ui.IsLightfinderContext
+            && string.Equals(ui.LightfinderCid, hashedCid, StringComparison.Ordinal)) as StandaloneProfileUi;
+        if (existing is not null)
+        {
+            existing.IsOpen = true;
+            existing.BringToFront();
+            return;
+        }
+
+        AddCreatedWindow(_uiFactory.CreateLightfinderProfileUi(user, hashedCid));
+    }
 
     private void Draw()
     {
@@ -268,34 +371,87 @@ public sealed class UiService : DisposableMediatorSubscriberBase
 
     private void UpdateUiHideState(bool hideOtherUi)
     {
-        if (!hideOtherUi)
-        {
-            if (_uiHideActive)
-            {
-                foreach (var window in _uiHiddenWindows)
-                {
-                    window.IsOpen = true;
-                }
-
-                _uiHiddenWindows.Clear();
-                _uiHideActive = false;
-            }
-
+        if (_uiHideActive == hideOtherUi)
             return;
-        }
 
-        _uiHideActive = true;
+        _uiHideActive = hideOtherUi;
         foreach (var window in EnumerateManagedWindows())
         {
             if (window is ZoneChatUi)
                 continue;
 
-            if (!window.IsOpen)
-                continue;
-
-            _uiHiddenWindows.Add(window);
-            window.IsOpen = false;
+            if (hideOtherUi && window is QuickProfileUi quickProfile)
+                quickProfile.DismissTransientForUiHide();
+            window.IsTemporarilyHidden = hideOtherUi;
+            if (!hideOtherUi && window is EditProfileUi editor)
+                editor.ReopenEditorModals();
         }
+    }
+
+    private void AddCreatedWindow(WindowMediatorSubscriberBase window)
+    {
+        if (_uiHideActive && window is not ZoneChatUi)
+            window.IsTemporarilyHidden = true;
+
+        _createdWindows.Add(window);
+        _windowSystem.AddWindow(window);
+    }
+
+    private void RemoveManagedWindow(WindowMediatorSubscriberBase window)
+    {
+        bool created = _createdWindows.Remove(window);
+        bool registered = _registeredWindows.Remove(window);
+        if (!created && !registered)
+            return;
+
+        if (_editorPreviewLease is { } lease && lease.Window == window)
+        {
+            _editorPreviewLease = null;
+            StandaloneProfileUi preview = lease.Window;
+            if (preview.IsGroupProfile && preview.ProfileGroupData is { } group)
+                ProfileEditorLayoutCoordinator.Disable(group.GID);
+            else if (!preview.IsLightfinderContext && preview.Pair is null)
+                ProfileEditorLayoutCoordinator.Disable(preview.ProfileUserData.UID);
+        }
+        window.IsTemporarilyHidden = false;
+        _windowSystem.RemoveWindow(window);
+        window.Dispose();
+    }
+
+    private void OpenGroupProfilePreview(GroupData group)
+    {
+        var window = _createdWindows.Find(p => p is StandaloneProfileUi ui
+            && ui.IsGroupProfile
+            && ui.ProfileGroupData is not null
+            && string.Equals(ui.ProfileGroupData.GID, group.GID, StringComparison.Ordinal)) as StandaloneProfileUi;
+        bool createdForEditor = _editorPreviewLease is { } currentLease
+            && currentLease.Window == window
+            && currentLease.CreatedForEditor;
+        if (window is null)
+        {
+            window = _uiFactory.CreateStandaloneGroupProfileUi(group);
+            AddCreatedWindow(window);
+            createdForEditor = true;
+        }
+
+        window.IsOpen = true;
+        _editorPreviewLease = new ProfilePreviewLease(window, createdForEditor);
+    }
+
+    private void CloseEditorPreview(Func<StandaloneProfileUi, bool> matches)
+    {
+        if (_editorPreviewLease is not { } lease || !matches(lease.Window))
+            return;
+
+        _editorPreviewLease = null;
+        if (lease.CreatedForEditor)
+            RemoveManagedWindow(lease.Window);
+    }
+
+    private void ClaimEditorPreview(StandaloneProfileUi window)
+    {
+        if (_editorPreviewLease is { } lease && lease.Window == window && lease.CreatedForEditor)
+            _editorPreviewLease = lease with { CreatedForEditor = false };
     }
 
     private IEnumerable<WindowMediatorSubscriberBase> EnumerateManagedWindows()
@@ -310,4 +466,6 @@ public sealed class UiService : DisposableMediatorSubscriberBase
             yield return window;
         }
     }
+
+    private readonly record struct ProfilePreviewLease(StandaloneProfileUi Window, bool CreatedForEditor);
 }

@@ -13,4 +13,5 @@ public record LightlessGroupProfileData(
     ProfileHousingAddress? HousingAddress = null,
     ProfileWorldInfo? WorldInfo = null,
     ProfileTimeInfo? TimeInfo = null,
+    int? MemberCount = null,
     ProfileDataState State = ProfileDataState.Ready);

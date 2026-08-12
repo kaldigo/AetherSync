@@ -4,6 +4,7 @@ using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto;
 using LightlessSync.API.Dto.Chat;
 using LightlessSync.API.Dto.Group;
+using LightlessSync.API.Dto.Profile;
 using LightlessSync.API.Dto.User;
 using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.AspNetCore.SignalR.Client;
@@ -398,10 +399,15 @@ public partial class ApiController
             || (_serverManager.CurrentServer?.FullPause ?? false)
             || ServerState is ServerState.Disconnecting or ServerState.Disconnected or ServerState.Offline;
 
-    public async Task UserSetProfile(UserProfileDto userDescription)
+    public Task UserSetProfile(UserProfileDto userDescription)
+        => UserSetProfile(userDescription, CancellationToken.None);
+
+    public async Task UserSetProfile(UserProfileDto userDescription, CancellationToken cancellationToken)
     {
         CheckConnection();
-        await _lightlessHub!.InvokeAsync(nameof(UserSetProfile), userDescription).ConfigureAwait(false);
+        await _lightlessHub!
+            .InvokeAsync(nameof(UserSetProfile), userDescription, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     public async Task UserUpdateVanityColors(UserVanityColorsDto dto)

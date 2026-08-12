@@ -350,6 +350,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
 
     public override void OnClose()
     {
+        _idDisplayHandler.CancelQuickProfileHover();
         ForceReleaseFocus();
         _animatedHeader.ClearParticles();
         base.OnClose();
@@ -359,6 +360,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
     {
         using var profile = LightlessProfiler.Measure(ProfileZone.MainUIDraw);
         PruneInvalidDownloads();
+        _idDisplayHandler.BeginQuickProfileHoverFrame();
 
         var drawList = ImGui.GetWindowDrawList();
 
@@ -367,68 +369,75 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         var deltaTime = ImGui.GetIO().DeltaTime;
         var gradientInset = 4f * ImGuiHelpers.GlobalScale;
 
-        if (_apiController.ServerState is ServerState.Connected)
+        try
         {
-            var pairSnapshot = _pairUiService.GetSnapshot();
-
-            _animatedHeader.EnableParticles = _configService.Current.EnableParticleEffects;
-            _animatedHeader.EnableBottomGradient = true;
-            _animatedHeader.GradientOpacity = Math.Clamp(_configService.Current.MainWindowHeaderGradientOpacity, 0f, 1f);
-            _animatedHeader.GradientHeight = 250f;
-
-            var startCursorY = ImGui.GetCursorPosY();
-            _animatedHeader.DrawCached(_windowContentWidth, _textureProvider, (_, _) => { });
-            ImGui.SetCursorPosY(startCursorY);
-
-            if (!_chatConfigService.Current.UseCompactUiChat)
+            if (_apiController.ServerState is ServerState.Connected)
             {
-                if (_mainSection == CompactMainSection.Chat)
+                var pairSnapshot = _pairUiService.GetSnapshot();
+
+                _animatedHeader.EnableParticles = _configService.Current.EnableParticleEffects;
+                _animatedHeader.EnableBottomGradient = true;
+                _animatedHeader.GradientOpacity = Math.Clamp(_configService.Current.MainWindowHeaderGradientOpacity, 0f, 1f);
+                _animatedHeader.GradientHeight = 250f;
+
+                var startCursorY = ImGui.GetCursorPosY();
+                _animatedHeader.DrawCached(_windowContentWidth, _textureProvider, (_, _) => { });
+                ImGui.SetCursorPosY(startCursorY);
+
+                if (!_chatConfigService.Current.UseCompactUiChat)
                 {
-                    _mainSection = CompactMainSection.Pairs;
+                    if (_mainSection == CompactMainSection.Chat)
+                    {
+                        _mainSection = CompactMainSection.Pairs;
+                    }
                 }
-            }
 
-            Vector2 sidebarRailWindowPos;
-            Vector2 sidebarRailWindowSize;
-            _lightfinderOverlayMin = Vector2.Zero;
-            _lightfinderOverlayMax = Vector2.Zero;
-            _lightfinderOverlayDrawList = null;
-            _lightfinderSidebarButtonDrawList = null;
-            var bodyHeight = MathF.Max(1f, ImGui.GetContentRegionAvail().Y);
-            var availableBodyWidth = UiSharedService.GetWindowContentRegionWidth();
-            var sidebarWidth = _tabMenu.GetSidebarWidth();
-            var sidebarGap = style.ItemSpacing.X;
-            var mainColumnWidth = MathF.Max(1f, availableBodyWidth - sidebarWidth - sidebarGap);
+                Vector2 sidebarRailWindowPos;
+                Vector2 sidebarRailWindowSize;
+                _lightfinderOverlayMin = Vector2.Zero;
+                _lightfinderOverlayMax = Vector2.Zero;
+                _lightfinderOverlayDrawList = null;
+                _lightfinderSidebarButtonDrawList = null;
+                var bodyHeight = MathF.Max(1f, ImGui.GetContentRegionAvail().Y);
+                var availableBodyWidth = UiSharedService.GetWindowContentRegionWidth();
+                var sidebarWidth = _tabMenu.GetSidebarWidth();
+                var sidebarGap = style.ItemSpacing.X;
+                var mainColumnWidth = MathF.Max(1f, availableBodyWidth - sidebarWidth - sidebarGap);
 
-            if (IsCompactSidebarOnRight())
-            {
-                DrawCompactMainColumn(pairSnapshot, drawList, mainColumnWidth, bodyHeight, gradientInset, deltaTime);
+                if (IsCompactSidebarOnRight())
+                {
+                    DrawCompactMainColumn(pairSnapshot, drawList, mainColumnWidth, bodyHeight, gradientInset, deltaTime);
 
-                ImGui.SameLine(0f, sidebarGap);
-                DrawCompactSidebarColumn(pairSnapshot, drawList, sidebarWidth, bodyHeight, deltaTime, out sidebarRailWindowPos, out sidebarRailWindowSize);
+                    ImGui.SameLine(0f, sidebarGap);
+                    DrawCompactSidebarColumn(pairSnapshot, drawList, sidebarWidth, bodyHeight, deltaTime, out sidebarRailWindowPos, out sidebarRailWindowSize);
+                }
+                else
+                {
+                    DrawCompactSidebarColumn(pairSnapshot, drawList, sidebarWidth, bodyHeight, deltaTime, out sidebarRailWindowPos, out sidebarRailWindowSize);
+
+                    ImGui.SameLine(0f, sidebarGap);
+                    DrawCompactMainColumn(pairSnapshot, drawList, mainColumnWidth, bodyHeight, gradientInset, deltaTime);
+                }
+
+                DrawSidebarRailHighlight(drawList, sidebarRailWindowPos, sidebarRailWindowSize);
+                DrawLightfinderOverlayChrome();
+                using (ImRaii.PushId("group-pair-popup")) _selectPairsForGroupUi.Draw(pairSnapshot.DirectPairs);
+                using (ImRaii.PushId("group-syncshell-popup")) _selectSyncshellForTagUi.Draw(pairSnapshot.Groups);
+                using (ImRaii.PushId("group-pair-edit")) _renamePairTagUi.Draw();
+                using (ImRaii.PushId("group-syncshell-edit")) _renameSyncshellTagUi.Draw();
+                using (ImRaii.PushId("grouping-pair-popup")) _selectTagForPairUi.Draw();
+                using (ImRaii.PushId("grouping-syncshell-popup")) _selectTagForSyncshellUi.Draw();
             }
             else
             {
-                DrawCompactSidebarColumn(pairSnapshot, drawList, sidebarWidth, bodyHeight, deltaTime, out sidebarRailWindowPos, out sidebarRailWindowSize);
-
-                ImGui.SameLine(0f, sidebarGap);
-                DrawCompactMainColumn(pairSnapshot, drawList, mainColumnWidth, bodyHeight, gradientInset, deltaTime);
+                using var selune = Selune.Begin(_seluneBrush, drawList, ImGui.GetWindowPos(), ImGui.GetWindowSize());
+                using (ImRaii.PushId("disconnected-state")) DrawCompactDisconnectedStateScreen();
+                selune.DrawHighlightOnly(deltaTime);
             }
-
-            DrawSidebarRailHighlight(drawList, sidebarRailWindowPos, sidebarRailWindowSize);
-            DrawLightfinderOverlayChrome();
-            using (ImRaii.PushId("group-pair-popup")) _selectPairsForGroupUi.Draw(pairSnapshot.DirectPairs);
-            using (ImRaii.PushId("group-syncshell-popup")) _selectSyncshellForTagUi.Draw(pairSnapshot.Groups);
-            using (ImRaii.PushId("group-pair-edit")) _renamePairTagUi.Draw();
-            using (ImRaii.PushId("group-syncshell-edit")) _renameSyncshellTagUi.Draw();
-            using (ImRaii.PushId("grouping-pair-popup")) _selectTagForPairUi.Draw();
-            using (ImRaii.PushId("grouping-syncshell-popup")) _selectTagForSyncshellUi.Draw();
         }
-        else
+        finally
         {
-            using var selune = Selune.Begin(_seluneBrush, drawList, ImGui.GetWindowPos(), ImGui.GetWindowSize());
-            using (ImRaii.PushId("disconnected-state")) DrawCompactDisconnectedStateScreen();
-            selune.DrawHighlightOnly(deltaTime);
+            _idDisplayHandler.EndQuickProfileHoverFrame();
         }
 
         _lightFinderSyncshellRowRenderer.ProcessJoinRequest();
@@ -472,7 +481,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         {
             _lastSize = size;
             _lastPosition = pos;
-            Mediator.Publish(new CompactUiChange(_lastSize, _lastPosition));
+            Mediator.Publish(new CompactUiBoundsChangedMessage(_lastSize, _lastPosition));
         }
     }
 

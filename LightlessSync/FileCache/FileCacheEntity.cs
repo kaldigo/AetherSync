@@ -131,8 +131,15 @@ public class FileCacheEntity
 
     internal void SetResolvedPathRoot(string root, int prefixLength)
     {
+        var normalizedRoot = string.IsNullOrEmpty(root) ? null : FileCacheKey.NormalizePath(root);
+        if (_resolvedPathPrefixLength == prefixLength
+            && string.Equals(_resolvedPathRoot, normalizedRoot, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
         _resolvedPathPrefixLength = prefixLength;
-        _resolvedPathRoot = FileCacheKey.NormalizePath(root);
+        _resolvedPathRoot = normalizedRoot;
         Volatile.Write(ref _resolvedFilepath, null);
     }
 

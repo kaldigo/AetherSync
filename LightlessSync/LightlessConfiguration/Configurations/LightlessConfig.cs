@@ -61,10 +61,10 @@ public class LightlessConfig : ILightlessConfiguration
     public OnlinePairSortMode OnlinePairSortMode { get; set; } = OnlinePairSortMode.Alphabetical;
     public OfflinePairSortMode OfflinePairSortMode { get; set; } = OfflinePairSortMode.Alphabetical;
     public TextureFormatSortMode TextureFormatSortMode { get; set; } = TextureFormatSortMode.None;
-    public float ProfileDelay { get; set; } = 1.5f;
-    public bool ProfilePopoutRight { get; set; } = false;
+    public float QuickProfileHoverDelay { get; set; } = QuickProfileHoverSettings.DefaultDelaySeconds;
+    public bool QuickProfileOnRight { get; set; } = false;
     public bool ProfilesAllowNsfw { get; set; } = false;
-    public bool ProfilesShow { get; set; } = true;
+    public bool ShowQuickProfilesOnHover { get; set; } = true;
     public bool ShowSyncshellUsersInVisible { get; set; } = true;
     public bool ShowCharacterNameInsteadOfNotesForVisible { get; set; } = false;
     public bool ShowOfflineUsersSeparately { get; set; } = true;

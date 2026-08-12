@@ -13,6 +13,7 @@ public readonly record struct ImageAssetLimits(int MaxBytes, int MaxWidth, int M
     public static ImageAssetLimits Default { get; } = new(2 * 1024 * 1024, 2048, 2048);
     public static ImageAssetLimits Thumbnail { get; } = new(2 * 1024 * 1024, 512, 512);
     public static ImageAssetLimits Banner { get; } = new(2 * 1024 * 1024, 840, 260);
+    public static ImageAssetLimits Portrait { get; } = new(2000 * 1024, 512, 768);
 
     internal void Validate()
     {

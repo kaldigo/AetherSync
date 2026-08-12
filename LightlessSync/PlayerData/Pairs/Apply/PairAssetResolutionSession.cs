@@ -1,8 +1,8 @@
 using LightlessSync.API.Data;
 using LightlessSync.FileCache;
 using LightlessSync.Utils;
-using ObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
 using System.Collections.Concurrent;
+using ObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
 
 namespace LightlessSync.PlayerData.Pairs;
 
@@ -17,22 +17,17 @@ internal enum PairAssetResolutionStatus
 
 internal sealed class PairAssetResolutionPassCache
 {
-    public ConcurrentDictionary<string, FileCacheEntity> PrimaryFileCacheByHash { get; } = new(StringComparer.OrdinalIgnoreCase);
     public ConcurrentDictionary<string, IReadOnlyList<FileCacheEntity>> AllFileCachesByHash { get; } = new(StringComparer.OrdinalIgnoreCase);
     public ConcurrentDictionary<string, PairAssetHashResolutionState> HashResolutionStates { get; } = new(StringComparer.OrdinalIgnoreCase);
     public PairAssetHashResolutionState GetHashResolutionState(string hash)
         => HashResolutionStates.GetOrAdd(hash, static _ => new PairAssetHashResolutionState());
 
-    public void UpdatePrimaryFileCache(string hash, FileCacheEntity fileCache)
-    {
-        PrimaryFileCacheByHash[hash] = fileCache;
-        AllFileCachesByHash.TryRemove(hash, out _);
-    }
+    public void InvalidateFileEntries(string hash)
+        => AllFileCachesByHash.TryRemove(hash, out _);
 
     public void InvalidateHash(string hash)
     {
-        PrimaryFileCacheByHash.TryRemove(hash, out _);
-        AllFileCachesByHash.TryRemove(hash, out _);
+        InvalidateFileEntries(hash);
         HashResolutionStates.TryRemove(hash, out _);
     }
 }
@@ -50,7 +45,12 @@ internal sealed class PairAssetHashResolutionState
     private readonly Dictionary<string, bool> _pathExistence = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<(string Preference, string SourcePath), string?> _preferredResolvedPathsByKey = new();
 
-    public string SourcePath { get; private set; } = string.Empty;
+    public PairAssetHashResolutionState()
+    {
+        PathExistsCallback = PathExists;
+    }
+
+    public Func<string, bool> PathExistsCallback { get; }
 
     public void BeginResolutionPass()
     {
@@ -75,22 +75,6 @@ internal sealed class PairAssetHashResolutionState
         _pathExistence[path] = exists;
         return exists;
     }
-
-    public bool TryGetLiveSourcePath(out string path)
-    {
-        if (PathExists(SourcePath))
-        {
-            path = SourcePath;
-            return true;
-        }
-
-        SourcePath = string.Empty;
-        path = string.Empty;
-        return false;
-    }
-
-    public void UpdateSourcePath(string path)
-        => SourcePath = path ?? string.Empty;
 
     public bool TryGetActualCacheResolution(string extension, out string? path)
     {

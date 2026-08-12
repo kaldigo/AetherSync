@@ -286,7 +286,7 @@ internal class ContextMenuService : IHostedService
             return;
         }
 
-        _mediator.Publish(new OpenLightfinderProfileMessage(profileUser, hashedCid));
+        _mediator.Publish(new ProfileOpenRequestedMessage(profileUser, LightfinderCid: hashedCid));
     }
 
     private void Notify(string title, string message, NotificationType type, double durationSeconds)

@@ -60,8 +60,18 @@ public sealed class TextureDerivedCacheService
     }
 
     public string GetPreferredPath(string hash, string originalPath)
+        => GetPreferredPathCore(hash, originalPath, null);
+
+    internal string GetPreferredPath(string hash, string originalPath, Func<string, bool> pathExists)
+        => GetPreferredPathCore(hash, originalPath, pathExists);
+
+    private string GetPreferredPathCore(string hash, string originalPath, Func<string, bool>? pathExists)
         => _configService.Current.PreferXubc7TextureDownloads
-            ? _xubc7Paths.GetPreferredPath(hash, originalPath, () => TryGetExistingXubc7Path(hash, out var path) ? path : null)
+            ? _xubc7Paths.GetPreferredPath(
+                hash,
+                originalPath,
+                () => TryGetExistingXubc7Path(hash, out var path) ? path : null,
+                pathExists)
             : originalPath;
 
     public string GetXubc7Path(string hash)
