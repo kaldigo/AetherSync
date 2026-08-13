@@ -99,6 +99,7 @@ public record MoodlesReadyMessage : MessageBase;
 public record PetNamesReadyMessage : MessageBase;
 public record PetNamesMessage(string PetNicknamesData) : MessageBase;
 public record TrackedModResourceObservedMessage(ObjectKind ObjectKind, string GamePath, string FilePath, bool IsTransientManaged) : MessageBase;
+public record TrackedModStateChangedMessage(ObjectKind ObjectKind) : MessageBase;
 public record HonorificReadyMessage : MessageBase;
 public record TransientResourceChangedMessage(IntPtr Address) : MessageBase;
 public record HaltScanMessage(string Source) : SameThreadMessage;

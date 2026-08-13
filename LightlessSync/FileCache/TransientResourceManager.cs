@@ -98,59 +98,6 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
     private string PlayerPersistentDataKey => _dalamudUtil.GetPlayerName() + "_" + _dalamudUtil.GetHomeWorldId();
     private ConcurrentDictionary<ObjectKind, HashSet<string>> TransientResources { get; } = new();
 
-    public void CleanUpSemiTransientResources(ObjectKind objectKind, List<FileReplacement>? fileReplacement = null)
-    {
-        if (fileReplacement == null)
-        {
-            lock (_semiTransientResourcesLock)
-            {
-                var semiTransientResources = EnsureSemiTransientResourcesUnsafe();
-                if (semiTransientResources.TryGetValue(objectKind, out var value))
-                {
-                    value.Clear();
-                    PublishSemiTransientSnapshotUnsafe();
-                }
-            }
-            return;
-        }
-
-        List<string> removedGamePaths = [];
-        lock (_semiTransientResourcesLock)
-        {
-            var semiTransientResources = EnsureSemiTransientResourcesUnsafe();
-            if (!semiTransientResources.TryGetValue(objectKind, out var value))
-            {
-                return;
-            }
-
-            foreach (var replacement in fileReplacement.Where(p => !p.HasFileReplacement).SelectMany(p => p.GamePaths).ToList())
-            {
-                if (value.Remove(replacement))
-                {
-                    removedGamePaths.Add(replacement);
-                }
-            }
-
-            if (removedGamePaths.Count > 0)
-            {
-                PublishSemiTransientSnapshotUnsafe();
-            }
-        }
-
-        var removedPaths = 0;
-        foreach (var replacement in removedGamePaths)
-        {
-            removedPaths += PlayerConfig.RemovePath(replacement, objectKind);
-        }
-
-        if (removedPaths > 0)
-        {
-            Logger.LogTrace("Removed {amount} of SemiTransient paths during CleanUp, Saving from {name}", removedPaths, nameof(CleanUpSemiTransientResources));
-            // force reload semi transient resources
-            _configurationService.Save();
-        }
-    }
-
     public HashSet<string> GetSemiTransientResources(ObjectKind objectKind)
     {
         var snapshot = Volatile.Read(ref _semiTransientResourcesSnapshot);

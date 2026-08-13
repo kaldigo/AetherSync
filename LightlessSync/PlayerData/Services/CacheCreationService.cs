@@ -134,6 +134,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
         ApplyObjectKinds(batch.CreateCacheKinds, HandleCreateCacheForObjectKind);
         ApplyObjectKinds(batch.ClearCacheKinds, HandleClearCacheForObjectKind);
         ApplyObjectKinds(batch.ClassJobKinds, HandleClassJobChanged);
+        ApplyObjectKinds(batch.TrackedModStateKinds, HandleTrackedModStateChanged);
 
         if (batch.HasPenumbraStateChange)
         {
@@ -403,6 +404,14 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
         RequestImmediateTrackedModCacheUpdate(
             $"transient mod resources {objectKind}",
             objectKind);
+    }
+
+    private void HandleTrackedModStateChanged(ObjectKind objectKind)
+    {
+        if (_isZoning) return;
+
+        Logger.LogDebug("Observed transient mod mapping changed for {obj}, refreshing tracked mod state", objectKind);
+        RequestImmediateStateReseed([objectKind], $"observed transient mod mapping {objectKind}");
     }
 
     private void HandlePenumbraStateChanged()
@@ -1241,6 +1250,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
         _playerData.FileReplacements.TryGetValue(objectKind, out var currentReplacements);
         if (AreFileReplacementSetsEqual(currentReplacements, nextReplacements))
         {
+            SyncLocalModStateCache(objectKind);
             apiReplacements = [];
             return false;
         }

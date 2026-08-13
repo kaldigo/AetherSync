@@ -11,6 +11,7 @@ internal readonly record struct LocalOutboundChangeBatch(
     ObjectKind[] CreateCacheKinds,
     ObjectKind[] ClearCacheKinds,
     ObjectKind[] ClassJobKinds,
+    ObjectKind[] TrackedModStateKinds,
     nint[] CustomizePlusAddresses,
     bool HasUnknownCustomizePlusAddress,
     nint[] GlamourerAddresses,
@@ -34,6 +35,7 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
     private readonly HashSet<ObjectKind> _createCacheKinds = [];
     private readonly HashSet<ObjectKind> _clearCacheKinds = [];
     private readonly HashSet<ObjectKind> _classJobKinds = [];
+    private readonly HashSet<ObjectKind> _trackedModStateKinds = [];
     private readonly HashSet<nint> _customizePlusAddresses = [];
     private readonly HashSet<nint> _glamourerAddresses = [];
     private readonly HashSet<nint> _moodlesAddresses = [];
@@ -76,6 +78,7 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
         Mediator.Subscribe<MoodlesClearMessage>(this, _ => QueueMoodlesClear());
         Mediator.Subscribe<MoodlesReadyMessage>(this, _ => QueueMoodlesReadyRefresh());
         Mediator.Subscribe<PetNamesMessage>(this, msg => QueuePetNames(msg.PetNicknamesData));
+        Mediator.Subscribe<TrackedModStateChangedMessage>(this, msg => QueueTrackedModStateChanged(msg.ObjectKind));
         Mediator.Subscribe<TransientResourceChangedMessage>(this, msg => QueueTransientResource(msg.Address));
         Mediator.Subscribe<PenumbraModSettingChangedMessage>(this, msg => QueuePenumbraModSettingChange(msg.Change));
         Mediator.Subscribe<LocalModdedPathRefreshRequestedMessage>(this, _ => QueuePenumbraModdedPathRefresh());
@@ -131,6 +134,9 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
 
     private void QueueClearCache(ObjectKind objectKind)
         => QueueObjectKindChange(_clearCacheKinds, objectKind, PairChangeType.ModdedPaths);
+
+    private void QueueTrackedModStateChanged(ObjectKind objectKind)
+        => QueueObjectKindChange(_trackedModStateKinds, objectKind, PairChangeType.ModdedPaths);
 
     private void QueueCustomizePlus(nint? address)
     {
@@ -279,6 +285,7 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
                 [.. _createCacheKinds],
                 [.. _clearCacheKinds],
                 [.. _classJobKinds],
+                [.. _trackedModStateKinds],
                 [.. _customizePlusAddresses],
                 _hasUnknownCustomizePlusAddress,
                 [.. _glamourerAddresses],
@@ -343,6 +350,7 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
         _createCacheKinds.Clear();
         _clearCacheKinds.Clear();
         _classJobKinds.Clear();
+        _trackedModStateKinds.Clear();
         _customizePlusAddresses.Clear();
         _glamourerAddresses.Clear();
         _moodlesAddresses.Clear();

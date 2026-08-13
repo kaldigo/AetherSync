@@ -32,7 +32,6 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
 
     private readonly FileCacheManager _fileCacheManager;
     private readonly Dictionary<ObjectKind, Dictionary<string, CachedReplacement>> _cachedReplacements = [];
-    private readonly HashSet<ObjectKind> _invalidObjects = [];
     private readonly Lock _stateLock = new();
 
     public LocalPairModStateCache(
@@ -65,8 +64,7 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
     {
         lock (_stateLock)
         {
-            _cachedReplacements.Remove(objectKind);
-            _invalidObjects.Remove(objectKind);
+            _cachedReplacements[objectKind] = new(StringComparer.OrdinalIgnoreCase);
         }
     }
 
@@ -75,7 +73,6 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
         lock (_stateLock)
         {
             _cachedReplacements.Remove(objectKind);
-            _invalidObjects.Add(objectKind);
         }
     }
 
@@ -86,22 +83,7 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
     {
         lock (_stateLock)
         {
-            var state = new Dictionary<string, CachedReplacement>(StringComparer.OrdinalIgnoreCase);
-            foreach (var replacement in replacements)
-            {
-                AddSeededReplacement(state, replacement, activeTransientGamePaths);
-            }
-
-            if (state.Count == 0)
-            {
-                _cachedReplacements.Remove(objectKind);
-            }
-            else
-            {
-                _cachedReplacements[objectKind] = state;
-            }
-
-            _invalidObjects.Remove(objectKind);
+            ReplaceObjectStateUnsafe(objectKind, replacements, activeTransientGamePaths);
         }
     }
 
@@ -109,13 +91,12 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
     {
         lock (_stateLock)
         {
-            if (_invalidObjects.Contains(objectKind))
+            if (!_cachedReplacements.TryGetValue(objectKind, out var state))
             {
                 snapshot = default;
                 return false;
             }
 
-            _cachedReplacements.TryGetValue(objectKind, out var state);
             var localReplacements = BuildLocalReplacements(state);
             snapshot = new ObjectSnapshot(
                 localReplacements,
@@ -129,7 +110,6 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
         lock (_stateLock)
         {
             _cachedReplacements.Clear();
-            _invalidObjects.Clear();
         }
     }
 
@@ -137,8 +117,7 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
     {
         lock (_stateLock)
         {
-            if (_invalidObjects.Contains(objectKind)
-                || !_cachedReplacements.TryGetValue(objectKind, out var state)
+            if (!_cachedReplacements.TryGetValue(objectKind, out var state)
                 || state.Count == 0)
             {
                 return;
@@ -159,11 +138,6 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
                     state.Remove(key);
                 }
             }
-
-            if (state.Count == 0)
-            {
-                _cachedReplacements.Remove(objectKind);
-            }
         }
     }
 
@@ -171,6 +145,22 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
     {
         if (string.IsNullOrEmpty(message.GamePath) || string.IsNullOrEmpty(message.FilePath))
         {
+            return;
+        }
+
+        bool hasBaseline;
+        lock (_stateLock)
+        {
+            hasBaseline = _cachedReplacements.ContainsKey(message.ObjectKind);
+        }
+
+        if (!hasBaseline)
+        {
+            if (message.IsTransientManaged)
+            {
+                Mediator.Publish(new TrackedModStateChangedMessage(message.ObjectKind));
+            }
+
             return;
         }
 
@@ -186,27 +176,82 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
             if (!hashesByPath.TryGetValue(replacement.ResolvedPath, out var hash)
                 || string.IsNullOrEmpty(hash))
             {
+                if (message.IsTransientManaged)
+                {
+                    Mediator.Publish(new TrackedModStateChangedMessage(message.ObjectKind));
+                }
+
                 return;
             }
 
             replacement.Hash = hash;
         }
 
+        bool refreshTrackedState;
         lock (_stateLock)
         {
-            if (_invalidObjects.Contains(message.ObjectKind))
-            {
-                return;
-            }
-
             if (!_cachedReplacements.TryGetValue(message.ObjectKind, out var state))
             {
-                _cachedReplacements[message.ObjectKind] = state = new(StringComparer.OrdinalIgnoreCase);
+                refreshTrackedState = message.IsTransientManaged;
             }
+            else
+            {
+                string gamePath = FileReplacement.NormalizeGamePath(message.GamePath);
+                if (GetMatchingObservedReplacement(state, replacement, gamePath) is { } entry)
+                {
+                    SetTransientManaged(entry, gamePath, message.IsTransientManaged);
+                    return;
+                }
 
-            RemoveGamePaths(state, replacement.GamePaths);
-            AddReplacement(state, replacement, replacement.GamePaths, message.IsTransientManaged ? replacement.GamePaths : null);
+                RemoveGamePaths(state, replacement.GamePaths);
+                AddReplacement(state, replacement, replacement.GamePaths, message.IsTransientManaged ? replacement.GamePaths : null);
+                refreshTrackedState = message.IsTransientManaged;
+            }
         }
+
+        if (refreshTrackedState)
+        {
+            Mediator.Publish(new TrackedModStateChangedMessage(message.ObjectKind));
+        }
+    }
+
+    private static CachedReplacement? GetMatchingObservedReplacement(
+        Dictionary<string, CachedReplacement> state,
+        FileReplacement replacement,
+        string gamePath)
+    {
+        string key = BuildReplacementKey(replacement.IsFileSwap, replacement.ResolvedPath);
+        return state.TryGetValue(key, out CachedReplacement? entry)
+            && entry.GamePaths.Contains(gamePath)
+            && (entry.IsFileSwap || string.Equals(entry.Hash, replacement.Hash, StringComparison.OrdinalIgnoreCase))
+            ? entry
+            : null;
+    }
+
+    private static void SetTransientManaged(CachedReplacement entry, string gamePath, bool isTransientManaged)
+    {
+        if (isTransientManaged)
+        {
+            entry.TransientManagedGamePaths.Add(gamePath);
+        }
+        else
+        {
+            entry.TransientManagedGamePaths.Remove(gamePath);
+        }
+    }
+
+    private void ReplaceObjectStateUnsafe(
+        ObjectKind objectKind,
+        IReadOnlyCollection<FileReplacement> replacements,
+        IReadOnlySet<string> activeTransientGamePaths)
+    {
+        var state = new Dictionary<string, CachedReplacement>(StringComparer.OrdinalIgnoreCase);
+        foreach (var replacement in replacements)
+        {
+            AddSeededReplacement(state, replacement, activeTransientGamePaths);
+        }
+
+        _cachedReplacements[objectKind] = state;
     }
 
     private static void AddSeededReplacement(

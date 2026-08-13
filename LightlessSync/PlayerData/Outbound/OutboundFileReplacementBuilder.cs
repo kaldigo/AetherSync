@@ -72,7 +72,6 @@ internal sealed class OutboundFileReplacementBuilder
         foreach (KeyValuePair<ObjectKind, ReplacementCapture> entry in captures)
         {
             AddTransientReplacements(entry.Value, resolvedTransientPaths);
-            _transientResourceManager.CleanUpSemiTransientResources(entry.Key, [.. entry.Value.Replacements]);
             entry.Value.Replacements = NormalizeReplacements(entry.Value.Replacements);
         }
 
