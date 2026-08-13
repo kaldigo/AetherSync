@@ -6,6 +6,10 @@ internal static class ProfileImageInput
     public const int PreviewMaxDimension = 2048;
     private const int MaxSourceBytes = 16 * 1024 * 1024;
     private const int MaxSourceDimension = 4096;
+    private static readonly ImageAssetLimits SourceLimits = new(
+        MaxSourceBytes,
+        MaxSourceDimension,
+        MaxSourceDimension);
 
     public static ImageAssetLimits PreviewLimits { get; } = new(20 * 1024 * 1024, PreviewMaxDimension, PreviewMaxDimension);
 
@@ -28,9 +32,7 @@ internal static class ProfileImageInput
             stream,
             MaxSourceBytes,
             cancellationToken).ConfigureAwait(false);
-        ImageAssetLoader.Validate(
-            bytes,
-            new ImageAssetLimits(MaxSourceBytes, MaxSourceDimension, MaxSourceDimension));
+        ImageAssetLoader.Validate(bytes, SourceLimits);
 
         return await Task.Run(
             () => ProfileImageProcessor.CreateSource(bytes, cancellationToken),

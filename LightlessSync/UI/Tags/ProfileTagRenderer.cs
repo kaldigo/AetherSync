@@ -25,14 +25,18 @@ internal static class ProfileTagRenderer
         IReadOnlyList<ProfileTagDefinition> tags,
         Vector2 screenMin,
         float availableWidth,
-        in ProfileTagRenderContext context)
+        in ProfileTagRenderContext context,
+        int maxCount = int.MaxValue)
     {
         availableWidth = MathF.Max(1f, availableWidth);
         float x = screenMin.X;
         float y = screenMin.Y;
         float rowHeight = 0f;
+        int rendered = 0;
         foreach (ProfileTagDefinition tag in tags)
         {
+            if (rendered >= maxCount)
+                break;
             if (!tag.HasContent)
                 continue;
 
@@ -47,6 +51,7 @@ internal static class ProfileTagRenderer
             RenderTag(tag, new Vector2(x, y), context);
             x += size.X + context.Style.ItemSpacing.X;
             rowHeight = MathF.Max(rowHeight, size.Y);
+            rendered++;
         }
 
         return new Vector2(availableWidth, (y - screenMin.Y) + rowHeight);

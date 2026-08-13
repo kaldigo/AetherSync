@@ -18,6 +18,7 @@ internal sealed class ProfileMediaClient
 
     private readonly HttpClient _httpClient;
     private readonly Func<CancellationToken, Task<string?>> _getToken;
+    private readonly Func<bool> _isConnected;
     private readonly Func<ProfileMediaCapabilitiesDto?> _getCapabilities;
     private readonly Func<Uri> _getBaseUri;
 
@@ -29,7 +30,8 @@ internal sealed class ProfileMediaClient
         : this(
             httpClient,
             tokenProvider.GetOrUpdateToken,
-            () => apiController.IsConnected ? apiController.ServerCapabilities.ProfileMedia : null,
+            () => apiController.IsConnected,
+            () => apiController.ServerCapabilities.ProfileMedia,
             () => ResolveBaseUri(serverManager.CurrentApiUrl))
     {
     }
@@ -37,16 +39,18 @@ internal sealed class ProfileMediaClient
     internal ProfileMediaClient(
         HttpClient httpClient,
         Func<CancellationToken, Task<string?>> getToken,
+        Func<bool> isConnected,
         Func<ProfileMediaCapabilitiesDto?> getCapabilities,
         Func<Uri> getBaseUri)
     {
         _httpClient = httpClient;
         _getToken = getToken;
+        _isConnected = isConnected;
         _getCapabilities = getCapabilities;
         _getBaseUri = getBaseUri;
     }
 
-    public string? UnavailableReason => GetUnavailableReason(_getCapabilities());
+    public string? UnavailableReason => GetUnavailableReason(_isConnected(), _getCapabilities());
 
     public Task UploadUserImageAsync(
         ProfileImageKind kind,
@@ -54,10 +58,10 @@ internal sealed class ProfileMediaClient
         CancellationToken cancellationToken)
     {
         ValidateImagePayload(image);
-        return SendWithoutResponseAsync(
+        return SendBytesWithoutResponseAsync(
             HttpMethod.Put,
             $"{RoutePrefix}/user/{GetSlot(kind, allowPortrait: true)}",
-            new ByteArrayContent(image),
+            image,
             "application/octet-stream",
             cancellationToken);
     }
@@ -81,10 +85,10 @@ internal sealed class ProfileMediaClient
         if (string.IsNullOrWhiteSpace(groupId))
             throw new ArgumentException("The syncshell ID is required.", nameof(group));
         ValidateImagePayload(image);
-        return SendWithoutResponseAsync(
+        return SendBytesWithoutResponseAsync(
             HttpMethod.Put,
             $"{RoutePrefix}/group/{Uri.EscapeDataString(groupId)}/{GetSlot(kind, allowPortrait: false)}",
-            new ByteArrayContent(image),
+            image,
             "application/octet-stream",
             cancellationToken);
     }
@@ -149,18 +153,20 @@ internal sealed class ProfileMediaClient
         if (payload.Length > MaxFrameResponseBytes)
             throw new ProfileMediaRequestException("The portrait frame exceeds the server request limit.");
 
-        return SendWithoutResponseAsync(
+        return SendBytesWithoutResponseAsync(
             HttpMethod.Put,
             $"{RoutePrefix}/user/portrait-frame",
-            new ByteArrayContent(payload),
+            payload,
             "application/json",
             cancellationToken);
     }
 
-    internal static string? GetUnavailableReason(ProfileMediaCapabilitiesDto? capabilities)
+    internal static string? GetUnavailableReason(bool isConnected, ProfileMediaCapabilitiesDto? capabilities)
     {
-        if (capabilities is null)
+        if (!isConnected)
             return "Connect to Lightless to edit profile images.";
+        if (capabilities is null)
+            return "This server does not support profile image editing.";
         if (!capabilities.Supported)
             return "This server does not support profile image editing.";
         if (capabilities.ContractVersion != ProfileMediaCapabilitiesDto.CurrentContractVersion)
@@ -190,7 +196,7 @@ internal sealed class ProfileMediaClient
     private ProfileMediaCapabilitiesDto RequireCapabilities()
     {
         ProfileMediaCapabilitiesDto? capabilities = _getCapabilities();
-        string? unavailableReason = GetUnavailableReason(capabilities);
+        string? unavailableReason = GetUnavailableReason(_isConnected(), capabilities);
         if (unavailableReason is not null)
             throw new ProfileMediaRequestException(unavailableReason);
 
@@ -204,15 +210,26 @@ internal sealed class ProfileMediaClient
         string? contentType,
         CancellationToken cancellationToken)
     {
+        RequireCapabilities();
         using HttpRequestMessage request = new(method, BuildUri(path))
         {
             Content = content,
         };
-        RequireCapabilities();
         if (contentType is not null)
             request.Content!.Headers.ContentType = new MediaTypeHeaderValue(contentType);
 
         using HttpResponseMessage response = await SendAsync(request, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task SendBytesWithoutResponseAsync(
+        HttpMethod method,
+        string path,
+        byte[] payload,
+        string contentType,
+        CancellationToken cancellationToken)
+    {
+        using ByteArrayContent content = new(payload);
+        await SendWithoutResponseAsync(method, path, content, contentType, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<HttpResponseMessage> SendAsync(

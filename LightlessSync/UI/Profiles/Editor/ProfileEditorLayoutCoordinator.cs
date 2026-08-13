@@ -1,10 +1,8 @@
-using System;
-using System.Numerics;
-using System.Threading;
 using Dalamud.Bindings.ImGui;
 using LightlessSync.API.Dto.Profile;
 using LightlessSync.Services.Images;
 using LightlessSync.Services.Profiles;
+using System.Numerics;
 
 namespace LightlessSync.UI;
 
@@ -63,9 +61,7 @@ internal static class ProfileEditorLayoutCoordinator
         ImageAsset? portraitImage,
         ImageAsset? portraitFrameImage,
         ProfileColorsInfo? colors,
-        ProfileHousingAddress? housingAddress,
-        ProfileWorldInfo? worldInfo,
-        ProfileTimeInfo? timeInfo,
+        ProfileLocationInfo location,
         ProfileLayoutMode layout,
         ProfileOpenMode openMode)
     {
@@ -76,9 +72,7 @@ internal static class ProfileEditorLayoutCoordinator
                 portraitImage,
                 portraitFrameImage,
                 colors,
-                housingAddress,
-                worldInfo,
-                timeInfo,
+                location,
                 layout,
                 openMode);
         }
@@ -95,9 +89,7 @@ internal static class ProfileEditorLayoutCoordinator
             PortraitImage = preview.PortraitImage ?? profile.PortraitImage,
             PortraitFrameImage = preview.PortraitFrameImage ?? profile.PortraitFrameImage,
             Colors = preview.Colors,
-            HousingAddress = preview.HousingAddress,
-            WorldInfo = preview.WorldInfo,
-            TimeInfo = preview.TimeInfo,
+            Location = preview.Location,
             Layout = preview.Layout,
             OpenMode = preview.OpenMode
         };
@@ -106,13 +98,11 @@ internal static class ProfileEditorLayoutCoordinator
     public static void SetGroupPreview(
         string gid,
         ProfileColorsInfo? colors,
-        ProfileHousingAddress? housingAddress,
-        ProfileWorldInfo? worldInfo,
-        ProfileTimeInfo? timeInfo)
+        ProfileLocationInfo location)
     {
         using var _ = Gate.EnterScope();
         if (string.Equals(_activeKey, gid, StringComparison.Ordinal))
-            _groupPreview = new GroupProfilePreview(colors, housingAddress, worldInfo, timeInfo);
+            _groupPreview = new GroupProfilePreview(colors, location);
     }
 
     public static LightlessGroupProfileData ApplyGroupPreview(string gid, LightlessGroupProfileData profile)
@@ -124,9 +114,7 @@ internal static class ProfileEditorLayoutCoordinator
         return profile with
         {
             Colors = preview.Colors,
-            HousingAddress = preview.HousingAddress,
-            WorldInfo = preview.WorldInfo,
-            TimeInfo = preview.TimeInfo
+            Location = preview.Location
         };
     }
 
@@ -205,17 +193,13 @@ internal static class ProfileEditorLayoutCoordinator
         ImageAsset? PortraitImage,
         ImageAsset? PortraitFrameImage,
         ProfileColorsInfo? Colors,
-        ProfileHousingAddress? HousingAddress,
-        ProfileWorldInfo? WorldInfo,
-        ProfileTimeInfo? TimeInfo,
+        ProfileLocationInfo Location,
         ProfileLayoutMode Layout,
         ProfileOpenMode OpenMode);
 
     private readonly record struct GroupProfilePreview(
         ProfileColorsInfo? Colors,
-        ProfileHousingAddress? HousingAddress,
-        ProfileWorldInfo? WorldInfo,
-        ProfileTimeInfo? TimeInfo);
+        ProfileLocationInfo Location);
 }
 
 internal enum LinkedProfileWindow

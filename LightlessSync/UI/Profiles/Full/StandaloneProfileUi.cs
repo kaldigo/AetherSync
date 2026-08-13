@@ -10,8 +10,8 @@ using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Images;
 using LightlessSync.Services.Mediator;
-using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.Services.Profiles;
+using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI.Services;
 using LightlessSync.UI.Style;
 using LightlessSync.UI.Tags;
@@ -262,6 +262,7 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Error during standalone profile draw");
+            IsOpen = false;
         }
     }
 
@@ -410,35 +411,12 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             secondaryHeaderLines.Add(new ProfileHeaderLine(defaultSubtitle, false, true));
         }
 
-        if (profile.WorldInfo is { } worldInfo)
-        {
-            var worldLine = _uiSharedService.FormatProfileWorld(worldInfo);
-            if (!string.IsNullOrWhiteSpace(worldLine))
-                secondaryHeaderLines.Add(new ProfileHeaderLine(worldLine, false, true, null, ProfileLocationText.WorldIconId));
-        }
-
-        if (!_isLightfinderContext && profile.HousingAddress is { } housing)
-        {
-            var housingLine = ProfileLocationText.FormatHousing(housing);
-            if (!string.IsNullOrWhiteSpace(housingLine))
-            {
-                var housingTooltip = ProfileLocationText.FormatHousingTooltip(housing);
-                secondaryHeaderLines.Add(new ProfileHeaderLine(housingLine, false, true, housing.IconId, IconTooltip: housingTooltip));
-            }
-        }
-
-        if (profile.TimeInfo is { } timeInfo)
-        {
-            var timeLine = ProfileLocationText.FormatTime(timeInfo);
-            if (!string.IsNullOrWhiteSpace(timeLine))
-                secondaryHeaderLines.Add(new ProfileHeaderLine(timeLine, false, true, null, ProfileLocationText.TimeIconId, IconTooltip: ProfileLocationText.FormatTimeTooltip(timeInfo, isGroup: false)));
-
-            if (timeInfo.HasDayAvailability)
-            {
-                var dayMask = ProfileTimeInfo.NormalizeDaysMask(timeInfo.AvailableDaysMask);
-                secondaryHeaderLines.Add(new ProfileHeaderLine(string.Empty, false, true, DayAvailabilityMask: dayMask));
-            }
-        }
+        AddLocationHeaderLines(
+            secondaryHeaderLines,
+            profile.WorldInfo,
+            _isLightfinderContext ? null : profile.HousingAddress,
+            profile.TimeInfo,
+            isGroup: false);
 
         var bannerTexture = _bannerTextureWrap ?? _textureWrap ?? _supporterTextureWrap;
 
@@ -895,6 +873,59 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         return true;
     }
 
+    private void AddLocationHeaderLines(
+        List<ProfileHeaderLine> lines,
+        ProfileWorldInfo? worldInfo,
+        ProfileHousingAddress? housingAddress,
+        ProfileTimeInfo? timeInfo,
+        bool isGroup)
+    {
+        if (worldInfo is { } world)
+        {
+            string worldLine = _uiSharedService.FormatProfileWorld(world);
+            if (!string.IsNullOrWhiteSpace(worldLine))
+                lines.Add(new ProfileHeaderLine(worldLine, false, true, null, ProfileLocationText.WorldIconId));
+        }
+
+        if (housingAddress is { } housing)
+        {
+            string housingLine = ProfileLocationText.FormatHousing(housing);
+            if (!string.IsNullOrWhiteSpace(housingLine))
+            {
+                lines.Add(new ProfileHeaderLine(
+                    housingLine,
+                    false,
+                    true,
+                    housing.IconId,
+                    IconTooltip: ProfileLocationText.FormatHousingTooltip(housing)));
+            }
+        }
+
+        if (timeInfo is not { } time)
+            return;
+
+        string timeLine = ProfileLocationText.FormatTime(time);
+        if (!string.IsNullOrWhiteSpace(timeLine))
+        {
+            lines.Add(new ProfileHeaderLine(
+                timeLine,
+                false,
+                true,
+                null,
+                ProfileLocationText.TimeIconId,
+                IconTooltip: ProfileLocationText.FormatTimeTooltip(time, isGroup)));
+        }
+
+        if (time.HasDayAvailability)
+        {
+            lines.Add(new ProfileHeaderLine(
+                string.Empty,
+                false,
+                true,
+                DayAvailabilityMask: ProfileTimeInfo.NormalizeDaysMask(time.AvailableDaysMask)));
+        }
+    }
+
     private void RenderMacroIconLine(ProfileHeaderLine line, ProfileRenderContext context, ImGuiStylePtr style)
     {
         if (!line.MacroIconId.HasValue)
@@ -1147,35 +1178,12 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         else
             secondaryHeaderLines.Add(new ProfileHeaderLine("Unknown Owner", false, true));
 
-        if (profile.WorldInfo is { } worldInfo)
-        {
-            var worldLine = _uiSharedService.FormatProfileWorld(worldInfo);
-            if (!string.IsNullOrWhiteSpace(worldLine))
-                secondaryHeaderLines.Add(new ProfileHeaderLine(worldLine, false, true, null, ProfileLocationText.WorldIconId));
-        }
-
-        if (profile.HousingAddress is { } housing)
-        {
-            var housingLine = ProfileLocationText.FormatHousing(housing);
-            if (!string.IsNullOrWhiteSpace(housingLine))
-            {
-                var housingTooltip = ProfileLocationText.FormatHousingTooltip(housing);
-                secondaryHeaderLines.Add(new ProfileHeaderLine(housingLine, false, true, housing.IconId, IconTooltip: housingTooltip));
-            }
-        }
-
-        if (profile.TimeInfo is { } timeInfo)
-        {
-            var timeLine = ProfileLocationText.FormatTime(timeInfo);
-            if (!string.IsNullOrWhiteSpace(timeLine))
-                secondaryHeaderLines.Add(new ProfileHeaderLine(timeLine, false, true, null, ProfileLocationText.TimeIconId, IconTooltip: ProfileLocationText.FormatTimeTooltip(timeInfo, isGroup: true)));
-
-            if (timeInfo.HasDayAvailability)
-            {
-                var dayMask = ProfileTimeInfo.NormalizeDaysMask(timeInfo.AvailableDaysMask);
-                secondaryHeaderLines.Add(new ProfileHeaderLine(string.Empty, false, true, DayAvailabilityMask: dayMask));
-            }
-        }
+        AddLocationHeaderLines(
+            secondaryHeaderLines,
+            profile.WorldInfo,
+            profile.HousingAddress,
+            profile.TimeInfo,
+            isGroup: true);
 
         float descriptionExtraOffsetFactor = groupInfo?.Owner is not null ? 0.6f : 0f;
         var bannerTexture = _bannerTextureWrap ?? _textureWrap;

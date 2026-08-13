@@ -1,5 +1,4 @@
 using Lifestream.Enums;
-using System.Collections.Generic;
 
 namespace LightlessSync.Services.Profiles;
 

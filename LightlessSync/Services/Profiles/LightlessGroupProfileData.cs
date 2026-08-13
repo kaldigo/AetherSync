@@ -10,8 +10,11 @@ public record LightlessGroupProfileData(
     string Description,
     IReadOnlyList<int> Tags,
     ProfileColorsInfo? Colors = null,
-    ProfileHousingAddress? HousingAddress = null,
-    ProfileWorldInfo? WorldInfo = null,
-    ProfileTimeInfo? TimeInfo = null,
+    ProfileLocationInfo Location = default,
     int? MemberCount = null,
-    ProfileDataState State = ProfileDataState.Ready);
+    ProfileDataState State = ProfileDataState.Ready)
+{
+    public ProfileHousingAddress? HousingAddress => Location.Housing;
+    public ProfileWorldInfo? WorldInfo => Location.World;
+    public ProfileTimeInfo? TimeInfo => Location.Time;
+}

@@ -202,7 +202,6 @@ namespace LightlessSync.UI
             if (tags.Count > 0)
             {
                 bool expanded = cardSize.Y >= QuickProfileHeight * scale * 1.08f;
-                IReadOnlyList<ProfileTagDefinition> visibleTags = tags.Take(expanded ? 6 : 4).ToList();
                 Vector4 tagBackground = new(0.08f, 0.08f, 0.1f, 0.82f);
                 if (customAccent.HasValue)
                 {
@@ -225,7 +224,7 @@ namespace LightlessSync.UI
                     _uiSharedService.GetIconOrNull,
                     _logger);
                 Vector2 tagStart = new(cardMin.X + padding, cursorY);
-                Vector2 tagSize = ProfileTagRenderer.RenderWrapped(visibleTags, tagStart, contentWidth, tagContext);
+                Vector2 tagSize = ProfileTagRenderer.RenderWrapped(tags, tagStart, contentWidth, tagContext, expanded ? 6 : 4);
                 cursorY += tagSize.Y + style.ItemSpacing.Y;
             }
 

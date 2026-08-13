@@ -126,7 +126,7 @@ public partial class EditProfileUi
         UiSharedService.Tab("##GroupProfileEditorTopSections", GroupTopSectionOptions, ref selected);
         _selectedGroupTopSection = selected;
 
-        if (_selectedGroupTopSection == EditorTopSection.Profile || _selectedGroupTopSection == EditorTopSection.Vanity)
+        if (_selectedGroupTopSection == EditorTopSection.Profile)
             DrawSectionRowSeparator(scale);
         else
             ImGuiHelpers.ScaledDummy(6f);
@@ -137,9 +137,6 @@ public partial class EditProfileUi
                 DrawGroupGuidelinesSection(scale);
                 break;
             case EditorTopSection.Profile:
-                DrawGroupProfileSectionInterface(profile, scale);
-                break;
-            case EditorTopSection.Vanity:
                 DrawGroupProfileSectionInterface(profile, scale);
                 break;
         }
@@ -225,7 +222,7 @@ public partial class EditProfileUi
             ref _savedGroupColors,
             SubmitGroupProfileColors,
             ApplyGroupProfileColorState,
-            UpdateLiveGroupProfileColors,
+            UpdateGroupProfilePreview,
             scale);
     }
 
@@ -236,19 +233,16 @@ public partial class EditProfileUi
 
         string? backgroundHex = _groupBackgroundEnabled ? UIColors.RgbaToHex(_groupBackgroundColor) : null;
         string? accentHex = _groupAccentEnabled ? UIColors.RgbaToHex(_groupAccentColor) : null;
-        var payloadBackground = _groupBackgroundEnabled ? backgroundHex : string.Empty;
-        var payloadAccent = _groupAccentEnabled ? accentHex : string.Empty;
         GroupData group = _groupInfo.Group;
 
         await SubmitGroupUpdateAsync(
             group,
-            new ProfileUpdate(Colors: new LightlessSync.API.Dto.Profile.ProfileColorsDto(payloadBackground, payloadAccent)),
+            new ProfileUpdate(Colors: ProfileDtoMapper.ToDto(
+                _groupBackgroundEnabled,
+                backgroundHex,
+                _groupAccentEnabled,
+                accentHex)),
             "update syncshell profile colors").ConfigureAwait(false);
-    }
-
-    private void UpdateLiveGroupProfileColors(bool backgroundEnabled, Vector4 backgroundColor, bool accentEnabled, Vector4 accentColor)
-    {
-        UpdateGroupProfilePreview();
     }
 
     private void ApplyGroupProfileColorState(ProfileColorState? state)
@@ -273,7 +267,7 @@ public partial class EditProfileUi
             ref _groupHousingLocked,
             ref _savedGroupHousing,
             SubmitGroupHousingAddress,
-            UpdateLiveGroupProfileHousingAddress,
+            UpdateGroupProfilePreview,
             ImGuiHelpers.GlobalScale);
     }
 
@@ -286,7 +280,7 @@ public partial class EditProfileUi
             ref _groupWorldId,
             ref _savedGroupWorld,
             SubmitGroupWorldInfo,
-            UpdateLiveGroupProfileWorldInfo,
+            UpdateGroupProfilePreview,
             ImGuiHelpers.GlobalScale);
     }
 
@@ -304,23 +298,8 @@ public partial class EditProfileUi
             ref _groupTimeDaysMask,
             ref _savedGroupTime,
             SubmitGroupTimeInfo,
-            UpdateLiveGroupProfileTimeInfo,
+            UpdateGroupProfilePreview,
             ImGuiHelpers.GlobalScale);
-    }
-
-    private void UpdateLiveGroupProfileHousingAddress(ProfileHousingAddress? address)
-    {
-        UpdateGroupProfilePreview();
-    }
-
-    private void UpdateLiveGroupProfileWorldInfo(ProfileWorldInfo? worldInfo)
-    {
-        UpdateGroupProfilePreview();
-    }
-
-    private void UpdateLiveGroupProfileTimeInfo(ProfileTimeInfo? timeInfo)
-    {
-        UpdateGroupProfilePreview();
     }
 
     private void SubmitGroupWorldInfo(ProfileWorldInfo? worldInfo)
@@ -330,13 +309,9 @@ public partial class EditProfileUi
 
         GroupData group = _groupInfo.Group;
 
-        var payload = worldInfo.HasValue
-            ? new LightlessSync.API.Dto.Profile.ProfileWorldDto(worldInfo.Value.DataCenterId, worldInfo.Value.WorldId)
-            : new LightlessSync.API.Dto.Profile.ProfileWorldDto(null, null);
-
         _ = SubmitGroupUpdateAsync(
             group,
-            new ProfileUpdate(World: payload),
+            new ProfileUpdate(World: ProfileDtoMapper.ToDto(worldInfo)),
             "update syncshell profile world");
     }
 
@@ -347,20 +322,9 @@ public partial class EditProfileUi
 
         GroupData group = _groupInfo.Group;
 
-        var payload = timeInfo.HasValue
-            ? new LightlessSync.API.Dto.Profile.ProfileTimeDto(
-                timeInfo.Value.UtcOffsetMinutes,
-                timeInfo.Value.Use24Hour,
-                timeInfo.Value.HasPlayWindow,
-                timeInfo.Value.PlayWindowStartMinutes,
-                timeInfo.Value.PlayWindowEndMinutes,
-                timeInfo.Value.HasDayAvailability,
-                timeInfo.Value.AvailableDaysMask)
-            : new LightlessSync.API.Dto.Profile.ProfileTimeDto();
-
         _ = SubmitGroupUpdateAsync(
             group,
-            new ProfileUpdate(Time: payload),
+            new ProfileUpdate(Time: ProfileDtoMapper.ToDto(timeInfo)),
             "update syncshell profile time");
     }
 
@@ -371,17 +335,9 @@ public partial class EditProfileUi
 
         GroupData group = _groupInfo.Group;
 
-        var payload = address.HasValue
-            ? new LightlessSync.API.Dto.Profile.ProfileHousingDto(
-                (int)address.Value.District,
-                address.Value.Ward,
-                address.Value.Plot,
-                address.Value.IsLocked)
-            : new LightlessSync.API.Dto.Profile.ProfileHousingDto();
-
         _ = SubmitGroupUpdateAsync(
             group,
-            new ProfileUpdate(Housing: payload),
+            new ProfileUpdate(Housing: ProfileDtoMapper.ToDto(address)),
             "update syncshell profile housing");
     }
 
@@ -404,22 +360,23 @@ public partial class EditProfileUi
         ProfileEditorLayoutCoordinator.SetGroupPreview(
             _groupInfo.Group.GID,
             colors,
-            CreateHousingAddress(
-                _groupHousingEnabled,
-                _groupHousingDistrict,
-                _groupHousingWard,
-                _groupHousingPlot,
-                _groupHousingLocked),
-            CreateWorldInfo(_groupWorldEnabled, _groupWorldDataCenterId, _groupWorldId),
-            CreateTimeInfo(
-                _groupTimeEnabled,
-                _groupTimeOffsetMinutes,
-                _groupTimeUse24Hour,
-                _groupPlayWindowEnabled,
-                _groupPlayWindowStartMinutes,
-                _groupPlayWindowEndMinutes,
-                _groupTimeDaysEnabled,
-                _groupTimeDaysMask));
+            new ProfileLocationInfo(
+                CreateHousingAddress(
+                    _groupHousingEnabled,
+                    _groupHousingDistrict,
+                    _groupHousingWard,
+                    _groupHousingPlot,
+                    _groupHousingLocked),
+                CreateWorldInfo(_groupWorldEnabled, _groupWorldDataCenterId, _groupWorldId),
+                CreateTimeInfo(
+                    _groupTimeEnabled,
+                    _groupTimeOffsetMinutes,
+                    _groupTimeUse24Hour,
+                    _groupPlayWindowEnabled,
+                    _groupPlayWindowStartMinutes,
+                    _groupPlayWindowEndMinutes,
+                    _groupTimeDaysEnabled,
+                    _groupTimeDaysMask)));
     }
 
     private void DrawGroupProfileImageControls()

@@ -497,40 +497,33 @@ public class LightlessProfileManager : MediatorSubscriberBase
     private ImageAsset GetEmbeddedAsset(string name, string imageBase64)
         => _imageAssets.GetEmbedded($"profile:{name}", () => DecodeImageData(imageBase64));
 
-    private ImageAsset GetRemoteAsset(string scope, string? url, string? revision, ImageAsset fallback, ImageAssetLimits limits)
-        => _imageAssets.GetRemote(scope, url, revision, fallback, limits);
-
     private LightlessUserProfileData CreateUserProfile(UserData data, UserProfileDto profile, string? assetScope = null)
     {
         assetScope ??= $"user:{data.UID}";
-        ImageAsset avatar = GetRemoteAsset(
+        ImageAsset avatar = _imageAssets.GetRemote(
             $"{assetScope}:avatar",
             profile.ProfilePictureUrl,
             profile.ProfilePictureETag,
             _defaultProfileUserData.AvatarImage,
             ImageAssetLimits.Thumbnail);
-        ImageAsset banner = GetRemoteAsset(
+        ImageAsset banner = _imageAssets.GetRemote(
             $"{assetScope}:banner",
             profile.BannerPictureUrl,
             profile.BannerPictureETag,
             _defaultProfileUserData.BannerImage,
             ImageAssetLimits.Banner);
-        ImageAsset portrait = GetRemoteAsset(
+        ImageAsset portrait = _imageAssets.GetRemote(
             $"{assetScope}:portrait",
             profile.PortraitPictureUrl,
             profile.PortraitPictureETag,
             ImageAsset.Empty,
             ImageAssetLimits.Portrait);
-        ImageAsset portraitFrame = GetRemoteAsset(
+        ImageAsset portraitFrame = _imageAssets.GetRemote(
             $"{assetScope}:portrait-frame",
             profile.PortraitFrameUrl,
             profile.PortraitFrameETag,
             ImageAsset.Empty,
             ImageAssetLimits.Portrait);
-        ProfileColorsInfo? colors = profile.Colors is null
-            ? null
-            : new ProfileColorsInfo(profile.Colors.BackgroundColorHex, profile.Colors.AccentColorHex);
-
         return new LightlessUserProfileData(
             IsFlagged: profile.Disabled,
             IsNSFW: profile.IsNSFW ?? false,
@@ -540,32 +533,26 @@ public class LightlessProfileManager : MediatorSubscriberBase
             PortraitFrameImage: portraitFrame,
             Description: profile.Description ?? string.Empty,
             Tags: profile.Tags ?? _emptyTagSet,
-            Colors: colors,
-            HousingAddress: BuildHousingAddress(profile.Housing),
-            WorldInfo: BuildWorldInfo(profile.World),
-            TimeInfo: BuildTimeInfo(profile.Time),
+            Colors: ProfileDtoMapper.FromDto(profile.Colors),
+            Location: ProfileDtoMapper.FromDto(profile.Housing, profile.World, profile.Time),
             Layout: portrait.IsEmpty ? ProfileLayoutMode.Standard : profile.Layout ?? ProfileLayoutMode.Standard,
             OpenMode: portrait.IsEmpty ? ProfileOpenMode.FullProfile : profile.OpenMode ?? ProfileOpenMode.FullProfile);
     }
 
     private LightlessGroupProfileData CreateGroupProfile(GroupData data, GroupProfileDto profile)
     {
-        ImageAsset avatar = GetRemoteAsset(
+        ImageAsset avatar = _imageAssets.GetRemote(
             $"group:{data.GID}:avatar",
             profile.PictureUrl,
             profile.PictureETag,
             _defaultProfileGroupData.AvatarImage,
             ImageAssetLimits.Thumbnail);
-        ImageAsset banner = GetRemoteAsset(
+        ImageAsset banner = _imageAssets.GetRemote(
             $"group:{data.GID}:banner",
             profile.BannerUrl,
             profile.BannerETag,
             _defaultProfileGroupData.BannerImage,
             ImageAssetLimits.Banner);
-        ProfileColorsInfo? colors = profile.Colors is null
-            ? null
-            : new ProfileColorsInfo(profile.Colors.BackgroundColorHex, profile.Colors.AccentColorHex);
-
         return new LightlessGroupProfileData(
             IsDisabled: profile.IsDisabled ?? false,
             IsNSFW: profile.IsNsfw ?? false,
@@ -573,10 +560,8 @@ public class LightlessProfileManager : MediatorSubscriberBase
             BannerImage: banner,
             Description: profile.Description ?? string.Empty,
             Tags: profile.Tags ?? _emptyTagSet,
-            Colors: colors,
-            HousingAddress: BuildHousingAddress(profile.Housing),
-            WorldInfo: BuildWorldInfo(profile.World),
-            TimeInfo: BuildTimeInfo(profile.Time),
+            Colors: ProfileDtoMapper.FromDto(profile.Colors),
+            Location: ProfileDtoMapper.FromDto(profile.Housing, profile.World, profile.Time),
             MemberCount: profile.MemberCount);
     }
 
@@ -589,7 +574,6 @@ public class LightlessProfileManager : MediatorSubscriberBase
             _userRetryAfter.TryRemove(data, out _);
             if (_userProfiles.TryRemove(data, out LightlessUserProfileData? profile))
                 RemoveImages(profile.AvatarImage, profile.BannerImage, profile.PortraitImage, profile.PortraitFrameImage);
-
         }
     }
 
@@ -657,63 +641,6 @@ public class LightlessProfileManager : MediatorSubscriberBase
         _imageAssets.Remove(bannerImage);
         _imageAssets.Remove(portraitImage);
         _imageAssets.Remove(portraitFrameImage);
-    }
-
-    private static ProfileHousingAddress? BuildHousingAddress(LightlessSync.API.Dto.Profile.ProfileHousingDto? dto)
-    {
-        if (dto is null)
-            return null;
-        if (!dto.District.HasValue || !dto.Ward.HasValue || !dto.Plot.HasValue)
-            return null;
-
-        if (!Enum.IsDefined(typeof(ProfileHousingDistrict), dto.District.Value))
-            return null;
-
-        var district = (ProfileHousingDistrict)dto.District.Value;
-        var ward = Math.Clamp(dto.Ward.Value, 1, 30);
-        var plot = Math.Clamp(dto.Plot.Value, 1, 60);
-        var size = ProfileHousingAddress.GetSize(district, plot);
-        var isLocked = dto.IsLocked ?? false;
-        return new ProfileHousingAddress(district, ward, plot, size, isLocked);
-    }
-
-    private static ProfileWorldInfo? BuildWorldInfo(LightlessSync.API.Dto.Profile.ProfileWorldDto? dto)
-    {
-        if (dto is null)
-            return null;
-        if (!dto.DataCenterId.HasValue || !dto.WorldId.HasValue)
-            return null;
-        if (dto.DataCenterId.Value == 0 || dto.WorldId.Value == 0)
-            return null;
-
-        return new ProfileWorldInfo(dto.DataCenterId.Value, dto.WorldId.Value);
-    }
-
-    private static ProfileTimeInfo? BuildTimeInfo(LightlessSync.API.Dto.Profile.ProfileTimeDto? dto)
-    {
-        if (dto is null)
-            return null;
-        if (!dto.UtcOffsetMinutes.HasValue)
-            return null;
-
-        var utcOffset = dto.UtcOffsetMinutes.Value;
-        if (utcOffset < ProfileTimeInfo.MinUtcOffsetMinutes || utcOffset > ProfileTimeInfo.MaxUtcOffsetMinutes)
-            return null;
-
-        var use24Hour = dto.Use24Hour ?? true;
-        var hasPlayWindow = dto.HasPlayWindow ?? false;
-        var playStart = dto.PlayWindowStartMinutes ?? 0;
-        var playEnd = dto.PlayWindowEndMinutes ?? 0;
-        if (hasPlayWindow && (!ProfileTimeInfo.IsValidTime(playStart) || !ProfileTimeInfo.IsValidTime(playEnd)))
-            return null;
-
-        var hasDays = dto.HasDayAvailability ?? false;
-        var daysMask = dto.DaysMask ?? ProfileTimeInfo.AllDaysMask;
-        daysMask = ProfileTimeInfo.NormalizeDaysMask(daysMask);
-        if (hasDays && daysMask == 0)
-            return null;
-
-        return new ProfileTimeInfo(utcOffset, use24Hour, hasPlayWindow, playStart, playEnd, hasDays, daysMask);
     }
 
     public Task<UserData?> LoadLightfinderProfileAsync(string hashedCid)
