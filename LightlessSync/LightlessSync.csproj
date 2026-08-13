@@ -166,7 +166,7 @@
   <Target Name="CopyCompactorWorker"
           BeforeTargets="DefaultDalamudPackagerDebug;DefaultDalamudPackagerRelease">
     <PropertyGroup>
-      <CompactorWorkerOutputPath>$(MSBuildProjectDirectory)\..\LightlessCompactorWorker\bin\$(Platform)\$(Configuration)\net10.0\win-x64</CompactorWorkerOutputPath>
+      <CompactorWorkerOutputPath>$(MSBuildProjectDirectory)\..\LightlessCompactorWorker\bin\$(Configuration)\net10.0\win-x64</CompactorWorkerOutputPath>
     </PropertyGroup>
   <ItemGroup>
       <CompactorWorkerRequiredFiles Include="$(CompactorWorkerOutputPath)\LightlessCompactorWorker.exe;
