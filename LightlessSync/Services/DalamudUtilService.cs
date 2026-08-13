@@ -1131,24 +1131,35 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         if (IsLoggedIn)
             return;
 
-        _ = RunOnFrameworkThread(InitializeClientLogin);
+        _ = RunOnFrameworkThread(InitializeClientLoginFromCurrentPlayer);
     }
 
-    private unsafe void InitializeClientLogin()
+    private unsafe void InitializeClientLoginFromCurrentPlayer()
     {
-        if (IsLoggedIn)
+        if (!NativeGameObjectUtils.TryGetLocalPlayer(out var localPlayer))
             return;
 
-        IsLoggedIn = true;
-        _lastZone = _clientState.TerritoryType;
-        if (NativeGameObjectUtils.TryGetLocalPlayer(out var localPlayer))
+        InitializeClientLogin(localPlayer);
+    }
+
+    private unsafe void InitializeClientLogin(Character* localPlayer)
+    {
+        if (IsLoggedIn
+            || !_clientState.IsLoggedIn
+            || localPlayer == null
+            || !_playerState.IsLoaded
+            || _playerState.ContentId == 0)
         {
-            _lastWorldId = localPlayer->CurrentWorld;
-            _classJobId = localPlayer->CharacterData.ClassJob;
-            Utils.PtrGuard.CalibrateFromPlayerAddress((nint)localPlayer, IsWine);
+            return;
         }
 
+        _lastZone = _clientState.TerritoryType;
+        _lastWorldId = localPlayer->CurrentWorld;
+        _classJobId = localPlayer->CharacterData.ClassJob;
+        Utils.PtrGuard.CalibrateFromPlayerAddress((nint)localPlayer, IsWine);
+
         RefreshCachedCid();
+        IsLoggedIn = true;
         Mediator.Publish(new DalamudLoginMessage());
     }
 
@@ -1241,9 +1252,13 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
             ? localPlayerCandidate
             : null;
         var clientLoggedIn = _clientState.IsLoggedIn;
-        if (clientLoggedIn && !IsLoggedIn)
+        if (clientLoggedIn
+            && !IsLoggedIn
+            && localPlayer != null
+            && _playerState.IsLoaded
+            && _playerState.ContentId != 0)
         {
-            InitializeClientLogin();
+            InitializeClientLogin(localPlayer);
         }
 
         if (localPlayer != null && ((GameObject*)localPlayer)->IsDead() && _condition[ConditionFlag.BoundByDuty])
