@@ -29,7 +29,10 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
     private readonly EventSubscriber _penumbraInit;
     private readonly EventSubscriber _penumbraDispose;
     private readonly EventSubscriber<bool> _penumbraEnabledChanged;
+    private readonly EventSubscriber<string> _penumbraModAdded;
+    private readonly EventSubscriber<string> _penumbraModDeleted;
     private readonly EventSubscriber<string, bool> _penumbraModDirectoryChanged;
+    private readonly EventSubscriber<string, string> _penumbraModMoved;
     private readonly EventSubscriber<ModSettingChange, Guid, string, bool> _penumbraModSettingChanged;
 
     private bool _shownPenumbraUnavailable;
@@ -50,7 +53,10 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
         _penumbraInit = Initialized.Subscriber(pluginInterface, HandlePenumbraInitialized);
         _penumbraDispose = Disposed.Subscriber(pluginInterface, HandlePenumbraDisposed);
         _penumbraEnabledChanged = EnabledChange.Subscriber(pluginInterface, HandlePenumbraEnabledChanged);
+        _penumbraModAdded = ModAdded.Subscriber(pluginInterface, modDirectory => Mediator.Publish(new PenumbraModAddedMessage(modDirectory)));
+        _penumbraModDeleted = ModDeleted.Subscriber(pluginInterface, modDirectory => Mediator.Publish(new PenumbraModDeletedMessage(modDirectory)));
         _penumbraModDirectoryChanged = ModDirectoryChanged.Subscriber(pluginInterface, HandlePenumbraModDirectoryChanged);
+        _penumbraModMoved = ModMoved.Subscriber(pluginInterface, (previous, current) => Mediator.Publish(new PenumbraModMovedMessage(previous, current)));
         _penumbraModSettingChanged = ModSettingChanged.Subscriber(pluginInterface, HandlePenumbraModSettingChanged);
         _collections = RegisterInterop(new PenumbraCollections(logger, pluginInterface, dalamudUtil, mediator));
         _resources = RegisterInterop(new PenumbraResource(logger, pluginInterface, dalamudUtil, mediator));
@@ -261,10 +267,10 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
 
     private void HandlePenumbraInitialized()
     {
-        Mediator.Publish(new PenumbraInitializedMessage());
+        CheckAPI();
         CheckModDirectory();
         _redraw.RequestImmediateRedraw(0, RedrawType.Redraw);
-        CheckAPI();
+        Mediator.Publish(new PenumbraInitializedMessage());
     }
 
     private void HandlePenumbraDisposed()
@@ -308,12 +314,17 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
         }
 
         _penumbraModSettingChanged.Dispose();
+        _penumbraModMoved.Dispose();
         _penumbraModDirectoryChanged.Dispose();
+        _penumbraModDeleted.Dispose();
+        _penumbraModAdded.Dispose();
         _penumbraEnabledChanged.Dispose();
         _penumbraDispose.Dispose();
         _penumbraInit.Dispose();
     }
 
     private static string NormalizeModDirectory(string? path)
-        => string.IsNullOrWhiteSpace(path) ? string.Empty : path.ToLowerInvariant();
+        => string.IsNullOrWhiteSpace(path)
+            ? string.Empty
+            : Path.TrimEndingDirectorySeparator(path);
 }

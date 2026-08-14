@@ -11,7 +11,7 @@ internal readonly record struct OutboundResourceTarget(ObjectKind Kind, ushort O
 internal sealed class OutboundFileReplacementBuilder
 {
     private const int MaxTransientResolvedEntries = 1000;
-    private static readonly HashSet<string> AllowedFileExtensions = new(CacheMonitor.AllowedFileExtensions, StringComparer.OrdinalIgnoreCase);
+    private static readonly HashSet<string> AllowedFileExtensions = new(FileInventoryPolicy.AllowedFileExtensions, StringComparer.OrdinalIgnoreCase);
 
     private readonly FileCacheManager _fileCacheManager;
     private readonly IpcManager _ipcManager;

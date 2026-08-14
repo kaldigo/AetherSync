@@ -3972,6 +3972,10 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                         Crypto.DetectAlgo(fileHash),
                         cancellationToken).ConfigureAwait(false);
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
                 Logger.LogWarning(ex, "Error hashing downloaded file {file}", stagingPath);
@@ -4031,6 +4035,10 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                     }
                 }
             }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {

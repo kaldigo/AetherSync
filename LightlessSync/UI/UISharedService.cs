@@ -1645,12 +1645,10 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
             ImGui.TextUnformatted("Scan is running");
             ImGui.TextUnformatted("Current Progress:");
             ImGui.SameLine();
-            ImGui.TextUnformatted(_cacheMonitor.TotalFiles == 1
+            ImGui.TextUnformatted(_cacheMonitor.TotalFiles == 0
                 ? "Collecting files"
-                : $"Processing {_cacheMonitor.CurrentFileProgress}/{_cacheMonitor.TotalFilesStorage} from storage ({_cacheMonitor.TotalFiles} scanned in)");
-            AttachToolTip("Note: it is possible to have more files in storage than scanned in, " +
-                "this is due to the scanner normally ignoring those files but the game loading them in and using them on your character, so they get " +
-                "added to the local storage.");
+                : $"Reconciling {_cacheMonitor.CurrentFileProgress}/{_cacheMonitor.TotalFiles} files ({_cacheMonitor.TotalFilesStorage} indexed)");
+            AttachToolTip("Compares files found on disk with the existing file cache index.");
         }
         else if (_cacheMonitor.HaltScanLocks.Any(f => f.Value > 0))
         {

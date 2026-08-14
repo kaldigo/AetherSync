@@ -18,7 +18,7 @@ using System.Text;
 
 namespace LightlessSync.FileCache;
 
-public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
+public sealed partial class FileCacheManager : IHostedService, IMediatorSubscriber
 {
     public readonly record struct ClearLocalCacheResult(int RemovedEntries, int DeletedFiles, int DeletedDirectories);
 
@@ -1966,7 +1966,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     {
         var newPrefixedPath = NormalizeToPrefixedPath(newPath);
         if (string.IsNullOrEmpty(newPrefixedPath)
-            || string.Equals(entry.PrefixedFilePath, newPrefixedPath, StringComparison.OrdinalIgnoreCase))
+            || string.Equals(entry.PrefixedFilePath, newPrefixedPath, StringComparison.Ordinal))
         {
             return false;
         }
@@ -1994,7 +1994,8 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
                     replacement.MarkContentHashVerified();
                 }
 
-                if (_fileCacheIndex.TryGetByPath(newPrefixedPath, out var existing))
+                if (_fileCacheIndex.TryGetByPath(newPrefixedPath, out var existing)
+                    && !ReferenceEquals(existing, current))
                 {
                     RemoveHashedFileInternal(
                         existing.Hash,

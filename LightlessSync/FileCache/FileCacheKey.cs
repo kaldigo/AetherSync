@@ -4,6 +4,32 @@ namespace LightlessSync.FileCache;
 
 internal static class FileCacheKey
 {
+    public static bool TryGetPenumbraScope(string? path, out string scope)
+    {
+        scope = string.Empty;
+        if (string.IsNullOrEmpty(path)
+            || !path.StartsWith(FileCacheManager.PenumbraPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var remainder = path.AsSpan(FileCacheManager.PenumbraPrefix.Length);
+        while (!remainder.IsEmpty && remainder[0] is '\\' or '/')
+        {
+            remainder = remainder[1..];
+        }
+        var separator = remainder.IndexOfAny('\\', '/');
+        var directory = separator < 0 ? remainder : remainder[..separator];
+        if (directory.IsEmpty)
+        {
+            scope = FileCacheManager.PenumbraPrefix;
+            return true;
+        }
+
+        scope = string.Concat(FileCacheManager.PenumbraPrefix, "\\", directory);
+        return true;
+    }
+
     public static string NormalizeHash(string? hash)
     {
         if (string.IsNullOrWhiteSpace(hash))
