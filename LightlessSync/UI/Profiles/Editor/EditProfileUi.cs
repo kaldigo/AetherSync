@@ -69,25 +69,6 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         "Shadow"
     };
     private const string _imageFileDialogFilter = "Images{.png,.jpg,.jpeg,.webp,.bmp}";
-    private static readonly UiSharedService.TabOption<EditorTopSection>[] UserTopSectionOptions =
-    [
-        new UiSharedService.TabOption<EditorTopSection>("Guidelines", EditorTopSection.Guidelines),
-        new UiSharedService.TabOption<EditorTopSection>("Profile", EditorTopSection.Profile),
-        new UiSharedService.TabOption<EditorTopSection>("Vanity", EditorTopSection.Vanity),
-    ];
-    private static readonly UiSharedService.TabOption<EditorTopSection>[] GroupTopSectionOptions =
-    [
-        new UiSharedService.TabOption<EditorTopSection>("Guidelines", EditorTopSection.Guidelines),
-        new UiSharedService.TabOption<EditorTopSection>("Profile", EditorTopSection.Profile),
-    ];
-    private static readonly UiSharedService.TabOption<ProfileSection>[] ProfileSectionOptions =
-    [
-        new UiSharedService.TabOption<ProfileSection>("Media", ProfileSection.Media),
-        new UiSharedService.TabOption<ProfileSection>("Details", ProfileSection.Details),
-        new UiSharedService.TabOption<ProfileSection>("Style", ProfileSection.Style),
-        new UiSharedService.TabOption<ProfileSection>("Location", ProfileSection.Location),
-        new UiSharedService.TabOption<ProfileSection>("Visibility", ProfileSection.Visibility),
-    ];
     private readonly List<int> _tagEditorSelection;
     private int[] _profileTagIds = [];
     private readonly List<SeStringUtils.SeStringSegment> _tagPreviewSegments = [];
@@ -97,33 +78,13 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         Group
     }
 
-    private enum EditorTopSection
-    {
-        Guidelines,
-        Profile,
-        Vanity
-    }
-
-    private enum ProfileSection
-    {
-        Media,
-        Details,
-        Style,
-        Location,
-        Visibility
-    }
-
     private ProfileEditorMode _mode = ProfileEditorMode.User;
     private int _profileOpenVersion;
-    private EditorTopSection _selectedTopSection = EditorTopSection.Profile;
-    private EditorTopSection _selectedGroupTopSection = EditorTopSection.Profile;
-    private ProfileSection _selectedProfileSection = ProfileSection.Media;
-    private ProfileSection _selectedGroupProfileSection = ProfileSection.Media;
     private GroupFullInfoDto? _groupInfo;
     private bool _groupIsNsfw;
-    private bool _groupIsDisabled;
+    private bool _groupIsHidden;
     private bool _groupServerIsNsfw;
-    private bool _groupServerIsDisabled;
+    private bool _groupServerIsHidden;
     private bool _groupVisibilityInitialized;
     private bool _groupProfileInitialized;
     private bool _groupColorsInitialized;
@@ -134,7 +95,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
     private bool _groupAccentEnabled;
     private Vector4 _groupBackgroundColor = DefaultProfileBackgroundFallback;
     private Vector4 _groupAccentColor = DefaultProfileAccentColor;
-    private ProfileColorState? _savedGroupColors;
+    private ProfileEditorColors? _savedGroupColors;
     private bool _groupHousingEnabled;
     private ProfileHousingDistrict _groupHousingDistrict = ProfileHousingDistrict.Mist;
     private int _groupHousingWard = 1;
@@ -163,7 +124,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
     private UserData? _selfProfileUserData;
     private string _descriptionText = string.Empty;
     private IDalamudTextureWrap? _portraitTexture;
-    private ImageAsset _localPortraitPreviewAsset;
+    private readonly ProfileMediaDraft _profileMediaDraft = new();
     private string _profileDescription = string.Empty;
     private bool _showProfileImageError = false;
     private bool _showBannerImageError = false;
@@ -193,12 +154,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
     private bool _isNsfwInitialized;
     private bool _isNsfw;
     private bool _profileColorsInitialized;
-    private bool _profileLayoutInitialized;
-    private ProfileLayoutMode _profileLayout;
-    private ProfileLayoutMode _savedProfileLayout;
-    private bool _profileOpenModeInitialized;
-    private ProfileOpenMode _profileOpenMode;
-    private ProfileOpenMode _savedProfileOpenMode;
+    private readonly ProfilePresentationDraft _presentationDraft = new();
     private bool _profileHousingInitialized;
     private bool _profileWorldInitialized;
     private bool _profileTimeInitialized;
@@ -239,8 +195,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
 
     private sealed record VanityState(bool TextEnabled, bool GlowEnabled, Vector4 TextColor, Vector4 GlowColor);
     private VanityState? _savedVanity;
-    private sealed record ProfileColorState(bool BackgroundEnabled, Vector4 BackgroundColor, bool AccentEnabled, Vector4 AccentColor);
-    private ProfileColorState? _savedProfileColors;
+    private ProfileEditorColors? _savedProfileColors;
     private readonly SemaphoreSlim _profileUpdateLock = new(1, 1);
 
     internal EditProfileUi(ILogger<EditProfileUi> logger, LightlessMediator mediator,
@@ -248,7 +203,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         LightlessProfileManager lightlessProfileManager, PerformanceCollectorService performanceCollectorService,
         DalamudUtilService dalamudUtilService, NotificationService notificationService,
         ImageAssetService imageAssets, ProfileMediaClient profileMediaClient)
-        : base(logger, mediator, "Lightless Sync Edit Profile###LightlessSyncEditProfileUI", performanceCollectorService)
+        : base(logger, mediator, "Profile Editor###LightlessSyncEditProfileUI", performanceCollectorService)
     {
         IsOpen = false;
         var editorSize = ProfileEditorLayoutCoordinator.GetEditorSize(1f);
@@ -313,8 +268,18 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
                 return;
             }
 
-            UpdateProfilePresentationPreview();
+            UpdateUserProfilePreview();
             Mediator.Publish(new ProfileOpenRequestedMessage(message.User, Intent: ProfileOpenIntent.QuickProfile));
+        });
+        Mediator.Subscribe<ProfileEditorSaveRequestedMessage>(this, _message =>
+        {
+            if (_editorSessionActive && IsOpen)
+                _ = SaveProfileChangesAsync();
+        });
+        Mediator.Subscribe<ProfileEditorRevertRequestedMessage>(this, _message =>
+        {
+            if (_editorSessionActive && IsOpen)
+                RevertProfileChanges();
         });
     }
 
@@ -325,8 +290,8 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
     {
         if (_profileImageEditorSession is not null)
             _profileImageEditorModal.Open();
-        if (_portraitFrameSessionStart is not null)
-            _portraitFrameEditorModal.Open();
+        if (_frameSessionStart is not null)
+            _frameEditorModal.Open();
     }
 
     private void LoadVanity()
@@ -361,14 +326,12 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
 
     private void ResetUserEditorState()
     {
-        ReleaseLocalPortraitPreview();
-        ReleaseLocalPortraitFramePreview();
-        _selectedTopSection = EditorTopSection.Profile;
-        _selectedProfileSection = ProfileSection.Media;
+        ReleaseProfileMediaDraft();
+        ReleaseProfileFramePreviews();
+        _selectedUserPage = ProfileEditorPage.Media;
         _isNsfwInitialized = false;
         _profileColorsInitialized = false;
-        _profileLayoutInitialized = false;
-        _profileOpenModeInitialized = false;
+        _presentationDraft.Clear();
         _profileHousingInitialized = false;
         _profileWorldInitialized = false;
         _profileTimeInitialized = false;
@@ -381,6 +344,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         _showBannerImageError = false;
         _showPortraitImageError = false;
         _availableTagPage = 0;
+        _profileChangesSaving = false;
         RestoreVanityState();
     }
 
@@ -418,6 +382,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
                 var user = _selfProfileUserData ?? loadedUser;
                 _selfProfileUserData = user;
                 ProfileEditorLayoutCoordinator.Enable(user.UID);
+                ProfileEditorPreviewStore.Enable(user.UID);
                 ProfileEditorLayoutCoordinator.EnsureAnchor(ImGui.GetMainViewport().WorkPos, ImGuiHelpers.GlobalScale);
                 Mediator.Publish(new OpenSelfProfilePreviewMessage(user));
             }).ConfigureAwait(false);
@@ -440,8 +405,10 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         _editorSessionActive = false;
         _profileOpenVersion++;
         _descriptionEditorOpen = false;
+        _profileChangesSaving = false;
         bool wasGroupEditor = _mode == ProfileEditorMode.Group;
         CloseCurrentProfilePreview();
+        Mediator.Publish(new ProfileEditorToolbarClosedMessage());
         if (wasGroupEditor)
         {
             ResetGroupEditorState();
@@ -457,6 +424,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
                 return;
 
             ProfileEditorLayoutCoordinator.Disable(_groupInfo.Group.GID);
+            ProfileEditorPreviewStore.Disable(_groupInfo.Group.GID);
             Mediator.Publish(new CloseGroupProfilePreviewMessage(_groupInfo));
             return;
         }
@@ -464,8 +432,9 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         if (_selfProfileUserData is not null)
         {
             ProfileEditorLayoutCoordinator.Disable(_selfProfileUserData.UID);
-            ReleaseLocalPortraitPreview();
-            ReleaseLocalPortraitFramePreview();
+            ProfileEditorPreviewStore.Disable(_selfProfileUserData.UID);
+            ReleaseProfileMediaDraft();
+            ReleaseProfileFramePreviews();
             Mediator.Publish(new CloseSelfProfilePreviewMessage(_selfProfileUserData));
         }
     }
@@ -528,6 +497,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         if (_mode == ProfileEditorMode.Group)
         {
             DrawGroupEditor(scale);
+            PublishEditorToolbarState(user: null);
             if (IsLinkedEditor())
                 ProfileEditorLayoutCoordinator.CaptureWindowDrag();
             DrawDescriptionEditorWindow(
@@ -537,33 +507,15 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
                 previewId: "##GroupDescriptionEditorPreview",
                 useGameFont: false,
                 previewPlaceholder: "-- Description preview --",
-                canSave: !string.Equals(_descriptionText, _profileDescription, StringComparison.Ordinal),
-                saveTooltip: "Apply the text above to the syncshell profile description.",
-                onSave: () => _ = SubmitGroupDescription(_descriptionText),
-                clearTooltip: "Remove the profile description.",
-                onClear: () => _ = SubmitGroupDescription(string.Empty),
                 scale: scale);
             DrawProfileImageEditor(scale);
+            UpdateGroupProfilePreview();
             return;
         }
 
         var profile = _lightlessProfileManager.GetLightlessUserProfile(new UserData(_apiController.UID));
-        PublishQuickPreviewState(profile);
-
-        var accent = UIColors.Get("LightlessPurple");
-        var accentBg = new Vector4(accent.X, accent.Y, accent.Z, 0.015f);
-        var accentBorder = new Vector4(accent.X, accent.Y, accent.Z, 0.07f);
-
-        using var panelBg = ImRaii.PushColor(ImGuiCol.ChildBg, accentBg);
-        using var panelBorder = ImRaii.PushColor(ImGuiCol.Border, accentBorder);
-        using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 4f * scale))
-        using (var canvas = ImRaii.Child("##ProfileEditorCanvas", -Vector2.One, true))
-        {
-            if (canvas)
-            {
-                DrawMainSectionInterface(profile, scale);
-            }
-        }
+        DrawUserEditor(profile, scale);
+        PublishEditorToolbarState(_selfProfileUserData);
 
         if (IsLinkedEditor())
             ProfileEditorLayoutCoordinator.CaptureWindowDrag();
@@ -575,151 +527,10 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             previewId: "##ProfileDescriptionEditorPreview",
             useGameFont: true,
             previewPlaceholder: "-- Description preview --",
-            canSave: !string.Equals(_descriptionText, _profileDescription, StringComparison.Ordinal),
-            saveTooltip: "Apply the text above to your profile.",
-            onSave: () =>
-            {
-                _ = SubmitUserUpdateAsync(
-                    new ProfileUpdate(Description: _descriptionText),
-                    "update profile description");
-            },
-            clearTooltip: "Remove the description from your profile.",
-            onClear: () =>
-            {
-                _descriptionText = string.Empty;
-                _ = SubmitUserUpdateAsync(
-                    new ProfileUpdate(Description: string.Empty),
-                    "clear profile description");
-            },
             scale: scale);
         DrawProfileImageEditor(scale);
-        DrawPortraitFrameEditor(scale);
-    }
-
-    private void DrawGuidelinesSection(float scale)
-    {
-        DrawSectionHeader("Guidelines", scale);
-        using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(1, 1)))
-        {
-            _uiSharedService.DrawNoteLine("# ", UIColors.Get("LightlessBlue"), "All users that are paired and unpaused with you will be able to see your profile pictures, tags and description.");
-            _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessYellow"), "Other users have the possibility to report your profile for breaking the rules.");
-            _uiSharedService.DrawNoteLine("!!! ", UIColors.Get("DimRed"), "AVOID: Anything as profile image that can be considered highly illegal or obscene (bestiality, anything that could be considered a sexual act with a minor (that includes Lalafells), etc.)");
-            _uiSharedService.DrawNoteLine("!!! ", UIColors.Get("DimRed"), "AVOID: Slurs of any kind in the description that can be considered highly offensive");
-            _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessYellow"), "In case of valid reports from other users this can lead to disabling your profile forever or terminating your Lightless account indefinitely.");
-            _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessYellow"), "Judgement of your profile validity from reports through staff is not up to debate and the decisions to disable your profile/account permanent.");
-            _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessBlue"), "If your profile picture or profile description could be considered NSFW, enable the toggle in visibility settings.");
-        }
-    }
-
-    private void DrawMainSectionInterface(LightlessUserProfileData profile, float scale)
-    {
-        var selected = _selectedTopSection;
-        UiSharedService.Tab("##ProfileEditorTopSections", UserTopSectionOptions, ref selected);
-        _selectedTopSection = selected;
-
-        if (_selectedTopSection == EditorTopSection.Profile)
-            DrawSectionRowSeparator(scale);
-        else
-            ImGuiHelpers.ScaledDummy(6f);
-
-        switch (_selectedTopSection)
-        {
-            case EditorTopSection.Guidelines:
-                DrawGuidelinesSection(scale);
-                break;
-            case EditorTopSection.Profile:
-                DrawProfileSectionInterface(profile, scale);
-                break;
-            case EditorTopSection.Vanity:
-                DrawVanitySectionInterface(scale);
-                break;
-        }
-    }
-
-    private void DrawProfileSectionInterface(LightlessUserProfileData profile, float scale)
-    {
-        if (profile.IsFlagged)
-        {
-            DrawSectionHeader("Moderation Status", scale);
-            UiSharedService.ColorTextWrapped(profile.Description, ImGuiColors.DalamudRed);
-            return;
-        }
-
-        if (!DrawProfileAvailability(profile.State, scale))
-            return;
-
-        SyncProfileState(profile);
-
-        var section = _selectedProfileSection;
-        UiSharedService.Tab("##ProfileEditorProfileSections", ProfileSectionOptions, ref section);
-        _selectedProfileSection = section;
-
-        ImGuiHelpers.ScaledDummy(6f);
-
-        switch (_selectedProfileSection)
-        {
-            case ProfileSection.Media:
-            {
-#if DEBUG
-                bool mediaAvailable = DrawProfileMediaAvailability(showReason: false);
-#else
-                bool mediaAvailable = DrawProfileMediaAvailability();
-#endif
-                if (mediaAvailable)
-                {
-                    DrawSectionHeader("Profile Image", scale);
-                    DrawProfileImageControls();
-                    ImGui.Dummy(new Vector2(0f, 8f * scale));
-                    DrawSectionHeader("Profile Banner", scale);
-                    DrawProfileBannerControls();
-                    ImGui.Dummy(new Vector2(0f, 8f * scale));
-                    DrawSectionHeader("Profile Portrait", scale);
-                    DrawProfilePortraitControls();
-                }
-#if DEBUG
-                else
-                {
-                    DrawLocalPortraitDebugControls(profile);
-                }
-#endif
-                break;
-            }
-            case ProfileSection.Details:
-                DrawSectionHeader("Profile Description", scale);
-                DrawProfileDescriptionEditor(scale);
-                ImGui.Dummy(new Vector2(0f, 8f * scale));
-                DrawSectionHeader("Profile Tags", scale);
-                DrawProfileTagsEditor(scale);
-                break;
-            case ProfileSection.Style:
-                DrawSectionHeader("Profile Colors", scale);
-                if (_profileColorsInitialized)
-                    DrawProfileColorControls(scale);
-                ImGui.Dummy(new Vector2(0f, 8f * scale));
-                DrawSectionHeader("Portrait Frame", scale);
-                DrawPortraitFrameControls(profile);
-                ImGui.Dummy(new Vector2(0f, 8f * scale));
-                DrawSectionHeader("Profile Layout", scale);
-                DrawProfileLayoutControls(profile);
-                break;
-            case ProfileSection.Location:
-                DrawSectionHeader("World/Server", scale);
-                DrawProfileWorldControls(scale);
-                ImGui.Dummy(new Vector2(0f, 8f * scale));
-                DrawSectionHeader("Time Zone", scale);
-                DrawProfileTimeControls(scale);
-                ImGui.Dummy(new Vector2(0f, 8f * scale));
-                DrawSectionHeader("House Address", scale);
-                DrawProfileHousingControls(scale);
-                break;
-            case ProfileSection.Visibility:
-                DrawSectionHeader("Visibility", scale);
-                DrawProfileVisibilityControls();
-                ImGui.Dummy(new Vector2(0f, 8f * scale));
-                DrawSectionHeader("Default Profile Opening", scale);
-                DrawProfileOpenModeControls(profile);
-                break;
-        }
+        DrawProfileFrameEditor(scale);
+        UpdateUserProfilePreview();
     }
 
     private void DrawDescriptionPreviewCore(string childId, string? description, string emptyText, float height, float scale, bool useGameFont)
@@ -738,10 +549,8 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
                         {
                             ImGui.TextDisabled(emptyText);
                         }
-                        else if (!SeStringUtils.TryRenderSeStringMarkupAtCursor(description!))
-                        {
-                            UiSharedService.TextWrapped(description!);
-                        }
+                        else
+                            SeStringUtils.RenderSeStringMarkupAtCursor(description!);
                     }
                 }
             }
@@ -761,29 +570,26 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
     }
 
     private void DrawImageControlsCore(
+        ProfileImageKind kind,
+        string imageName,
         string noteText,
-        string uploadText,
-        string uploadTooltip,
-        string clearText,
-        string clearTooltip,
         bool showError,
-        string errorText,
         Action onUpload,
-        Action onClear)
+        string? clearTooltip = null)
     {
         _uiSharedService.DrawNoteLine("# ", UIColors.Get("LightlessBlue"), noteText);
 
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.FileUpload, uploadText))
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.FileUpload, $"Choose {imageName}"))
             onUpload();
-        UiSharedService.AttachToolTip(uploadTooltip);
+        UiSharedService.AttachToolTip($"Select a PNG, JPEG, WebP, or BMP image up to 4096x4096 pixels and 16 MiB for the {imageName}.");
 
         ImGui.SameLine();
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Trash, clearText))
-            onClear();
-        UiSharedService.AttachToolTip(clearTooltip);
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Trash, "Clear"))
+            SetProfileMediaClear(kind);
+        UiSharedService.AttachToolTip(clearTooltip ?? $"Remove the current {imageName}.");
 
         if (showError)
-            UiSharedService.ColorTextWrapped(errorText, ImGuiColors.DalamudRed);
+            UiSharedService.ColorTextWrapped("Choose a valid PNG, JPEG, WebP, or BMP image up to 4096x4096 pixels and 16 MiB.", ImGuiColors.DalamudRed);
     }
 
     private void DrawDescriptionHeader(string text, bool disabled)
@@ -857,40 +663,29 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             ImGui.PopStyleVar();
     }
 
-    private void DrawDescriptionActions(
-        bool canSave,
-        string saveText,
-        string saveTooltip,
-        Action onSave,
-        string clearText,
-        string clearTooltip,
-        Action onClear)
+    private void DrawDescriptionDraftActions()
     {
-        if (!canSave)
-            ImGui.BeginDisabled();
-
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Save, saveText))
-            onSave();
-        UiSharedService.AttachToolTip(saveTooltip);
-
-        if (!canSave)
-            ImGui.EndDisabled();
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Check, "Done"))
+            _descriptionEditorOpen = false;
+        UiSharedService.AttachToolTip("Return to the profile editor.");
 
         ImGui.SameLine();
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Trash, clearText))
-            onClear();
-        UiSharedService.AttachToolTip(clearTooltip);
+        using (ImRaii.Disabled(string.IsNullOrEmpty(_descriptionText)))
+        {
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Trash, "Clear"))
+                _descriptionText = string.Empty;
+        }
+        UiSharedService.AttachToolTip("Clear the description draft.");
     }
 
 
     private void DrawProfileImageControls()
     {
         DrawImageControlsCore(
-            "Choose an image, then crop and position it before upload.", "Upload new profile picture",
-            "Select a PNG/JPG/JPEG/WEBP/BMP image up to 4096x4096 pixels and 16 MiB.",
-            "Clear profile picture", "Remove your current profile picture.",
+            ProfileImageKind.Avatar,
+            "avatar",
+            "Usual square profile avatar used across the full and quick profiles.",
             _showProfileImageError,
-            "Choose a valid PNG/JPG/JPEG/WEBP/BMP image up to 4096x4096 pixels and 16 MiB.",
             () =>
             {
                 int openVersion = _profileOpenVersion;
@@ -900,18 +695,16 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
                         return;
                     BeginUserImageEdit(file, ProfileImageKind.Avatar, openVersion);
                 });
-            },
-            () => _ = SubmitUserImageClearAsync(ProfileImageKind.Avatar, _profileOpenVersion));
+            });
     }
 
     private void DrawProfileBannerControls()
     {
         DrawImageControlsCore(
-            "Choose an image, then crop and position it before upload.", "Upload new profile banner",
-            "Select a PNG/JPG/JPEG/WEBP/BMP image up to 4096x4096 pixels and 16 MiB.",
-            "Clear profile banner", "Remove your current profile banner.",
+            ProfileImageKind.Banner,
+            "banner",
+            "Flat banner for the full profile.",
             _showBannerImageError,
-            "Choose a valid PNG/JPG/JPEG/WEBP/BMP image up to 4096x4096 pixels and 16 MiB.",
             () =>
             {
                 int openVersion = _profileOpenVersion;
@@ -921,20 +714,16 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
                         return;
                     BeginUserImageEdit(file, ProfileImageKind.Banner, openVersion);
                 });
-            },
-            () => _ = SubmitUserImageClearAsync(ProfileImageKind.Banner, _profileOpenVersion));
+            });
     }
 
     private void DrawProfilePortraitControls()
     {
         DrawImageControlsCore(
-            "Your portrait is used by quick profile cards and the optional portrait layout.",
-            "Upload new profile portrait",
-            "Select a PNG/JPG/JPEG/WEBP/BMP image up to 4096x4096 pixels and 16 MiB.",
-            "Clear profile portrait",
-            "Remove your portrait and return the full profile to the standard layout.",
+            ProfileImageKind.Portrait,
+            "portrait",
+            "Vertical portrait used for the portrait layout of full profile and as the full portrait background for the quick profile.",
             _showPortraitImageError,
-            "Choose a valid PNG/JPG/JPEG/WEBP/BMP image up to 4096x4096 pixels and 16 MiB.",
             () =>
             {
                 int openVersion = _profileOpenVersion;
@@ -945,116 +734,123 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
                     BeginUserImageEdit(file, ProfileImageKind.Portrait, openVersion);
                 });
             },
-            () => _ = SubmitUserImageClearAsync(ProfileImageKind.Portrait, _profileOpenVersion));
-    }
-
-    private bool DrawProfileMediaAvailability(bool showReason = true)
-    {
-        string? unavailableReason = _profileMediaClient.UnavailableReason;
-        if (unavailableReason is null)
-            return true;
-
-        if (showReason)
-            UiSharedService.ColorTextWrapped(unavailableReason, UIColors.Get("DimRed"));
-        return false;
+            "Remove the portrait and return the full profile to the standard layout.");
     }
 
     private void DrawProfileLayoutControls(LightlessUserProfileData profile)
     {
-        if (!_profileLayoutInitialized)
+        if (!_presentationDraft.IsInitialized)
             return;
 
-        ImGui.TextWrapped("Choose your profile layout.");
-        bool standard = _profileLayout == ProfileLayoutMode.Standard;
-        if (ImGui.RadioButton("Standard", standard))
-        {
-            _profileLayout = ProfileLayoutMode.Standard;
-            UpdateProfilePresentationPreview();
-        }
-
+        ProfilePresentation current = _presentationDraft.Current;
         bool hasPortrait = HasProfilePortrait(profile);
-        using (ImRaii.Disabled(!hasPortrait))
-        {
-            bool portrait = _profileLayout == ProfileLayoutMode.Portrait;
-            if (ImGui.RadioButton("Portrait", portrait))
-            {
-                _profileLayout = ProfileLayoutMode.Portrait;
-                UpdateProfilePresentationPreview();
-            }
-        }
+        ImGui.TextUnformatted("Profile layout");
+        ProfileLayoutMode layout = current.Layout;
+        IReadOnlyList<UiSharedService.TabOption<ProfileLayoutMode>> layoutOptions = hasPortrait
+            ? ProfileLayoutOptions
+            : ProfileLayoutOptionsWithoutPortrait;
+        UiSharedService.Tab("ProfileLayout", layoutOptions, ref layout);
+        if (layout != current.Layout)
+            SetPresentationDraft(current with { Layout = layout });
+
+        ImGui.TextDisabled(layout == ProfileLayoutMode.Portrait
+            ? "Uses the vertical portrait as the replacement for the avatar picture."
+            : "The standard avatar + banner layout.");
         if (!hasPortrait)
-            UiSharedService.AttachToolTip("Upload a profile portrait before enabling this layout.");
+            ImGui.TextDisabled("Upload a portrait to enable the portrait layout.");
 
-        bool changed = _profileLayout != _savedProfileLayout;
-        using (ImRaii.Disabled(!changed))
-        {
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Save, "Apply Layout"))
-                _ = SubmitUserLayoutAsync(_profileLayout, _profileOpenVersion);
-        }
+        ImGui.Dummy(new Vector2(0f, 6f * ImGuiHelpers.GlobalScale));
+        ImGui.TextUnformatted("Content placement");
+        ImGui.TextDisabled("Choose which side the contents of your profiles are aligned to.");
 
-        ImGui.SameLine();
-        using (ImRaii.Disabled(!changed))
+        current = _presentationDraft.Current;
+        ProfileSide profileSide = DrawProfileSideSelector(
+            "Full Profile",
+            "profileSide",
+            current.ProfileSide);
+        if (profileSide != current.ProfileSide)
+            SetPresentationDraft(current with { ProfileSide = profileSide });
+
+        ImGui.Dummy(new Vector2(0f, 4f * ImGuiHelpers.GlobalScale));
+        current = _presentationDraft.Current;
+        ProfileSide quickProfileSide = DrawProfileSideSelector(
+            "Quick Profile",
+            "quickProfileSide",
+            current.QuickProfileSide);
+        if (quickProfileSide != current.QuickProfileSide)
+            SetPresentationDraft(current with { QuickProfileSide = quickProfileSide });
+
+        ImGui.Dummy(new Vector2(0f, 4f * ImGuiHelpers.GlobalScale));
+        current = _presentationDraft.Current;
+        ImGui.TextUnformatted("Quick Profile vertical position");
+        UiSharedService.TextWrapped(
+            "Change the vertical alignment/position of the contents of your quick profile.",
+            color: ImGui.GetStyle().Colors[(int)ImGuiCol.TextDisabled]);
+        int contentOffset = current.QuickProfileContentOffset;
+        string offsetPreview = contentOffset switch
         {
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.SyncAlt, "Reset"))
-            {
-                _profileLayout = _savedProfileLayout;
-                UpdateProfilePresentationPreview();
-            }
+            < 0 => $"{-contentOffset}px higher",
+            > 0 => $"{contentOffset}px lower",
+            _ => "Default"
+        };
+        ImGui.SetNextItemWidth(-1f);
+        bool contentOffsetChanged = ImGui.SliderInt(
+                "##quickProfileContentOffset",
+                ref contentOffset,
+                ProfilePresentationDto.MinimumQuickProfileContentOffset,
+                ProfilePresentationDto.MaximumQuickProfileContentOffset,
+                offsetPreview);
+        if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+        {
+            contentOffset = 0;
+            contentOffsetChanged = true;
         }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Right click to reset to default.");
+        if (contentOffsetChanged)
+            SetPresentationDraft(current with { QuickProfileContentOffset = contentOffset });
+
     }
 
     private void DrawProfileOpenModeControls(LightlessUserProfileData profile)
     {
-        if (!_profileOpenModeInitialized)
+        if (!_presentationDraft.IsInitialized)
             return;
 
-        ImGui.TextWrapped("Choose what other users see first when they explicitly open your profile.");
-        if (ImGui.RadioButton("Open full profile", _profileOpenMode == ProfileOpenMode.FullProfile))
-        {
-            _profileOpenMode = ProfileOpenMode.FullProfile;
-            UpdateProfilePresentationPreview();
-        }
+        ProfilePresentation current = _presentationDraft.Current;
+        if (ImGui.RadioButton("Open full profile", current.OpenMode == ProfileOpenMode.FullProfile))
+            SetPresentationDraft(current with { OpenMode = ProfileOpenMode.FullProfile });
 
         bool hasPortrait = HasProfilePortrait(profile);
         using (ImRaii.Disabled(!hasPortrait))
         {
-            if (ImGui.RadioButton("Open quick portrait first", _profileOpenMode == ProfileOpenMode.QuickPortrait))
-            {
-                _profileOpenMode = ProfileOpenMode.QuickPortrait;
-                UpdateProfilePresentationPreview();
-            }
+            if (ImGui.RadioButton("Open quick portrait first", current.OpenMode == ProfileOpenMode.QuickPortrait))
+                SetPresentationDraft(current with { OpenMode = ProfileOpenMode.QuickPortrait });
         }
         if (!hasPortrait)
             UiSharedService.AttachToolTip("Upload a profile portrait before selecting this option.");
 
-        bool changed = _profileOpenMode != _savedProfileOpenMode;
-        using (ImRaii.Disabled(!changed))
-        {
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Save, "Apply Opening Preference"))
-                _ = SubmitUserOpenModeAsync(_profileOpenMode, _profileOpenVersion);
-        }
-
-        ImGui.SameLine();
-        using (ImRaii.Disabled(!changed))
-        {
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.SyncAlt, "Reset"))
-            {
-                _profileOpenMode = _savedProfileOpenMode;
-                UpdateProfilePresentationPreview();
-            }
-        }
-
     }
 
-    private void DrawProfileDescriptionEditor(float scale)
+    private static ProfileSide DrawProfileSideSelector(
+        string label,
+        string id,
+        ProfileSide side)
     {
-        DrawDescriptionHeader($"Description {_descriptionText.Length}/{MaxDescriptionLength}", disabled: false);
-        DrawDescriptionEditorLauncher(isGroup: false, scale);
+        ImGui.TextUnformatted(label);
+        UiSharedService.Tab(id, ProfileSideOptions, ref side);
+        return side;
+    }
+
+    private void DrawProfileDescriptionEditor(bool isGroup, float scale)
+    {
+        DrawDescriptionHeader($"{_descriptionText.Length}/{MaxDescriptionLength} characters", disabled: true);
+        DrawDescriptionEditorLauncher(isGroup);
 
         ImGui.Dummy(new Vector2(0f, 4f * scale));
         ImGui.TextColored(UIColors.Get("LightlessBlue"), "Preview");
         DrawDescriptionPreviewCore(
-            "##profileDescriptionPreviewInline",
+            isGroup ? "##groupDescriptionPreviewInline" : "##profileDescriptionPreviewInline",
             _descriptionText,
             "-- Description preview --",
             120f * scale,
@@ -1064,11 +860,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
 
     private void DrawProfileTagsEditor(float scale)
     {
-        DrawTagEditor(
-            scale,
-            contextPrefix: "user",
-            saveTooltip: "Apply the selected tags to your profile.",
-            submitAction: payload => SubmitUserUpdateAsync(new ProfileUpdate(Tags: payload), "update profile tags"));
+        DrawTagEditor(scale, contextPrefix: "user");
     }
 
     private void DrawProfileColorControls(float scale)
@@ -1079,10 +871,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             ref _profileBackgroundColor,
             ref _profileAccentEnabled,
             ref _profileAccentColor,
-            ref _savedProfileColors,
-            SubmitProfileColors,
-            ApplyProfileColorState,
-            UpdateProfilePresentationPreview,
+            UpdateUserProfilePreview,
             scale);
     }
 
@@ -1170,8 +959,35 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
 
     private static void DrawSectionHeader(string title, float scale)
     {
+        Vector4 accent = UIColors.Get("LightlessPurple");
+        Vector2 start = ImGui.GetCursorScreenPos();
+        float textHeight = ImGui.GetTextLineHeight();
+        float height = textHeight + (10f * scale);
+        float width = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
+        Vector2 end = start + new Vector2(width, height);
+        ImDrawListPtr drawList = ImGui.GetWindowDrawList();
+
+        drawList.AddRectFilled(
+            start,
+            end,
+            ImGui.GetColorU32(accent with { W = 0.075f }),
+            4f * scale);
+        drawList.AddRect(
+            start,
+            end,
+            ImGui.GetColorU32(accent with { W = 0.16f }),
+            4f * scale,
+            ImDrawFlags.None,
+            1f * scale);
+        drawList.AddRectFilled(
+            start + new Vector2(4f, 4f) * scale,
+            new Vector2(start.X + (7f * scale), end.Y - (4f * scale)),
+            ImGui.GetColorU32(accent with { W = 0.82f }),
+            1.5f * scale);
+
+        ImGui.SetCursorScreenPos(start + new Vector2(13f * scale, (height - textHeight) * 0.5f));
         ImGui.TextUnformatted(title);
-        ImGui.Separator();
+        ImGui.SetCursorScreenPos(new Vector2(start.X, end.Y));
         ImGui.Dummy(new Vector2(0f, 4f * scale));
     }
 
@@ -1192,22 +1008,6 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         return false;
     }
 
-    private static void DrawSectionRowSeparator(float scale)
-    {
-        var style = ImGui.GetStyle();
-        var cursor = ImGui.GetCursorScreenPos();
-        var width = ImGui.GetContentRegionAvail().X;
-        if (width <= 0f)
-            width = 1f;
-
-        var thickness = MathF.Max(1f, scale);
-        var color = ImGui.GetColorU32(ImGuiCol.Separator);
-        var start = new Vector2(cursor.X, cursor.Y + thickness * 0.5f);
-        var end = new Vector2(cursor.X + width, start.Y);
-        ImGui.GetWindowDrawList().AddLine(start, end, color, thickness);
-        ImGui.Dummy(new Vector2(0f, thickness + style.ItemSpacing.Y * 0.25f));
-    }
-
     private static bool DrawCheckboxRow(string label, bool currentValue, out bool newValue, string? tooltip = null)
     {
         bool value = currentValue;
@@ -1221,9 +1021,9 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
 
     private void SyncProfileState(LightlessUserProfileData profile)
     {
-        ImageAsset portraitImage = _localPortraitPreviewAsset.IsEmpty
-            ? profile.PortraitImage
-            : _localPortraitPreviewAsset;
+        ImageAsset portraitImage = _profileMediaDraft
+            .GetPreview(ProfileImageKind.Portrait)
+            .Apply(profile.PortraitImage);
         _portraitTexture = _imageAssets.GetTexture(portraitImage);
 
         if (profile.State != ProfileDataState.Ready)
@@ -1234,26 +1034,18 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         _userServerIsNsfw = profile.IsNSFW;
         _isNsfwInitialized = true;
 
-        ProfileColorState serverColors = BuildProfileColorState(profile.Colors);
-        ProfileColorState currentColors = BuildProfileColorState(
+        ProfileEditorColors serverColors = CreateEditorColors(profile.Colors);
+        ProfileEditorColors currentColors = CreateEditorColors(
             _profileBackgroundEnabled,
             _profileBackgroundColor,
             _profileAccentEnabled,
             _profileAccentColor);
-        if (!_profileColorsInitialized || Equals(currentColors, _savedProfileColors))
-            ApplyProfileColorState(serverColors);
+        if (!_profileColorsInitialized || currentColors == _savedProfileColors)
+            ApplyUserEditorColors(serverColors);
         _savedProfileColors = serverColors;
         _profileColorsInitialized = true;
 
-        if (!_profileLayoutInitialized || _profileLayout == _savedProfileLayout)
-            _profileLayout = profile.Layout;
-        _savedProfileLayout = profile.Layout;
-        _profileLayoutInitialized = true;
-
-        if (!_profileOpenModeInitialized || _profileOpenMode == _savedProfileOpenMode)
-            _profileOpenMode = profile.OpenMode;
-        _savedProfileOpenMode = profile.OpenMode;
-        _profileOpenModeInitialized = true;
+        _presentationDraft.Sync(profile.Presentation);
 
         ProfileHousingAddress? currentHousing = CreateHousingAddress(
             _profileHousingEnabled,
@@ -1288,87 +1080,79 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
 
         SyncDescription(profile.Description);
         SyncTagSelection(profile.Tags);
-        UpdateProfilePresentationPreview();
     }
 
-    private void ApplySavedProfileLayout(ProfileLayoutMode layout)
+    private void SetPresentationDraft(ProfilePresentation presentation)
     {
-        _profileLayout = layout;
-        _savedProfileLayout = layout;
-        _profileLayoutInitialized = true;
-        UpdateProfilePresentationPreview();
+        _presentationDraft.Set(presentation);
+        UpdateUserProfilePreview();
     }
 
-    private void ApplySavedProfileOpenMode(ProfileOpenMode openMode)
+    private void ReplaceProfilePresentation(ProfilePresentation presentation)
     {
-        _profileOpenMode = openMode;
-        _savedProfileOpenMode = openMode;
-        _profileOpenModeInitialized = true;
-        UpdateProfilePresentationPreview();
+        _presentationDraft.Replace(presentation);
+        UpdateUserProfilePreview();
     }
 
     private bool HasProfilePortrait(LightlessUserProfileData profile)
-        => !_localPortraitPreviewAsset.IsEmpty || !profile.PortraitImage.IsEmpty;
+        => !_profileMediaDraft
+            .GetPreview(ProfileImageKind.Portrait)
+            .Apply(profile.PortraitImage)
+            .IsEmpty;
 
-    private void PublishQuickPreviewState(LightlessUserProfileData profile)
+    private void PublishEditorToolbarState(UserData? user)
     {
-        if (_selfProfileUserData is not { } user)
+        if (!AreProfileSettingsReady())
             return;
 
-        Mediator.Publish(new ProfileEditorQuickPreviewStateMessage(
+        Mediator.Publish(new ProfileEditorToolbarStateMessage(
             user,
-            HasProfilePortrait(profile),
+            HasUnsavedProfileChanges(),
+            _profileChangesSaving,
+            GetProfileSaveUnavailableReason(),
             ImGui.GetWindowPos(),
             ImGui.GetWindowSize()));
     }
 
-    private void UpdateProfilePresentationPreview()
+    private void UpdateUserProfilePreview()
     {
-        if (_selfProfileUserData is null || !_profileLayoutInitialized || !_profileOpenModeInitialized)
+        if (_mode != ProfileEditorMode.User
+            || _selfProfileUserData is null
+            || !AreProfileSettingsReady())
+        {
             return;
+        }
 
-        ImageAsset? portraitImage = _localPortraitPreviewAsset.IsEmpty ? null : _localPortraitPreviewAsset;
-        ImageAsset? portraitFrameImage = null;
-        if (!_localPortraitFrameAsset.IsEmpty)
-            portraitFrameImage = _localPortraitFrameAsset;
-        ProfileColorsInfo? colors = _profileBackgroundEnabled || _profileAccentEnabled
-            ? new ProfileColorsInfo(
-                _profileBackgroundEnabled ? UIColors.RgbaToHex(_profileBackgroundColor) : null,
-                _profileAccentEnabled ? UIColors.RgbaToHex(_profileAccentColor) : null)
-            : null;
-        ProfileEditorLayoutCoordinator.SetUserPreview(
-            _selfProfileUserData.UID,
+        ProfileImageOverride portraitImage = _profileMediaDraft.GetPreview(ProfileImageKind.Portrait);
+        bool portraitIsCleared = portraitImage.IsSet && portraitImage.Image.IsEmpty;
+        ProfileImageOverride portraitFrameImage = portraitIsCleared
+            ? new ProfileImageOverride(IsSet: true, ImageAsset.Empty)
+            : _portraitFrameDraft.PreviewAsset.IsEmpty
+                ? default
+                : new ProfileImageOverride(IsSet: true, _portraitFrameDraft.PreviewAsset);
+        ProfileImageOverride quickProfileFrameImage = _quickProfileFrameDraft.PreviewAsset.IsEmpty
+            ? default
+            : new ProfileImageOverride(IsSet: true, _quickProfileFrameDraft.PreviewAsset);
+        UserData previewUser = _selfProfileUserData with
+        {
+            TextColorHex = _textEnabled ? UIColors.RgbaToHex(_textColor) : string.Empty,
+            TextGlowColorHex = _glowEnabled ? UIColors.RgbaToHex(_glowColor) : string.Empty
+        };
+        ProfileEditorPreviewStore.SetUser(
+            previewUser,
+            _profileMediaDraft.GetPreview(ProfileImageKind.Avatar),
+            _profileMediaDraft.GetPreview(ProfileImageKind.Banner),
             portraitImage,
             portraitFrameImage,
-            colors,
-            new ProfileLocationInfo(
-                CreateHousingAddress(
-                    _profileHousingEnabled,
-                    _profileHousingDistrict,
-                    _profileHousingWard,
-                    _profileHousingPlot,
-                    _profileHousingLocked),
-                CreateWorldInfo(_profileWorldEnabled, _profileWorldDataCenterId, _profileWorldId),
-                CreateTimeInfo(
-                    _profileTimeEnabled,
-                    _profileTimeOffsetMinutes,
-                    _profileTimeUse24Hour,
-                    _profilePlayWindowEnabled,
-                    _profilePlayWindowStartMinutes,
-                    _profilePlayWindowEndMinutes,
-                    _profileTimeDaysEnabled,
-                    _profileTimeDaysMask)),
-            _profileLayout,
-            _profileOpenMode);
+            CaptureCurrentUserSettings(),
+            _presentationDraft.Current,
+            quickProfileFrameImage);
     }
 
-    private void ReleaseLocalPortraitPreview()
+    private void ReleaseProfileMediaDraft()
     {
-        if (_localPortraitPreviewAsset.IsEmpty)
-            return;
-
-        _imageAssets.Remove(_localPortraitPreviewAsset);
-        _localPortraitPreviewAsset = ImageAsset.Empty;
+        foreach (ImageAsset image in _profileMediaDraft.Reset())
+            _imageAssets.Remove(image);
         _portraitTexture = null;
     }
 

@@ -41,8 +41,8 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
     private IDalamudTextureWrap? _bannerTextureWrap;
     private IDalamudTextureWrap? _portraitTextureWrap;
     private IDalamudTextureWrap? _portraitFrameTextureWrap;
-    private Vector4 _tagBackgroundColor = new(0.18f, 0.18f, 0.18f, 0.95f);
-    private Vector4 _tagBorderColor = new(0.35f, 0.35f, 0.35f, 0.4f);
+    private readonly Vector4 _tagBackgroundColor = new(0.18f, 0.18f, 0.18f, 0.95f);
+    private readonly Vector4 _tagBorderColor = new(0.35f, 0.35f, 0.35f, 0.4f);
     private readonly List<SeStringUtils.SeStringSegment> _seResolvedSegments = new();
     private Vector4 _profileTextColor;
     private Vector4 _profileTextDisabledColor;
@@ -174,14 +174,6 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         ImGui.SetNextWindowPos(viewportOrigin + new Vector2(50f, 70f) * scale, ImGuiCond.FirstUseEver);
     }
 
-    public void SetTagColorTheme(Vector4? background, Vector4? border)
-    {
-        if (background.HasValue)
-            _tagBackgroundColor = background.Value;
-        if (border.HasValue)
-            _tagBorderColor = border.Value;
-    }
-
     private static Vector4 ResolveThemeColor(string colorName, Vector4 fallback)
     {
         try
@@ -280,7 +272,10 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             ? _lightlessProfileManager.GetLightfinderProfile(_lightfinderCid)
             : _lightlessProfileManager.GetLightlessUserProfile(userData);
         if (linked)
-            profile = ProfileEditorLayoutCoordinator.ApplyUserPreview(userData.UID, profile);
+        {
+            profile = ProfileEditorPreviewStore.Apply(userData.UID, profile);
+            userData = ProfileEditorPreviewStore.ApplyUserData(userData.UID, userData);
+        }
         IReadOnlyList<ProfileTagDefinition> profileTags = ProfileTagService.ResolveTags(profile.Tags);
         Vector4? customBackgroundColor = UIColors.HexToRgbaOrNull(profile.Colors?.BackgroundColorHex);
         Vector4? customAccentColor = UIColors.HexToRgbaOrNull(profile.Colors?.AccentColorHex);
@@ -291,7 +286,7 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             _lightlessProfileManager.GetVanityIcon(userData),
             profile.PortraitImage,
             profile.PortraitFrameImage);
-        bool portraitLayout = profile.Layout == ProfileLayoutMode.Portrait && !profile.PortraitImage.IsEmpty;
+        bool portraitLayout = profile.Presentation.Layout == ProfileLayoutMode.Portrait && !profile.PortraitImage.IsEmpty;
 
         string? noteText = null;
         var isSelfProfile = !_isLightfinderContext
@@ -444,7 +439,8 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             DescriptionExtraOffsetFactor: 0f,
             DrawPortraitFrameOutline: false,
             DrawSupporterIcon: _supporterTextureWrap != null,
-            PortraitLayout: portraitLayout);
+            PortraitLayout: portraitLayout,
+            ProfileSide: profile.Presentation.ProfileSide);
 
         RenderProfileWindow(context, layout);
     }
@@ -494,7 +490,6 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         var portraitFrameSize = portraitSize + new Vector2(portraitBorder * 2f);
         var portraitOverlap = context.PortraitLayout ? 166f * scale : portraitSize.Y * 0.35f;
         var portraitOffsetX = (context.PortraitLayout ? 28f : 35f) * scale;
-        var infoOffsetX = portraitOffsetX + portraitFrameSize.X + style.ItemSpacing.X * 2f;
 
         float windowBorder = MathF.Max(style.WindowBorderSize, 0f);
         Vector2 visualMin = windowPos + new Vector2(windowBorder);
@@ -553,7 +548,19 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
 
         var portraitBackgroundPadding = 12f * scale;
         var portraitAreaSize = portraitFrameSize + new Vector2(portraitBackgroundPadding * 2f);
-        var portraitAreaPos = new Vector2(style.WindowPadding.X + portraitOffsetX - portraitBackgroundPadding, contentStartY - portraitBackgroundPadding - 24f * scale);
+        float contentGap = MathF.Max(
+            style.ItemSpacing.X,
+            style.ItemSpacing.X * 2f + 18f * scale - style.WindowPadding.X);
+        FullProfileSideLayout sideLayout = FullProfileSideLayout.Calculate(
+            context.ProfileSide,
+            windowSize.X,
+            style.WindowPadding.X,
+            portraitOffsetX,
+            portraitFrameSize.X,
+            portraitBackgroundPadding,
+            contentGap);
+        bool alignRight = sideLayout.Side == ProfileSide.Right;
+        var portraitAreaPos = new Vector2(sideLayout.MediaAreaX, contentStartY - portraitBackgroundPadding - 24f * scale);
 
         ImGui.SetCursorPos(portraitAreaPos);
         var portraitAreaScreenPos = ImGui.GetCursorScreenPos();
@@ -669,64 +676,33 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         ImGui.SetCursorPos(contentStart);
 
         var infoStartY = MathF.Max(contentStartY, bannerHeight + style.WindowPadding.Y);
-        var aliasColumnX = infoOffsetX + 18f * scale;
-        ImGui.SetCursorPos(new Vector2(aliasColumnX, infoStartY));
-
-        ImGui.BeginGroup();
-        using (_uiSharedService.UidFont.Push())
-        {
-            if (context.UseVanityColors)
-            {
-                var seString = SeStringUtils.BuildFormattedPlayerName(context.PrimaryHeaderText, context.VanityTextColor, context.VanityGlowColor);
-                SeStringUtils.RenderSeStringWithHitbox(seString, ImGui.GetCursorScreenPos(), ImGui.GetFont());
-            }
-            else
-            {
-                ImGui.TextUnformatted(context.PrimaryHeaderText);
-            }
-        }
-
-        foreach (var line in context.SecondaryHeaderLines)
-        {
-            if (line.DayAvailabilityMask.HasValue)
-            {
-                RenderDayAvailabilityLine(line, scale, style, context.AccentColor);
-                continue;
-            }
-            if (line.MacroIconId.HasValue)
-            {
-                RenderMacroIconLine(line, context, style);
-                continue;
-            }
-            else if (line.IconId.HasValue)
-            {
-                if (DrawInlineIcon(line.IconId.Value, scale, line.IconTooltip))
-                    ImGui.SameLine(0f, style.ItemSpacing.X * 0.5f);
-            }
-
-            if (line.UseVanityColor && context.UseVanityColors)
-            {
-                var seString = SeStringUtils.BuildFormattedPlayerName(line.Text, context.VanityTextColor, context.VanityGlowColor);
-                SeStringUtils.RenderSeStringWithHitbox(seString, ImGui.GetCursorScreenPos(), ImGui.GetFont());
-            }
-            else
-            {
-                if (line.Disabled)
-                    ImGui.TextDisabled(line.Text);
-                else
-                    ImGui.TextUnformatted(line.Text);
-            }
-        }
-        ImGui.EndGroup();
-
-        var aliasGroupRectMin = ImGui.GetItemRectMin();
-        var aliasGroupRectMax = ImGui.GetItemRectMax();
+        float headerGap = style.ItemSpacing.X + 25f * scale;
+        float contentWidth = sideLayout.ContentMaxX - sideLayout.ContentMinX;
+        float minimumTagsWidth = context.Tags.Count > 0 ? MathF.Min(180f * scale, contentWidth * 0.45f) : 1f;
+        float maximumIdentityWidth = MathF.Max(1f, contentWidth - minimumTagsWidth - headerGap);
+        float identityWidth = MathF.Min(MeasureProfileHeaderWidth(context, scale, style), maximumIdentityWidth);
+        FullProfileHeaderLayout headerLayout = sideLayout.CreateHeaderLayout(
+            identityWidth,
+            headerGap);
+        (Vector2 aliasGroupRectMin, Vector2 aliasGroupRectMax) = RenderProfileHeader(
+            context,
+            headerLayout,
+            infoStartY,
+            scale,
+            style,
+            alignRight);
         var aliasGroupLocalMin = aliasGroupRectMin - windowPos;
         var aliasGroupLocalMax = aliasGroupRectMax - windowPos;
 
-        var tagsStartLocal = new Vector2(aliasGroupLocalMax.X + style.ItemSpacing.X + 25f * scale, aliasGroupLocalMin.Y + style.FramePadding.Y + 2f * scale);
+        var tagsStartLocal = new Vector2(headerLayout.TagsMinX, aliasGroupLocalMin.Y + style.FramePadding.Y + 2f * scale);
         ImGui.SetCursorPos(tagsStartLocal);
-        RenderProfileTags(context.Tags, scale, accentPalette.TagBackground, accentPalette.TagBorder);
+        RenderProfileTags(
+            context.Tags,
+            scale,
+            accentPalette.TagBackground,
+            accentPalette.TagBorder,
+            MathF.Max(1f, headerLayout.TagsMaxX - headerLayout.TagsMinX),
+            alignRight);
         var tagsEndLocal = ImGui.GetCursorPos();
         var tagsBlockBottom = windowPos.Y + tagsEndLocal.Y;
         var aliasBlockBottom = windowPos.Y + aliasGroupLocalMax.Y;
@@ -736,18 +712,20 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         var descriptionStartSpacing = style.ItemSpacing.Y * context.DescriptionStartSpacingFactor;
         var descriptionExtraOffset = style.ItemSpacing.Y * context.DescriptionExtraOffsetFactor;
         var descriptionSeparatorSpacing = style.ItemSpacing.Y * context.DescriptionSeparatorSpacingFactor;
-        var descriptionStartLocal = new Vector2(aliasColumnX, aliasAndTagsBottomLocal + descriptionStartSpacing + descriptionExtraOffset);
+        var descriptionStartLocal = new Vector2(sideLayout.ContentMinX, aliasAndTagsBottomLocal + descriptionStartSpacing + descriptionExtraOffset);
         var horizontalInset = style.ItemSpacing.X * 0.5f;
         var descriptionSeparatorThickness = MathF.Max(1f, scale);
-        var descriptionSeparatorStart = windowPos + new Vector2(aliasColumnX - horizontalInset, descriptionStartLocal.Y);
-        var descriptionSeparatorEnd = new Vector2(windowPos.X + windowSize.X - style.WindowPadding.X + horizontalInset, descriptionSeparatorStart.Y);
+        var descriptionSeparatorStart = windowPos + new Vector2(sideLayout.ContentMinX - horizontalInset, descriptionStartLocal.Y);
+        var descriptionSeparatorEnd = new Vector2(windowPos.X + sideLayout.ContentMaxX + horizontalInset, descriptionSeparatorStart.Y);
         drawList.AddLine(descriptionSeparatorStart, descriptionSeparatorEnd, ImGui.GetColorU32(accentPalette.Separator), descriptionSeparatorThickness);
 
         var descriptionContentStartLocal = descriptionStartLocal + new Vector2(0f, descriptionSeparatorThickness + descriptionSeparatorSpacing + style.FramePadding.Y * 0.75f);
         ImGui.SetCursorPos(descriptionContentStartLocal);
+        if (alignRight)
+            ImGui.SetCursorPosX(sideLayout.ContentMaxX - ImGui.CalcTextSize("Description").X);
         ImGui.TextDisabled("Description");
-        ImGui.SetCursorPosX(aliasColumnX);
-        var descriptionRegionWidth = ImGui.GetContentRegionAvail().X;
+        ImGui.SetCursorPosX(sideLayout.ContentMinX);
+        var descriptionRegionWidth = sideLayout.ContentMaxX - sideLayout.ContentMinX;
         if (descriptionRegionWidth <= 0f)
             descriptionRegionWidth = 1f;
         var measurementWrapWidth = MathF.Max(1f, descriptionRegionWidth - style.WindowPadding.X * 2f);
@@ -757,27 +735,25 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         using (_uiSharedService.GameFont.Push())
         {
             lineHeightWithSpacing = ImGui.GetTextLineHeightWithSpacing();
-            var measurementText = hasDescription
-                ? NormalizeDescriptionForMeasurement(context.Description)
-                : context.DescriptionPlaceholder;
-            if (string.IsNullOrWhiteSpace(measurementText))
-                measurementText = context.DescriptionPlaceholder;
-
-            descriptionContentHeight = ImGui.CalcTextSize(measurementText, wrapWidth: measurementWrapWidth).Y;
+            descriptionContentHeight = hasDescription
+                ? SeStringUtils.MeasureSeStringMarkup(context.Description, measurementWrapWidth).Y
+                : ImGui.CalcTextSize(context.DescriptionPlaceholder, wrapWidth: measurementWrapWidth).Y;
             if (descriptionContentHeight <= 0f)
                 descriptionContentHeight = lineHeightWithSpacing;
         }
 
         var maxDescriptionHeight = lineHeightWithSpacing * DescriptionMaxVisibleLines;
         var descriptionNeedsScroll = descriptionContentHeight > maxDescriptionHeight;
-        var descriptionChildHeight = Math.Clamp(descriptionContentHeight, lineHeightWithSpacing, maxDescriptionHeight);
+        var descriptionChildHeight = Math.Clamp(descriptionContentHeight, lineHeightWithSpacing, maxDescriptionHeight)
+            + style.WindowPadding.Y * 2f;
 
         RenderDescriptionChild(
             context.DescriptionChildId,
             new Vector2(descriptionRegionWidth, descriptionChildHeight),
             hasDescription ? context.Description : null,
             context.DescriptionPlaceholder,
-            descriptionNeedsScroll);
+            descriptionNeedsScroll,
+            alignRight);
 
         var descriptionEndLocal = ImGui.GetCursorPos();
         var descriptionBlockBottom = windowPos.Y + descriptionEndLocal.Y;
@@ -789,16 +765,20 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             portraitFrameLocalMin.X,
             presenceAnchorY + presenceLabelSpacing);
         ImGui.SetCursorPos(presenceStartLocal);
+        if (alignRight)
+            ImGui.SetCursorPosX(portraitFrameLocalMax.X - ImGui.CalcTextSize("Presence").X);
         ImGui.TextDisabled("Presence");
         ImGui.SetCursorPosX(portraitFrameLocalMin.X);
         if (context.PresenceTokens.Count > 0)
         {
-            var presenceColumnWidth = MathF.Max(1f, aliasColumnX - portraitFrameLocalMin.X - style.ItemSpacing.X);
-            RenderPresenceTokens(context.PresenceTokens, scale, accentPalette, presenceColumnWidth);
+            var presenceColumnWidth = MathF.Max(1f, portraitFrameLocalMax.X - portraitFrameLocalMin.X);
+            RenderPresenceTokens(context.PresenceTokens, scale, accentPalette, presenceColumnWidth, alignRight);
         }
         else
         {
-            ImGui.SetCursorPosX(portraitFrameLocalMin.X);
+            ImGui.SetCursorPosX(alignRight
+                ? portraitFrameLocalMax.X - ImGui.CalcTextSize(context.PresenceEmptyText).X
+                : portraitFrameLocalMin.X);
             ImGui.TextDisabled(context.PresenceEmptyText);
             ImGui.SetCursorPosX(portraitFrameLocalMin.X);
             ImGui.Dummy(new Vector2(0f, style.ItemSpacing.Y * 0.25f));
@@ -814,35 +794,39 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         var afterSeparatorLocal = separatorStartLocal + new Vector2(0f, separatorThickness + separatorSpacing * 0.75f);
 
         var columnStartLocalY = afterSeparatorLocal.Y;
-        var leftColumnX = portraitFrameLocalMin.X;
-        var leftWrapPos = windowPos.X + aliasColumnX - style.ItemSpacing.X;
+        var mediaColumnX = portraitFrameLocalMin.X;
+        var mediaWrapPos = portraitFrameLocalMax.X;
 
-        ImGui.SetCursorPos(new Vector2(leftColumnX, columnStartLocalY));
-        float leftColumnEndY = columnStartLocalY;
+        ImGui.SetCursorPos(new Vector2(mediaColumnX, columnStartLocalY));
+        float mediaColumnEndY = columnStartLocalY;
 
         if (!string.IsNullOrEmpty(context.NoteText))
         {
+            if (alignRight)
+                ImGui.SetCursorPosX(portraitFrameLocalMax.X - ImGui.CalcTextSize("Notes").X);
             ImGui.TextDisabled("Notes");
-            ImGui.SetCursorPosX(leftColumnX);
-            ImGui.PushTextWrapPos(leftWrapPos);
+            ImGui.SetCursorPosX(mediaColumnX);
+            ImGui.PushTextWrapPos(mediaWrapPos);
+            if (alignRight)
+                AlignPlainTextRight(context.NoteText, portraitFrameLocalMax.X - portraitFrameLocalMin.X);
             ImGui.TextUnformatted(context.NoteText);
             ImGui.PopTextWrapPos();
-            ImGui.SetCursorPos(new Vector2(leftColumnX, ImGui.GetCursorPosY() + style.ItemSpacing.Y * 0.5f));
-            leftColumnEndY = ImGui.GetCursorPosY();
+            ImGui.SetCursorPos(new Vector2(mediaColumnX, ImGui.GetCursorPosY() + style.ItemSpacing.Y * 0.5f));
+            mediaColumnEndY = ImGui.GetCursorPosY();
         }
 
-        leftColumnEndY = MathF.Max(leftColumnEndY, ImGui.GetCursorPosY());
+        mediaColumnEndY = MathF.Max(mediaColumnEndY, ImGui.GetCursorPosY());
 
-        var columnsBottomLocal = leftColumnEndY;
+        var columnsBottomLocal = mediaColumnEndY;
         var columnsBottom = windowPos.Y + columnsBottomLocal;
         var topAreaBase = windowPos.Y + topAreaStart.Y;
         var contentBlockBottom = MathF.Max(columnsBottom, aliasAndTagsBlockBottom);
-        var leftBlockBottom = MathF.Max(portraitBlockBottom, contentBlockBottom);
-        var topAreaHeight = leftBlockBottom - topAreaBase;
+        var profileBlockBottom = MathF.Max(portraitBlockBottom, contentBlockBottom);
+        var topAreaHeight = profileBlockBottom - topAreaBase;
         if (topAreaHeight < 0f)
             topAreaHeight = 0f;
 
-        ImGui.SetCursorPos(new Vector2(leftColumnX, topAreaStart.Y + topAreaHeight + style.ItemSpacing.Y));
+        ImGui.SetCursorPos(new Vector2(mediaColumnX, topAreaStart.Y + topAreaHeight + style.ItemSpacing.Y));
 
         var finalCursorY = ImGui.GetCursorPosY();
         var paddingY = style.WindowPadding.Y;
@@ -871,6 +855,97 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             DrawWhiteTooltip(tooltip);
         }
         return true;
+    }
+
+    private float MeasureProfileHeaderWidth(ProfileRenderContext context, float scale, ImGuiStylePtr style)
+    {
+        float width;
+        using (_uiSharedService.UidFont.Push())
+            width = ImGui.CalcTextSize(context.PrimaryHeaderText).X;
+
+        foreach (ProfileHeaderLine line in context.SecondaryHeaderLines)
+            width = MathF.Max(width, MeasureProfileHeaderLineWidth(line, scale, style));
+
+        return MathF.Max(1f, width);
+    }
+
+    private static float MeasureProfileHeaderLineWidth(ProfileHeaderLine line, float scale, ImGuiStylePtr style)
+    {
+        float textWidth = string.IsNullOrWhiteSpace(line.Text) ? 0f : ImGui.CalcTextSize(line.Text).X;
+        float inlineSpacing = style.ItemSpacing.X * 0.5f;
+        if (line.DayAvailabilityMask.HasValue)
+        {
+            float badgesWidth = TimeDayShortLabels.Length * TimeDayBadgeSize * scale
+                + (TimeDayShortLabels.Length - 1) * style.ItemSpacing.X * 0.6f;
+            return textWidth > 0f ? textWidth + inlineSpacing + badgesWidth : badgesWidth;
+        }
+
+        if (line.MacroIconId.HasValue || line.IconId.HasValue)
+            return ImGui.GetTextLineHeight() + inlineSpacing + textWidth;
+
+        return textWidth;
+    }
+
+    private (Vector2 Min, Vector2 Max) RenderProfileHeader(
+        ProfileRenderContext context,
+        FullProfileHeaderLayout layout,
+        float startY,
+        float scale,
+        ImGuiStylePtr style,
+        bool alignRight)
+    {
+        float LineX(float width)
+            => alignRight ? MathF.Max(layout.IdentityMinX, layout.IdentityMaxX - width) : layout.IdentityMinX;
+
+        ImGui.SetCursorPos(new Vector2(layout.IdentityMinX, startY));
+        ImGui.BeginGroup();
+        using (_uiSharedService.UidFont.Push())
+        {
+            ImGui.SetCursorPosX(LineX(ImGui.CalcTextSize(context.PrimaryHeaderText).X));
+            if (context.UseVanityColors)
+            {
+                var seString = SeStringUtils.BuildFormattedPlayerName(context.PrimaryHeaderText, context.VanityTextColor, context.VanityGlowColor);
+                SeStringUtils.RenderSeStringWithHitbox(seString, ImGui.GetCursorScreenPos(), ImGui.GetFont());
+            }
+            else
+            {
+                ImGui.TextUnformatted(context.PrimaryHeaderText);
+            }
+        }
+
+        foreach (ProfileHeaderLine line in context.SecondaryHeaderLines)
+        {
+            ImGui.SetCursorPosX(LineX(MeasureProfileHeaderLineWidth(line, scale, style)));
+            if (line.DayAvailabilityMask.HasValue)
+            {
+                RenderDayAvailabilityLine(line, scale, style, context.AccentColor);
+                continue;
+            }
+            if (line.MacroIconId.HasValue)
+            {
+                RenderMacroIconLine(line, context, style);
+                continue;
+            }
+            if (line.IconId.HasValue && DrawInlineIcon(line.IconId.Value, scale, line.IconTooltip))
+                ImGui.SameLine(0f, style.ItemSpacing.X * 0.5f);
+
+            if (line.UseVanityColor && context.UseVanityColors)
+            {
+                var seString = SeStringUtils.BuildFormattedPlayerName(line.Text, context.VanityTextColor, context.VanityGlowColor);
+                SeStringUtils.RenderSeStringWithHitbox(seString, ImGui.GetCursorScreenPos(), ImGui.GetFont());
+            }
+            else if (line.Disabled)
+            {
+                ImGui.TextDisabled(line.Text);
+            }
+            else
+            {
+                ImGui.TextUnformatted(line.Text);
+            }
+        }
+        ImGui.EndGroup();
+
+        return (ImGui.GetItemRectMin(), ImGui.GetItemRectMax());
     }
 
     private void AddLocationHeaderLines(
@@ -1053,7 +1128,8 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         Vector2 childSize,
         string? description,
         string placeholderText,
-        bool allowScroll)
+        bool allowScroll,
+        bool alignRight)
     {
         var childFlags = ImGuiWindowFlags.NoBackground;
         if (!allowScroll)
@@ -1070,22 +1146,39 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
                     {
                         if (string.IsNullOrWhiteSpace(description))
                         {
+                            if (alignRight)
+                                AlignPlainTextRight(placeholderText, ImGui.GetContentRegionAvail().X);
                             ImGui.TextUnformatted(placeholderText);
                         }
-                        else if (!SeStringUtils.TryRenderSeStringMarkupAtCursor(description))
-                        {
-                            ImGui.TextUnformatted(description);
-                        }
+                        else
+                            SeStringUtils.RenderSeStringMarkupAtCursor(description, alignRight);
                     }
                 }
             }
         }
     }
 
-    private void RenderProfileTags(IReadOnlyList<ProfileTagDefinition> tags, float scale, Vector4 tagBackgroundColor, Vector4 tagBorderColor)
+    private static void AlignPlainTextRight(string text, float availableWidth)
+    {
+        if (text.Contains('\n'))
+            return;
+
+        float textWidth = ImGui.CalcTextSize(text).X;
+        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + MathF.Max(0f, availableWidth - textWidth));
+    }
+
+    private void RenderProfileTags(
+        IReadOnlyList<ProfileTagDefinition> tags,
+        float scale,
+        Vector4 tagBackgroundColor,
+        Vector4 tagBorderColor,
+        float? availableWidth = null,
+        bool alignRight = false)
     {
         if (tags.Count == 0)
         {
+            if (alignRight && availableWidth.HasValue)
+                AlignPlainTextRight("-- No tags set --", availableWidth.Value);
             ImGui.TextDisabled("-- No tags set --");
             return;
         }
@@ -1113,7 +1206,12 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             _seResolvedSegments,
             _uiSharedService.GetIconOrNull,
             _logger);
-        ImGui.Dummy(ProfileTagRenderer.RenderWrapped(tags, startScreen, ImGui.GetContentRegionAvail().X, context));
+        ImGui.Dummy(ProfileTagRenderer.RenderWrapped(
+            tags,
+            startScreen,
+            availableWidth ?? ImGui.GetContentRegionAvail().X,
+            context,
+            alignRight: alignRight));
     }
 
     private void DrawGroupProfileWindow()
@@ -1127,7 +1225,7 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
 
         var profile = _lightlessProfileManager.GetLightlessGroupProfile(_groupData, allowNsfw: linked);
         if (linked)
-            profile = ProfileEditorLayoutCoordinator.ApplyGroupPreview(_groupData.GID, profile);
+            profile = ProfileEditorPreviewStore.Apply(_groupData.GID, profile);
         IReadOnlyList<ProfileTagDefinition> profileTags = ProfileTagService.ResolveTags(profile.Tags);
         Vector4? customBackgroundColor = UIColors.HexToRgbaOrNull(profile.Colors?.BackgroundColorHex);
         Vector4? customAccentColor = UIColors.HexToRgbaOrNull(profile.Colors?.AccentColorHex);
@@ -1136,9 +1234,14 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
 
         var noteText = _serverManager.GetNoteForGid(_groupData.GID);
 
+        string availability = profile.IsModerationDisabled
+            ? "Disabled by Moderation"
+            : profile.IsHidden
+                ? "Hidden"
+                : "Active";
         var presenceTokens = new List<PresenceToken>
         {
-            new(profile.IsDisabled ? "Disabled" : "Active", profile.IsDisabled)
+            new(availability, profile.IsModerationDisabled || profile.IsHidden)
         };
 
         if (profile.IsNSFW)
@@ -1212,7 +1315,8 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             DescriptionExtraOffsetFactor: descriptionExtraOffsetFactor,
             DrawPortraitFrameOutline: true,
             DrawSupporterIcon: false,
-            PortraitLayout: false);
+            PortraitLayout: false,
+            ProfileSide: ProfileSide.Left);
 
         RenderProfileWindow(context, layout);
     }
@@ -1234,21 +1338,6 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
                && Pair is null
                && _userData is not null
                && ProfileEditorLayoutCoordinator.IsActive(_userData.UID);
-    }
-
-    private static string NormalizeDescriptionForMeasurement(string description)
-    {
-        if (string.IsNullOrWhiteSpace(description))
-            return string.Empty;
-
-        var normalized = description.ReplaceLineEndings("\n");
-        normalized = normalized
-            .Replace("<br>", "\n", StringComparison.OrdinalIgnoreCase)
-            .Replace("<br/>", "\n", StringComparison.OrdinalIgnoreCase)
-            .Replace("<br />", "\n", StringComparison.OrdinalIgnoreCase)
-            .Replace("</br>", "\n", StringComparison.OrdinalIgnoreCase);
-
-        return SeStringUtils.StripMarkup(normalized);
     }
 
     private static Vector4 ResolveAccentTextColor(Vector4 background, Vector4 defaultTextColor, ref Vector4 currentText)
@@ -1410,7 +1499,12 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         drawList.AddRectFilled(min, max, ImGui.GetColorU32(backgroundColor), rounding);
     }
 
-    private void RenderPresenceTokens(IReadOnlyList<PresenceToken> tokens, float scale, ProfileAccentPalette palette, float? maxWidth = null)
+    private void RenderPresenceTokens(
+        IReadOnlyList<PresenceToken> tokens,
+        float scale,
+        ProfileAccentPalette palette,
+        float? maxWidth = null,
+        bool alignRight = false)
     {
         if (tokens.Count == 0)
             return;
@@ -1432,6 +1526,23 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         float rounding = style.FrameRounding > 0f ? style.FrameRounding : 6f * scale;
 
         var padding = new Vector2(8f * scale, 4f * scale);
+        float MeasureRowWidth(int startIndex)
+        {
+            float width = 0f;
+            for (int i = startIndex; i < tokens.Count; i++)
+            {
+                float tokenWidth = ImGui.CalcTextSize(tokens[i].Text).X + padding.X * 2f;
+                float nextWidth = width <= 0f ? tokenWidth : width + spacingX + tokenWidth;
+                if (width > 0f && nextWidth > availWidth)
+                    break;
+                width = nextWidth;
+            }
+            return width;
+        }
+
+        if (alignRight)
+            cursorX = startX + MathF.Max(0f, availWidth - MeasureRowWidth(0));
+
         var baseColor = palette.PresenceBackground;
         var baseBorder = palette.PresenceBorder;
         var alertColor = palette.PresenceEmphasisBackground;
@@ -1453,6 +1564,7 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         var presenceEmphasisTextU32 = ImGui.ColorConvertFloat4ToU32(presenceEmphasisText);
 
         float rowHeight = 0f;
+        float rowWidth = 0f;
 
         for (int i = 0; i < tokens.Count; i++)
         {
@@ -1460,11 +1572,15 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             var textSize = ImGui.CalcTextSize(token.Text);
             var tagSize = textSize + padding * 2f;
 
-            if (cursorX > startX && cursorX + tagSize.X > startX + availWidth)
+            float nextWidth = rowWidth <= 0f ? tagSize.X : rowWidth + spacingX + tagSize.X;
+            if (rowWidth > 0f && nextWidth > availWidth)
             {
-                cursorX = startX;
                 cursorY += rowHeight + spacingY;
                 rowHeight = 0f;
+                rowWidth = 0f;
+                cursorX = alignRight
+                    ? startX + MathF.Max(0f, availWidth - MeasureRowWidth(i))
+                    : startX;
             }
 
             ImGui.SetCursorPos(new Vector2(cursorX, cursorY));
@@ -1499,6 +1615,7 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             }
 
             cursorX += tagSize.X + spacingX;
+            rowWidth = rowWidth <= 0f ? tagSize.X : rowWidth + spacingX + tagSize.X;
             rowHeight = MathF.Max(rowHeight, tagSize.Y);
         }
 
@@ -1550,7 +1667,8 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         float DescriptionExtraOffsetFactor,
         bool DrawPortraitFrameOutline,
         bool DrawSupporterIcon,
-        bool PortraitLayout);
+        bool PortraitLayout,
+        ProfileSide ProfileSide);
 
     private readonly record struct ProfileAccentPalette(
         Vector4 TagBackground,

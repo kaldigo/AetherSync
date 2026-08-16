@@ -1,11 +1,10 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility;
+using Dalamud.Interface.Utility.Raii;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services;
 using LightlessSync.Services.Images;
 using LightlessSync.Services.Mediator;
-using LightlessSync.Services.Profiles;
-using LightlessSync.UI.Services;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Numerics;
@@ -95,15 +94,31 @@ namespace LightlessSync.UI
             }
 
             QuickProfileAction action;
+            float responsiveScale = ProfileMediaLayout.ResponsiveScale(
+                new Vector2(QuickProfileWidth, QuickProfileHeight),
+                ImGui.GetWindowSize(),
+                ImGuiHelpers.GlobalScale,
+                MinimumQuickProfileScale,
+                MaximumQuickProfileScale);
+            float contentScale = MathF.Min(1f, responsiveScale);
+            ImGuiStylePtr style = ImGui.GetStyle();
+            using var itemSpacing = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, style.ItemSpacing * contentScale);
+            using var framePadding = ImRaii.PushStyle(ImGuiStyleVar.FramePadding, style.FramePadding * contentScale);
+            using var frameRounding = ImRaii.PushStyle(ImGuiStyleVar.FrameRounding, style.FrameRounding * contentScale);
+            ImGui.SetWindowFontScale(contentScale);
             try
             {
-                action = DrawQuickProfileCard(target, _session.IsPinned);
+                action = DrawQuickProfileCard(target, _session.IsPinned, responsiveScale, contentScale);
             }
             catch (Exception exception)
             {
                 _logger.LogWarning(exception, "Failed to draw quick profile");
                 CloseQuickProfile();
                 return;
+            }
+            finally
+            {
+                ImGui.SetWindowFontScale(1f);
             }
 
             if (action == QuickProfileAction.OpenFullProfile)

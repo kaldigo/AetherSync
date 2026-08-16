@@ -1,7 +1,4 @@
 using Dalamud.Bindings.ImGui;
-using LightlessSync.API.Dto.Profile;
-using LightlessSync.Services.Images;
-using LightlessSync.Services.Profiles;
 using System.Numerics;
 
 namespace LightlessSync.UI;
@@ -13,12 +10,10 @@ internal static class ProfileEditorLayoutCoordinator
     private static Vector2? _anchor;
     private static bool _dragging;
     private static int _dragFrame = -1;
-    private static UserProfilePreview? _userPreview;
-    private static GroupProfilePreview? _groupPreview;
 
     private const float ProfileWidth = 840f;
     private const float ProfileHeight = 525f;
-    private const float EditorWidth = 450f;
+    private const float EditorWidth = 600f;
     private const float Spacing = 0f;
     private static readonly Vector2 DefaultOffset = new(50f, 70f);
 
@@ -30,8 +25,6 @@ internal static class ProfileEditorLayoutCoordinator
             _anchor = null;
             _dragging = false;
             _dragFrame = -1;
-            _userPreview = null;
-            _groupPreview = null;
         }
         _activeKey = key;
     }
@@ -45,8 +38,6 @@ internal static class ProfileEditorLayoutCoordinator
             _anchor = null;
             _dragging = false;
             _dragFrame = -1;
-            _userPreview = null;
-            _groupPreview = null;
         }
     }
 
@@ -54,68 +45,6 @@ internal static class ProfileEditorLayoutCoordinator
     {
         using var _ = Gate.EnterScope();
         return string.Equals(_activeKey, key, StringComparison.Ordinal);
-    }
-
-    public static void SetUserPreview(
-        string uid,
-        ImageAsset? portraitImage,
-        ImageAsset? portraitFrameImage,
-        ProfileColorsInfo? colors,
-        ProfileLocationInfo location,
-        ProfileLayoutMode layout,
-        ProfileOpenMode openMode)
-    {
-        using var _ = Gate.EnterScope();
-        if (string.Equals(_activeKey, uid, StringComparison.Ordinal))
-        {
-            _userPreview = new UserProfilePreview(
-                portraitImage,
-                portraitFrameImage,
-                colors,
-                location,
-                layout,
-                openMode);
-        }
-    }
-
-    public static LightlessUserProfileData ApplyUserPreview(string uid, LightlessUserProfileData profile)
-    {
-        using var _ = Gate.EnterScope();
-        if (!string.Equals(_activeKey, uid, StringComparison.Ordinal) || _userPreview is not { } preview)
-            return profile;
-
-        return profile with
-        {
-            PortraitImage = preview.PortraitImage ?? profile.PortraitImage,
-            PortraitFrameImage = preview.PortraitFrameImage ?? profile.PortraitFrameImage,
-            Colors = preview.Colors,
-            Location = preview.Location,
-            Layout = preview.Layout,
-            OpenMode = preview.OpenMode
-        };
-    }
-
-    public static void SetGroupPreview(
-        string gid,
-        ProfileColorsInfo? colors,
-        ProfileLocationInfo location)
-    {
-        using var _ = Gate.EnterScope();
-        if (string.Equals(_activeKey, gid, StringComparison.Ordinal))
-            _groupPreview = new GroupProfilePreview(colors, location);
-    }
-
-    public static LightlessGroupProfileData ApplyGroupPreview(string gid, LightlessGroupProfileData profile)
-    {
-        using var _ = Gate.EnterScope();
-        if (!string.Equals(_activeKey, gid, StringComparison.Ordinal) || _groupPreview is not { } preview)
-            return profile;
-
-        return profile with
-        {
-            Colors = preview.Colors,
-            Location = preview.Location
-        };
     }
 
     public static Vector2 GetProfileSize(float scale) => new(ProfileWidth * scale, ProfileHeight * scale);
@@ -166,40 +95,40 @@ internal static class ProfileEditorLayoutCoordinator
 
     public static void CaptureWindowDrag()
     {
-        if (!ImGui.IsMouseClicked(ImGuiMouseButton.Left)
-            || !ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows))
-        {
-            return;
-        }
-
         Vector2 mousePosition = ImGui.GetIO().MousePos;
         Vector2 windowPosition = ImGui.GetWindowPos();
-        Vector2 windowEnd = windowPosition + ImGui.GetWindowSize();
-        Vector2 titleBarEnd = windowPosition + new Vector2(ImGui.GetWindowWidth(), ImGui.GetFrameHeight());
-        bool insideWindow = mousePosition.X >= windowPosition.X && mousePosition.X <= windowEnd.X
-                            && mousePosition.Y >= windowPosition.Y && mousePosition.Y <= windowEnd.Y;
-        bool insideTitleBar = mousePosition.Y <= titleBarEnd.Y;
-        bool emptyContent = ImGui.IsWindowHovered(ImGuiHoveredFlags.RootAndChildWindows)
-                            && !ImGui.IsAnyItemHovered();
-        if (!insideWindow || (!insideTitleBar && !emptyContent))
-        {
+        if (!IsDragSurfaceClicked(
+                ImGui.IsMouseClicked(ImGuiMouseButton.Left),
+                ImGui.IsWindowHovered(ImGuiHoveredFlags.RootAndChildWindows),
+                ImGui.IsAnyItemHovered(),
+                mousePosition,
+                windowPosition,
+                ImGui.GetWindowSize(),
+                ImGui.GetFrameHeight()))
             return;
-        }
 
         BeginWindowDrag(ImGui.GetFrameCount());
     }
 
-    private readonly record struct UserProfilePreview(
-        ImageAsset? PortraitImage,
-        ImageAsset? PortraitFrameImage,
-        ProfileColorsInfo? Colors,
-        ProfileLocationInfo Location,
-        ProfileLayoutMode Layout,
-        ProfileOpenMode OpenMode);
+    internal static bool IsDragSurfaceClicked(
+        bool mouseClicked,
+        bool windowHovered,
+        bool itemHovered,
+        Vector2 mousePosition,
+        Vector2 windowPosition,
+        Vector2 windowSize,
+        float titleBarHeight)
+    {
+        if (!mouseClicked || !windowHovered)
+            return false;
 
-    private readonly record struct GroupProfilePreview(
-        ProfileColorsInfo? Colors,
-        ProfileLocationInfo Location);
+        Vector2 windowEnd = windowPosition + windowSize;
+        bool insideWindow = mousePosition.X >= windowPosition.X && mousePosition.X <= windowEnd.X
+                            && mousePosition.Y >= windowPosition.Y && mousePosition.Y <= windowEnd.Y;
+        bool insideTitleBar = mousePosition.Y <= windowPosition.Y + titleBarHeight;
+        return insideWindow && (insideTitleBar || !itemHovered);
+    }
+
 }
 
 internal enum LinkedProfileWindow

@@ -13,7 +13,7 @@ namespace LightlessSync.WebAPI;
 internal sealed class ProfileMediaClient
 {
     private const string RoutePrefix = "profile-media";
-    private const int MaxFrameResponseBytes = 64 * 1024;
+    private const int MaxFramePayloadBytes = 64 * 1024;
     private const int MaxErrorResponseBytes = 16 * 1024;
 
     private readonly HttpClient _httpClient;
@@ -80,14 +80,10 @@ internal sealed class ProfileMediaClient
         byte[] image,
         CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(group);
-        string groupId = group.GID;
-        if (string.IsNullOrWhiteSpace(groupId))
-            throw new ArgumentException("The syncshell ID is required.", nameof(group));
         ValidateImagePayload(image);
         return SendBytesWithoutResponseAsync(
             HttpMethod.Put,
-            $"{RoutePrefix}/group/{Uri.EscapeDataString(groupId)}/{GetSlot(kind, allowPortrait: false)}",
+            $"{RoutePrefix}/group/{GetGroupId(group)}/{GetSlot(kind, allowPortrait: false)}",
             image,
             "application/octet-stream",
             cancellationToken);
@@ -98,22 +94,22 @@ internal sealed class ProfileMediaClient
         ProfileImageKind kind,
         CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(group);
-        string groupId = group.GID;
-        if (string.IsNullOrWhiteSpace(groupId))
-            throw new ArgumentException("The syncshell ID is required.", nameof(group));
         return SendWithoutResponseAsync(
             HttpMethod.Delete,
-            $"{RoutePrefix}/group/{Uri.EscapeDataString(groupId)}/{GetSlot(kind, allowPortrait: false)}",
+            $"{RoutePrefix}/group/{GetGroupId(group)}/{GetSlot(kind, allowPortrait: false)}",
             content: null,
             contentType: null,
             cancellationToken);
     }
 
-    public async Task<ProfilePortraitFrameDto?> GetPortraitFrameAsync(CancellationToken cancellationToken)
+    public async Task<ProfileFrameDto?> GetFrameAsync(
+        ProfileFrameKind kind,
+        CancellationToken cancellationToken)
     {
         RequireCapabilities();
-        using HttpRequestMessage request = new(HttpMethod.Get, BuildUri($"{RoutePrefix}/user/portrait-frame"));
+        using HttpRequestMessage request = new(
+            HttpMethod.Get,
+            BuildUri($"{RoutePrefix}/user/frames/{GetFrameSlot(kind)}"));
         using HttpResponseMessage response = await SendAsync(request, cancellationToken).ConfigureAwait(false);
         if (response.StatusCode == System.Net.HttpStatusCode.NoContent)
             return null;
@@ -122,40 +118,42 @@ internal sealed class ProfileMediaClient
             .ReadAsStreamAsync(cancellationToken)
             .ConfigureAwait(false);
         byte[] payload = await ImageAssetLoader
-            .ReadBoundedAsync(stream, MaxFrameResponseBytes, cancellationToken)
+            .ReadBoundedAsync(stream, MaxFramePayloadBytes, cancellationToken)
             .ConfigureAwait(false);
         try
         {
-            return JsonSerializer.Deserialize<ProfilePortraitFrameDto>(payload, JsonSerializerOptions.Web)
-                ?? throw new ProfileMediaRequestException("The server returned an empty portrait frame.");
+            return JsonSerializer.Deserialize<ProfileFrameDto>(payload, JsonSerializerOptions.Web)
+                ?? throw new ProfileMediaRequestException("The server returned an empty profile frame.");
         }
         catch (JsonException ex)
         {
-            throw new ProfileMediaRequestException("The server returned an invalid portrait frame.", ex);
+            throw new ProfileMediaRequestException("The server returned an invalid profile frame.", ex);
         }
     }
 
-    public Task SavePortraitFrameAsync(
-        ProfilePortraitFrameDto? frame,
+    public Task SaveFrameAsync(
+        ProfileFrameKind kind,
+        ProfileFrameDto? frame,
         CancellationToken cancellationToken)
     {
+        string path = $"{RoutePrefix}/user/frames/{GetFrameSlot(kind)}";
         if (frame is null)
         {
             return SendWithoutResponseAsync(
                 HttpMethod.Delete,
-                $"{RoutePrefix}/user/portrait-frame",
+                path,
                 content: null,
                 contentType: null,
                 cancellationToken);
         }
 
         byte[] payload = JsonSerializer.SerializeToUtf8Bytes(frame, JsonSerializerOptions.Web);
-        if (payload.Length > MaxFrameResponseBytes)
-            throw new ProfileMediaRequestException("The portrait frame exceeds the server request limit.");
+        if (payload.Length > MaxFramePayloadBytes)
+            throw new ProfileMediaRequestException("The profile frame exceeds the server request limit.");
 
         return SendBytesWithoutResponseAsync(
             HttpMethod.Put,
-            $"{RoutePrefix}/user/portrait-frame",
+            path,
             payload,
             "application/json",
             cancellationToken);
@@ -164,15 +162,15 @@ internal sealed class ProfileMediaClient
     internal static string? GetUnavailableReason(bool isConnected, ProfileMediaCapabilitiesDto? capabilities)
     {
         if (!isConnected)
-            return "Connect to Lightless to edit profile images.";
+            return "Connect to Lightless to save profile media.";
         if (capabilities is null)
-            return "This server does not support profile image editing.";
+            return "This server does not support saving profile media.";
         if (!capabilities.Supported)
-            return "This server does not support profile image editing.";
+            return "This server does not support saving profile media.";
         if (capabilities.ContractVersion != ProfileMediaCapabilitiesDto.CurrentContractVersion)
-            return "This client does not support the server's profile image contract.";
+            return "This client does not support the server's profile media save contract.";
         if (!capabilities.Enabled)
-            return "Profile images are disabled on this server.";
+            return "Saving profile media is disabled on this server.";
         if (capabilities.MaxEncodedImageBytes <= 0)
             return "The server reported an invalid profile image limit.";
 
@@ -320,4 +318,21 @@ internal sealed class ProfileMediaClient
             ProfileImageKind.Portrait when allowPortrait => "portrait",
             _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "Unsupported profile image slot"),
         };
+
+    private static string GetFrameSlot(ProfileFrameKind kind)
+        => kind switch
+        {
+            ProfileFrameKind.Portrait => "portrait",
+            ProfileFrameKind.QuickProfile => "quick-profile",
+            _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "Unsupported profile frame kind"),
+        };
+
+    private static string GetGroupId(GroupData group)
+    {
+        ArgumentNullException.ThrowIfNull(group);
+        if (string.IsNullOrWhiteSpace(group.GID))
+            throw new ArgumentException("The syncshell ID is required.", nameof(group));
+
+        return Uri.EscapeDataString(group.GID);
+    }
 }

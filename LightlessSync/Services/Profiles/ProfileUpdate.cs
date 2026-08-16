@@ -9,23 +9,16 @@ namespace LightlessSync.Services.Profiles;
 internal readonly record struct ProfileUpdate(
     string? Description = null,
     int[]? Tags = null,
-    ProfileLayoutMode? Layout = null,
-    ProfileOpenMode? OpenMode = null,
     bool? IsNSFW = null,
-    bool? IsDisabled = null,
     ProfileColorsDto? Colors = null,
     ProfileHousingDto? Housing = null,
     ProfileWorldDto? World = null,
     ProfileTimeDto? Time = null)
 {
-    public UserProfileDto ToUserDto(UserData user)
-    {
-        if (IsDisabled.HasValue)
-            throw new InvalidOperationException("User profile updates do not support disabled state");
-
-        return new(
+    public UserProfileDto ToUserDto(UserData user, ProfilePresentation presentation)
+        => new(
             user,
-            Disabled: false,
+            IsModerationDisabled: false,
             IsNSFW: IsNSFW,
             Description: Description,
             Tags: Tags,
@@ -33,24 +26,17 @@ internal readonly record struct ProfileUpdate(
             Housing: Housing,
             World: World,
             Time: Time,
-            Layout: Layout,
-            OpenMode: OpenMode);
-    }
+            Presentation: ProfileDtoMapper.ToDto(presentation));
 
-    public GroupProfileDto ToGroupDto(GroupData group)
-    {
-        if (Layout.HasValue || OpenMode.HasValue)
-            throw new InvalidOperationException("Group profile updates do not support portrait presentation");
-
-        return new(
+    public GroupProfileDto ToGroupDto(GroupData group, bool isHidden)
+        => new(
             group,
             Description: Description,
             Tags: Tags,
             IsNsfw: IsNSFW,
-            IsDisabled: IsDisabled,
+            IsHidden: isHidden,
             Colors: Colors,
             Housing: Housing,
             World: World,
             Time: Time);
-    }
 }

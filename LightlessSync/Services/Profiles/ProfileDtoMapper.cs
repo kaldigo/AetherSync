@@ -5,10 +5,13 @@ namespace LightlessSync.Services.Profiles;
 /// <summary> maps client profile values to partial update payloads </summary>
 internal static class ProfileDtoMapper
 {
-    public static ProfileColorsDto ToDto(bool backgroundEnabled, string? backgroundColor, bool accentEnabled, string? accentColor)
+    public static ProfilePresentationDto ToDto(ProfilePresentation presentation)
         => new(
-            backgroundEnabled ? backgroundColor : string.Empty,
-            accentEnabled ? accentColor : string.Empty);
+            presentation.Layout,
+            presentation.OpenMode,
+            presentation.ProfileSide,
+            presentation.QuickProfileSide,
+            presentation.QuickProfileContentOffset);
 
     public static ProfileWorldDto ToDto(ProfileWorldInfo? info)
         => info is { } value
@@ -40,6 +43,31 @@ internal static class ProfileDtoMapper
         => colors is null
             ? null
             : new ProfileColorsInfo(colors.BackgroundColorHex, colors.AccentColorHex);
+
+    public static ProfilePresentation FromDto(ProfilePresentationDto? presentation, bool hasPortrait)
+    {
+        ProfileLayoutMode layout = GetDefinedOrDefault(
+            presentation?.Layout,
+            ProfileLayoutMode.Standard);
+        ProfileOpenMode openMode = GetDefinedOrDefault(
+            presentation?.OpenMode,
+            ProfileOpenMode.FullProfile);
+        if (!hasPortrait)
+        {
+            layout = ProfileLayoutMode.Standard;
+            openMode = ProfileOpenMode.FullProfile;
+        }
+
+        return new ProfilePresentation(
+            layout,
+            openMode,
+            GetDefinedOrDefault(presentation?.ProfileSide, ProfileSide.Left),
+            GetDefinedOrDefault(presentation?.QuickProfileSide, ProfileSide.Left),
+            Math.Clamp(
+                presentation?.QuickProfileContentOffset ?? 0,
+                ProfilePresentationDto.MinimumQuickProfileContentOffset,
+                ProfilePresentationDto.MaximumQuickProfileContentOffset));
+    }
 
     public static ProfileLocationInfo FromDto(
         ProfileHousingDto? housing,
@@ -110,4 +138,8 @@ internal static class ProfileDtoMapper
             hasDays,
             daysMask);
     }
+
+    private static TEnum GetDefinedOrDefault<TEnum>(TEnum? value, TEnum fallback)
+        where TEnum : struct, Enum
+        => value is { } candidate && Enum.IsDefined(candidate) ? candidate : fallback;
 }

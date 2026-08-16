@@ -3,7 +3,8 @@ using LightlessSync.Services.Images;
 namespace LightlessSync.Services.Profiles;
 
 public record LightlessGroupProfileData(
-    bool IsDisabled,
+    bool IsHidden,
+    bool IsModerationDisabled,
     bool IsNSFW,
     ImageAsset AvatarImage,
     ImageAsset BannerImage,

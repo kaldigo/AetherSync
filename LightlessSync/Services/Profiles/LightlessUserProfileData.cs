@@ -1,21 +1,20 @@
-using LightlessSync.API.Dto.Profile;
 using LightlessSync.Services.Images;
 
 namespace LightlessSync.Services.Profiles;
 
 public record LightlessUserProfileData(
-    bool IsFlagged,
+    bool IsModerationDisabled,
     bool IsNSFW,
     ImageAsset AvatarImage,
     ImageAsset BannerImage,
     ImageAsset PortraitImage,
     ImageAsset PortraitFrameImage,
+    ImageAsset QuickProfileFrameImage,
     string Description,
     IReadOnlyList<int> Tags,
     ProfileColorsInfo? Colors = null,
     ProfileLocationInfo Location = default,
-    ProfileLayoutMode Layout = ProfileLayoutMode.Standard,
-    ProfileOpenMode OpenMode = ProfileOpenMode.FullProfile,
+    ProfilePresentation Presentation = default,
     ProfileDataState State = ProfileDataState.Ready)
 {
     public ProfileHousingAddress? HousingAddress => Location.Housing;

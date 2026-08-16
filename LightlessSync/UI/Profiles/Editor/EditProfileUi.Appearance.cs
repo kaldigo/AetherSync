@@ -1,6 +1,7 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
+using LightlessSync.API.Dto.Profile;
 using LightlessSync.Services.Profiles;
 using LightlessSync.UI.Style;
 using LightlessSync.UI.Tags;
@@ -11,35 +12,36 @@ namespace LightlessSync.UI;
 
 public partial class EditProfileUi
 {
-    private async Task SubmitProfileColors()
-    {
-        if (string.IsNullOrEmpty(_apiController.UID))
-            return;
+    private static readonly UiSharedService.TabOption<ProfileLayoutMode>[] ProfileLayoutOptions =
+    [
+        new("Standard", ProfileLayoutMode.Standard),
+        new("Portrait", ProfileLayoutMode.Portrait)
+    ];
 
-        string? backgroundHex = _profileBackgroundEnabled ? UIColors.RgbaToHex(_profileBackgroundColor) : null;
-        string? accentHex = _profileAccentEnabled ? UIColors.RgbaToHex(_profileAccentColor) : null;
+    private static readonly UiSharedService.TabOption<ProfileLayoutMode>[] ProfileLayoutOptionsWithoutPortrait =
+    [
+        new("Standard", ProfileLayoutMode.Standard),
+        new("Portrait", ProfileLayoutMode.Portrait, enabled: false)
+    ];
 
-        await SubmitUserUpdateAsync(
-            new ProfileUpdate(Colors: ProfileDtoMapper.ToDto(
-                _profileBackgroundEnabled,
-                backgroundHex,
-                _profileAccentEnabled,
-                accentHex)),
-            "update profile colors").ConfigureAwait(false);
-    }
+    private static readonly UiSharedService.TabOption<ProfileSide>[] ProfileSideOptions =
+    [
+        new("Left", ProfileSide.Left),
+        new("Right", ProfileSide.Right)
+    ];
 
-    private ProfileColorState BuildProfileColorState(bool backgroundEnabled, Vector4 backgroundColor, bool accentEnabled, Vector4 accentColor)
+    private ProfileEditorColors CreateEditorColors(bool backgroundEnabled, Vector4 backgroundColor, bool accentEnabled, Vector4 accentColor)
     {
         var normalizedBackground = backgroundEnabled ? backgroundColor : GetDefaultProfileBackgroundColor();
         var normalizedAccent = accentEnabled ? accentColor : DefaultProfileAccentColor;
-        return new ProfileColorState(backgroundEnabled, normalizedBackground, accentEnabled, normalizedAccent);
+        return new ProfileEditorColors(backgroundEnabled, normalizedBackground, accentEnabled, normalizedAccent);
     }
 
-    private ProfileColorState BuildProfileColorState(ProfileColorsInfo? colors)
+    private ProfileEditorColors CreateEditorColors(ProfileColorsInfo? colors)
     {
         bool backgroundEnabled = UIColors.TryHexToRgba(colors?.BackgroundColorHex, out Vector4 backgroundColor);
         bool accentEnabled = UIColors.TryHexToRgba(colors?.AccentColorHex, out Vector4 accentColor);
-        return BuildProfileColorState(backgroundEnabled, backgroundColor, accentEnabled, accentColor);
+        return CreateEditorColors(backgroundEnabled, backgroundColor, accentEnabled, accentColor);
     }
 
     private Vector4 GetDefaultProfileBackgroundColor()
@@ -57,15 +59,15 @@ public partial class EditProfileUi
         return _defaultProfileBackgroundColor;
     }
 
-    private void ApplyProfileColorState(ProfileColorState? state)
+    private void ApplyUserEditorColors(ProfileEditorColors? state)
     {
-        if (state is null)
+        if (state is not { } colors)
             return;
 
-        _profileBackgroundEnabled = state.BackgroundEnabled;
-        _profileBackgroundColor = state.BackgroundColor;
-        _profileAccentEnabled = state.AccentEnabled;
-        _profileAccentColor = state.AccentColor;
+        _profileBackgroundEnabled = colors.BackgroundEnabled;
+        _profileBackgroundColor = colors.BackgroundColor;
+        _profileAccentEnabled = colors.AccentEnabled;
+        _profileAccentColor = colors.AccentColor;
     }
 
     private void DrawProfileColorControlsCore(
@@ -74,74 +76,80 @@ public partial class EditProfileUi
         ref Vector4 backgroundColor,
         ref bool accentEnabled,
         ref Vector4 accentColor,
-        ref ProfileColorState? savedState,
-        Func<Task> submitAction,
-        Action<ProfileColorState?> resetAction,
         Action liveUpdateAction,
         float scale)
     {
-        _uiSharedService.DrawNoteLine("# ", UIColors.Get("LightlessBlue"), "Accent color affects tags, presence badges, and separators.");
-
         bool hasLiveChanges = false;
-        if (DrawCheckboxRow("Enable background color", backgroundEnabled, out var newBackgroundEnabled))
+        var tableFlags = ImGuiTableFlags.RowBg
+            | ImGuiTableFlags.BordersInnerH
+            | ImGuiTableFlags.SizingStretchProp
+            | ImGuiTableFlags.PadOuterX;
+        using (var table = ImRaii.Table($"##{contextSuffix}ProfileColors", 2, tableFlags))
         {
-            backgroundEnabled = newBackgroundEnabled;
-            if (backgroundEnabled && backgroundColor == default)
-                backgroundColor = GetDefaultProfileBackgroundColor();
-            hasLiveChanges = true;
+            if (table)
+            {
+                ImGui.TableSetupColumn("##colorPurpose", ImGuiTableColumnFlags.WidthStretch);
+                ImGui.TableSetupColumn("##colorControl", ImGuiTableColumnFlags.WidthFixed, 128f * scale);
+
+                hasLiveChanges |= DrawProfileColorRow(
+                    "Background",
+                    "Color of the background of the profile.",
+                    $"{contextSuffix}Background",
+                    ref backgroundEnabled,
+                    ref backgroundColor,
+                    GetDefaultProfileBackgroundColor(),
+                    previewAccent: false);
+                hasLiveChanges |= DrawProfileColorRow(
+                    "Accent",
+                    "Color of badges, separators, and profile borders.",
+                    $"{contextSuffix}Accent",
+                    ref accentEnabled,
+                    ref accentColor,
+                    DefaultProfileAccentColor,
+                    previewAccent: true);
+            }
         }
-
-        ImGui.SameLine();
-        ImGui.BeginDisabled(!backgroundEnabled);
-        if (ImGui.ColorEdit4($"Background Color##{contextSuffix}Background", ref backgroundColor, ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.AlphaPreviewHalf))
-            hasLiveChanges = true;
-        ImGui.EndDisabled();
-
-        if (DrawCheckboxRow("Enable accent color", accentEnabled, out var newAccentEnabled))
-        {
-            accentEnabled = newAccentEnabled;
-            if (accentEnabled && accentColor == default)
-                accentColor = DefaultProfileAccentColor;
-            hasLiveChanges = true;
-        }
-
-        ImGui.SameLine();
-        ImGui.BeginDisabled(!accentEnabled);
-        if (ImGui.ColorEdit4($"Accent Color##{contextSuffix}Accent", ref accentColor, ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.AlphaPreviewHalf))
-            hasLiveChanges = true;
-        if (accentEnabled && accentColor != default)
-            OverdrawAccentSwatch(accentColor); // make the editor swatch match what gets rendered
-        ImGui.EndDisabled();
 
         if (hasLiveChanges)
             liveUpdateAction();
+    }
 
-        var currentState = BuildProfileColorState(backgroundEnabled, backgroundColor, accentEnabled, accentColor);
-        bool hasChanges = savedState is null || !savedState.Equals(currentState);
+    private static bool DrawProfileColorRow(
+        string label,
+        string description,
+        string id,
+        ref bool enabled,
+        ref Vector4 color,
+        Vector4 fallback,
+        bool previewAccent)
+    {
+        bool changed = false;
+        ImGui.TableNextRow();
+        ImGui.TableNextColumn();
+        ImGui.TextUnformatted(label);
+        ImGui.TextDisabled(description);
 
-        ImGui.Dummy(new Vector2(0f, 4f * scale));
-        if (!hasChanges)
-            ImGui.BeginDisabled();
-
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Save, $"Save Colors##{contextSuffix}Save"))
-            _ = submitAction();
-
-        if (!hasChanges)
-            ImGui.EndDisabled();
-
-        ImGui.SameLine();
-        if (savedState is null)
-            ImGui.BeginDisabled();
-
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.SyncAlt, $"Reset Colors##{contextSuffix}Reset"))
+        ImGui.TableNextColumn();
+        bool newEnabled = enabled;
+        using (ImRaii.Disabled(!enabled))
         {
-            resetAction(savedState);
-            liveUpdateAction();
+            ImGui.SetNextItemWidth(ImGui.GetFrameHeight());
+            if (ImGui.ColorEdit4($"##{id}Color", ref color, ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.AlphaPreviewHalf))
+                changed = true;
+            if (previewAccent && enabled && color != default)
+                OverdrawAccentSwatch(color);
         }
 
-        if (savedState is null)
-            ImGui.EndDisabled();
+        ImGui.SameLine();
+        if (ImGui.Checkbox($"Use##{id}Enabled", ref newEnabled))
+        {
+            enabled = newEnabled;
+            if (enabled && color == default)
+                color = fallback;
+            changed = true;
+        }
 
+        return changed;
     }
 
     /// <summary>
@@ -164,9 +172,7 @@ public partial class EditProfileUi
 
     private void DrawTagEditor(
         float scale,
-        string contextPrefix,
-        string saveTooltip,
-        Func<int[], Task> submitAction)
+        string contextPrefix)
     {
         var tagLibrary = ProfileTagService.GetTagLibrary();
         if (tagLibrary.Count == 0)
@@ -188,91 +194,24 @@ public partial class EditProfileUi
             _uiSharedService.GetIconOrNull,
             _logger);
 
-        var selectedCount = _tagEditorSelection.Count;
-        ImGui.TextColored(UIColors.Get("LightlessBlue"), $"Selected Tags ({selectedCount}/{_maxProfileTags})");
+        ImGui.TextColored(UIColors.Get("LightlessBlue"), "Selected tags");
+        ImGui.SameLine();
+        ImGui.TextDisabled($"{_tagEditorSelection.Count}/{_maxProfileTags}");
 
-        int? tagToRemove = null;
-        int? moveUpRequest = null;
-        int? moveDownRequest = null;
-
-        if (selectedCount == 0)
-        {
-            ImGui.TextDisabled("-- No tags selected --");
-        }
-        else
-        {
-            var selectedFlags = ImGuiTableFlags.RowBg | ImGuiTableFlags.Borders | ImGuiTableFlags.SizingStretchSame;
-            var selectedTableId = $"##{contextPrefix}SelectedTagsTable";
-            if (ImGui.BeginTable(selectedTableId, 3, selectedFlags))
-            {
-                ImGui.TableSetupColumn("Preview", ImGuiTableColumnFlags.WidthStretch, 0.55f);
-                ImGui.TableSetupColumn("##order", ImGuiTableColumnFlags.WidthStretch, 0.1f);
-                ImGui.TableSetupColumn("Actions", ImGuiTableColumnFlags.WidthFixed, 90f);
-                ImGui.TableHeadersRow();
-
-                for (int i = 0; i < _tagEditorSelection.Count; i++)
-                {
-                    var tagId = _tagEditorSelection[i];
-                    if (!tagLibrary.TryGetValue(tagId, out var definition) || !definition.HasContent)
-                        continue;
-
-                    var displayName = GetTagDisplayName(definition, tagId);
-                    var idLabel = $"ID {tagId}";
-                    var previewSize = ProfileTagRenderer.MeasureTag(definition, tagContext);
-                    var textHeight = ImGui.CalcTextSize(displayName).Y + style.ItemSpacing.Y + ImGui.CalcTextSize(idLabel).Y;
-                    var rowHeight = MathF.Max(previewSize.Y + style.CellPadding.Y * 2f, textHeight + style.CellPadding.Y * 2f);
-
-                    ImGui.TableNextRow(ImGuiTableRowFlags.None, rowHeight);
-                    ImGui.TableNextColumn();
-                    using (ImRaii.PushId($"{contextPrefix}-selected-tag-{tagId}-{i}"))
-                        DrawCenteredTagCell(definition, previewSize, rowHeight, tagContext);
-                    if (ImGui.IsItemHovered())
-                    {
-                        ImGui.BeginTooltip();
-                        ImGui.TextUnformatted(displayName);
-                        ImGui.TextDisabled(idLabel);
-                        ImGui.EndTooltip();
-                    }
-
-                    ImGui.TableNextColumn();
-                    DrawReorderCell(contextPrefix, tagId, i, _tagEditorSelection.Count, rowHeight, scale, ref moveUpRequest, ref moveDownRequest);
-
-                    ImGui.TableNextColumn();
-                    DrawFullCellButton("Remove", UIColors.Get("DimRed"), ref tagToRemove, tagId, false, scale, rowHeight, $"{contextPrefix}-remove-{tagId}-{i}");
-                }
-
-                ImGui.EndTable();
-            }
-        }
-
-        if (moveUpRequest.HasValue && moveUpRequest.Value > 0)
-        {
-            var idx = moveUpRequest.Value;
-            (_tagEditorSelection[idx - 1], _tagEditorSelection[idx]) = (_tagEditorSelection[idx], _tagEditorSelection[idx - 1]);
-        }
-
-        if (moveDownRequest.HasValue && moveDownRequest.Value < _tagEditorSelection.Count - 1)
-        {
-            var idx = moveDownRequest.Value;
-            (_tagEditorSelection[idx], _tagEditorSelection[idx + 1]) = (_tagEditorSelection[idx + 1], _tagEditorSelection[idx]);
-        }
-
-        if (tagToRemove.HasValue)
-            _tagEditorSelection.Remove(tagToRemove.Value);
+        DrawSelectedTags(contextPrefix, tagLibrary, tagContext, scale);
 
         bool limitReached = _tagEditorSelection.Count >= _maxProfileTags;
         if (limitReached)
-            UiSharedService.ColorTextWrapped($"You have reached the maximum of {_maxProfileTags} tags. Remove one before adding more.", UIColors.Get("DimRed"));
+            UiSharedService.ColorTextWrapped($"Maximum of {_maxProfileTags} tags reached.", UIColors.Get("DimRed"));
 
         ImGui.Dummy(new Vector2(0f, 6f * scale));
-        ImGui.TextColored(UIColors.Get("LightlessPurple"), "Available Tags");
+        ImGui.TextColored(UIColors.Get("LightlessPurple"), "Browse tags");
 
         if (!_tagSearchFilters.TryGetValue(contextPrefix, out var tagFilter))
             tagFilter = string.Empty;
 
-        ImGui.SameLine();
-        ImGui.SetNextItemWidth(220f * scale);
-        if (ImGui.InputTextWithHint($"##{contextPrefix}TagFilter", "Filter tags...", ref tagFilter, 64))
+        ImGui.SetNextItemWidth(-1f);
+        if (ImGui.InputTextWithHint($"##{contextPrefix}TagFilter", "Search available tags...", ref tagFilter, 64))
             _availableTagPage = 0;
         _tagSearchFilters[contextPrefix] = tagFilter;
 
@@ -303,7 +242,7 @@ public partial class EditProfileUi
         int totalAvailable = availableIds.Count;
         if (totalAvailable == 0)
         {
-            ImGui.TextDisabled("-- No additional tags available --");
+            ImGui.TextDisabled(hasFilter ? "No matching tags." : "No additional tags available.");
         }
         else
         {
@@ -312,26 +251,19 @@ public partial class EditProfileUi
             int start = _availableTagPage * _availableTagsPerPage;
             int end = Math.Min(totalAvailable, start + _availableTagsPerPage);
 
-            ImGui.TextDisabled($"Page {_availableTagPage + 1}/{pageCount}");
-            ImGui.SameLine();
-            ImGui.BeginDisabled(_availableTagPage == 0);
-            if (ImGui.SmallButton($"<##{contextPrefix}TagPagePrev"))
-                _availableTagPage--;
-            ImGui.EndDisabled();
-            ImGui.SameLine();
-            ImGui.BeginDisabled(_availableTagPage >= pageCount - 1);
-            if (ImGui.SmallButton($">##{contextPrefix}TagPageNext"))
-                _availableTagPage++;
-            ImGui.EndDisabled();
+            DrawTagPageControls(contextPrefix, pageCount);
 
-            var availableFlags = ImGuiTableFlags.RowBg | ImGuiTableFlags.Borders | ImGuiTableFlags.SizingStretchSame;
+            var availableFlags = ImGuiTableFlags.RowBg
+                | ImGuiTableFlags.BordersInnerH
+                | ImGuiTableFlags.SizingStretchProp
+                | ImGuiTableFlags.PadOuterX;
             int? tagToAdd = null;
 
-            if (ImGui.BeginTable($"##{contextPrefix}AvailableTagsTable", 2, availableFlags))
+            using var availableTable = ImRaii.Table($"##{contextPrefix}AvailableTagsTable", 2, availableFlags);
+            if (availableTable)
             {
-                ImGui.TableSetupColumn("Preview", ImGuiTableColumnFlags.WidthStretch, 0.75f);
-                ImGui.TableSetupColumn("Actions", ImGuiTableColumnFlags.WidthFixed, 90f);
-                ImGui.TableHeadersRow();
+                ImGui.TableSetupColumn("##tagPreview", ImGuiTableColumnFlags.WidthStretch);
+                ImGui.TableSetupColumn("##tagAdd", ImGuiTableColumnFlags.WidthFixed, 34f * scale);
 
                 for (int idx = start; idx < end; idx++)
                 {
@@ -344,22 +276,24 @@ public partial class EditProfileUi
 
                     ImGui.TableNextRow(ImGuiTableRowFlags.None, rowHeight);
                     ImGui.TableNextColumn();
+                    bool previewClicked;
                     using (ImRaii.PushId($"{contextPrefix}-available-tag-{tagId}"))
-                        DrawCenteredTagCell(definition, previewSize, rowHeight, tagContext);
-                    if (ImGui.IsItemHovered())
-                    {
-                        var name = GetTagDisplayName(definition, tagId);
-                        ImGui.BeginTooltip();
-                        ImGui.TextUnformatted(name);
-                        ImGui.TextDisabled($"ID {tagId}");
-                        ImGui.EndTooltip();
-                    }
+                    using (ImRaii.Disabled(limitReached))
+                        previewClicked = DrawCenteredTagCell(definition, previewSize, rowHeight, tagContext);
+                    DrawTagTooltip(definition, tagId, "Click to add");
+                    if (previewClicked)
+                        tagToAdd = tagId;
 
                     ImGui.TableNextColumn();
-                    DrawFullCellButton("Add", UIColors.Get("LightlessGreen"), ref tagToAdd, tagId, limitReached, scale, rowHeight, $"{contextPrefix}-add-{tagId}");
+                    using (ImRaii.PushId($"{contextPrefix}-add-{tagId}"))
+                    using (ImRaii.Disabled(limitReached))
+                    using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessGreen")))
+                    {
+                        if (_uiSharedService.IconButton(FontAwesomeIcon.Plus, RowActionHeight(rowHeight, style)))
+                            tagToAdd = tagId;
+                        UiSharedService.AttachToolTip($"Add {GetTagDisplayName(definition, tagId)}");
+                    }
                 }
-
-                ImGui.EndTable();
             }
 
             if (tagToAdd.HasValue)
@@ -370,22 +304,137 @@ public partial class EditProfileUi
             }
         }
 
-        bool hasChanges = !TagsEqual(_tagEditorSelection, _profileTagIds);
-        ImGui.Dummy(new Vector2(0f, 6f * scale));
-        if (!hasChanges)
-            ImGui.BeginDisabled();
+    }
 
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Save, $"Save Tags##{contextPrefix}"))
+    private void DrawSelectedTags(
+        string contextPrefix,
+        IReadOnlyDictionary<int, ProfileTagDefinition> tagLibrary,
+        in ProfileTagRenderContext tagContext,
+        float scale)
+    {
+        if (_tagEditorSelection.Count == 0)
         {
-            var payload = _tagEditorSelection.Count == 0 ? Array.Empty<int>() : _tagEditorSelection.ToArray();
-            _ = submitAction(payload);
+            ImGui.TextDisabled("No tags selected.");
+            return;
         }
 
-        if (!hasChanges)
-            ImGui.EndDisabled();
+        ImGuiStylePtr style = tagContext.Style;
+        int? moveIndex = null;
+        int moveOffset = 0;
+        int? removeIndex = null;
+        var flags = ImGuiTableFlags.RowBg
+            | ImGuiTableFlags.BordersInnerH
+            | ImGuiTableFlags.SizingStretchProp
+            | ImGuiTableFlags.PadOuterX;
+        using var table = ImRaii.Table($"##{contextPrefix}SelectedTagsTable", 3, flags);
+        if (table)
+        {
+            ImGui.TableSetupColumn("##tagOrder", ImGuiTableColumnFlags.WidthFixed, 28f * scale);
+            ImGui.TableSetupColumn("##tagPreview", ImGuiTableColumnFlags.WidthStretch);
+            ImGui.TableSetupColumn("##tagActions", ImGuiTableColumnFlags.WidthFixed, 96f * scale);
 
-        UiSharedService.AttachToolTip(saveTooltip);
+            for (int index = 0; index < _tagEditorSelection.Count; index++)
+            {
+                int tagId = _tagEditorSelection[index];
+                if (!tagLibrary.TryGetValue(tagId, out ProfileTagDefinition definition) || !definition.HasContent)
+                    continue;
+
+                Vector2 previewSize = ProfileTagRenderer.MeasureTag(definition, tagContext);
+                float rowHeight = MathF.Max(
+                    previewSize.Y + style.CellPadding.Y * 2f,
+                    ImGui.GetFrameHeight() + style.CellPadding.Y * 2f);
+
+                ImGui.TableNextRow(ImGuiTableRowFlags.None, rowHeight);
+                ImGui.TableNextColumn();
+                ImGui.TextDisabled($"{index + 1}");
+
+                ImGui.TableNextColumn();
+                using (ImRaii.PushId($"{contextPrefix}-selected-tag-{tagId}-{index}"))
+                    DrawCenteredTagCell(definition, previewSize, rowHeight, tagContext);
+                DrawTagTooltip(definition, tagId);
+
+                ImGui.TableNextColumn();
+                using (ImRaii.PushId($"{contextPrefix}-tag-actions-{tagId}-{index}"))
+                {
+                    float actionHeight = RowActionHeight(rowHeight, style);
+                    using (ImRaii.Disabled(index == 0))
+                    {
+                        if (_uiSharedService.IconButton(FontAwesomeIcon.ArrowUp, actionHeight))
+                        {
+                            moveIndex = index;
+                            moveOffset = -1;
+                        }
+                        UiSharedService.AttachToolTip("Move up");
+                    }
+
+                    ImGui.SameLine();
+                    using (ImRaii.Disabled(index == _tagEditorSelection.Count - 1))
+                    {
+                        if (_uiSharedService.IconButton(FontAwesomeIcon.ArrowDown, actionHeight))
+                        {
+                            moveIndex = index;
+                            moveOffset = 1;
+                        }
+                        UiSharedService.AttachToolTip("Move down");
+                    }
+
+                    ImGui.SameLine();
+                    using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("DimRed")))
+                    {
+                        if (_uiSharedService.IconButton(FontAwesomeIcon.TrashAlt, actionHeight))
+                            removeIndex = index;
+                        UiSharedService.AttachToolTip("Remove tag");
+                    }
+                }
+            }
+        }
+
+        if (moveIndex is { } source)
+        {
+            int destination = source + moveOffset;
+            (_tagEditorSelection[source], _tagEditorSelection[destination]) =
+                (_tagEditorSelection[destination], _tagEditorSelection[source]);
+        }
+        else if (removeIndex is { } index)
+        {
+            _tagEditorSelection.RemoveAt(index);
+        }
     }
+
+    private void DrawTagPageControls(string contextPrefix, int pageCount)
+    {
+        using (ImRaii.PushId($"{contextPrefix}-tag-pages"))
+        using (ImRaii.Disabled(_availableTagPage == 0))
+        {
+            if (_uiSharedService.IconButton(FontAwesomeIcon.ChevronLeft))
+                _availableTagPage--;
+        }
+
+        ImGui.SameLine();
+        ImGui.TextDisabled($"Page {_availableTagPage + 1} of {pageCount}");
+        ImGui.SameLine();
+
+        using (ImRaii.PushId($"{contextPrefix}-tag-pages-next"))
+        using (ImRaii.Disabled(_availableTagPage >= pageCount - 1))
+        {
+            if (_uiSharedService.IconButton(FontAwesomeIcon.ChevronRight))
+                _availableTagPage++;
+        }
+    }
+
+    private static void DrawTagTooltip(ProfileTagDefinition tag, int tagId, string? action = null)
+    {
+        if (!ImGui.IsItemHovered())
+            return;
+
+        using var tooltip = ImRaii.Tooltip();
+        ImGui.TextUnformatted(GetTagDisplayName(tag, tagId));
+        if (action is not null)
+            ImGui.TextDisabled(action);
+    }
+
+    private static float RowActionHeight(float rowHeight, ImGuiStylePtr style)
+        => MathF.Max(1f, rowHeight - style.CellPadding.Y * 2f);
 
     private void DrawProfileVisibilityControls()
     {
@@ -397,28 +446,11 @@ public partial class EditProfileUi
         if (changed)
             _isNsfw = newValue;
 
-        bool visibilityChanged = _isNsfwInitialized && (_isNsfw != _userServerIsNsfw);
-
         if (!_isNsfwInitialized)
             ImGui.EndDisabled();
-
-        if (!_isNsfwInitialized || !visibilityChanged)
-            ImGui.BeginDisabled();
-
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Save, "Apply Visibility Changes"))
-            _ = SubmitUserVisibilityAsync(_isNsfw);
-
-        UiSharedService.AttachToolTip("Apply the visibility toggles above.");
-
-        if (!_isNsfwInitialized || !visibilityChanged)
-            ImGui.EndDisabled();
-
-        ImGui.SameLine();
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.SyncAlt, "Reset") && _isNsfwInitialized)
-            _isNsfw = _userServerIsNsfw;
     }
 
-    private static void DrawCenteredTagCell(
+    private static bool DrawCenteredTagCell(
         ProfileTagDefinition tag,
         Vector2 tagSize,
         float rowHeight,
@@ -432,87 +464,10 @@ public partial class EditProfileUi
         var offsetY = MathF.Max(0f, innerHeight - tagSize.Y) * 0.5f;
 
         ImGui.SetCursorPos(new Vector2(cellStart.X + offsetX, cellStart.Y + style.CellPadding.Y + offsetY));
-        ImGui.InvisibleButton("##tagPreview", tagSize);
+        bool clicked = ImGui.InvisibleButton("##tagPreview", tagSize);
         var rectMin = ImGui.GetItemRectMin();
         ProfileTagRenderer.RenderTag(tag, rectMin, context);
-    }
-
-    private void DrawReorderCell(
-        string contextPrefix,
-        int tagId,
-        int index,
-        int count,
-        float rowHeight,
-        float scale,
-        ref int? moveUpTarget,
-        ref int? moveDownTarget)
-    {
-        var style = ImGui.GetStyle();
-        var cellStart = ImGui.GetCursorPos();
-        var availableWidth = ImGui.GetContentRegionAvail().X;
-        var innerHeight = MathF.Max(0f, rowHeight - style.CellPadding.Y * 2f);
-        var spacing = MathF.Min(style.ItemSpacing.Y * 0.5f, innerHeight * 0.15f);
-        var buttonHeight = MathF.Max(1f, (innerHeight - spacing) * 0.5f);
-        var width = MathF.Max(1f, availableWidth);
-
-        var upColor = UIColors.Get("LightlessBlue");
-        using (ImRaii.PushId($"{contextPrefix}-order-{tagId}-{index}"))
-        {
-            ImGui.SetCursorPos(new Vector2(cellStart.X, cellStart.Y + style.CellPadding.Y));
-            if (ColoredButton("\u2191##tagMoveUp", upColor, new Vector2(width, buttonHeight), scale, index == 0))
-                moveUpTarget = index;
-
-            ImGui.SetCursorPos(new Vector2(cellStart.X, cellStart.Y + style.CellPadding.Y + buttonHeight + spacing));
-            if (ColoredButton("\u2193##tagMoveDown", upColor, new Vector2(width, buttonHeight), scale, index >= count - 1))
-                moveDownTarget = index;
-        }
-    }
-
-    private void DrawFullCellButton(string label, Vector4 baseColor, ref int? target, int tagId, bool disabled, float scale, float rowHeight, string idSuffix)
-    {
-        var style = ImGui.GetStyle();
-        var cellStart = ImGui.GetCursorPos();
-        var available = ImGui.GetContentRegionAvail();
-        var buttonHeight = MathF.Max(1f, rowHeight - style.CellPadding.Y * 2f);
-
-        ImGui.SetCursorPos(new Vector2(cellStart.X, cellStart.Y + style.CellPadding.Y));
-        using (ImRaii.PushId(idSuffix))
-        {
-            if (ColoredButton(label, baseColor, new Vector2(MathF.Max(available.X, 1f), buttonHeight), scale, disabled))
-                target = tagId;
-        }
-    }
-
-    private static bool ColoredButton(string label, Vector4 baseColor, Vector2 size, float scale, bool disabled)
-    {
-        var style = ImGui.GetStyle();
-        var hovered = BlendTowardsWhite(baseColor, 0.15f);
-        var active = BlendTowardsWhite(baseColor, 0.3f);
-
-        ImGui.PushStyleColor(ImGuiCol.Button, baseColor);
-        ImGui.PushStyleColor(ImGuiCol.ButtonHovered, hovered);
-        ImGui.PushStyleColor(ImGuiCol.ButtonActive, active);
-        ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, style.FrameRounding);
-        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(MathF.Max(2f, style.FramePadding.X), MathF.Max(1f, style.FramePadding.Y * 0.3f)) * scale);
-
-        ImGui.BeginDisabled(disabled);
-        bool clicked = ImGui.Button(label, size);
-        ImGui.EndDisabled();
-
-        ImGui.PopStyleVar(2);
-        ImGui.PopStyleColor(3);
-
         return clicked;
-    }
-
-    private static float Clamp01(float value)
-        => value < 0f ? 0f : value > 1f ? 1f : value;
-
-    private static Vector4 BlendTowardsWhite(Vector4 color, float amount)
-    {
-        var result = Vector4.Lerp(color, Vector4.One, Clamp01(amount));
-        result.W = color.W;
-        return result;
     }
 
     private static string GetTagDisplayName(ProfileTagDefinition tag, int tagId)

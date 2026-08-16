@@ -195,12 +195,17 @@ public record ActiveServerChangedMessage(string ServerUrl) : SameThreadMessage;
 public record LightlessConfigurationSavedMessage : MessageBase;
 public record OpenSelfProfilePreviewMessage(UserData User) : MessageBase;
 public record CloseSelfProfilePreviewMessage(UserData User) : MessageBase;
-public record ProfileEditorQuickPreviewStateMessage(
-    UserData User,
-    bool HasPortrait,
+public record ProfileEditorToolbarStateMessage(
+    UserData? User,
+    bool HasChanges,
+    bool IsSaving,
+    string? SaveUnavailableReason,
     Vector2 EditorPosition,
     Vector2 EditorSize) : SameThreadMessage;
 public record ProfileEditorQuickPreviewRequestedMessage(UserData User) : SameThreadMessage;
+public record ProfileEditorSaveRequestedMessage : SameThreadMessage;
+public record ProfileEditorRevertRequestedMessage : SameThreadMessage;
+public record ProfileEditorToolbarClosedMessage : SameThreadMessage;
 public record RemoveWindowMessage(WindowMediatorSubscriberBase Window) : MessageBase;
 public record RefreshUiMessage : MessageBase;
 public record PairListFolderStyleChangedMessage : MessageBase;

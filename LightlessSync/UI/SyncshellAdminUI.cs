@@ -538,7 +538,11 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
             ImGuiHelpers.ScaledDummy(2f);
             ImGui.TextDisabled("Profile Flags");
             ImGui.BulletText(_profileData.IsNSFW ? "Marked as NSFW" : "Marked as SFW");
-            ImGui.BulletText(_profileData.IsDisabled ? "Profile disabled for viewers" : "Profile active");
+            ImGui.BulletText(_profileData.IsModerationDisabled
+                ? "Profile disabled by moderation"
+                : _profileData.IsHidden
+                    ? "Profile hidden from viewers"
+                    : "Profile active");
 
             ImGuiHelpers.ScaledDummy(2f);
             UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);

@@ -662,7 +662,7 @@ internal static class PluginHostFactory
             sp.GetRequiredService<NotificationService>(),
             sp.GetRequiredService<ImageAssetService>(),
             sp.GetRequiredService<ProfileMediaClient>()));
-        services.AddScoped<WindowMediatorSubscriberBase, ProfilePreviewBarUi>();
+        services.AddScoped<WindowMediatorSubscriberBase, ProfileEditorToolbarUi>();
 
         services.AddScoped<WindowMediatorSubscriberBase, PopupHandler>();
 

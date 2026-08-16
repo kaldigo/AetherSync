@@ -21,14 +21,11 @@ public partial class EditProfileUi
         _focusDescriptionInputNextFrame = true;
     }
 
-    private void DrawDescriptionEditorLauncher(bool isGroup, float scale)
+    private void DrawDescriptionEditorLauncher(bool isGroup)
     {
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Edit, "Open Description Editor"))
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Edit, "Edit description"))
             OpenDescriptionEditor(isGroup);
         UiSharedService.AttachToolTip("Open a resizable editor window with macro tools and live preview.");
-
-        ImGui.SameLine(0f, 8f * scale);
-        ImGui.TextDisabled("Opens in a new window.");
     }
 
     private void DrawDescriptionEditorWindow(
@@ -38,11 +35,6 @@ public partial class EditProfileUi
         string previewId,
         bool useGameFont,
         string previewPlaceholder,
-        bool canSave,
-        string saveTooltip,
-        Action onSave,
-        string clearTooltip,
-        Action onClear,
         float scale)
     {
         if (!_descriptionEditorOpen || _descriptionEditorIsGroup != isGroup)
@@ -101,14 +93,7 @@ public partial class EditProfileUi
             useGameFont: true);
 
         ImGui.Dummy(new Vector2(0f, 4f * scale));
-        DrawDescriptionActions(
-            canSave: canSave,
-            saveText: "Save Description",
-            saveTooltip: saveTooltip,
-            onSave: onSave,
-            clearText: "Clear Description",
-            clearTooltip: clearTooltip,
-            onClear: onClear);
+        DrawDescriptionDraftActions();
 
         ImGui.End();
     }

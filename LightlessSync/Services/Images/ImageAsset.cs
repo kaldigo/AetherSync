@@ -1,3 +1,5 @@
+using LightlessSync.API.Dto.Profile;
+
 namespace LightlessSync.Services.Images;
 
 /// <summary> identifies an image managed by <see cref="ImageAssetService"/> </summary>
@@ -14,6 +16,16 @@ public readonly record struct ImageAssetLimits(int MaxBytes, int MaxWidth, int M
     public static ImageAssetLimits Thumbnail { get; } = new(2 * 1024 * 1024, 512, 512);
     public static ImageAssetLimits Banner { get; } = new(2 * 1024 * 1024, 840, 260);
     public static ImageAssetLimits Portrait { get; } = new(2000 * 1024, 512, 768);
+    public static ImageAssetLimits PortraitFrame { get; } = new(2000 * 1024, 512, 768);
+    public static ImageAssetLimits QuickProfileFrame { get; } = new(2000 * 1024, 784, 1184);
+
+    public static ImageAssetLimits ForProfileFrame(ProfileFrameKind kind)
+        => kind switch
+        {
+            ProfileFrameKind.Portrait => PortraitFrame,
+            ProfileFrameKind.QuickProfile => QuickProfileFrame,
+            _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "Unsupported profile frame kind"),
+        };
 
     internal void Validate()
     {

@@ -5,9 +5,7 @@ using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.API.Data;
-using LightlessSync.API.Dto.Profile;
 using LightlessSync.Services.Images;
-using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Components.Selection;
 using Microsoft.Extensions.Logging;
 using SixLabors.ImageSharp;
@@ -18,7 +16,6 @@ namespace LightlessSync.UI;
 public partial class EditProfileUi
 {
     private const string ProfileImagePreviewScope = "profile-editor-preview";
-    private const string ProfilePortraitLocalPreviewScope = "profile-editor-local-portrait";
     private readonly CenteredModal _profileImageEditorModal = new();
     private readonly Lock _profileImageLoadLock = new();
     private ProfileImageEditorSession? _profileImageEditorSession;
@@ -202,27 +199,16 @@ public partial class EditProfileUi
             return;
         }
 
-#if DEBUG
-        if (IsSelfPortraitTarget(session.Target) && _profileMediaClient.UnavailableReason is not null)
+        ImGui.SameLine();
+        using (ImRaii.Disabled(session.IsProcessing || texture is null))
         {
-            ImGui.SameLine();
-            using (ImRaii.Disabled(session.IsProcessing || texture is null))
+            if (_uiSharedService.IconTextButton(
+                FontAwesomeIcon.Check,
+                session.IsProcessing ? "Working..." : "Use in preview"))
             {
-                if (_uiSharedService.IconTextButton(FontAwesomeIcon.Check, "Use Locally"))
-                    _ = UsePortraitLocallyAsync(session);
+                _ = ApplyProfileImageEditAsync(session);
             }
         }
-#endif
-
-        ImGui.SameLine();
-        string? unavailableReason = _profileMediaClient.UnavailableReason;
-        using (ImRaii.Disabled(session.IsProcessing || texture is null || unavailableReason is not null))
-        {
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Check, session.IsProcessing ? "Working..." : "Apply"))
-                _ = ApplyProfileImageEditAsync(session);
-        }
-        if (unavailableReason is not null)
-            UiSharedService.AttachToolTip(unavailableReason);
     }
 
     private static Vector2 GetProfileImageEditorPreviewSize(Size target, float scale)
@@ -305,19 +291,10 @@ public partial class EditProfileUi
     private Task ApplyProfileImageEditAsync(ProfileImageEditorSession session)
         => ProcessProfileImageEditAsync(session);
 
-#if DEBUG
-    private Task UsePortraitLocallyAsync(ProfileImageEditorSession session)
-        => ProcessProfileImageEditAsync(session, useLocally: true);
-#endif
-
-    private async Task ProcessProfileImageEditAsync(ProfileImageEditorSession session, bool useLocally = false)
+    private async Task ProcessProfileImageEditAsync(ProfileImageEditorSession session)
     {
         if (session.IsProcessing || !IsCurrentImageEditorTarget(session.Target))
             return;
-#if DEBUG
-        if (useLocally && !IsSelfPortraitTarget(session.Target))
-            return;
-#endif
 
         session.IsProcessing = true;
         session.Error = string.Empty;
@@ -334,31 +311,6 @@ public partial class EditProfileUi
             if (!isCurrent)
                 return;
 
-#if DEBUG
-            if (useLocally)
-            {
-                await _dalamudUtilService.RunOnFrameworkThread(() => UsePortraitLocally(session, bytes)).ConfigureAwait(false);
-                return;
-            }
-#endif
-
-            string imageName = GetProfileImageName(session.Target.Kind);
-            bool updated = await SubmitProfileMediaAsync(
-                session.Target.Group is { } group
-                    ? () => _profileMediaClient.UploadGroupImageAsync(
-                        group,
-                        session.Target.Kind,
-                        bytes,
-                        session.WorkCts.Token)
-                    : () => _profileMediaClient.UploadUserImageAsync(
-                        session.Target.Kind,
-                        bytes,
-                        session.WorkCts.Token),
-                session.Target.Group is null
-                    ? $"update profile {imageName}"
-                    : $"update syncshell profile {imageName}",
-                session.WorkCts.Token).ConfigureAwait(false);
-
             await _dalamudUtilService.RunOnFrameworkThread(() =>
             {
                 if (!ReferenceEquals(_profileImageEditorSession, session)
@@ -367,18 +319,8 @@ public partial class EditProfileUi
                     return;
                 }
 
+                SetProfileMediaReplacement(session.Target, bytes);
                 session.IsProcessing = false;
-                if (!updated)
-                {
-                    session.Error = "Could not apply this image. Please try again.";
-                    return;
-                }
-
-                if (session.Target.Kind == ProfileImageKind.Portrait && session.Target.Group is null)
-                {
-                    ReleaseLocalPortraitPreview();
-                    UpdateProfilePresentationPreview();
-                }
                 SetImageError(session.Target.Kind, false);
                 CloseProfileImageEditor();
             }).ConfigureAwait(false);
@@ -403,26 +345,57 @@ public partial class EditProfileUi
         }
     }
 
-#if DEBUG
-    private void UsePortraitLocally(ProfileImageEditorSession session, byte[] bytes)
+    private void SetProfileMediaReplacement(ProfileImageEditorTarget target, byte[] bytes)
     {
-        if (!ReferenceEquals(_profileImageEditorSession, session)
-            || !IsCurrentImageEditorTarget(session.Target))
-        {
+        if (!IsCurrentImageEditorTarget(target))
             return;
-        }
 
-        _localPortraitPreviewAsset = _imageAssets.GetTransient(
-            ProfilePortraitLocalPreviewScope,
+        ReleaseProfileMediaDraftImage(target.Kind);
+        ImageAsset previewImage = _imageAssets.GetTransient(
+            GetProfileMediaPreviewScope(target),
             bytes,
-            ImageAssetLimits.Portrait);
-        _profileLayout = ProfileLayoutMode.Portrait;
-        UpdateProfilePresentationPreview();
-        session.IsProcessing = false;
-        SetImageError(ProfileImageKind.Portrait, false);
-        CloseProfileImageEditor();
+            GetProfileMediaLimits(target.Kind));
+        _profileMediaDraft.Replace(target.Kind, bytes, previewImage);
+        UpdateCurrentProfileMediaPreview();
     }
-#endif
+
+    private void SetProfileMediaClear(ProfileImageKind kind)
+    {
+        ReleaseProfileMediaDraftImage(kind);
+        _profileMediaDraft.Clear(kind);
+        SetImageError(kind, false);
+        UpdateCurrentProfileMediaPreview();
+    }
+
+    private void ReleaseProfileMediaDraftImage(ProfileImageKind kind)
+    {
+        if (_profileMediaDraft.Remove(kind, expected: null, out ImageAsset previewImage))
+            _imageAssets.Remove(previewImage);
+    }
+
+    private void UpdateCurrentProfileMediaPreview()
+    {
+        _portraitTexture = null;
+        if (_mode == ProfileEditorMode.Group)
+            UpdateGroupProfilePreview();
+        else
+            UpdateUserProfilePreview();
+    }
+
+    private string GetProfileMediaPreviewScope(ProfileImageEditorTarget target)
+    {
+        string owner = target.Group is null ? "user" : $"group-{target.Group.GID}";
+        return $"profile-editor-media-{owner}-{target.Kind.ToString().ToLowerInvariant()}";
+    }
+
+    private static ImageAssetLimits GetProfileMediaLimits(ProfileImageKind kind)
+        => kind switch
+        {
+            ProfileImageKind.Avatar => ImageAssetLimits.Thumbnail,
+            ProfileImageKind.Banner => ImageAssetLimits.Banner,
+            ProfileImageKind.Portrait => ImageAssetLimits.Portrait,
+            _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null)
+        };
 
     private Task ShowProfileImageProcessingErrorAsync(ProfileImageEditorSession session)
         => _dalamudUtilService.RunOnFrameworkThread(() =>
@@ -438,9 +411,6 @@ public partial class EditProfileUi
         => target.Group is { } group
             ? IsCurrentGroupEditor(group, target.OpenVersion)
             : IsCurrentUserEditor(target.OpenVersion);
-
-    private static bool IsSelfPortraitTarget(ProfileImageEditorTarget target)
-        => target.Kind == ProfileImageKind.Portrait && target.Group is null;
 
     private void CloseProfileImageEditor(bool releaseImmediately = false)
     {
@@ -488,9 +458,12 @@ public partial class EditProfileUi
         {
             CloseProfileImageEditor(releaseImmediately: true);
             if (_selfProfileUserData is { } user)
+            {
                 ProfileEditorLayoutCoordinator.Disable(user.UID);
-            ReleaseLocalPortraitPreview();
-            ReleaseLocalPortraitFramePreview();
+                ProfileEditorPreviewStore.Disable(user.UID);
+            }
+            ReleaseProfileMediaDraft();
+            ReleaseProfileFramePreviews();
         }
         base.Dispose(disposing);
     }

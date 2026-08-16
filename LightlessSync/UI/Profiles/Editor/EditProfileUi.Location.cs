@@ -18,9 +18,7 @@ public partial class EditProfileUi
             ref _profileWorldEnabled,
             ref _profileWorldDataCenterId,
             ref _profileWorldId,
-            ref _savedProfileWorld,
-            SubmitProfileWorldInfo,
-            UpdateProfilePresentationPreview,
+            UpdateUserProfilePreview,
             scale);
     }
 
@@ -36,9 +34,7 @@ public partial class EditProfileUi
             ref _profilePlayWindowEndMinutes,
             ref _profileTimeDaysEnabled,
             ref _profileTimeDaysMask,
-            ref _savedProfileTime,
-            SubmitProfileTimeInfo,
-            UpdateProfilePresentationPreview,
+            UpdateUserProfilePreview,
             scale);
     }
 
@@ -51,40 +47,8 @@ public partial class EditProfileUi
             ref _profileHousingWard,
             ref _profileHousingPlot,
             ref _profileHousingLocked,
-            ref _savedProfileHousing,
-            SubmitProfileHousingAddress,
-            UpdateProfilePresentationPreview,
+            UpdateUserProfilePreview,
             scale);
-    }
-
-    private void SubmitProfileWorldInfo(ProfileWorldInfo? worldInfo)
-    {
-        if (string.IsNullOrEmpty(_apiController.UID))
-            return;
-
-        _ = SubmitUserUpdateAsync(
-            new ProfileUpdate(World: ProfileDtoMapper.ToDto(worldInfo)),
-            "update profile world");
-    }
-
-    private void SubmitProfileTimeInfo(ProfileTimeInfo? timeInfo)
-    {
-        if (string.IsNullOrEmpty(_apiController.UID))
-            return;
-
-        _ = SubmitUserUpdateAsync(
-            new ProfileUpdate(Time: ProfileDtoMapper.ToDto(timeInfo)),
-            "update profile time");
-    }
-
-    private void SubmitProfileHousingAddress(ProfileHousingAddress? address)
-    {
-        if (string.IsNullOrEmpty(_apiController.UID))
-            return;
-
-        _ = SubmitUserUpdateAsync(
-            new ProfileUpdate(Housing: ProfileDtoMapper.ToDto(address)),
-            "update profile housing");
     }
 
     private void DrawWorldControlsCore(
@@ -92,8 +56,6 @@ public partial class EditProfileUi
         ref bool enabled,
         ref uint dataCenterId,
         ref ushort worldId,
-        ref ProfileWorldInfo? savedInfo,
-        Action<ProfileWorldInfo?> saveAction,
         Action liveUpdateAction,
         float scale)
     {
@@ -185,37 +147,8 @@ public partial class EditProfileUi
 
         ImGui.EndDisabled();
 
-        ProfileWorldInfo? currentInfo = CreateWorldInfo(enabled, dataCenterId, worldId);
-
-        bool hasChanges = savedInfo != currentInfo;
         if (liveChanged)
             liveUpdateAction();
-
-        ImGui.Dummy(new Vector2(0f, 4f * scale));
-        if (!hasChanges)
-            ImGui.BeginDisabled();
-
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Save, "Save World/Server"))
-        {
-            liveUpdateAction();
-            saveAction(currentInfo);
-        }
-
-        if (!hasChanges)
-            ImGui.EndDisabled();
-
-        ImGui.SameLine();
-        if (!hasChanges)
-            ImGui.BeginDisabled();
-
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.SyncAlt, "Reset World/Server"))
-        {
-            ApplyWorldState(savedInfo, ref enabled, ref dataCenterId, ref worldId);
-            liveUpdateAction();
-        }
-
-        if (!hasChanges)
-            ImGui.EndDisabled();
     }
 
     private void DrawTimeControlsCore(
@@ -228,8 +161,6 @@ public partial class EditProfileUi
         ref int playWindowEndMinutes,
         ref bool daysEnabled,
         ref byte daysMask,
-        ref ProfileTimeInfo? savedInfo,
-        Action<ProfileTimeInfo?> saveAction,
         Action liveUpdateAction,
         float scale)
     {
@@ -342,45 +273,8 @@ public partial class EditProfileUi
 
         ImGui.EndDisabled();
 
-        ProfileTimeInfo? currentInfo = CreateTimeInfo(
-            enabled,
-            utcOffsetMinutes,
-            use24Hour,
-            playWindowEnabled,
-            playWindowStartMinutes,
-            playWindowEndMinutes,
-            daysEnabled,
-            daysMask);
-
-        bool hasChanges = savedInfo != currentInfo;
         if (liveChanged)
             liveUpdateAction();
-
-        ImGui.Dummy(new Vector2(0f, 4f * scale));
-        if (!hasChanges)
-            ImGui.BeginDisabled();
-
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Save, "Save Time Zone"))
-        {
-            liveUpdateAction();
-            saveAction(currentInfo);
-        }
-
-        if (!hasChanges)
-            ImGui.EndDisabled();
-
-        ImGui.SameLine();
-        if (!hasChanges)
-            ImGui.BeginDisabled();
-
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.SyncAlt, "Reset Time Zone"))
-        {
-            ApplyTimeState(savedInfo, ref enabled, ref utcOffsetMinutes, ref use24Hour, ref playWindowEnabled, ref playWindowStartMinutes, ref playWindowEndMinutes, ref daysEnabled, ref daysMask);
-            liveUpdateAction();
-        }
-
-        if (!hasChanges)
-            ImGui.EndDisabled();
     }
 
     private static int FindUtcOffsetIndex(int utcOffsetMinutes)
@@ -689,8 +583,6 @@ public partial class EditProfileUi
         ref int ward,
         ref int plot,
         ref bool isLocked,
-        ref ProfileHousingAddress? savedAddress,
-        Action<ProfileHousingAddress?> saveAction,
         Action liveUpdateAction,
         float scale)
     {
@@ -770,37 +662,8 @@ public partial class EditProfileUi
 
         ImGui.EndDisabled();
 
-        ProfileHousingAddress? currentAddress = CreateHousingAddress(enabled, district, ward, plot, isLocked);
-
-        bool hasChanges = savedAddress != currentAddress;
         if (liveChanged)
             liveUpdateAction();
-
-        ImGui.Dummy(new Vector2(0f, 4f * scale));
-        if (!hasChanges)
-            ImGui.BeginDisabled();
-
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Save, "Save House Address"))
-        {
-            liveUpdateAction();
-            saveAction(currentAddress);
-        }
-
-        if (!hasChanges)
-            ImGui.EndDisabled();
-
-        ImGui.SameLine();
-        if (!hasChanges)
-            ImGui.BeginDisabled();
-
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.SyncAlt, "Reset House Address"))
-        {
-            ApplyHousingState(savedAddress, ref enabled, ref district, ref ward, ref plot, ref isLocked);
-            liveUpdateAction();
-        }
-
-        if (!hasChanges)
-            ImGui.EndDisabled();
     }
 
     private static void ApplyWorldState(

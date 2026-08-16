@@ -4,6 +4,7 @@ using Dalamud.Interface;
 using Dalamud.Interface.ImGuiSeStringRenderer;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
+using Dalamud.Interface.Utility.Raii;
 using Lumina.Text.Parse;
 using Lumina.Text.ReadOnly;
 using System.Globalization;
@@ -18,15 +19,51 @@ using LuminaSeStringBuilder = Lumina.Text.SeStringBuilder;
 namespace LightlessSync.Utils;
 
 public static class SeStringUtils
-{   
+{
     private static int _seStringHitboxCounter;
     private static int _iconHitboxCounter;
     private static readonly Regex _colorTagEqualsRegex = new(@"<(color|edgecolor)=(?<value>[^>]+)>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex _colorTagParenRegex = new(@"<(color|edgecolor)\((?<value>[^)]*)\)>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex _colorCloseRegex = new(@"</color>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex _edgeColorCloseRegex = new(@"</edgecolor>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex _lineBreakRegex = new(@"<br\s*/?>|</br>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex _formattingMacroRegex = new(
+        @"<(?:bold|italic|shadow|edge|color|edgecolor|shadowcolor|colortype|edgecolortype|link)\([^>]*\)>",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    public static bool TryRenderSeStringMarkupAtCursor(string payload)
+    public static void RenderSeStringMarkupAtCursor(string payload, bool alignRight = false)
+    {
+        if (TryRenderSeStringMarkupAtCursor(payload, alignRight))
+            return;
+
+        if (alignRight)
+            AlignFallbackTextRight(payload);
+        ImGui.TextUnformatted(payload);
+    }
+
+    public static Vector2 MeasureSeStringMarkup(string payload, float wrapWidth)
+    {
+        if (string.IsNullOrWhiteSpace(payload))
+            return Vector2.Zero;
+
+        SeStringDrawParams drawParams = CreateMeasureParams(wrapWidth);
+        foreach (string candidate in GetMarkupCandidates(payload))
+        {
+            try
+            {
+                ValidateMacroString(candidate);
+                return ImGuiHelpers.CompileSeStringWrapped(candidate, drawParams).Size;
+            }
+            catch (Exception)
+            {
+                continue;
+            }
+        }
+
+        return ImGui.CalcTextSize(StripMarkupWithLineBreaks(payload), wrapWidth: wrapWidth);
+    }
+
+    private static bool TryRenderSeStringMarkupAtCursor(string payload, bool alignRight)
     {
         if (string.IsNullOrWhiteSpace(payload))
             return false;
@@ -35,67 +72,182 @@ public static class SeStringUtils
         if (wrapWidth <= 0f || float.IsNaN(wrapWidth) || float.IsInfinity(wrapWidth))
             wrapWidth = float.MaxValue;
 
-        var normalizedPayload = payload.ReplaceLineEndings("<br>");
-        var normalizedArgb = NormalizeColorTags(normalizedPayload);
-        string[] strings = [normalizedPayload, normalizedArgb];
-        var candidates = string.Equals(normalizedArgb, normalizedPayload, StringComparison.Ordinal) ? [normalizedPayload] : strings;
-
-        for (int i = 0; i < candidates.Length; i++)
+        float cursorX = ImGui.GetCursorPosX();
+        var drawParams = new SeStringDrawParams
         {
-            var candidate = candidates[i];
+            WrapWidth = wrapWidth,
+            Font = ImGui.GetFont(),
+            Color = ImGui.GetColorU32(ImGuiCol.Text),
+        };
+
+        foreach (string candidate in GetMarkupCandidates(payload))
+        {
             if (string.IsNullOrWhiteSpace(candidate))
                 continue;
 
             try
             {
-                _ = ReadOnlySeString.FromMacroString(candidate, new MacroStringParseOptions
+                ValidateMacroString(candidate);
+                if (alignRight)
                 {
-                    ExceptionMode = MacroStringParseExceptionMode.Throw
-                });
-
-                var drawParams = new SeStringDrawParams
-                {
-                    WrapWidth = wrapWidth,
-                    Font = ImGui.GetFont(),
-                    Color = ImGui.GetColorU32(ImGuiCol.Text),
-                };
+                    RenderRightAlignedLines(candidate, drawParams, cursorX, wrapWidth);
+                    return true;
+                }
 
                 var renderId = ImGui.GetID($"SeStringMarkup##{candidate.GetHashCode(StringComparison.Ordinal)}");
                 var drawResult = ImGuiHelpers.CompileSeStringWrapped(candidate, drawParams, renderId);
-                var height = drawResult.Size.Y;
-                if (height <= 0f)
-                    height = ImGui.GetTextLineHeight();
-
-                ImGui.Dummy(new Vector2(0f, height));
-
-                if (drawResult.InteractedPayloadEnvelope.Length > 0 &&
-                    TryExtractLink(drawResult.InteractedPayloadEnvelope, drawResult.InteractedPayload, out var linkUrl, out var tooltipText))
-                {
-                    var hoverText = !string.IsNullOrEmpty(linkUrl) ? linkUrl : tooltipText;
-
-                    if (!string.IsNullOrEmpty(hoverText))
-                    {
-                        ImGui.BeginTooltip();
-                        ImGui.TextUnformatted(hoverText);
-                        ImGui.EndTooltip();
-                    }
-
-                    if (!string.IsNullOrEmpty(linkUrl))
-                        ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
-
-                    if (drawResult.Clicked && !string.IsNullOrEmpty(linkUrl))
-                        Dalamud.Utility.Util.OpenLink(linkUrl);
-                }
-
+                HandleInteraction(drawResult);
                 return true;
             }
             catch (Exception)
             {
+                if (alignRight)
+                    ImGui.SetCursorPosX(cursorX);
                 continue;
             }
         }
 
         return false;
+    }
+
+    private static void RenderRightAlignedLines(
+        string candidate,
+        SeStringDrawParams drawParams,
+        float cursorX,
+        float wrapWidth)
+    {
+        string[] lines = SplitMarkupLinesPreservingFormatting(candidate);
+        SeStringDrawParams measureParams = CreateMeasureParams(wrapWidth);
+        var measuredLines = new Vector2[lines.Length];
+        for (int i = 0; i < lines.Length; i++)
+        {
+            if (IsFormattingOnlyLine(lines[i]))
+            {
+                measuredLines[i] = new Vector2(0f, ImGui.GetTextLineHeight());
+                continue;
+            }
+
+            ValidateMacroString(lines[i]);
+            measuredLines[i] = ImGuiHelpers.CompileSeStringWrapped(lines[i], measureParams).Size;
+        }
+
+        int candidateHash = candidate.GetHashCode(StringComparison.Ordinal);
+        for (int i = 0; i < lines.Length; i++)
+        {
+            ImGui.SetCursorPosX(cursorX + MathF.Max(0f, wrapWidth - measuredLines[i].X));
+            if (IsFormattingOnlyLine(lines[i]))
+            {
+                ImGui.Dummy(measuredLines[i]);
+                continue;
+            }
+
+            var renderId = ImGui.GetID($"SeStringMarkup##{candidateHash}-{i}");
+            var drawResult = ImGuiHelpers.CompileSeStringWrapped(lines[i], drawParams, renderId);
+            HandleInteraction(drawResult);
+        }
+    }
+
+    internal static string[] SplitMarkupLinesPreservingFormatting(string candidate)
+    {
+        MatchCollection breaks = _lineBreakRegex.Matches(candidate);
+        if (breaks.Count == 0)
+            return [candidate];
+
+        var lines = new string[breaks.Count + 1];
+        var formatting = new StringBuilder();
+        int lineStart = 0;
+        for (int i = 0; i < breaks.Count; i++)
+        {
+            Match lineBreak = breaks[i];
+            string line = candidate[lineStart..lineBreak.Index];
+            lines[i] = formatting.ToString() + line;
+            AppendFormattingMacros(formatting, line);
+            lineStart = lineBreak.Index + lineBreak.Length;
+        }
+
+        lines[^1] = formatting.ToString() + candidate[lineStart..];
+        return lines;
+    }
+
+    private static bool IsFormattingOnlyLine(string line)
+    {
+        return string.IsNullOrEmpty(_formattingMacroRegex.Replace(line, string.Empty));
+    }
+
+    private static void AppendFormattingMacros(StringBuilder formatting, string line)
+    {
+        foreach (Match match in _formattingMacroRegex.Matches(line))
+            formatting.Append(match.Value);
+    }
+
+    private static string[] GetMarkupCandidates(string payload)
+    {
+        string normalized = payload.ReplaceLineEndings("<br>");
+        string normalizedColors = NormalizeColorTags(normalized);
+        return string.Equals(normalizedColors, normalized, StringComparison.Ordinal)
+            ? [normalized]
+            : [normalized, normalizedColors];
+    }
+
+    private static SeStringDrawParams CreateMeasureParams(float wrapWidth)
+        => new()
+        {
+            TargetDrawList = default(ImDrawListPtr),
+            ScreenOffset = Vector2.Zero,
+            Font = ImGui.GetFont(),
+            FontSize = ImGui.GetFontSize(),
+            Color = ImGui.GetColorU32(ImGuiCol.Text),
+            WrapWidth = wrapWidth,
+        };
+
+    private static void AlignFallbackTextRight(string payload)
+    {
+        float availableWidth = ImGui.GetContentRegionAvail().X;
+        string text = StripMarkupWithLineBreaks(payload);
+        Vector2 size = ImGui.CalcTextSize(text, wrapWidth: availableWidth);
+        if (!text.Contains('\n') && size.Y <= ImGui.GetTextLineHeightWithSpacing())
+            ImGui.SetCursorPosX(ImGui.GetCursorPosX() + MathF.Max(0f, availableWidth - size.X));
+    }
+
+    private static string StripMarkupWithLineBreaks(string payload)
+    {
+        string normalized = payload.ReplaceLineEndings("\n");
+        normalized = _lineBreakRegex.Replace(normalized, "\n");
+        return StripMarkup(normalized);
+    }
+
+    private static void ValidateMacroString(string candidate)
+    {
+        _ = ReadOnlySeString.FromMacroString(candidate, new MacroStringParseOptions
+        {
+            ExceptionMode = MacroStringParseExceptionMode.Throw
+        });
+    }
+
+    private static void HandleInteraction(SeStringDrawResult drawResult)
+    {
+        if (drawResult.InteractedPayloadEnvelope.Length == 0
+            || !TryExtractLink(
+                drawResult.InteractedPayloadEnvelope,
+                drawResult.InteractedPayload,
+                out string? linkUrl,
+                out string? tooltipText))
+        {
+            return;
+        }
+
+        string? hoverText = !string.IsNullOrEmpty(linkUrl) ? linkUrl : tooltipText;
+        if (!string.IsNullOrEmpty(hoverText))
+        {
+            using var tooltip = ImRaii.Tooltip();
+            ImGui.TextUnformatted(hoverText);
+        }
+
+        if (!string.IsNullOrEmpty(linkUrl))
+            ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
+
+        if (drawResult.Clicked && !string.IsNullOrEmpty(linkUrl))
+            Dalamud.Utility.Util.OpenLink(linkUrl);
     }
 
     public static Vector2 DrawMacroAt(

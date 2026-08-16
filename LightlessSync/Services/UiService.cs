@@ -257,7 +257,7 @@ public sealed class UiService : DisposableMediatorSubscriberBase
                 : await _profileManager
                     .GetLightlessUserProfileAsync(request.User, cancellationToken)
                     .ConfigureAwait(false);
-            profile = ProfileEditorLayoutCoordinator.ApplyUserPreview(request.User.UID, profile);
+            profile = ProfileEditorPreviewStore.Apply(request.User.UID, profile);
             cancellationToken.ThrowIfCancellationRequested();
             RunOnFramework(() =>
             {
@@ -266,7 +266,7 @@ public sealed class UiService : DisposableMediatorSubscriberBase
                 if (requestVersion != Volatile.Read(ref _latestProfileOpenRequest))
                     return;
 
-                if (profile.OpenMode == ProfileOpenMode.QuickPortrait && !profile.PortraitImage.IsEmpty)
+            if (profile.Presentation.OpenMode == ProfileOpenMode.QuickPortrait && !profile.PortraitImage.IsEmpty)
                     Mediator.Publish(new QuickProfileOpenMessage(request.User, request.Pair, request.LightfinderCid));
                 else
                     OpenFullProfile(request);
@@ -409,9 +409,15 @@ public sealed class UiService : DisposableMediatorSubscriberBase
             _editorPreviewLease = null;
             StandaloneProfileUi preview = lease.Window;
             if (preview.IsGroupProfile && preview.ProfileGroupData is { } group)
+            {
                 ProfileEditorLayoutCoordinator.Disable(group.GID);
+                ProfileEditorPreviewStore.Disable(group.GID);
+            }
             else if (!preview.IsLightfinderContext && preview.Pair is null)
+            {
                 ProfileEditorLayoutCoordinator.Disable(preview.ProfileUserData.UID);
+                ProfileEditorPreviewStore.Disable(preview.ProfileUserData.UID);
+            }
         }
         window.IsTemporarilyHidden = false;
         _windowSystem.RemoveWindow(window);

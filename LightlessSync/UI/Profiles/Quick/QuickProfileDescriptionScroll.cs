@@ -9,6 +9,7 @@ namespace LightlessSync.UI
         private string _ownerKey = string.Empty;
         private string _description = string.Empty;
         private float _pauseRemaining = StartPauseSeconds;
+        private float _automaticScrollY;
         private bool _restartAfterPause;
         private bool _userScrolled;
 
@@ -17,6 +18,7 @@ namespace LightlessSync.UI
             _ownerKey = string.Empty;
             _description = string.Empty;
             _pauseRemaining = StartPauseSeconds;
+            _automaticScrollY = 0f;
             _restartAfterPause = false;
             _userScrolled = false;
         }
@@ -27,7 +29,7 @@ namespace LightlessSync.UI
             float scrollY,
             float maxScrollY,
             float deltaTime,
-            bool hovered,
+            float pixelScale,
             bool userScrolled)
         {
             if (!string.Equals(_ownerKey, ownerKey, StringComparison.Ordinal)
@@ -36,6 +38,7 @@ namespace LightlessSync.UI
                 _ownerKey = ownerKey;
                 _description = description;
                 _pauseRemaining = StartPauseSeconds;
+                _automaticScrollY = 0f;
                 _restartAfterPause = false;
                 _userScrolled = false;
                 return 0f;
@@ -44,10 +47,12 @@ namespace LightlessSync.UI
             if (maxScrollY <= 0f || deltaTime <= 0f)
                 return scrollY;
 
-            if (hovered)
+            _automaticScrollY = MathF.Min(_automaticScrollY, maxScrollY);
+
+            if (userScrolled)
             {
-                if (userScrolled)
-                    _userScrolled = true;
+                _automaticScrollY = scrollY;
+                _userScrolled = true;
                 return scrollY;
             }
 
@@ -61,26 +66,29 @@ namespace LightlessSync.UI
                 {
                     _restartAfterPause = false;
                     _pauseRemaining = StartPauseSeconds;
+                    _automaticScrollY = 0f;
                     return 0f;
                 }
                 return scrollY;
             }
 
-            if (scrollY >= maxScrollY)
+            if (_automaticScrollY >= maxScrollY)
             {
                 _pauseRemaining = EndPauseSeconds;
                 _restartAfterPause = true;
-                return scrollY;
+                return maxScrollY;
             }
 
-            float next = MathF.Min(maxScrollY, scrollY + SpeedPixelsPerSecond * deltaTime);
-            if (next >= maxScrollY)
+            _automaticScrollY = MathF.Min(
+                maxScrollY,
+                _automaticScrollY + SpeedPixelsPerSecond * pixelScale * deltaTime);
+            if (_automaticScrollY >= maxScrollY)
             {
                 _pauseRemaining = EndPauseSeconds;
                 _restartAfterPause = true;
             }
 
-            return next;
+            return _automaticScrollY;
         }
     }
 }

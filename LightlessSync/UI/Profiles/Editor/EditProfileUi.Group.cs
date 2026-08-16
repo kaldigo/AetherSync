@@ -1,13 +1,10 @@
 using Dalamud.Bindings.ImGui;
-using Dalamud.Interface;
 using Dalamud.Interface.Utility;
-using Dalamud.Interface.Utility.Raii;
 using LightlessSync.API.Data;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.Services.Images;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.Profiles;
-using System.Numerics;
 
 namespace LightlessSync.UI;
 
@@ -16,6 +13,7 @@ public partial class EditProfileUi
     private void OpenGroupEditor(GroupFullInfoDto groupInfo)
     {
         CloseProfileImageEditor();
+        Mediator.Publish(new ProfileEditorToolbarClosedMessage());
         if (IsOpen)
             CloseCurrentProfilePreview();
 
@@ -24,8 +22,7 @@ public partial class EditProfileUi
         _mode = ProfileEditorMode.Group;
         _groupInfo = groupInfo;
         _descriptionEditorOpen = false;
-        _selectedGroupTopSection = EditorTopSection.Profile;
-        _selectedGroupProfileSection = ProfileSection.Media;
+        _selectedGroupPage = ProfileEditorPage.Media;
         _groupColorsInitialized = false;
         _groupHousingInitialized = false;
         _groupWorldInitialized = false;
@@ -37,6 +34,7 @@ public partial class EditProfileUi
         var scale = ImGuiHelpers.GlobalScale;
         var viewport = ImGui.GetMainViewport();
         ProfileEditorLayoutCoordinator.Enable(groupInfo.Group.GID);
+        ProfileEditorPreviewStore.Enable(groupInfo.Group.GID);
         ProfileEditorLayoutCoordinator.EnsureAnchor(viewport.WorkPos, scale);
         UpdateGroupProfilePreview();
         Mediator.Publish(new OpenGroupProfilePreviewMessage(groupInfo.Group));
@@ -47,12 +45,13 @@ public partial class EditProfileUi
 
     private void ResetGroupEditorState()
     {
+        ReleaseProfileMediaDraft();
         _groupInfo = null;
         _descriptionEditorOpen = false;
         _groupIsNsfw = false;
-        _groupIsDisabled = false;
+        _groupIsHidden = false;
         _groupServerIsNsfw = false;
-        _groupServerIsDisabled = false;
+        _groupServerIsHidden = false;
         _groupColorsInitialized = false;
         _groupBackgroundEnabled = false;
         _groupAccentEnabled = false;
@@ -82,8 +81,7 @@ public partial class EditProfileUi
         _groupTimeDaysMask = ProfileTimeInfo.AllDaysMask;
         _savedGroupTime = null;
         _groupProfileInitialized = false;
-        _selectedGroupTopSection = EditorTopSection.Profile;
-        _selectedGroupProfileSection = ProfileSection.Media;
+        _selectedGroupPage = ProfileEditorPage.Media;
         _profileDescription = string.Empty;
         _descriptionText = string.Empty;
         _profileTagIds = Array.Empty<int>();
@@ -91,6 +89,7 @@ public partial class EditProfileUi
         _showProfileImageError = false;
         _showBannerImageError = false;
         _groupVisibilityInitialized = false;
+        _profileChangesSaving = false;
     }
 
     private void DrawGroupEditor(float scale)
@@ -104,110 +103,7 @@ public partial class EditProfileUi
         LightlessGroupProfileData profile = _lightlessProfileManager.GetLightlessGroupProfile(_groupInfo.Group, allowNsfw: true);
         SyncGroupProfileState(profile);
 
-        var accent = UIColors.Get("LightlessPurple");
-        var accentBg = new Vector4(accent.X, accent.Y, accent.Z, 0.015f);
-        var accentBorder = new Vector4(accent.X, accent.Y, accent.Z, 0.07f);
-
-        using var panelBg = ImRaii.PushColor(ImGuiCol.ChildBg, accentBg);
-        using var panelBorder = ImRaii.PushColor(ImGuiCol.Border, accentBorder);
-        using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 4f * scale))
-        using (var canvas = ImRaii.Child("##GroupProfileEditorCanvas", -Vector2.One, true))
-        {
-            if (canvas)
-            {
-                DrawGroupMainSectionInterface(profile, scale);
-            }
-        }
-    }
-
-    private void DrawGroupMainSectionInterface(LightlessGroupProfileData profile, float scale)
-    {
-        var selected = _selectedGroupTopSection;
-        UiSharedService.Tab("##GroupProfileEditorTopSections", GroupTopSectionOptions, ref selected);
-        _selectedGroupTopSection = selected;
-
-        if (_selectedGroupTopSection == EditorTopSection.Profile)
-            DrawSectionRowSeparator(scale);
-        else
-            ImGuiHelpers.ScaledDummy(6f);
-
-        switch (_selectedGroupTopSection)
-        {
-            case EditorTopSection.Guidelines:
-                DrawGroupGuidelinesSection(scale);
-                break;
-            case EditorTopSection.Profile:
-                DrawGroupProfileSectionInterface(profile, scale);
-                break;
-        }
-    }
-
-    private void DrawGroupGuidelinesSection(float scale)
-    {
-        DrawSectionHeader("Guidelines", scale);
-        ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(1f, 1f));
-
-        _uiSharedService.DrawNoteLine("# ", UIColors.Get("LightlessBlue"), "All users that are paired and unpaused with you will be able to see your profile pictures, tags and description.");
-        _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessYellow"), "Other users have the possibility to report this profile for breaking the rules.");
-        _uiSharedService.DrawNoteLine("!!! ", UIColors.Get("DimRed"), "AVOID: Anything as profile image that can be considered highly illegal or obscene (bestiality, anything that could be considered a sexual act with a minor (that includes Lalafells), etc.)");
-        _uiSharedService.DrawNoteLine("!!! ", UIColors.Get("DimRed"), "AVOID: Slurs of any kind in the description that can be considered highly offensive");
-        _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessYellow"), "In case of valid reports from other users this can lead to disabling the profile forever or terminating syncshell owner's Lightless account indefinitely.");
-        _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessYellow"), "Judgement of the profile validity from reports through staff is not up to debate and the decisions to disable the profile or your account permanent.");
-        _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessBlue"), "If the profile picture or profile description could be considered NSFW, enable the toggle in visibility settings.");
-
-        ImGui.PopStyleVar();
-    }
-
-    private void DrawGroupProfileSectionInterface(LightlessGroupProfileData profile, float scale)
-    {
-        if (!DrawProfileAvailability(profile.State, scale))
-            return;
-
-        var section = _selectedGroupProfileSection;
-        UiSharedService.Tab("##GroupProfileEditorProfileSections", ProfileSectionOptions, ref section);
-        _selectedGroupProfileSection = section;
-
-        ImGuiHelpers.ScaledDummy(6f);
-
-        switch (_selectedGroupProfileSection)
-        {
-            case ProfileSection.Media:
-                if (DrawProfileMediaAvailability())
-                {
-                    DrawSectionHeader("Profile Image", scale);
-                    DrawGroupProfileImageControls();
-                    ImGui.Dummy(new Vector2(0f, 8f * scale));
-                    DrawSectionHeader("Profile Banner", scale);
-                    DrawGroupProfileBannerControls();
-                }
-                break;
-            case ProfileSection.Details:
-                DrawSectionHeader("Profile Description", scale);
-                DrawGroupProfileDescriptionEditor();
-                ImGui.Dummy(new Vector2(0f, 8f * scale));
-                DrawSectionHeader("Profile Tags", scale);
-                DrawGroupProfileTagsEditor(scale);
-                break;
-            case ProfileSection.Style:
-                DrawSectionHeader("Profile Colors", scale);
-                if (_groupColorsInitialized)
-                    DrawGroupProfileColorControls();
-                break;
-            case ProfileSection.Location:
-                DrawSectionHeader("World/Server", scale);
-                DrawGroupProfileWorldControls();
-                ImGui.Dummy(new Vector2(0f, 8f * scale));
-                DrawSectionHeader("Time Zone", scale);
-                DrawGroupProfileTimeControls();
-                ImGui.Dummy(new Vector2(0f, 8f * scale));
-                DrawSectionHeader("House Address", scale);
-                DrawGroupProfileHousingControls();
-                break;
-            case ProfileSection.Visibility:
-                DrawSectionHeader("Visibility", scale);
-                DrawGroupProfileVisibilityControls();
-                break;
-        }
+        DrawGroupEditorLayout(profile, scale);
     }
 
     private void DrawGroupProfileColorControls()
@@ -219,41 +115,19 @@ public partial class EditProfileUi
             ref _groupBackgroundColor,
             ref _groupAccentEnabled,
             ref _groupAccentColor,
-            ref _savedGroupColors,
-            SubmitGroupProfileColors,
-            ApplyGroupProfileColorState,
             UpdateGroupProfilePreview,
             scale);
     }
 
-    private async Task SubmitGroupProfileColors()
+    private void ApplyGroupEditorColors(ProfileEditorColors? state)
     {
-        if (_groupInfo is null)
+        if (state is not { } colors)
             return;
 
-        string? backgroundHex = _groupBackgroundEnabled ? UIColors.RgbaToHex(_groupBackgroundColor) : null;
-        string? accentHex = _groupAccentEnabled ? UIColors.RgbaToHex(_groupAccentColor) : null;
-        GroupData group = _groupInfo.Group;
-
-        await SubmitGroupUpdateAsync(
-            group,
-            new ProfileUpdate(Colors: ProfileDtoMapper.ToDto(
-                _groupBackgroundEnabled,
-                backgroundHex,
-                _groupAccentEnabled,
-                accentHex)),
-            "update syncshell profile colors").ConfigureAwait(false);
-    }
-
-    private void ApplyGroupProfileColorState(ProfileColorState? state)
-    {
-        if (state is null)
-            return;
-
-        _groupBackgroundEnabled = state.BackgroundEnabled;
-        _groupBackgroundColor = state.BackgroundColor;
-        _groupAccentEnabled = state.AccentEnabled;
-        _groupAccentColor = state.AccentColor;
+        _groupBackgroundEnabled = colors.BackgroundEnabled;
+        _groupBackgroundColor = colors.BackgroundColor;
+        _groupAccentEnabled = colors.AccentEnabled;
+        _groupAccentColor = colors.AccentColor;
     }
 
     private void DrawGroupProfileHousingControls()
@@ -265,8 +139,6 @@ public partial class EditProfileUi
             ref _groupHousingWard,
             ref _groupHousingPlot,
             ref _groupHousingLocked,
-            ref _savedGroupHousing,
-            SubmitGroupHousingAddress,
             UpdateGroupProfilePreview,
             ImGuiHelpers.GlobalScale);
     }
@@ -278,8 +150,6 @@ public partial class EditProfileUi
             ref _groupWorldEnabled,
             ref _groupWorldDataCenterId,
             ref _groupWorldId,
-            ref _savedGroupWorld,
-            SubmitGroupWorldInfo,
             UpdateGroupProfilePreview,
             ImGuiHelpers.GlobalScale);
     }
@@ -296,99 +166,34 @@ public partial class EditProfileUi
             ref _groupPlayWindowEndMinutes,
             ref _groupTimeDaysEnabled,
             ref _groupTimeDaysMask,
-            ref _savedGroupTime,
-            SubmitGroupTimeInfo,
             UpdateGroupProfilePreview,
             ImGuiHelpers.GlobalScale);
     }
 
-    private void SubmitGroupWorldInfo(ProfileWorldInfo? worldInfo)
-    {
-        if (_groupInfo is null)
-            return;
-
-        GroupData group = _groupInfo.Group;
-
-        _ = SubmitGroupUpdateAsync(
-            group,
-            new ProfileUpdate(World: ProfileDtoMapper.ToDto(worldInfo)),
-            "update syncshell profile world");
-    }
-
-    private void SubmitGroupTimeInfo(ProfileTimeInfo? timeInfo)
-    {
-        if (_groupInfo is null)
-            return;
-
-        GroupData group = _groupInfo.Group;
-
-        _ = SubmitGroupUpdateAsync(
-            group,
-            new ProfileUpdate(Time: ProfileDtoMapper.ToDto(timeInfo)),
-            "update syncshell profile time");
-    }
-
-    private void SubmitGroupHousingAddress(ProfileHousingAddress? address)
-    {
-        if (_groupInfo is null)
-            return;
-
-        GroupData group = _groupInfo.Group;
-
-        _ = SubmitGroupUpdateAsync(
-            group,
-            new ProfileUpdate(Housing: ProfileDtoMapper.ToDto(address)),
-            "update syncshell profile housing");
-    }
-
     private void UpdateGroupProfilePreview()
     {
-        if (_groupInfo is null
-            || !_groupColorsInitialized
-            || !_groupHousingInitialized
-            || !_groupWorldInitialized
-            || !_groupTimeInitialized)
+        if (_mode != ProfileEditorMode.Group
+            || _groupInfo is null
+            || !AreProfileSettingsReady())
         {
             return;
         }
 
-        ProfileColorsInfo? colors = _groupBackgroundEnabled || _groupAccentEnabled
-            ? new ProfileColorsInfo(
-                _groupBackgroundEnabled ? UIColors.RgbaToHex(_groupBackgroundColor) : null,
-                _groupAccentEnabled ? UIColors.RgbaToHex(_groupAccentColor) : null)
-            : null;
-        ProfileEditorLayoutCoordinator.SetGroupPreview(
+        ProfileEditorPreviewStore.SetGroup(
             _groupInfo.Group.GID,
-            colors,
-            new ProfileLocationInfo(
-                CreateHousingAddress(
-                    _groupHousingEnabled,
-                    _groupHousingDistrict,
-                    _groupHousingWard,
-                    _groupHousingPlot,
-                    _groupHousingLocked),
-                CreateWorldInfo(_groupWorldEnabled, _groupWorldDataCenterId, _groupWorldId),
-                CreateTimeInfo(
-                    _groupTimeEnabled,
-                    _groupTimeOffsetMinutes,
-                    _groupTimeUse24Hour,
-                    _groupPlayWindowEnabled,
-                    _groupPlayWindowStartMinutes,
-                    _groupPlayWindowEndMinutes,
-                    _groupTimeDaysEnabled,
-                    _groupTimeDaysMask)));
+            _profileMediaDraft.GetPreview(ProfileImageKind.Avatar),
+            _profileMediaDraft.GetPreview(ProfileImageKind.Banner),
+            CaptureCurrentGroupSettings(),
+            _groupIsHidden);
     }
 
     private void DrawGroupProfileImageControls()
     {
         DrawImageControlsCore(
-            "Choose an image, then crop and position it before upload.",
-            "Upload new profile picture",
-            "Select a PNG/JPG/JPEG/WEBP/BMP image up to 4096x4096 pixels and 16 MiB.",
-            "Clear profile picture",
-            "Remove the current profile picture from this syncshell.",
+            ProfileImageKind.Avatar,
+            "avatar",
+            "Choose an image, then crop and position it in the profile preview.",
             _showProfileImageError,
-            "Choose a valid PNG/JPG/JPEG/WEBP/BMP image up to 4096x4096 pixels and 16 MiB.",
             () =>
             {
                 if (_groupInfo is not { } groupInfo)
@@ -403,21 +208,16 @@ public partial class EditProfileUi
                     BeginGroupImageEdit(file, ProfileImageKind.Avatar, group, openVersion);
                 });
             },
-            () =>
-            {
-                if (_groupInfo is { } groupInfo)
-                    _ = SubmitGroupImageClearAsync(groupInfo.Group, isBanner: false, openVersion: _profileOpenVersion);
-            });
+            "Remove the current avatar from this syncshell.");
     }
 
     private void DrawGroupProfileBannerControls()
     {
         DrawImageControlsCore(
-            "Choose an image, then crop and position it before upload.", "Upload new profile banner",
-            "Select a PNG/JPG/JPEG/WEBP/BMP image up to 4096x4096 pixels and 16 MiB.",
-            "Clear profile banner", "Remove the current profile banner.",
+            ProfileImageKind.Banner,
+            "banner",
+            "Choose an image, then crop and position it in the profile preview.",
             _showBannerImageError,
-            "Choose a valid PNG/JPG/JPEG/WEBP/BMP image up to 4096x4096 pixels and 16 MiB.",
             () =>
             {
                 if (_groupInfo is not { } groupInfo)
@@ -431,38 +231,12 @@ public partial class EditProfileUi
                         return;
                     BeginGroupImageEdit(file, ProfileImageKind.Banner, group, openVersion);
                 });
-            },
-            () =>
-            {
-                if (_groupInfo is { } groupInfo)
-                    _ = SubmitGroupImageClearAsync(groupInfo.Group, isBanner: true, openVersion: _profileOpenVersion);
             });
-    }
-
-    private void DrawGroupProfileDescriptionEditor()
-    {
-        var scale = ImGuiHelpers.GlobalScale;
-        DrawDescriptionHeader($"{_descriptionText.Length}/{MaxDescriptionLength} characters", disabled: true);
-        DrawDescriptionEditorLauncher(isGroup: true, scale);
-
-        ImGui.Dummy(new Vector2(0f, 4f * scale));
-        ImGui.TextColored(UIColors.Get("LightlessBlue"), "Preview");
-        DrawDescriptionPreviewCore(
-            "##groupDescriptionPreviewInline",
-            _descriptionText,
-            "-- Description preview --",
-            120f * scale,
-            scale,
-            useGameFont: true);
     }
 
     private void DrawGroupProfileTagsEditor(float scale)
     {
-        DrawTagEditor(
-            scale,
-            contextPrefix: "group",
-            saveTooltip: "Apply the selected tags to this syncshell profile.",
-            submitAction: SubmitGroupTagChanges);
+        DrawTagEditor(scale, contextPrefix: "group");
     }
 
     private void DrawGroupProfileVisibilityControls()
@@ -473,40 +247,9 @@ public partial class EditProfileUi
         if (changedNsfw)
             _groupIsNsfw = newNsfw;
 
-        bool changedDisabled = DrawCheckboxRow("Disable profile for viewers", _groupIsDisabled, out var newDisabled, "Temporarily hide this profile from members.");
-        if (changedDisabled)
-            _groupIsDisabled = newDisabled;
-
-        bool visibilityChanged = (_groupIsNsfw != _groupServerIsNsfw) || (_groupIsDisabled != _groupServerIsDisabled);
-
-        if (!visibilityChanged)
-            ImGui.BeginDisabled();
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Save, "Apply Visibility Changes"))
-        {
-            _ = SubmitGroupVisibilityChanges(_groupIsNsfw, _groupIsDisabled);
-        }
-        UiSharedService.AttachToolTip("Apply the visibility toggles above.");
-        if (!visibilityChanged)
-            ImGui.EndDisabled();
-
-        ImGui.SameLine();
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.SyncAlt, "Reset"))
-        {
-            _groupIsNsfw = _groupServerIsNsfw;
-            _groupIsDisabled = _groupServerIsDisabled;
-        }
-    }
-
-    private async Task SubmitGroupDescription(string description)
-    {
-        if (_groupInfo is null)
-            return;
-
-        GroupData group = _groupInfo.Group;
-        await SubmitGroupUpdateAsync(
-            group,
-            new ProfileUpdate(Description: description),
-            "update syncshell profile description").ConfigureAwait(false);
+        bool changedHidden = DrawCheckboxRow("Disable profile for viewers", _groupIsHidden, out var newHidden, "Temporarily hide this profile from members.");
+        if (changedHidden)
+            _groupIsHidden = newHidden;
     }
 
     private void EnsureGroupVisibilityStateInitialised()
@@ -515,37 +258,13 @@ public partial class EditProfileUi
             return;
 
         _groupIsNsfw = _groupServerIsNsfw;
-        _groupIsDisabled = _groupServerIsDisabled;
+        _groupIsHidden = _groupServerIsHidden;
         _groupVisibilityInitialized = true;
-    }
-
-    private async Task SubmitGroupTagChanges(int[] payload)
-    {
-        if (_groupInfo is null)
-            return;
-
-        GroupData group = _groupInfo.Group;
-        await SubmitGroupUpdateAsync(
-            group,
-            new ProfileUpdate(Tags: payload),
-            "update syncshell profile tags").ConfigureAwait(false);
-    }
-
-    private async Task SubmitGroupVisibilityChanges(bool isNsfw, bool isDisabled)
-    {
-        if (_groupInfo is null)
-            return;
-
-        GroupData group = _groupInfo.Group;
-        await SubmitGroupUpdateAsync(
-            group,
-            new ProfileUpdate(IsNSFW: isNsfw, IsDisabled: isDisabled),
-            "update syncshell profile visibility").ConfigureAwait(false);
     }
 
     private void SyncGroupProfileState(LightlessGroupProfileData profile)
     {
-        if (profile.State != ProfileDataState.Ready)
+        if (profile.IsModerationDisabled || profile.State != ProfileDataState.Ready)
             return;
 
         if (!_groupProfileInitialized)
@@ -565,14 +284,14 @@ public partial class EditProfileUi
             SyncTagSelection(profile.Tags);
         }
 
-        ProfileColorState serverColors = BuildProfileColorState(profile.Colors);
-        ProfileColorState currentColors = BuildProfileColorState(
+        ProfileEditorColors serverColors = CreateEditorColors(profile.Colors);
+        ProfileEditorColors currentColors = CreateEditorColors(
             _groupBackgroundEnabled,
             _groupBackgroundColor,
             _groupAccentEnabled,
             _groupAccentColor);
-        if (!_groupColorsInitialized || Equals(currentColors, _savedGroupColors))
-            ApplyGroupProfileColorState(serverColors);
+        if (!_groupColorsInitialized || currentColors == _savedGroupColors)
+            ApplyGroupEditorColors(serverColors);
         _savedGroupColors = serverColors;
         _groupColorsInitialized = true;
 
@@ -608,16 +327,15 @@ public partial class EditProfileUi
         _groupTimeInitialized = true;
 
         bool unchangedVisibility = !_groupVisibilityInitialized
-            || (_groupIsNsfw == _groupServerIsNsfw && _groupIsDisabled == _groupServerIsDisabled);
+            || (_groupIsNsfw == _groupServerIsNsfw && _groupIsHidden == _groupServerIsHidden);
         _groupServerIsNsfw = profile.IsNSFW;
-        _groupServerIsDisabled = profile.IsDisabled;
+        _groupServerIsHidden = profile.IsHidden;
         if (unchangedVisibility)
         {
             _groupIsNsfw = profile.IsNSFW;
-            _groupIsDisabled = profile.IsDisabled;
+            _groupIsHidden = profile.IsHidden;
         }
         _groupVisibilityInitialized = true;
-        UpdateGroupProfilePreview();
     }
 
     private void SyncDescription(string description)

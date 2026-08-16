@@ -1,5 +1,4 @@
 using LightlessSync.API.Data;
-using LightlessSync.API.Dto.Profile;
 using LightlessSync.Services.Images;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.Profiles;
@@ -11,52 +10,22 @@ namespace LightlessSync.UI;
 
 public partial class EditProfileUi
 {
-    private async Task SubmitUserImageClearAsync(ProfileImageKind kind, int openVersion)
+    private Task SubmitProfileMediaChangeAsync(
+        ProfileImageKind kind,
+        ProfileMediaChange change,
+        GroupData? group,
+        CancellationToken cancellationToken)
     {
-        if (!IsCurrentUserEditor(openVersion))
-            return;
-
-        bool updated = await SubmitProfileMediaAsync(
-            () => _profileMediaClient.ClearUserImageAsync(kind, CancellationToken.None),
-            $"clear profile {GetProfileImageName(kind)}",
-            CancellationToken.None).ConfigureAwait(false);
-        if (!updated)
-            return;
-
-        await _dalamudUtilService.RunOnFrameworkThread(() =>
+        if (group is not null)
         {
-            if (IsCurrentUserEditor(openVersion))
-            {
-                SetImageError(kind, false);
-                if (kind == ProfileImageKind.Portrait)
-                {
-                    ReleaseLocalPortraitPreview();
-                    ReleaseLocalPortraitFramePreview();
-                    ApplySavedProfileLayout(ProfileLayoutMode.Standard);
-                    ApplySavedProfileOpenMode(ProfileOpenMode.FullProfile);
-                }
-            }
-        }).ConfigureAwait(false);
-    }
+            return change.IsClear
+                ? _profileMediaClient.ClearGroupImageAsync(group, kind, cancellationToken)
+                : _profileMediaClient.UploadGroupImageAsync(group, kind, change.Bytes!, cancellationToken);
+        }
 
-    private async Task SubmitGroupImageClearAsync(GroupData group, bool isBanner, int openVersion)
-    {
-        if (!IsCurrentGroupEditor(group, openVersion))
-            return;
-
-        ProfileImageKind kind = isBanner ? ProfileImageKind.Banner : ProfileImageKind.Avatar;
-        bool updated = await SubmitProfileMediaAsync(
-            () => _profileMediaClient.ClearGroupImageAsync(group, kind, CancellationToken.None),
-            isBanner ? "clear syncshell profile banner" : "clear syncshell profile picture",
-            CancellationToken.None).ConfigureAwait(false);
-        if (!updated)
-            return;
-
-        await _dalamudUtilService.RunOnFrameworkThread(() =>
-        {
-            if (IsCurrentGroupEditor(group, openVersion))
-                SetImageError(isBanner ? ProfileImageKind.Banner : ProfileImageKind.Avatar, false);
-        }).ConfigureAwait(false);
+        return change.IsClear
+            ? _profileMediaClient.ClearUserImageAsync(kind, cancellationToken)
+            : _profileMediaClient.UploadUserImageAsync(kind, change.Bytes!, cancellationToken);
     }
 
     private bool IsCurrentUserEditor(int openVersion)
@@ -93,51 +62,9 @@ public partial class EditProfileUi
             _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null)
         };
 
-    private async Task SubmitUserVisibilityAsync(bool isNsfw)
-    {
-        await SubmitUserUpdateAsync(
-            new ProfileUpdate(IsNSFW: isNsfw),
-            "update profile visibility").ConfigureAwait(false);
-    }
-
-    private async Task SubmitUserLayoutAsync(ProfileLayoutMode layout, int openVersion)
-    {
-        if (!IsCurrentUserEditor(openVersion))
-            return;
-
-        bool updated = await SubmitUserUpdateAsync(
-            new ProfileUpdate(Layout: layout),
-            "update profile layout").ConfigureAwait(false);
-        if (!updated)
-            return;
-
-        await _dalamudUtilService.RunOnFrameworkThread(() =>
-        {
-            if (IsCurrentUserEditor(openVersion))
-                ApplySavedProfileLayout(layout);
-        }).ConfigureAwait(false);
-    }
-
-    private async Task SubmitUserOpenModeAsync(ProfileOpenMode openMode, int openVersion)
-    {
-        if (!IsCurrentUserEditor(openVersion))
-            return;
-
-        bool updated = await SubmitUserUpdateAsync(
-            new ProfileUpdate(OpenMode: openMode),
-            "update profile open mode").ConfigureAwait(false);
-        if (!updated)
-            return;
-
-        await _dalamudUtilService.RunOnFrameworkThread(() =>
-        {
-            if (IsCurrentUserEditor(openVersion))
-                ApplySavedProfileOpenMode(openMode);
-        }).ConfigureAwait(false);
-    }
-
     private async Task<bool> SubmitUserUpdateAsync(
         ProfileUpdate update,
+        ProfilePresentation presentation,
         string operation,
         CancellationToken cancellationToken = default)
     {
@@ -146,7 +73,7 @@ public partial class EditProfileUi
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            await _apiController.UserSetProfile(update.ToUserDto(user), cancellationToken).ConfigureAwait(false);
+            await _apiController.UserSetProfile(update.ToUserDto(user, presentation), cancellationToken).ConfigureAwait(false);
             return true;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -176,6 +103,7 @@ public partial class EditProfileUi
     private async Task<bool> SubmitGroupUpdateAsync(
         GroupData group,
         ProfileUpdate update,
+        bool isHidden,
         string operation,
         CancellationToken cancellationToken = default)
     {
@@ -183,7 +111,7 @@ public partial class EditProfileUi
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            await _apiController.GroupSetProfile(update.ToGroupDto(group), cancellationToken).ConfigureAwait(false);
+            await _apiController.GroupSetProfile(update.ToGroupDto(group, isHidden), cancellationToken).ConfigureAwait(false);
             Mediator.Publish(new ClearProfileGroupDataMessage(group));
             return true;
         }

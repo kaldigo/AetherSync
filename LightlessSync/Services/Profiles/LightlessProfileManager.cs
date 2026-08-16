@@ -70,44 +70,49 @@ public class LightlessProfileManager : MediatorSubscriberBase
         _vanityIconAsset = GetEmbeddedAsset("supporter", _lightlessSupporter);
 
         _defaultProfileUserData = new(
-            IsFlagged: false,
+            IsModerationDisabled: false,
             IsNSFW: false,
             AvatarImage: logo,
             BannerImage: banner,
             PortraitImage: ImageAsset.Empty,
             PortraitFrameImage: ImageAsset.Empty,
+            QuickProfileFrameImage: ImageAsset.Empty,
             Description: string.Empty,
             Tags: _emptyTagSet);
         _loadingProfileUserData = new(
-            IsFlagged: false,
+            IsModerationDisabled: false,
             IsNSFW: false,
             AvatarImage: loading,
             BannerImage: banner,
             PortraitImage: ImageAsset.Empty,
             PortraitFrameImage: ImageAsset.Empty,
+            QuickProfileFrameImage: ImageAsset.Empty,
             Description: string.Empty,
             Tags: _emptyTagSet,
             State: ProfileDataState.Loading);
         _unavailableProfileUserData = _defaultProfileUserData with { State = ProfileDataState.Unavailable };
         _nsfwProfileUserData = new(
-            IsFlagged: false,
+            IsModerationDisabled: false,
             IsNSFW: true,
             AvatarImage: nsfw,
             BannerImage: ImageAsset.Empty,
             PortraitImage: ImageAsset.Empty,
             PortraitFrameImage: ImageAsset.Empty,
+            QuickProfileFrameImage: ImageAsset.Empty,
             Description: _nsfwDescription,
             Tags: _emptyTagSet,
             State: ProfileDataState.Blocked);
         _defaultProfileGroupData = new(
-            IsDisabled: false,
+            IsHidden: false,
+            IsModerationDisabled: false,
             IsNSFW: false,
             AvatarImage: logo,
             BannerImage: banner,
             Description: string.Empty,
             Tags: _emptyTagSet);
         _loadingProfileGroupData = new(
-            IsDisabled: false,
+            IsHidden: false,
+            IsModerationDisabled: false,
             IsNSFW: false,
             AvatarImage: loading,
             BannerImage: banner,
@@ -116,7 +121,8 @@ public class LightlessProfileManager : MediatorSubscriberBase
             State: ProfileDataState.Loading);
         _unavailableProfileGroupData = _defaultProfileGroupData with { State = ProfileDataState.Unavailable };
         _nsfwProfileGroupData = new(
-            IsDisabled: false,
+            IsHidden: false,
+            IsModerationDisabled: false,
             IsNSFW: true,
             AvatarImage: nsfw,
             BannerImage: ImageAsset.Empty,
@@ -518,25 +524,41 @@ public class LightlessProfileManager : MediatorSubscriberBase
             profile.PortraitPictureETag,
             ImageAsset.Empty,
             ImageAssetLimits.Portrait);
-        ImageAsset portraitFrame = _imageAssets.GetRemote(
-            $"{assetScope}:portrait-frame",
-            profile.PortraitFrameUrl,
-            profile.PortraitFrameETag,
-            ImageAsset.Empty,
-            ImageAssetLimits.Portrait);
+        ImageAsset portraitFrame = GetFrameAsset(
+            profile,
+            ProfileFrameKind.Portrait,
+            $"{assetScope}:portrait-frame");
+        ImageAsset quickProfileFrame = GetFrameAsset(
+            profile,
+            ProfileFrameKind.QuickProfile,
+            $"{assetScope}:quick-profile-frame");
         return new LightlessUserProfileData(
-            IsFlagged: profile.Disabled,
+            IsModerationDisabled: profile.IsModerationDisabled,
             IsNSFW: profile.IsNSFW ?? false,
             AvatarImage: avatar,
             BannerImage: banner,
             PortraitImage: portrait,
             PortraitFrameImage: portraitFrame,
+            QuickProfileFrameImage: quickProfileFrame,
             Description: profile.Description ?? string.Empty,
             Tags: profile.Tags ?? _emptyTagSet,
             Colors: ProfileDtoMapper.FromDto(profile.Colors),
             Location: ProfileDtoMapper.FromDto(profile.Housing, profile.World, profile.Time),
-            Layout: portrait.IsEmpty ? ProfileLayoutMode.Standard : profile.Layout ?? ProfileLayoutMode.Standard,
-            OpenMode: portrait.IsEmpty ? ProfileOpenMode.FullProfile : profile.OpenMode ?? ProfileOpenMode.FullProfile);
+            Presentation: ProfileDtoMapper.FromDto(profile.Presentation, !portrait.IsEmpty));
+    }
+
+    private ImageAsset GetFrameAsset(
+        UserProfileDto profile,
+        ProfileFrameKind kind,
+        string scope)
+    {
+        ProfileFrameAssetDto? frame = profile.FrameAssets?.SingleOrDefault(asset => asset.Kind == kind);
+        return _imageAssets.GetRemote(
+            scope,
+            frame?.Url,
+            frame?.ETag,
+            ImageAsset.Empty,
+            ImageAssetLimits.ForProfileFrame(kind));
     }
 
     private LightlessGroupProfileData CreateGroupProfile(GroupData data, GroupProfileDto profile)
@@ -554,7 +576,8 @@ public class LightlessProfileManager : MediatorSubscriberBase
             _defaultProfileGroupData.BannerImage,
             ImageAssetLimits.Banner);
         return new LightlessGroupProfileData(
-            IsDisabled: profile.IsDisabled ?? false,
+            IsHidden: profile.IsHidden ?? false,
+            IsModerationDisabled: profile.IsModerationDisabled,
             IsNSFW: profile.IsNsfw ?? false,
             AvatarImage: avatar,
             BannerImage: banner,
@@ -573,7 +596,7 @@ public class LightlessProfileManager : MediatorSubscriberBase
             _userProfileLoads.TryRemove(data, out _);
             _userRetryAfter.TryRemove(data, out _);
             if (_userProfiles.TryRemove(data, out LightlessUserProfileData? profile))
-                RemoveImages(profile.AvatarImage, profile.BannerImage, profile.PortraitImage, profile.PortraitFrameImage);
+                RemoveUserImages(profile);
         }
     }
 
@@ -582,7 +605,7 @@ public class LightlessProfileManager : MediatorSubscriberBase
         lock (_profileLock)
         {
             foreach (LightlessUserProfileData profile in _userProfiles.Values)
-                RemoveImages(profile.AvatarImage, profile.BannerImage, profile.PortraitImage, profile.PortraitFrameImage);
+                RemoveUserImages(profile);
 
             _userProfileVersions.Clear();
             _userProfileLoads.Clear();
@@ -597,7 +620,7 @@ public class LightlessProfileManager : MediatorSubscriberBase
         {
             _lightfinderGeneration++;
             foreach (LightfinderProfile profile in _lightfinderProfiles.Values)
-                RemoveImages(profile.Data.AvatarImage, profile.Data.BannerImage, profile.Data.PortraitImage, profile.Data.PortraitFrameImage);
+                RemoveUserImages(profile.Data);
 
             _lightfinderProfileLoads.Clear();
             _lightfinderRetryAfter.Clear();
@@ -641,6 +664,16 @@ public class LightlessProfileManager : MediatorSubscriberBase
         _imageAssets.Remove(bannerImage);
         _imageAssets.Remove(portraitImage);
         _imageAssets.Remove(portraitFrameImage);
+    }
+
+    private void RemoveUserImages(LightlessUserProfileData profile)
+    {
+        RemoveImages(
+            profile.AvatarImage,
+            profile.BannerImage,
+            profile.PortraitImage,
+            profile.PortraitFrameImage);
+        _imageAssets.Remove(profile.QuickProfileFrameImage);
     }
 
     public Task<UserData?> LoadLightfinderProfileAsync(string hashedCid)
@@ -723,7 +756,7 @@ public class LightlessProfileManager : MediatorSubscriberBase
                 return;
 
             if (_lightfinderProfiles.TryGetValue(hashedCid, out LightfinderProfile? previous))
-                RemoveImages(previous.Data.AvatarImage, previous.Data.BannerImage, previous.Data.PortraitImage, previous.Data.PortraitFrameImage);
+                RemoveUserImages(previous.Data);
 
             _lightfinderRetryAfter.TryRemove(hashedCid, out _);
             UserData user = new(hashedCid, Alias: "Lightfinder User");
@@ -764,5 +797,7 @@ public class LightlessProfileManager : MediatorSubscriberBase
             _imageAssets.Remove(previous.PortraitImage);
         if (previous.PortraitFrameImage != current.PortraitFrameImage)
             _imageAssets.Remove(previous.PortraitFrameImage);
+        if (previous.QuickProfileFrameImage != current.QuickProfileFrameImage)
+            _imageAssets.Remove(previous.QuickProfileFrameImage);
     }
 }

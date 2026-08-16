@@ -5,24 +5,30 @@ using SixLabors.ImageSharp.PixelFormats;
 
 namespace LightlessSync.Services.Images;
 
-/// <summary> stores a constrained palette based portrait frame </summary>
-internal sealed class PortraitFrameDesign
+/// <summary> stores a constrained palette based profile frame </summary>
+internal sealed class ProfileFrameDesign
 {
-    public const int GridWidth = ProfilePortraitFrameDto.GridWidth;
-    public const int GridHeight = ProfilePortraitFrameDto.GridHeight;
-    public const int BorderDepth = ProfilePortraitFrameDto.BorderDepth;
-    public const int PaletteColorCount = ProfilePortraitFrameDto.PaletteColorCount;
+    public const int PaletteColorCount = ProfileFrameDto.PaletteColorCount;
 
-    private readonly byte[] _pixels = new byte[GridWidth * GridHeight];
+    private readonly byte[] _borderPixels;
     private readonly uint[] _palette = CreateDefaultPalette();
     private int _paintedPixelCount;
 
+    public ProfileFrameDesign(ProfileFrameKind kind)
+    {
+        Kind = kind;
+        Spec = ProfileFrameSpec.Get(kind);
+        _borderPixels = new byte[Spec.BorderPixelCount];
+    }
+
+    public ProfileFrameKind Kind { get; }
+    public ProfileFrameSpec Spec { get; }
     public bool IsEmpty => _paintedPixelCount == 0;
 
     public byte GetPixel(int x, int y)
     {
         ValidateCell(x, y);
-        return _pixels[GetIndex(x, y)];
+        return Spec.TryGetBorderPixelIndex(x, y, out int index) ? _borderPixels[index] : (byte)0;
     }
 
     public uint GetPaletteColor(int index)
@@ -48,11 +54,11 @@ internal sealed class PortraitFrameDesign
         ValidatePixelValue(value);
         bool changed = SetEditablePixel(x, y, value);
         if (mirrorHorizontal)
-            changed |= SetEditablePixel(GridWidth - 1 - x, y, value);
+            changed |= SetEditablePixel(Spec.GridWidth - 1 - x, y, value);
         if (mirrorVertical)
-            changed |= SetEditablePixel(x, GridHeight - 1 - y, value);
+            changed |= SetEditablePixel(x, Spec.GridHeight - 1 - y, value);
         if (mirrorHorizontal && mirrorVertical)
-            changed |= SetEditablePixel(GridWidth - 1 - x, GridHeight - 1 - y, value);
+            changed |= SetEditablePixel(Spec.GridWidth - 1 - x, Spec.GridHeight - 1 - y, value);
         return changed;
     }
 
@@ -100,7 +106,7 @@ internal sealed class PortraitFrameDesign
 
     public void Clear()
     {
-        Array.Clear(_pixels);
+        Array.Clear(_borderPixels);
         _paintedPixelCount = 0;
     }
 
@@ -110,80 +116,81 @@ internal sealed class PortraitFrameDesign
         CreateDefaultPalette().CopyTo(_palette, 0);
     }
 
-    public PortraitFrameSnapshot Capture()
-        => new((byte[])_pixels.Clone(), (uint[])_palette.Clone());
+    public ProfileFrameSnapshot Capture()
+        => new((byte[])_borderPixels.Clone(), (uint[])_palette.Clone());
 
-    public ProfilePortraitFrameDto ToDto()
+    public ProfileFrameDto ToDto()
     {
-        PortraitFrameSnapshot snapshot = Capture();
-        return new ProfilePortraitFrameDto(snapshot.Pixels, snapshot.Palette);
+        ProfileFrameSnapshot snapshot = CaptureCanonical();
+        return new ProfileFrameDto(snapshot.BorderPixels, snapshot.Palette);
     }
 
-    public void Restore(ProfilePortraitFrameDto frame)
+    public void Restore(ProfileFrameDto frame)
     {
         ArgumentNullException.ThrowIfNull(frame);
-        if (frame.Pixels is null || frame.Palette is null)
-            throw new ArgumentException("Portrait frame data is incomplete", nameof(frame));
+        if (frame.BorderPixels is null || frame.Palette is null)
+            throw new ArgumentException("Profile frame data is incomplete", nameof(frame));
 
-        Restore(new PortraitFrameSnapshot(
-            (byte[])frame.Pixels.Clone(),
+        Restore(new ProfileFrameSnapshot(
+            (byte[])frame.BorderPixels.Clone(),
             (uint[])frame.Palette.Clone()));
     }
 
-    public void Restore(PortraitFrameSnapshot snapshot)
+    public void Restore(ProfileFrameSnapshot snapshot)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
-        if (snapshot.Pixels is null
+        if (snapshot.BorderPixels is null
             || snapshot.Palette is null
-            || snapshot.Pixels.Length != _pixels.Length
+            || snapshot.BorderPixels.Length != _borderPixels.Length
             || snapshot.Palette.Length != _palette.Length)
         {
-            throw new ArgumentException("Portrait frame snapshot dimensions do not match", nameof(snapshot));
+            throw new ArgumentException("Profile frame snapshot dimensions do not match", nameof(snapshot));
         }
-        if (snapshot.Pixels.Any(value => value > PaletteColorCount))
-            throw new ArgumentException("Portrait frame snapshot contains an invalid palette index", nameof(snapshot));
-        for (int index = 0; index < snapshot.Pixels.Length; index++)
-        {
-            if (snapshot.Pixels[index] != 0
-                && !IsEditableCell(index % GridWidth, index / GridWidth))
-            {
-                throw new ArgumentException("Portrait frame snapshot paints outside the editable border", nameof(snapshot));
-            }
-        }
+        if (snapshot.BorderPixels.Any(value => value > PaletteColorCount))
+            throw new ArgumentException("Profile frame snapshot contains an invalid palette index", nameof(snapshot));
 
-        snapshot.Pixels.CopyTo(_pixels, 0);
+        snapshot.BorderPixels.CopyTo(_borderPixels, 0);
         snapshot.Palette.CopyTo(_palette, 0);
-        _paintedPixelCount = _pixels.Count(value => value != 0);
+        _paintedPixelCount = _borderPixels.Count(value => value != 0);
     }
 
-    public bool Matches(PortraitFrameSnapshot snapshot)
-        => _pixels.AsSpan().SequenceEqual(snapshot.Pixels)
+    public bool Matches(ProfileFrameSnapshot snapshot)
+        => _borderPixels.AsSpan().SequenceEqual(snapshot.BorderPixels)
            && _palette.AsSpan().SequenceEqual(snapshot.Palette);
-
-    public static bool IsEditableCell(int x, int y)
-        => x >= 0
-           && x < GridWidth
-           && y >= 0
-           && y < GridHeight
-           && (x < BorderDepth
-               || x >= GridWidth - BorderDepth
-               || y < BorderDepth
-               || y >= GridHeight - BorderDepth);
 
     public static uint PackColor(byte red, byte green, byte blue, byte alpha = byte.MaxValue)
         => red | ((uint)green << 8) | ((uint)blue << 16) | ((uint)alpha << 24);
 
+    private ProfileFrameSnapshot CaptureCanonical()
+    {
+        byte[] borderPixels = (byte[])_borderPixels.Clone();
+        uint[] palette = new uint[PaletteColorCount];
+        for (int index = 0; index < borderPixels.Length; index++)
+        {
+            byte paletteIndex = borderPixels[index];
+            if (paletteIndex == 0)
+                continue;
+
+            uint color = _palette[paletteIndex - 1];
+            if ((color >> 24) == 0)
+                borderPixels[index] = 0;
+            else
+                palette[paletteIndex - 1] = color;
+        }
+
+        return new ProfileFrameSnapshot(borderPixels, palette);
+    }
+
     private bool SetEditablePixel(int x, int y, byte value)
     {
-        if (!IsEditableCell(x, y))
+        if (!Spec.TryGetBorderPixelIndex(x, y, out int index))
             return false;
 
-        int index = GetIndex(x, y);
-        byte previous = _pixels[index];
+        byte previous = _borderPixels[index];
         if (previous == value)
             return false;
 
-        _pixels[index] = value;
+        _borderPixels[index] = value;
         if (previous == 0)
             _paintedPixelCount++;
         if (value == 0)
@@ -191,15 +198,12 @@ internal sealed class PortraitFrameDesign
         return true;
     }
 
-    private static int GetIndex(int x, int y)
-        => y * GridWidth + x;
-
-    private static void ValidateCell(int x, int y)
+    private void ValidateCell(int x, int y)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(x);
-        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(x, GridWidth);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(x, Spec.GridWidth);
         ArgumentOutOfRangeException.ThrowIfNegative(y);
-        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(y, GridHeight);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(y, Spec.GridHeight);
     }
 
     private static void ValidatePixelValue(byte value)
@@ -227,27 +231,40 @@ internal sealed class PortraitFrameDesign
             PackColor(255, 255, 255, 192),
             PackColor(181, 144, 255, 160),
             PackColor(22, 22, 26, 160),
+            PackColor(235, 84, 92),
+            PackColor(242, 151, 64),
+            PackColor(156, 221, 92),
+            PackColor(74, 201, 192),
+            PackColor(92, 220, 242),
+            PackColor(92, 132, 242),
+            PackColor(103, 90, 218),
+            PackColor(218, 90, 199),
+            PackColor(235, 103, 151),
+            PackColor(145, 96, 73),
+            PackColor(204, 166, 121),
+            PackColor(128, 55, 66),
+            PackColor(48, 105, 82),
+            PackColor(47, 72, 125),
+            PackColor(112, 118, 130),
+            PackColor(64, 68, 78),
         ];
 }
 
-internal sealed record PortraitFrameSnapshot(byte[] Pixels, uint[] Palette);
+internal sealed record ProfileFrameSnapshot(byte[] BorderPixels, uint[] Palette);
 
-/// <summary> rasterizes a portrait frame design into a canonical transparent PNG </summary>
-internal static class PortraitFrameRenderer
+/// <summary> rasterizes a profile frame design into a transparent PNG </summary>
+internal static class ProfileFrameRenderer
 {
-    public const int OutputWidth = 512;
-    public const int OutputHeight = 768;
-    private const int CellSize = OutputWidth / PortraitFrameDesign.GridWidth;
-
-    public static byte[] RenderPng(PortraitFrameDesign design)
+    public static byte[] RenderPng(ProfileFrameDesign design)
     {
         ArgumentNullException.ThrowIfNull(design);
-        using Image<Rgba32> image = new(OutputWidth, OutputHeight, new Rgba32(0, 0, 0, 0));
+        ProfileFrameSpec spec = design.Spec;
+        using Image<Rgba32> image = new(spec.OutputWidth, spec.OutputHeight, new Rgba32(0, 0, 0, 0));
         image.ProcessPixelRows(accessor =>
         {
-            for (int gridY = 0; gridY < PortraitFrameDesign.GridHeight; gridY++)
+            for (int gridY = 0; gridY < spec.GridHeight; gridY++)
             {
-                for (int gridX = 0; gridX < PortraitFrameDesign.GridWidth; gridX++)
+                for (int gridX = 0; gridX < spec.GridWidth; gridX++)
                 {
                     byte pixel = design.GetPixel(gridX, gridY);
                     if (pixel == 0)
@@ -259,10 +276,14 @@ internal static class PortraitFrameRenderer
                         (byte)(packed >> 8),
                         (byte)(packed >> 16),
                         (byte)(packed >> 24));
-                    int outputX = gridX * CellSize;
-                    int outputY = gridY * CellSize;
-                    for (int row = 0; row < CellSize; row++)
-                        accessor.GetRowSpan(outputY + row).Slice(outputX, CellSize).Fill(color);
+                    int outputX = gridX * spec.RenderCellSize;
+                    int outputY = gridY * spec.RenderCellSize;
+                    for (int row = 0; row < spec.RenderCellSize; row++)
+                    {
+                        accessor.GetRowSpan(outputY + row)
+                            .Slice(outputX, spec.RenderCellSize)
+                            .Fill(color);
+                    }
                 }
             }
         });
@@ -282,32 +303,32 @@ internal static class PortraitFrameRenderer
 
     private static void BleedTransparentEdgeColors(Image<Rgba32> image)
     {
-        Rgba32[] source = new Rgba32[OutputWidth * OutputHeight];
+        Rgba32[] source = new Rgba32[image.Width * image.Height];
         image.CopyPixelDataTo(source);
         image.ProcessPixelRows(accessor =>
         {
-            for (int y = 0; y < OutputHeight; y++)
+            for (int y = 0; y < image.Height; y++)
             {
                 Span<Rgba32> row = accessor.GetRowSpan(y);
-                for (int x = 0; x < OutputWidth; x++)
+                for (int x = 0; x < image.Width; x++)
                 {
-                    if (source[y * OutputWidth + x].A != 0)
+                    if (source[y * image.Width + x].A != 0)
                         continue;
 
                     Rgba32 edgeColor = default;
                     for (int offsetY = -1; offsetY <= 1; offsetY++)
                     {
                         int sampleY = y + offsetY;
-                        if ((uint)sampleY >= OutputHeight)
+                        if ((uint)sampleY >= image.Height)
                             continue;
 
                         for (int offsetX = -1; offsetX <= 1; offsetX++)
                         {
                             int sampleX = x + offsetX;
-                            if ((offsetX == 0 && offsetY == 0) || (uint)sampleX >= OutputWidth)
+                            if ((offsetX == 0 && offsetY == 0) || (uint)sampleX >= image.Width)
                                 continue;
 
-                            Rgba32 sample = source[sampleY * OutputWidth + sampleX];
+                            Rgba32 sample = source[sampleY * image.Width + sampleX];
                             if (sample.A > edgeColor.A)
                                 edgeColor = sample;
                         }

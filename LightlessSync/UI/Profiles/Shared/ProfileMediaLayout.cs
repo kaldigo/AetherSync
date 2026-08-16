@@ -11,16 +11,24 @@ internal static class ProfileMediaLayout
         float globalScale,
         float minimumScale,
         float maximumScale)
+        => baseSize * ResponsiveScale(baseSize, physicalBounds, globalScale, minimumScale, maximumScale);
+
+    /// <summary> returns the uniform scale applied while fitting a logical size to physical bounds </summary>
+    public static float ResponsiveScale(
+        Vector2 baseSize,
+        Vector2 physicalBounds,
+        float globalScale,
+        float minimumScale,
+        float maximumScale)
     {
         if (physicalBounds.X <= 0f || physicalBounds.Y <= 0f || globalScale <= 0f)
-            return baseSize;
+            return 1f;
 
         Vector2 logicalBounds = physicalBounds / globalScale;
-        float scale = Math.Clamp(
+        return Math.Clamp(
             MathF.Min(logicalBounds.X / baseSize.X, logicalBounds.Y / baseSize.Y),
             minimumScale,
             maximumScale);
-        return baseSize * scale;
     }
 
     /// <summary> returns centered UV coordinates that fill the target without distortion </summary>

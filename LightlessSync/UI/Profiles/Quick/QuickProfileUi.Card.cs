@@ -3,6 +3,7 @@ using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.API.Data;
+using LightlessSync.API.Dto.Profile;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.Profiles;
 using LightlessSync.UI.Style;
@@ -21,12 +22,16 @@ namespace LightlessSync.UI
         private const float MinimumQuickProfileScale = 0.85f;
         private const float MaximumQuickProfileScale = 1.2f;
 
-        private QuickProfileAction DrawQuickProfileCard(QuickProfileTarget target, bool pinned)
+        private QuickProfileAction DrawQuickProfileCard(
+            QuickProfileTarget target,
+            bool pinned,
+            float responsiveScale,
+            float contentScale)
         {
             UserData user = target.User;
             Pair? pair = target.Pair;
             string? lightfinderCid = target.LightfinderCid;
-            float scale = ImGuiHelpers.GlobalScale;
+            float scale = ImGuiHelpers.GlobalScale * contentScale;
             ImGuiStylePtr style = ImGui.GetStyle();
             ImDrawListPtr drawList = ImGui.GetWindowDrawList();
             Vector2 windowMin = ImGui.GetWindowPos();
@@ -44,11 +49,15 @@ namespace LightlessSync.UI
             LightlessUserProfileData profile = lightfinderCid is null
                 ? _lightlessProfileManager.GetLightlessUserProfile(user)
                 : _lightlessProfileManager.GetLightfinderProfile(lightfinderCid);
-            profile = ProfileEditorLayoutCoordinator.ApplyUserPreview(user.UID, profile);
+            profile = ProfileEditorPreviewStore.Apply(user.UID, profile);
+            user = ProfileEditorPreviewStore.ApplyUserData(user.UID, user);
             IDalamudTextureWrap? portrait = _imageAssets.GetTexture(profile.PortraitImage);
             IDalamudTextureWrap? portraitFrame = _imageAssets.GetTexture(profile.PortraitFrameImage);
+            IDalamudTextureWrap? quickProfileFrame = _imageAssets.GetTexture(profile.QuickProfileFrameImage);
             IDalamudTextureWrap? avatar = _imageAssets.GetTexture(profile.AvatarImage);
             IDalamudTextureWrap? supporter = _imageAssets.GetTexture(_lightlessProfileManager.GetVanityIcon(user));
+            ProfileSide profileSide = profile.Presentation.QuickProfileSide;
+            ProfileFrameSpec quickFrameSpec = ProfileFrameSpec.Get(ProfileFrameKind.QuickProfile);
 
             Vector4? customBackground = UIColors.HexToRgbaOrNull(profile.Colors?.BackgroundColorHex);
             Vector4? customAccent = UIColors.HexToRgbaOrNull(profile.Colors?.AccentColorHex);
@@ -73,6 +82,15 @@ namespace LightlessSync.UI
             if (customBackground.HasValue)
                 drawList.AddRectFilled(cardMin, cardMax, ImGui.GetColorU32(background), cardRounding);
 
+            float topChromeEdge = MathF.Max(pinned ? 28f : 0f, supporter is not null ? 38f : 0f);
+            float minimumHeaderY = topChromeEdge > 0f
+                ? cardMin.Y + (10f + topChromeEdge + 12f) * scale
+                : float.NegativeInfinity;
+            if (quickProfileFrame is not null)
+            {
+                float safeInset = quickFrameSpec.LogicalInset * scale;
+                minimumHeaderY = MathF.Max(minimumHeaderY, cardMin.Y + safeInset + 4f * scale);
+            }
             if (portrait is not null)
             {
                 (Vector2 uvMin, Vector2 uvMax) = ProfileMediaLayout.Cover(
@@ -96,24 +114,26 @@ namespace LightlessSync.UI
                 Vector2 imageMax = imageMin + new Vector2(edge);
                 (Vector2 uvMin, Vector2 uvMax) = ProfileMediaLayout.Cover(avatar.Width, avatar.Height, edge, edge);
                 drawList.AddImageRounded(avatar.Handle, imageMin, imageMax, uvMin, uvMax, uint.MaxValue, 8f * scale);
+                minimumHeaderY = MathF.Max(minimumHeaderY, imageMax.Y + 20f * scale);
             }
 
-            float scrimTop = cardMin.Y + cardSize.Y * 0.37f;
+            QuickProfileVerticalLayout verticalLayout = QuickProfileVerticalLayout.Calculate(
+                cardMin.Y,
+                cardSize.Y,
+                scale,
+                profile.Presentation.QuickProfileContentOffset,
+                minimumHeaderY);
+            float scrimTop = verticalLayout.ScrimTop;
             if (portrait is not null)
                 DrawBottomScrim(drawList, cardMin, cardMax, scrimTop, cardRounding, background);
             if (portrait is not null && portraitFrame is not null)
             {
-                (Vector2 uvMin, Vector2 uvMax) = ProfileMediaLayout.Cover(
-                    portraitFrame.Width,
-                    portraitFrame.Height,
-                    cardSize.X,
-                    cardSize.Y);
                 drawList.AddImageRounded(
                     portraitFrame.Handle,
                     cardMin,
                     cardMax,
-                    uvMin,
-                    uvMax,
+                    Vector2.Zero,
+                    Vector2.One,
                     uint.MaxValue,
                     cardRounding);
             }
@@ -126,6 +146,23 @@ namespace LightlessSync.UI
                 MathF.Max(0f, frameRounding - borderInset),
                 ImDrawFlags.None,
                 cardBorderThickness);
+
+            if (quickProfileFrame is not null)
+            {
+                float outset = quickFrameSpec.LogicalOutset * scale;
+                Vector2 frameImageMin = cardMin - new Vector2(outset);
+                Vector2 frameImageMax = cardMax + new Vector2(outset);
+                ImGuiViewportPtr viewport = ImGui.GetMainViewport();
+                drawList.PushClipRect(viewport.Pos, viewport.Pos + viewport.Size, false);
+                drawList.AddImage(
+                    quickProfileFrame.Handle,
+                    frameImageMin,
+                    frameImageMax,
+                    Vector2.Zero,
+                    Vector2.One,
+                    uint.MaxValue);
+                drawList.PopClipRect();
+            }
 
             using var textColorScope = ImRaii.PushColor(ImGuiCol.Text, textColor);
 
@@ -141,23 +178,37 @@ namespace LightlessSync.UI
                     return QuickProfileAction.Close;
             }
 
-            float padding = 18f * scale;
+            float frameContentInset = quickProfileFrame is null
+                ? 0f
+                : quickFrameSpec.LogicalInset * scale;
+            float padding = MathF.Max(18f * scale, frameContentInset + 4f * scale);
             float contentWidth = cardSize.X - padding * 2f;
-            float headerY = scrimTop + 20f * scale;
-            float nameX = cardMin.X + padding;
-            if (portrait is not null && avatar is not null)
+            float headerY = verticalLayout.HeaderY;
+            float avatarEdge = 64f * scale;
+            bool hasHeaderAvatar = portrait is not null && avatar is not null;
+            QuickProfileContentLayout contentLayout = QuickProfileContentLayout.Calculate(
+                profileSide,
+                cardMin.X,
+                cardMax.X,
+                padding,
+                avatarEdge,
+                12f * scale,
+                hasHeaderAvatar);
+            if (hasHeaderAvatar && avatar is not null)
             {
-                float avatarEdge = 64f * scale;
-                Vector2 avatarMin = new(cardMin.X + padding, headerY);
+                Vector2 avatarMin = new(contentLayout.AvatarX, headerY);
                 Vector2 avatarMax = avatarMin + new Vector2(avatarEdge);
                 (Vector2 uvMin, Vector2 uvMax) = ProfileMediaLayout.Cover(avatar.Width, avatar.Height, avatarEdge, avatarEdge);
                 drawList.AddImageRounded(avatar.Handle, avatarMin, avatarMax, uvMin, uvMax, uint.MaxValue, 6f * scale);
-                nameX = avatarMax.X + 12f * scale;
             }
 
-            ImGui.SetCursorScreenPos(new Vector2(nameX, headerY + 3f * scale));
+            string displayName = user.AliasOrUID;
+            float nameX;
             using (_uiSharedService.UidFont.Push())
             {
+                float nameWidth = ImGui.CalcTextSize(displayName).X;
+                nameX = contentLayout.AlignIdentity(nameWidth);
+                ImGui.SetCursorScreenPos(new Vector2(nameX, headerY + 3f * scale));
                 Vector4? uidTextColor = user.HasVanity && lightfinderCid is null
                     ? UIColors.HexToRgbaOrNull(user.TextColorHex)
                     : null;
@@ -166,7 +217,7 @@ namespace LightlessSync.UI
                     : null;
                 if (uidTextColor.HasValue || uidGlowColor.HasValue)
                 {
-                    var formattedName = SeStringUtils.BuildFormattedPlayerName(user.AliasOrUID, uidTextColor, uidGlowColor);
+                    var formattedName = SeStringUtils.BuildFormattedPlayerName(displayName, uidTextColor, uidGlowColor);
                     SeStringUtils.RenderSeStringWithHitbox(
                         formattedName,
                         ImGui.GetCursorScreenPos(),
@@ -175,17 +226,19 @@ namespace LightlessSync.UI
                 }
                 else
                 {
-                    ImGui.TextUnformatted(user.AliasOrUID);
+                    ImGui.TextUnformatted(displayName);
                 }
             }
 
             float headerBottom = ImGui.GetItemRectMax().Y;
             if (pair is not null)
             {
-                ImGui.SetCursorScreenPos(new Vector2(nameX, headerBottom + 3f * scale));
                 string status = pair.IsVisible ? "Visible" : pair.IsOnline ? "Online" : "Offline";
+                string statusText = pair.IsVisible ? $"{status} · {pair.PlayerName}" : status;
+                float statusX = contentLayout.AlignIdentity(ImGui.CalcTextSize(statusText).X);
+                ImGui.SetCursorScreenPos(new Vector2(statusX, headerBottom + 3f * scale));
                 UiSharedService.ColorText(
-                    pair.IsVisible ? $"{status} · {pair.PlayerName}" : status,
+                    statusText,
                     pair.IsVisible || pair.IsOnline ? UIColors.Get("PairBlue") : UIColors.Get("DimRed"));
                 headerBottom = ImGui.GetItemRectMax().Y;
             }
@@ -201,7 +254,7 @@ namespace LightlessSync.UI
             IReadOnlyList<ProfileTagDefinition> tags = ProfileTagService.ResolveTags(profile.Tags);
             if (tags.Count > 0)
             {
-                bool expanded = cardSize.Y >= QuickProfileHeight * scale * 1.08f;
+                bool expanded = responsiveScale >= 1.08f;
                 Vector4 tagBackground = new(0.08f, 0.08f, 0.1f, 0.82f);
                 if (customAccent.HasValue)
                 {
@@ -224,7 +277,13 @@ namespace LightlessSync.UI
                     _uiSharedService.GetIconOrNull,
                     _logger);
                 Vector2 tagStart = new(cardMin.X + padding, cursorY);
-                Vector2 tagSize = ProfileTagRenderer.RenderWrapped(tags, tagStart, contentWidth, tagContext, expanded ? 6 : 4);
+                Vector2 tagSize = ProfileTagRenderer.RenderWrapped(
+                    tags,
+                    tagStart,
+                    contentWidth,
+                    tagContext,
+                    expanded ? 6 : 4,
+                    contentLayout.AlignRight);
                 cursorY += tagSize.Y + style.ItemSpacing.Y;
             }
 
@@ -238,7 +297,9 @@ namespace LightlessSync.UI
                     lightfinderCid ?? user.UID,
                     description,
                     new Vector2(cardMin.X + padding, cursorY),
-                    new Vector2(contentWidth, descriptionHeight));
+                    new Vector2(contentWidth, descriptionHeight),
+                    contentLayout.AlignRight,
+                    scale);
             }
 
             ImGui.SetCursorScreenPos(new Vector2(cardMin.X + padding, buttonY));
@@ -251,11 +312,20 @@ namespace LightlessSync.UI
                 : QuickProfileAction.None;
         }
 
-        private void DrawDescription(string ownerKey, string description, Vector2 position, Vector2 size)
+        private void DrawDescription(
+            string ownerKey,
+            string description,
+            Vector2 position,
+            Vector2 size,
+            bool alignRight,
+            float pixelScale)
         {
             ImGui.SetCursorScreenPos(position);
             const ImGuiWindowFlags flags = ImGuiWindowFlags.NoBackground
                 | ImGuiWindowFlags.NoScrollbar;
+            Vector2 itemSpacing = ImGui.GetStyle().ItemSpacing;
+            using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, Vector2.Zero))
+            using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(itemSpacing.X, 0f)))
             using (ImRaii.PushStyle(ImGuiStyleVar.ChildBorderSize, 0f))
             using (var child = ImRaii.Child("##QuickPortraitDescription", size, false, flags))
             {
@@ -263,23 +333,23 @@ namespace LightlessSync.UI
                     return;
 
                 using (_uiSharedService.GameFont.Push())
-                using (ImRaiiScope.TextWrapPos(ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X))
                 {
-                    if (!SeStringUtils.TryRenderSeStringMarkupAtCursor(description))
-                        ImGui.TextUnformatted(description);
+                    using var wrap = ImRaiiScope.TextWrapPos(ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X);
+                    SeStringUtils.RenderSeStringMarkupAtCursor(description, alignRight);
                 }
 
                 float scrollY = ImGui.GetScrollY();
                 float maxScrollY = ImGui.GetScrollMaxY();
-                bool hovered = ImGui.IsWindowHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
+                bool userScrolled = ImGui.IsWindowHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem)
+                    && MathF.Abs(ImGui.GetIO().MouseWheel) > float.Epsilon;
                 float nextScrollY = _descriptionScroll.Update(
                     ownerKey,
                     description,
                     scrollY,
                     maxScrollY,
                     ImGui.GetIO().DeltaTime,
-                    hovered,
-                    hovered && MathF.Abs(ImGui.GetIO().MouseWheel) > float.Epsilon);
+                    pixelScale,
+                    userScrolled);
                 if (MathF.Abs(nextScrollY - scrollY) > float.Epsilon)
                     ImGui.SetScrollY(nextScrollY);
             }
