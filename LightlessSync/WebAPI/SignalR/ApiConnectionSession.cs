@@ -1,0 +1,46 @@
+using LightlessSync.API.Dto;
+using Microsoft.AspNetCore.SignalR.Client;
+
+namespace LightlessSync.WebAPI.SignalR;
+
+/// <summary>
+/// ApiConnectionSession encapsulates the concept of 'the latest, ready hub connection'.
+/// Being given one means the hub is ready (connection succeeded).
+///
+/// The lifetime CTS is canceled before the connection is replaced, whether that's
+/// a disconnect/reconnect from the server, manual from the user, whatever.
+///
+/// This is mostly used to let services like Lightfinder not repeatedly need to check
+/// 'am I still connected?', 'is this connection the latest connection?', 'did the
+/// service URI change?', 'did we reconnect and I need to publish latest state?'.
+/// </summary>
+internal sealed class ApiConnectionSession
+{
+    private readonly HubConnection _hub;
+    private readonly CancellationTokenSource _lifetimeCts = new();
+
+    internal ApiConnectionSession(HubConnection hub, string serviceUri, ConnectionDto connection)
+    {
+        _hub = hub;
+        ServiceUri = serviceUri;
+        Connection = connection;
+    }
+
+    internal string ServiceUri { get; }
+    internal ConnectionDto Connection { get; }
+    public CancellationToken Lifetime => _lifetimeCts.Token;
+
+    internal async Task InvokeAsync(string methodName, object?[] args, CancellationToken cancellationToken)
+    {
+        using var invocationCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, Lifetime);
+        await _hub.InvokeCoreAsync(methodName, args, invocationCts.Token).ConfigureAwait(false);
+    }
+
+    internal async Task<TResult> InvokeAsync<TResult>(string methodName, object?[] args, CancellationToken cancellationToken)
+    {
+        using var invocationCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, Lifetime);
+        return await _hub.InvokeCoreAsync<TResult>(methodName, args, invocationCts.Token).ConfigureAwait(false);
+    }
+
+    internal void End() => _lifetimeCts.Cancel();
+}

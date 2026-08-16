@@ -17,7 +17,7 @@ using System.Numerics;
 
 namespace LightlessSync.UI.Settings.Tabs;
 
-public sealed class GeneralSettingsTab
+public sealed partial class GeneralSettingsTab
 {
     private readonly SettingsContext _ctx;
     private static readonly LightlessConfig _defaultConfig = new();
@@ -96,7 +96,7 @@ public sealed class GeneralSettingsTab
             "Import & Export" => "notes clipboard user notes export import",
             "Popup & Auto Fill" => "popup auto fill autofill notes player character names",
             "Behavior" => "window ui hidden gpose particles right click context menu dtr tooltip sidebar panel backdrop readable",
-            "Lightfinder" => "light finder broadcast nameplate indicator icon renderer connection dtr colors",
+            "Lightfinder" => "light finder broadcast nameplate indicator icon renderer connection dtr colors estate housing house apartment yard automatic syncshell venue notifications",
             "Pair List" => "pair list uid alias notes online visible sort display performance stats",
             "Blacklist" => "blacklist block blocked uid ignore hide",
             "Profiles" => "profiles profile collection automatic clear enable disable",
@@ -134,6 +134,12 @@ public sealed class GeneralSettingsTab
             "Lightfinder" =>
             [
                 SettingsSearchTarget.ForSection("Lightfinder", "Auto-enable Lightfinder on server connection", "auto enable lightfinder reconnect server connection"),
+                SettingsSearchTarget.ForCard("Automatic estate broadcasting", "Automatic estate broadcasting", "estate housing house apartment yard venue automatic syncshell broadcast"),
+                SettingsSearchTarget.ForCard("Automatic estate broadcasting", "Notify when automatic estate broadcasting starts", "estate matched start notification"),
+                SettingsSearchTarget.ForCard("Automatic estate broadcasting", "Notify when automatic estate broadcasting stops", "estate left stop notification"),
+                SettingsSearchTarget.ForCard("Register current estate", "Register current estate", "current location house apartment yard syncshell mapping"),
+                SettingsSearchTarget.ForCard("Register current estate", "Include yard", "outside plot outdoor estate gate"),
+                SettingsSearchTarget.ForCard("Registered estates", "Registered estates", "estate shell mappings edit update remove delete"),
                 SettingsSearchTarget.ForSection("Lightfinder", "Show nearby Lightfinder players in the main pair list", "nearby players main pair list folder"),
                 SettingsSearchTarget.ForSection("Lightfinder", "Show nearby Lightfinder Syncshells in the main pair list", "nearby syncshells main pair list folder"),
                 SettingsSearchTarget.ForSection("Lightfinder", "Lightfinder Nameplate Colors", "nameplate text outline color lightfinder"),
@@ -548,6 +554,9 @@ public sealed class GeneralSettingsTab
             }
             _ctx.UiShared.DrawHelpText("Adds a Lightfinder Syncshells folder to the main pair list.");
 
+            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
+
+            DrawEstateBroadcastSettings();
             UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
 
             DrawLightfinderNameplateColors();

@@ -1533,7 +1533,8 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         float textVerticalOffset = (uidTextRect.Y - uidTextSize.Y) * 0.5f;
         var buttonSize = new Vector2(iconSize.X, uidTextSize.Y);
 
-        if (_configService.Current.BroadcastEnabled && _apiController.IsConnected)
+        var broadcastState = _broadcastService.State;
+        if (broadcastState.Current.Enabled && _apiController.IsConnected)
         {
             ImGui.SetCursorScreenPos(new Vector2(nextIconX, uidTextRectMin.Y + textVerticalOffset));
             ImGui.InvisibleButton("lightfinder_icon_header", buttonSize);
@@ -1576,7 +1577,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
                         ImGuiHelpers.ScaledDummy(0.2f);
                         UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
 
-                        if (_configService.Current.BroadcastEnabled)
+                        if (broadcastState.Current.Enabled)
                         {
                             ImGui.PushStyleColor(ImGuiCol.Text, UIColors.Get("LightlessGreen"));
                             ImGui.Text("The Lightfinder calls, and somewhere, a soul may answer."); // cringe..

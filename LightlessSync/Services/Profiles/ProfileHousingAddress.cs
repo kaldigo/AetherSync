@@ -82,28 +82,29 @@ public readonly record struct ProfileHousingAddress(
         };
     }
 
-    public static uint GetTerritoryId(ProfileHousingDistrict district) => district switch
-    {
-        ProfileHousingDistrict.Mist => 339u,
-        ProfileHousingDistrict.LavenderBeds => 340u,
-        ProfileHousingDistrict.Goblet => 341u,
-        ProfileHousingDistrict.Shirogane => 641u,
-        ProfileHousingDistrict.Empyreum => 979u,
-        _ => 339u,
-    };
+    public static uint GetTerritoryId(ProfileHousingDistrict district)
+        => (uint)(district switch
+        {
+            ProfileHousingDistrict.Mist => TerritoryTypeIdHousing.Mist,
+            ProfileHousingDistrict.LavenderBeds => TerritoryTypeIdHousing.Lavender,
+            ProfileHousingDistrict.Goblet => TerritoryTypeIdHousing.Goblet,
+            ProfileHousingDistrict.Shirogane => TerritoryTypeIdHousing.Shirogane,
+            ProfileHousingDistrict.Empyreum => TerritoryTypeIdHousing.Empyream,
+            _ => TerritoryTypeIdHousing.Mist,
+        });
 
     public static ProfileHousingDistrict GetDistrict(uint territoryId)
         => TryGetDistrictFromTerritoryId(territoryId, out ProfileHousingDistrict district) ? district : ProfileHousingDistrict.Mist;
 
     public static bool TryGetDistrictFromTerritoryId(uint territoryId, out ProfileHousingDistrict district)
     {
-        ProfileHousingDistrict? resolvedDistrict = territoryId switch
+        ProfileHousingDistrict? resolvedDistrict = (TerritoryTypeIdHousing)territoryId switch
         {
-            339u => ProfileHousingDistrict.Mist,
-            340u => ProfileHousingDistrict.LavenderBeds,
-            341u => ProfileHousingDistrict.Goblet,
-            641u => ProfileHousingDistrict.Shirogane,
-            979u => ProfileHousingDistrict.Empyreum,
+            TerritoryTypeIdHousing.Mist => ProfileHousingDistrict.Mist,
+            TerritoryTypeIdHousing.Lavender => ProfileHousingDistrict.LavenderBeds,
+            TerritoryTypeIdHousing.Goblet => ProfileHousingDistrict.Goblet,
+            TerritoryTypeIdHousing.Shirogane => ProfileHousingDistrict.Shirogane,
+            TerritoryTypeIdHousing.Empyream => ProfileHousingDistrict.Empyreum,
             _ => null,
         };
 
@@ -129,52 +130,13 @@ public readonly record struct ProfileHousingAddress(
 
     public static bool TryGetDistrict(TerritoryTypeIdHousing territoryHousing, out ProfileHousingDistrict district)
     {
-        ProfileHousingDistrict? resolvedDistrict = territoryHousing switch
+        ProfileHousingDistrict? resolvedDistrict = territoryHousing.GetResidentialDistrict() switch
         {
-            TerritoryTypeIdHousing.Shirogane or
-            TerritoryTypeIdHousing.ShiroganeApartment or
-            TerritoryTypeIdHousing.ShiroganeSmall or
-            TerritoryTypeIdHousing.ShiroganeMedium or
-            TerritoryTypeIdHousing.ShiroganeLarge or
-            TerritoryTypeIdHousing.ShiroganeFCRoom or
-            TerritoryTypeIdHousing.ShiroganeFCWorkshop
-            => ProfileHousingDistrict.Shirogane,
-
-            TerritoryTypeIdHousing.Lavender or
-            TerritoryTypeIdHousing.LavenderSmall or
-            TerritoryTypeIdHousing.LavenderMedium or
-            TerritoryTypeIdHousing.LavenderLarge or
-            TerritoryTypeIdHousing.LavenderApartment or
-            TerritoryTypeIdHousing.LavenderFCRoom or
-            TerritoryTypeIdHousing.LavenderFCWorkshop
-            => ProfileHousingDistrict.LavenderBeds,
-
-            TerritoryTypeIdHousing.Mist or
-            TerritoryTypeIdHousing.MistSmall or
-            TerritoryTypeIdHousing.MistMedium or
-            TerritoryTypeIdHousing.MistLarge or
-            TerritoryTypeIdHousing.MistApartment or
-            TerritoryTypeIdHousing.MistFCRoom or
-            TerritoryTypeIdHousing.MistFCWorkshop
-            => ProfileHousingDistrict.Mist,
-
-            TerritoryTypeIdHousing.Goblet or
-            TerritoryTypeIdHousing.GobletSmall or
-            TerritoryTypeIdHousing.GobletMedium or
-            TerritoryTypeIdHousing.GobletLarge or
-            TerritoryTypeIdHousing.GobletApartment or
-            TerritoryTypeIdHousing.GobletFCRoom or
-            TerritoryTypeIdHousing.GobletFCWorkshop
-            => ProfileHousingDistrict.Goblet,
-
-            TerritoryTypeIdHousing.Empyream or
-            TerritoryTypeIdHousing.EmpyreamSmall or
-            TerritoryTypeIdHousing.EmpyreamMedium or
-            TerritoryTypeIdHousing.EmpyreamLarge or
-            TerritoryTypeIdHousing.EmpyreamApartment or
-            TerritoryTypeIdHousing.EmpyreamFCRoom or
-            TerritoryTypeIdHousing.EmpyreamFCWorkshop
-            => ProfileHousingDistrict.Empyreum,
+            TerritoryTypeIdHousing.Mist => ProfileHousingDistrict.Mist,
+            TerritoryTypeIdHousing.Lavender => ProfileHousingDistrict.LavenderBeds,
+            TerritoryTypeIdHousing.Goblet => ProfileHousingDistrict.Goblet,
+            TerritoryTypeIdHousing.Shirogane => ProfileHousingDistrict.Shirogane,
+            TerritoryTypeIdHousing.Empyream => ProfileHousingDistrict.Empyreum,
             _ => null,
         };
 

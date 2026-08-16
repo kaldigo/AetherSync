@@ -5,9 +5,11 @@ using LightlessSync.API.Dto;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.API.Dto.User;
 using LightlessSync.LightlessConfiguration;
+using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI;
 using Microsoft.Extensions.Logging;
@@ -25,6 +27,7 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
     private readonly LightFinderService _lightFinderService;
     private readonly LightlessConfigService _configService;
     private readonly PairManager _pairManager;
+    private readonly ServerConfigurationManager _serverManager;
 
     private readonly ConcurrentDictionary<string, byte> _recentlyJoined = new(StringComparer.Ordinal);
     private readonly Lock _snapshotLock = new();
@@ -37,7 +40,6 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
     private int _nearbyRefreshRequested;
     private int _nearbyRefreshRunning;
     private int _optionsRefreshVersion;
-    private int _broadcastRefreshVersion;
 
     public LightFinderSyncshellService(
         ILogger<LightFinderSyncshellService> logger,
@@ -49,6 +51,7 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
         LightFinderService lightFinderService,
         LightlessConfigService configService,
         PairManager pairManager,
+        ServerConfigurationManager serverManager,
         LightlessMediator mediator)
         : base(logger, mediator)
     {
@@ -60,6 +63,7 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
         _lightFinderService = lightFinderService;
         _configService = configService;
         _pairManager = pairManager;
+        _serverManager = serverManager;
 
         Mediator.Subscribe<SyncshellBroadcastsUpdatedMessage>(this, _ => RequestNearbyRefresh());
         Mediator.Subscribe<BroadcastStatusChangedMessage>(this, _ => RequestNearbyRefresh());
@@ -69,17 +73,21 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
         Mediator.Subscribe<ActorAddressUntrackedMessage>(this, _ => InvalidateSnapshot());
         Mediator.Subscribe<ActorAddressReplacedMessage>(this, _ => InvalidateSnapshot());
         Mediator.Subscribe<PairDataChangedMessage>(this, _ => InvalidateSnapshot());
+        Mediator.Subscribe<ActiveServerChangedMessage>(this, _ => ClearServiceScopedOptions());
+        Mediator.Subscribe<ConnectedMessage>(this, _ => Open());
     }
 
     public IReadOnlyList<LightFinderSyncshellOption> Options => Volatile.Read(ref _options);
 
     public void Open()
     {
-        string uid = _apiController.UID ?? string.Empty;
-        if (!string.Equals(_loadedUid, uid, StringComparison.Ordinal))
+        var uid = _apiController.UID;
+        if (!string.Equals(Volatile.Read(ref _loadedUid), uid, StringComparison.Ordinal))
         {
-            _loadedUid = uid;
+            Interlocked.Increment(ref _optionsRefreshVersion);
+            Volatile.Write(ref _loadedUid, uid);
             _recentlyJoined.Clear();
+            Volatile.Write(ref _options, [new LightFinderSyncshellOption("None", Gid: null, Available: true)]);
         }
 
         Refresh();
@@ -102,7 +110,8 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
     {
         _configService.Current.SelectedFinderSyncshell = gid;
         _configService.Save();
-        RequestBroadcastRefresh();
+        if (_configService.Current.SyncshellFinderEnabled)
+            RequestBroadcastRefresh();
     }
 
     public IReadOnlyList<LightFinderNearbySyncshell> GetNearbySyncshells()
@@ -236,21 +245,33 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
 
     private async Task RefreshOptionsAsync()
     {
-        int version = Interlocked.Increment(ref _optionsRefreshVersion);
-        IReadOnlyList<GroupFullInfoDto> syncshells = [];
-        if (_apiController.IsConnected)
+        var version = Interlocked.Increment(ref _optionsRefreshVersion);
+        var expectedServiceUri = EstateBroadcastRegistration.NormalizeServiceUri(_serverManager.CurrentApiUrl);
+        var connectedServiceUri = EstateBroadcastRegistration.NormalizeServiceUri(_apiController.ConnectedServiceUri);
+        var expectedUid = _apiController.UID;
+        if (!_apiController.IsConnected
+            || !EstateBroadcastRegistration.ServiceUrisEqual(expectedServiceUri, connectedServiceUri)
+            || string.IsNullOrEmpty(expectedUid))
         {
-            try
-            {
-                syncshells = await _apiController.GroupsGetAll().ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError(ex, "Failed to refresh owned Syncshells");
-            }
+            if (version == Volatile.Read(ref _optionsRefreshVersion))
+                Volatile.Write(ref _options, [new LightFinderSyncshellOption("None", Gid: null, Available: true)]);
+            return;
         }
 
-        if (version != Volatile.Read(ref _optionsRefreshVersion))
+        IReadOnlyList<GroupFullInfoDto> syncshells = [];
+        try
+        {
+            syncshells = await _apiController.GroupsGetAll().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to refresh owned Syncshells");
+        }
+
+        if (version != Volatile.Read(ref _optionsRefreshVersion)
+            || !EstateBroadcastRegistration.ServiceUrisEqual(expectedServiceUri, _serverManager.CurrentApiUrl)
+            || !EstateBroadcastRegistration.ServiceUrisEqual(expectedServiceUri, _apiController.ConnectedServiceUri)
+            || !string.Equals(expectedUid, _apiController.UID, StringComparison.Ordinal))
         {
             return;
         }
@@ -263,7 +284,7 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
         var added = new HashSet<string>(StringComparer.Ordinal);
         foreach (GroupFullInfoDto syncshell in syncshells)
         {
-            if (!string.Equals(syncshell.OwnerUID, _loadedUid, StringComparison.Ordinal) && !syncshell.GroupUserInfo.IsModerator())
+            if (!CanBroadcastSyncshell(syncshell, expectedUid))
             {
                 continue;
             }
@@ -275,13 +296,25 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
         if (!string.IsNullOrEmpty(selectedGid) && !added.Contains(selectedGid))
         {
             GroupFullInfoDto? selected = syncshells.FirstOrDefault(group => string.Equals(group.GID, selectedGid, StringComparison.Ordinal));
-            options.Add(selected is null
+            options.Add(selected is null || !CanBroadcastSyncshell(selected, expectedUid)
                 ? new LightFinderSyncshellOption($"[Unavailable] {selectedGid}", selectedGid, false)
                 : new LightFinderSyncshellOption(selected.GroupAliasOrGID ?? selected.GID, selected.GID, true));
         }
 
         Volatile.Write(ref _options, options);
     }
+
+    private void ClearServiceScopedOptions()
+    {
+        Interlocked.Increment(ref _optionsRefreshVersion);
+        Volatile.Write(ref _loadedUid, string.Empty);
+        _recentlyJoined.Clear();
+        Volatile.Write(ref _options, [new LightFinderSyncshellOption("None", Gid: null, Available: true)]);
+    }
+
+    private static bool CanBroadcastSyncshell(GroupFullInfoDto syncshell, string uid)
+        => string.Equals(syncshell.OwnerUID, uid, StringComparison.Ordinal)
+            || syncshell.GroupUserInfo.IsModerator();
 
     private void RequestNearbyRefresh(string? changedGid = null)
     {
@@ -352,20 +385,16 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
 
     private void RequestBroadcastRefresh()
     {
-        if (!_lightFinderService.IsBroadcasting)
+        var broadcastState = _lightFinderService.State;
+        if (!broadcastState.Manual.Enabled)
         {
             return;
         }
 
-        int version = Interlocked.Increment(ref _broadcastRefreshVersion);
-        _ = Task.Run(async () =>
-        {
-            await Task.Delay(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false);
-            if (version == Volatile.Read(ref _broadcastRefreshVersion) && _lightFinderService.IsBroadcasting)
-            {
-                await _lightFinderService.RefreshBroadcastAsync(enabled: true).ConfigureAwait(false);
-            }
-        });
+        var gid = _configService.Current.SyncshellFinderEnabled
+            ? _configService.Current.SelectedFinderSyncshell
+            : null;
+        _lightFinderService.SetManualBroadcastDesired(LightFinderBroadcastTarget.Create(enabled: true, gid));
     }
 
     private void InvalidateSnapshot()

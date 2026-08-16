@@ -6,7 +6,9 @@ using LightlessSync.API.Dto.Chat;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.API.Dto.Profile;
 using LightlessSync.API.Dto.User;
+using LightlessSync.WebAPI.SignalR;
 using LightlessSync.WebAPI.SignalR.Utils;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.Logging;
 using System.Text;
@@ -65,7 +67,7 @@ public partial class ApiController
 
     public async Task ReportChatMessage(ChatReportSubmitDto request)
     {
-        if (!IsConnected || _lightlessHub is null) return;
+        if(!IsConnected || _lightlessHub is null) return;
         await _lightlessHub.InvokeAsync(nameof(ReportChatMessage), request).ConfigureAwait(false);
     }
 
@@ -112,7 +114,7 @@ public partial class ApiController
 
     public async Task UserUnblacklist(string targetUid)
     {
-        if(!IsConnected || _lightlessHub is null) return;
+        if (!IsConnected || _lightlessHub is null) return;
         await _lightlessHub!.InvokeAsync(nameof(UserUnblacklist), targetUid).ConfigureAwait(false);
     }
 
@@ -140,27 +142,56 @@ public partial class ApiController
     }
 
     public Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncUpdateClaims(TemporarySyncClaimDto dto)
-        => TemporarySyncUpdateClaims(dto, CancellationToken.None);
-
-    public async Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncUpdateClaims(
-        TemporarySyncClaimDto dto,
-        CancellationToken cancellationToken)
     {
-        CheckConnection();
-        return await _lightlessHub!.InvokeAsync<IReadOnlyList<TemporarySyncPairDto>>(
-            nameof(TemporarySyncUpdateClaims), dto, cancellationToken).ConfigureAwait(false);
+        var session = ConnectionSession
+            ?? throw new InvalidOperationException("No connected API session is available.");
+        return TemporarySyncUpdateClaims(session, dto, CancellationToken.None);
     }
 
-    public Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncClearClaims(TemporarySyncSource source)
-        => TemporarySyncClearClaims(source, CancellationToken.None);
+    internal Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncUpdateClaims(
+        ApiConnectionSession session,
+        TemporarySyncClaimDto dto,
+        CancellationToken cancellationToken)
+        => session.InvokeAsync<IReadOnlyList<TemporarySyncPairDto>>(
+            nameof(TemporarySyncUpdateClaims), [dto], cancellationToken);
 
-    public async Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncClearClaims(
+    public Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncClearClaims(TemporarySyncSource source)
+    {
+        var session = ConnectionSession
+            ?? throw new InvalidOperationException("No connected API session is available.");
+        return TemporarySyncClearClaims(session, source, CancellationToken.None);
+    }
+
+    internal Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncClearClaims(
+        ApiConnectionSession session,
         TemporarySyncSource source,
         CancellationToken cancellationToken)
+        => session.InvokeAsync<IReadOnlyList<TemporarySyncPairDto>>(
+            nameof(TemporarySyncClearClaims), [source], cancellationToken);
+
+    internal async Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncClearOrConfirmEmptyClaims(
+        ApiConnectionSession session,
+        TemporarySyncClaimDto emptyClaim,
+        CancellationToken cancellationToken)
     {
-        CheckConnection();
-        return await _lightlessHub!.InvokeAsync<IReadOnlyList<TemporarySyncPairDto>>(
-            nameof(TemporarySyncClearClaims), source, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await TemporarySyncClearClaims(
+                session,
+                emptyClaim.Source,
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (HubException) when (!session.Lifetime.IsCancellationRequested)
+        {
+            // Clear is intentionally not rate limited, but the server rejects
+            // it when the claim already expired or never committed. A
+            // revisioned empty replacement confirms the desired state and
+            // returns the repair snapshot in that ambiguous case.
+            return await TemporarySyncUpdateClaims(
+                session,
+                emptyClaim,
+                cancellationToken).ConfigureAwait(false);
+        }
     }
 
     public async Task<UserProfileDto> UserGetProfile(UserDto dto)
@@ -395,7 +426,7 @@ public partial class ApiController
     }
 
     private bool IsExpectedConnectionCancellation()
-        => _connectionCancellationTokenSource.IsCancellationRequested
+        => ConnectionSession?.Lifetime.IsCancellationRequested != false
             || (_serverManager.CurrentServer?.FullPause ?? false)
             || ServerState is ServerState.Disconnecting or ServerState.Disconnected or ServerState.Offline;
 
@@ -476,7 +507,7 @@ public partial class ApiController
 
     private static bool IsMissingHubRoute(Exception ex)
         => ex.Message.Contains("does not exist", StringComparison.OrdinalIgnoreCase);
-    
+
     public async Task UpdateLocation(LocationDto locationDto, bool offline = false)
     {
         if (!IsConnected) return;

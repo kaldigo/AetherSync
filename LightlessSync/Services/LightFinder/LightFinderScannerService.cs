@@ -134,6 +134,8 @@ public class LightFinderScannerService : DisposableMediatorSubscriberBase
             return;
 
         var results = await _broadcastService.AreUsersBroadcastingAsync(cids).ConfigureAwait(false);
+        if (results is null)
+            return;
 
         var now = DateTime.UtcNow;
         lock (_lookupLock)
@@ -154,22 +156,11 @@ public class LightFinderScannerService : DisposableMediatorSubscriberBase
 
                 _broadcastCache.AddOrUpdate(cid,
                     new BroadcastEntry(info.IsBroadcasting, expiry, info.GID),
-                    (_, old) => new BroadcastEntry(info.IsBroadcasting, expiry, info.GID));
+                    (_, _) => new BroadcastEntry(info.IsBroadcasting, expiry, info.GID));
             }
+
+            RefreshBroadcastConsumersLocked(now);
         }
-
-        if (_disposed || !_broadcastService.IsBroadcasting)
-            return;
-
-        var activeCids = _broadcastCache
-            .Where(e => e.Value.IsBroadcasting && e.Value.ExpiryTime > now)
-            .Select(e => e.Key)
-            .ToList();
-
-        _lightFinderPlateHandler.UpdateBroadcastingCids(activeCids);
-        _lightFinderNativePlateHandler.UpdateBroadcastingCids(activeCids);
-        PublishBroadcastCacheChanged();
-        UpdateSyncshellBroadcasts();
     }
 
     private void OnBroadcastStatusChanged(BroadcastStatusChangedMessage msg)
@@ -187,14 +178,8 @@ public class LightFinderScannerService : DisposableMediatorSubscriberBase
                 _pendingLocalBroadcast = false;
                 _pendingLocalTtl = null;
                 _pendingLocalGid = null;
+                RefreshBroadcastConsumersLocked(DateTime.UtcNow);
             }
-            lock (_syncshellSyncRoot)
-            {
-                _syncshellCids.Clear();
-            }
-            _lightFinderPlateHandler.UpdateBroadcastingCids([]);
-            _lightFinderNativePlateHandler.UpdateBroadcastingCids([]);
-            PublishBroadcastCacheChanged();
             return;
         }
 
@@ -222,14 +207,17 @@ public class LightFinderScannerService : DisposableMediatorSubscriberBase
 
             _broadcastCache.AddOrUpdate(localCid,
                 new BroadcastEntry(true, expiry, _pendingLocalGid),
-                (_, old) => new BroadcastEntry(true, expiry, _pendingLocalGid ?? old.GID));
+                (_, _) => new BroadcastEntry(true, expiry, _pendingLocalGid));
 
             _pendingLocalBroadcast = false;
             _pendingLocalTtl = null;
             _pendingLocalGid = null;
+            RefreshBroadcastConsumersLocked(DateTime.UtcNow);
         }
+    }
 
-        var now = DateTime.UtcNow;
+    private void RefreshBroadcastConsumersLocked(DateTime now)
+    {
         var activeCids = _broadcastCache
             .Where(e => e.Value.IsBroadcasting && e.Value.ExpiryTime > now)
             .Select(e => e.Key)
@@ -237,6 +225,7 @@ public class LightFinderScannerService : DisposableMediatorSubscriberBase
 
         _lightFinderPlateHandler.UpdateBroadcastingCids(activeCids);
         _lightFinderNativePlateHandler.UpdateBroadcastingCids(activeCids);
+        PublishBroadcastCacheChanged();
         UpdateSyncshellBroadcasts();
     }
 
@@ -376,16 +365,17 @@ public class LightFinderScannerService : DisposableMediatorSubscriberBase
                 await Task.Delay(TimeSpan.FromSeconds(10), token).ConfigureAwait(false);
 
                 var now = DateTime.UtcNow;
-                bool removed = false;
-                foreach (var (cid, entry) in _broadcastCache)
+                lock (_lookupLock)
                 {
-                    if (entry.ExpiryTime <= now)
-                        removed |= _broadcastCache.TryRemove(cid, out _);
-                }
+                    var removed = false;
+                    foreach (var (cid, entry) in _broadcastCache)
+                    {
+                        if (entry.ExpiryTime <= now)
+                            removed |= _broadcastCache.TryRemove(cid, out _);
+                    }
 
-                if (removed)
-                {
-                    PublishBroadcastCacheChanged();
+                    if (removed)
+                        RefreshBroadcastConsumersLocked(now);
                 }
             }
         }

@@ -471,7 +471,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         var snapshot = Volatile.Read(ref _registryState);
         return snapshot.PairsByUid.TryGetValue(uid, out var existingPair) ? existingPair : null;
     }
-    
+
     internal Pair? GetPairByHashedCID(string hashedCID)
     {
         var snapshot = Volatile.Read(ref _registryState);
@@ -548,7 +548,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             return;
         }
 
-        ReconcileTemporaryPairs([], TemporarySyncChangeReason.SessionEnded);
+        ClearTemporaryPairs(TemporarySyncChangeReason.SessionEnded);
         var pairs = PreparePairsForSessionCleanup();
         _sessionCleanup.Start(token => CleanupSessionRuntimesAsync(pairs, token));
     }
@@ -685,6 +685,18 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
     private bool TryGetGroupEntry(GroupData group, out GroupCollectionEntry entry)
         => Volatile.Read(ref _registryState).GroupsByGid.TryGetValue(group.GID, out entry!);
+
+    internal bool TryGetGroupByGid(string gid, out GroupFullInfoDto group)
+    {
+        if (Volatile.Read(ref _registryState).GroupsByGid.TryGetValue(gid, out var entry))
+        {
+            group = entry.GroupInfo;
+            return true;
+        }
+
+        group = null!;
+        return false;
+    }
 
     public void AddGroup(GroupFullInfoDto dto)
     {
@@ -1421,44 +1433,55 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         ScheduleCollectionRefreshNotifications();
     }
 
-    /// <summary> replaces all locally known temporary relationships with one server snapshot </summary>
-    internal void ReconcileTemporaryPairs(IReadOnlyList<TemporarySyncPairDto> pairs)
-        => ReconcileTemporaryPairs(pairs, TemporarySyncChangeReason.Snapshot);
-
-    private void ReconcileTemporaryPairs(
-        IReadOnlyList<TemporarySyncPairDto> pairs,
-        TemporarySyncChangeReason missingPairReason)
+    internal void ClearTemporaryPairs(TemporarySyncChangeReason reason)
     {
-        ArgumentNullException.ThrowIfNull(pairs);
-
-        TemporarySyncPairSnapshot snapshot;
-        Pair[] missingPairs;
+        Pair[] temporaryPairs;
         lock (_registryStateLock)
         {
-            snapshot = TemporarySyncPairSnapshot.Create(
-                pairs,
-                _registryState.AllPairs
-                    .Where(static pair => pair.HasTemporaryConnection)
-                    .Select(static pair => pair.UserData.UID));
-            missingPairs = _registryState.AllPairs
-                .Where(pair => snapshot.MissingUids.Contains(pair.UserData.UID))
+            temporaryPairs = _registryState.AllPairs
+                .Where(static pair => pair.HasTemporaryConnection)
                 .ToArray();
         }
 
-        foreach (Pair missingPair in missingPairs)
+        foreach (var pair in temporaryPairs)
+        {
+            UpdateTemporaryPair(new TemporarySyncPairDto(
+                new OnlineUserIdentDto(pair.UserData, string.Empty, null),
+                TemporarySyncSource.None,
+                pair.UserPair.OwnPermissions,
+                pair.UserPair.OtherPermissions,
+                reason));
+        }
+    }
+
+    /// <summary>Replaces all locally known temporary relationships with one server snapshot.</summary>
+    internal void ReconcileTemporaryPairs(IReadOnlyList<TemporarySyncPairDto> pairs)
+    {
+        ArgumentNullException.ThrowIfNull(pairs);
+
+        var snapshotUids = pairs
+            .Select(static pair => pair.User.User.UID)
+            .ToHashSet(StringComparer.Ordinal);
+        Pair[] missingPairs;
+        lock (_registryStateLock)
+        {
+            missingPairs = _registryState.AllPairs
+                .Where(pair => pair.HasTemporaryConnection && !snapshotUids.Contains(pair.UserData.UID))
+                .ToArray();
+        }
+
+        foreach (var missingPair in missingPairs)
         {
             UpdateTemporaryPair(new TemporarySyncPairDto(
                 new OnlineUserIdentDto(missingPair.UserData, string.Empty, null),
                 TemporarySyncSource.None,
                 missingPair.UserPair.OwnPermissions,
                 missingPair.UserPair.OtherPermissions,
-                missingPairReason));
+                TemporarySyncChangeReason.Snapshot));
         }
 
-        foreach (TemporarySyncPairDto pair in snapshot.Pairs)
-        {
+        foreach (var pair in pairs)
             UpdateTemporaryPair(pair);
-        }
     }
 
     private void ApplyOnlineState(Pair pair, OnlineUserIdentDto dto, bool sendNotification)

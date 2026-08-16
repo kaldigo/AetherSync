@@ -48,7 +48,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using NReco.Logging.File;
-using System.Net; 
+using System.Net;
 using System.Net.Http.Headers;
 using System.Reflection;
 
@@ -206,8 +206,6 @@ internal static class PluginHostFactory
         services.AddSingleton<LocationShareService>();
         services.AddSingleton<IPartyRosterReader, PartyRosterReader>();
         services.AddSingleton<ITemporarySyncSource, PartyTemporarySyncSource>();
-        services.AddSingleton<ITemporarySyncTransport, TemporarySyncTransport>();
-        services.AddSingleton<ITemporarySyncPairSink, TemporarySyncPairSink>();
         services.AddSingleton<TemporarySyncCoordinator>();
 
         services.AddSingleton(sp => new TextureMaterialLookupService(
@@ -397,6 +395,11 @@ internal static class PluginHostFactory
         services.AddSingleton<RedrawManager>();
         services.AddSingleton<LightFinderService>();
         services.AddSingleton<LightFinderSyncshellService>();
+        services.AddSingleton(sp => new EstateLocationResolver(
+            sp.GetRequiredService<DalamudUtilService>(),
+            clientState,
+            playerState));
+        services.AddSingleton<EstateBroadcastCoordinator>();
 
         services.AddSingleton(sp => new LightFinderPlateHandler(
             sp.GetRequiredService<ILogger<LightFinderPlateHandler>>(),
@@ -789,6 +792,7 @@ internal static class PluginHostFactory
         services.AddHostedService(sp => sp.GetRequiredService<LightlessPlugin>());
         services.AddHostedService(sp => sp.GetRequiredService<ContextMenuService>());
         services.AddHostedService(sp => sp.GetRequiredService<LightFinderService>());
+        services.AddHostedService(sp => sp.GetRequiredService<EstateBroadcastCoordinator>());
         services.AddHostedService(sp => sp.GetRequiredService<LightFinderPlateHandler>());
         services.AddHostedService(sp => sp.GetRequiredService<PlayerPerformanceService>());
         services.AddHostedService(sp => sp.GetRequiredService<LightFinderNativePlateHandler>());

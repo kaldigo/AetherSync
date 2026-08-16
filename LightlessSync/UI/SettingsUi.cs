@@ -14,6 +14,7 @@ using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Events;
+using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.PairProcessing;
 using LightlessSync.Services.ServerConfiguration;
@@ -227,6 +228,8 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         IpcManager ipcManager, CacheMonitor cacheMonitor,
         ITextureProvider textureProvider,
         DalamudUtilService dalamudUtilService, HttpClient httpClient,
+        EstateBroadcastCoordinator estateBroadcastCoordinator,
+        LightFinderSyncshellService lightFinderSyncshellService,
         NameplateService nameplateService,
         ActorObjectService actorObjectService,
         ILocalCharacterDataSnapshotProvider localCharacterDataSnapshotProvider,
@@ -270,6 +273,8 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
             PluginInterface = pluginInterface,
             CacheMonitor = cacheMonitor,
             DalamudUtilService = dalamudUtilService,
+            EstateBroadcastCoordinator = estateBroadcastCoordinator,
+            LightFinderSyncshellService = lightFinderSyncshellService,
             HttpClient = httpClient,
             NameplateService = nameplateService,
             ActorObjectService = actorObjectService,

@@ -1,6 +1,5 @@
 using LightlessSync.API.Data;
 using LightlessSync.API.Data.Enum;
-using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto;
 using LightlessSync.API.Dto.CharaData;
 using LightlessSync.API.Dto.Chat;
@@ -9,6 +8,7 @@ using LightlessSync.API.Dto.User;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.Mediator;
+using LightlessSync.WebAPI.SignalR;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.Logging;
 
@@ -192,10 +192,23 @@ public partial class ApiController
     }
 
     public Task Client_TemporarySyncPairChanged(TemporarySyncPairDto dto)
-        => Client_TemporarySyncPairChanged(dto, static () => true);
+        => QueueTemporarySyncPairChanged(origin: null, callbackScope: null, dto);
 
-    internal Task Client_TemporarySyncPairChanged(TemporarySyncPairDto dto, Func<bool> isCurrent)
+    private Task Client_TemporarySyncPairChanged(
+        TransportHandle origin,
+        object callbackScope,
+        TemporarySyncPairDto dto)
+        => QueueTemporarySyncPairChanged(origin, callbackScope, dto);
+
+    private Task QueueTemporarySyncPairChanged(
+        TransportHandle? origin,
+        object? callbackScope,
+        TemporarySyncPairDto dto)
     {
+        if (origin is not null
+            && (callbackScope is null || !IsCurrentCallbackScope(origin, callbackScope)))
+            return Task.CompletedTask;
+
         if (dto.Sources == TemporarySyncSource.None)
         {
             Logger.LogWarning(
@@ -214,10 +227,9 @@ public partial class ApiController
 
         DispatchPairInboundWork(dto.User.User.UID, "temporary pair changed", () =>
         {
-            if (!isCurrent())
-            {
+            if (origin is not null
+                && (callbackScope is null || !IsCurrentCallbackScope(origin, callbackScope)))
                 return;
-            }
 
             _pairManager.UpdateTemporaryPair(ReconcileTemporaryPairPermissions(dto));
         });
@@ -225,20 +237,27 @@ public partial class ApiController
     }
 
     internal void ReconcileTemporarySyncPairs(
-        IReadOnlyList<TemporarySyncPairDto> pairs,
-        Func<bool> isCurrent)
+        ApiConnectionSession session,
+        IReadOnlyList<TemporarySyncPairDto> pairs)
     {
         ArgumentNullException.ThrowIfNull(pairs);
-        ArgumentNullException.ThrowIfNull(isCurrent);
 
-        DispatchExclusiveInboundWork("temporary pair snapshot", () =>
+        _inboundExecutionLock.EnterWriteLock();
+        try
         {
-            if (isCurrent())
+            lock (_connectionLock)
             {
-                _pairManager.ReconcileTemporaryPairs(
-                    pairs.Select(ReconcileTemporaryPairPermissions).ToArray());
+                if (!ReferenceEquals(session, _connectionSession))
+                    return;
             }
-        });
+
+            _pairManager.ReconcileTemporaryPairs(
+                pairs.Select(ReconcileTemporaryPairPermissions).ToArray());
+        }
+        finally
+        {
+            _inboundExecutionLock.ExitWriteLock();
+        }
     }
 
     private TemporarySyncPairDto ReconcileTemporaryPairPermissions(TemporarySyncPairDto dto)

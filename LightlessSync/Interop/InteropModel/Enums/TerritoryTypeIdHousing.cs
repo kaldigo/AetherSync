@@ -49,3 +49,62 @@ public enum TerritoryTypeIdHousing
     EmpyreamFCWorkshop = 984,
     EmpyreamApartment = 999,
 }
+
+public static class TerritoryTypeIdHousingExtensions
+{
+    extension(TerritoryTypeIdHousing territory)
+    {
+        /// <summary>
+        /// Collapses detailed S/M/L, FC, apartment, etc., into the base residential district.
+        /// </summary>
+        public TerritoryTypeIdHousing GetResidentialDistrict()
+            => territory switch
+            {
+                TerritoryTypeIdHousing.Mist
+                    or TerritoryTypeIdHousing.MistSmall
+                    or TerritoryTypeIdHousing.MistMedium
+                    or TerritoryTypeIdHousing.MistLarge
+                    or TerritoryTypeIdHousing.MistFCRoom
+                    or TerritoryTypeIdHousing.MistFCWorkshop
+                    or TerritoryTypeIdHousing.MistApartment
+                    => TerritoryTypeIdHousing.Mist,
+                TerritoryTypeIdHousing.Lavender
+                    or TerritoryTypeIdHousing.LavenderSmall
+                    or TerritoryTypeIdHousing.LavenderMedium
+                    or TerritoryTypeIdHousing.LavenderLarge
+                    or TerritoryTypeIdHousing.LavenderFCRoom
+                    or TerritoryTypeIdHousing.LavenderFCWorkshop
+                    or TerritoryTypeIdHousing.LavenderApartment
+                    => TerritoryTypeIdHousing.Lavender,
+                TerritoryTypeIdHousing.Goblet
+                    or TerritoryTypeIdHousing.GobletSmall
+                    or TerritoryTypeIdHousing.GobletMedium
+                    or TerritoryTypeIdHousing.GobletLarge
+                    or TerritoryTypeIdHousing.GobletFCRoom
+                    or TerritoryTypeIdHousing.GobletFCWorkshop
+                    or TerritoryTypeIdHousing.GobletApartment
+                    => TerritoryTypeIdHousing.Goblet,
+                TerritoryTypeIdHousing.Shirogane
+                    or TerritoryTypeIdHousing.ShiroganeSmall
+                    or TerritoryTypeIdHousing.ShiroganeMedium
+                    or TerritoryTypeIdHousing.ShiroganeLarge
+                    or TerritoryTypeIdHousing.ShiroganeFCRoom
+                    or TerritoryTypeIdHousing.ShiroganeFCWorkshop
+                    or TerritoryTypeIdHousing.ShiroganeApartment
+                    => TerritoryTypeIdHousing.Shirogane,
+                TerritoryTypeIdHousing.Empyream
+                    or TerritoryTypeIdHousing.EmpyreamSmall
+                    or TerritoryTypeIdHousing.EmpyreamMedium
+                    or TerritoryTypeIdHousing.EmpyreamLarge
+                    or TerritoryTypeIdHousing.EmpyreamFCRoom
+                    or TerritoryTypeIdHousing.EmpyreamFCWorkshop
+                    or TerritoryTypeIdHousing.EmpyreamApartment
+                    => TerritoryTypeIdHousing.Empyream,
+                _ => TerritoryTypeIdHousing.None,
+            };
+
+        public bool IsBaseResidentialDistrict()
+            => territory != TerritoryTypeIdHousing.None
+               && territory.GetResidentialDistrict() == territory;
+    }
+}
