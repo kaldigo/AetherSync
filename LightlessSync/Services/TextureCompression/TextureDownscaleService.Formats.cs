@@ -72,25 +72,6 @@ public sealed partial class TextureDownscaleService
         };
     }
 
-    private static DXGIFormat ResolveGpuDownscaleOutputFormat(DXGIFormat saveTargetFormat, bool hasInlineCompressionTarget)
-    {
-        if (hasInlineCompressionTarget)
-        {
-            return DXGIFormat.R8G8B8A8UNorm;
-        }
-
-        return saveTargetFormat switch
-        {
-            DXGIFormat.B8G8R8A8UNorm => DXGIFormat.B8G8R8A8UNorm,
-            DXGIFormat.B8G8R8X8UNorm => DXGIFormat.B8G8R8X8UNorm,
-            DXGIFormat.B4G4R4A4UNorm => DXGIFormat.B4G4R4A4UNorm,
-            DXGIFormat.B5G5R5A1UNorm => DXGIFormat.B5G5R5A1UNorm,
-            DXGIFormat.R8UNorm => DXGIFormat.R8UNorm,
-            DXGIFormat.A8UNorm => DXGIFormat.A8UNorm,
-            _ => DXGIFormat.B8G8R8A8UNorm,
-        };
-    }
-
     private int ResolveTargetMaxDimension()
     {
         var configured = _playerPerformanceConfigService.Current.TextureDownscaleMaxDimension;

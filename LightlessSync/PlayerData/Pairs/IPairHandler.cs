@@ -21,6 +21,7 @@ public interface IPairHandler : IDisposable, IPairPerformanceSubject
     DateTime? LastDataReceivedAt { get; }
     DateTime? LastApplyAttemptAt { get; }
     DateTime? LastSuccessfulApplyAt { get; }
+    DateTime? LastVisibilityLossAt { get; }
     string? LastDownloadCancelReason { get; }
     DateTime? LastDownloadCancelAt { get; }
     string? LastFailureReason { get; }
