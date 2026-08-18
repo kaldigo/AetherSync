@@ -261,6 +261,7 @@ internal sealed class PairRedrawManager(
                 }
             }
 
+            token.ThrowIfCancellationRequested();
             CommitPreparedRedraws();
             return redraws.PlayerDecision;
         }

@@ -39,7 +39,6 @@ public class PlayerPerformanceConfig : ILightlessConfiguration
     public int TextureDownscaleMaxDimension { get; set; } = TextureOptimizationDefaults.TextureDownscaleMaxDimension;
     public bool OnlyDownscaleUncompressedTextures { get; set; } = TextureOptimizationDefaults.OnlyDownscaleUncompressedTextures;
     public bool EnableUncompressedTextureCompression { get; set; } = TextureOptimizationDefaults.EnableUncompressedTextureCompression;
-    public bool EnableGpuTextureProcessing { get; set; } = TextureOptimizationDefaults.EnableGpuTextureProcessing;
     public bool SkipUncompressedTextureCompressionMipMaps { get; set; } = TextureOptimizationDefaults.SkipUncompressedTextureCompressionMipMaps;
     public bool KeepOriginalTextureFiles { get; set; } = TextureOptimizationDefaults.KeepOriginalTextureFiles;
     public bool SkipTextureDownscaleForPreferredPairs { get; set; } = TextureOptimizationDefaults.SkipPreferredPairs;

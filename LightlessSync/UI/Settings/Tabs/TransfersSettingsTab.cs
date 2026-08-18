@@ -291,7 +291,7 @@ public sealed class TransfersSettingsTab
             $"Based on {physicalCoreCount} {physicalCoreCountKind} physical {physicalCoreLabel}: "
             + $"{recommendation.ParallelDownloads} max parallel downloads, "
             + $"{recommendation.ProcessingWorkers} processing workers, "
-            + $"{recommendation.ConcurrentPairs} concurrent pair downloads.");
+            + $"{recommendation.ConcurrentPairs} concurrent pair operations.");
 
         EndSettingsCard(title, accent, layout);
     }
@@ -402,7 +402,7 @@ public sealed class TransfersSettingsTab
         {
             SetCardContentStart(layout.ContentStartX);
             if (UiSharedService.SliderInt(
-                    "Maximum Concurrent Pair Downloads##transfer",
+                    "Maximum Concurrent Downloads / Applications##transfer",
                     ref maxConcurrentPairApplications,
                     TransferConcurrencyLimits.MinConcurrentPairApplications,
                     TransferConcurrencyLimits.MaxConcurrentPairApplications))
@@ -424,10 +424,12 @@ public sealed class TransfersSettingsTab
         if (limiterSnapshot.IsEnabled)
         {
             var queueColor = limiterSnapshot.Waiting > 0 ? ImGuiColors.DalamudYellow : ImGuiColors.DalamudGrey;
-            var queueText = $"Pair queue {limiterSnapshot.InFlight}/{limiterSnapshot.Limit}";
+            var queueText = $"Pair queue {limiterSnapshot.InFlight}/{limiterSnapshot.CombinedLimit}";
+            queueText += $" (downloads {limiterSnapshot.ActiveDownloads}/{limiterSnapshot.DownloadLimit}, "
+                + $"applications {limiterSnapshot.ActiveApplications}/{limiterSnapshot.ApplicationLimit}";
             queueText += limiterSnapshot.Waiting > 0
-                ? $" ({limiterSnapshot.Waiting} waiting, {limiterSnapshot.Remaining} free)"
-                : $" ({limiterSnapshot.Remaining} free)";
+                ? $", {limiterSnapshot.Waiting} waiting)"
+                : ")";
             ImGui.TextColored(queueColor, queueText);
         }
         else

@@ -6,7 +6,6 @@ using Dalamud.Plugin.Services;
 using LightlessSync.FileCache;
 using LightlessSync.Interop;
 using LightlessSync.Interop.Ipc;
-using LightlessSync.Interop.Ipc.Penumbra;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.PlayerData.Factories;
@@ -23,7 +22,6 @@ using LightlessSync.Services.Chat;
 using LightlessSync.Services.Diagnostics.Profiling;
 #endif
 using LightlessSync.Services.Events;
-using LightlessSync.Services.GpuProcessing;
 using LightlessSync.Services.Images;
 using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
@@ -164,7 +162,6 @@ internal static class PluginHostFactory
         services.AddSingleton<AssetReadinessService>();
         services.AddSingleton<TextureProcessingQueue>();
         services.AddSingleton<ModelProcessingQueue>();
-        services.AddSingleton<GpuProcessingService>();
         services.AddSingleton<TextureCompressionService>();
         services.AddSingleton<Xubc7TextureDecodePipeline>();
         services.AddSingleton<TextureDerivedCacheService>();

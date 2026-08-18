@@ -312,8 +312,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
     private DateTime _nextRuntimeCleanupAt = DateTime.UtcNow;
     private static readonly TimeSpan RuntimeCleanupInterval = TimeSpan.FromSeconds(5);
-    private static readonly TimeSpan RuntimeIdleTimeout = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan RuntimeUnrenderedIdleTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan RuntimeVisibilityLossGrace = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan SnapshotRefreshDebounceDelay = TimeSpan.FromMilliseconds(33);
     private static readonly TimeSpan HeightThresholdPolicyReevaluationDelay = TimeSpan.FromMilliseconds(500);
     private const int BootstrapPreparationParallelism = 4;
@@ -357,7 +356,6 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         Mediator.Subscribe<ActorAddressReplacedMessage>(this, HandleActorAddressReplaced);
         Mediator.Subscribe<OwnedObjectSlotChangedMessage>(this, HandleOwnedObjectSlotChanged);
         Mediator.Subscribe<DrawObjectLinkedMessage>(this, msg => TryActivatePairRuntimeByAddress(msg.GameObject));
-        Mediator.Subscribe<DrawObjectUnlinkedMessage>(this, msg => TryReleasePairRuntimeByAddress(msg.GameObject));
         Mediator.Subscribe<FrameworkUpdateMessage>(this, _ => HandleFrameworkUpdate());
         Mediator.Subscribe<DelayedFrameworkUpdateMessage>(this, _ => HandleDelayedFrameworkUpdate());
         Mediator.Subscribe<HeightThresholdPolicyChangedMessage>(this, _ => QueueHeightThresholdPolicyReevaluation());
@@ -2754,27 +2752,6 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         TryActivatePairRuntimeByHash(descriptor.HashedContentId, descriptor.Address);
     }
 
-    private void TryReleasePairRuntimeByAddress(nint address)
-    {
-        if (!_actorObjectService.DrawHooksActive || address == nint.Zero)
-        {
-            return;
-        }
-
-        if (!_actorObjectService.TryResolveDescriptorByAddress(address, out var descriptor))
-        {
-            return;
-        }
-
-        if (string.IsNullOrWhiteSpace(descriptor.HashedContentId)
-            || !_runtimeRegistry.TryGetOnlinePairByIdent(descriptor.HashedContentId, out var pair))
-        {
-            return;
-        }
-
-        ReleasePairRuntimeIfUnbound(pair);
-    }
-
     private void HandleActorAddressTracked(ActorAddressTrackedMessage msg)
     {
         if (msg.Address == nint.Zero)
@@ -2802,9 +2779,6 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         if (msg.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Pc)
         {
             TryRouteRoutedPairHandler(msg.HashedContentId, msg.Address, handler => handler.RouteActorAddressUntracked(msg));
-
-            TryReleasePairRuntimeByHash(msg.HashedContentId);
-
             return;
         }
 
@@ -3066,13 +3040,10 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         }
 
         _nextRuntimeCleanupAt = now.Add(RuntimeCleanupInterval);
-        _ = Task.Run(() =>
+        foreach (var pair in _runtimeRegistry.ActivePairsSnapshot)
         {
-            foreach (var pair in _runtimeRegistry.ActivePairsSnapshot)
-            {
-                ReleasePairRuntimeIfIdle(pair, now);
-            }
-        });
+            ReleasePairRuntimeIfIdle(pair, now);
+        }
     }
 
     private bool ReleasePairRuntimeIfIdle(Pair pair, DateTime? nowOverride = null)
@@ -3094,20 +3065,14 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
                 return false;
             }
 
-            var now = nowOverride ?? DateTime.UtcNow;
-            var idleTimeout = ResolveRuntimeIdleTimeout(handler);
-            var lastActivityAt = handler.LastApplyAttemptAt
-                ?? handler.LastSuccessfulApplyAt
-                ?? handler.LastDataReceivedAt;
-            if (!lastActivityAt.HasValue)
-            {
-                if (!_runtimeRegistry.TryGetRuntimeActivatedAt(pair.UserData.UID, out var activatedAt)
-                    || now - activatedAt < idleTimeout)
-                {
-                    return false;
-                }
-            }
-            else if (now - lastActivityAt.Value < idleTimeout)
+            var activatedAt = _runtimeRegistry.TryGetRuntimeActivatedAt(pair.UserData.UID, out var value)
+                ? value
+                : (DateTime?)null;
+            if (!IsRuntimeIdle(
+                    nowOverride ?? DateTime.UtcNow,
+                    RuntimeVisibilityLossGrace,
+                    activatedAt,
+                    handler.LastVisibilityLossAt))
             {
                 return false;
             }
@@ -3122,56 +3087,19 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         return true;
     }
 
-    private void TryReleasePairRuntimeByHash(string? hashedContentId)
+    internal static bool IsRuntimeIdle(
+        DateTime now,
+        TimeSpan visibilityLossGrace,
+        DateTime? activatedAt,
+        DateTime? lastVisibilityLossAt)
     {
-        if (string.IsNullOrWhiteSpace(hashedContentId)
-            || !_runtimeRegistry.TryGetOnlinePairByIdent(hashedContentId, out var pair))
+        var idleSince = activatedAt;
+        if (lastVisibilityLossAt.HasValue
+            && (!idleSince.HasValue || lastVisibilityLossAt.Value > idleSince.Value))
         {
-            return;
+            idleSince = lastVisibilityLossAt;
         }
 
-        ReleasePairRuntimeIfUnbound(pair);
-    }
-
-    private bool ReleasePairRuntimeIfUnbound(Pair pair)
-    {
-        if (!TryLeaseActiveHandler(pair, out var lease, out var handler))
-        {
-            if (_runtimeRegistry.ClearRuntime(pair))
-            {
-                ScheduleCollectionRefreshNotifications();
-            }
-            return false;
-        }
-
-        using (lease)
-        {
-            if (handler.IsVisible || handler.IsApplying || handler.IsDownloading)
-            {
-                return false;
-            }
-        }
-
-        Logger.LogTrace("Releasing unbound pair runtime for {uid}", pair.UserData.UID);
-        pair.ReleaseCachedPlayer();
-        if (_runtimeRegistry.ClearRuntime(pair))
-        {
-            ScheduleCollectionRefreshNotifications();
-        }
-        return true;
-    }
-
-    private TimeSpan ResolveRuntimeIdleTimeout(IPairHandler handler)
-    {
-        if (!_actorObjectService.DrawHooksActive)
-        {
-            return RuntimeIdleTimeout;
-        }
-
-        return handler is PairHandler pairHandler
-            && pairHandler.PlayerCharacter != nint.Zero
-            && _actorObjectService.HasRenderedPlayerAddress(pairHandler.PlayerCharacter)
-            ? RuntimeIdleTimeout
-            : RuntimeUnrenderedIdleTimeout;
+        return idleSince.HasValue && now - idleSince.Value >= visibilityLossGrace;
     }
 }

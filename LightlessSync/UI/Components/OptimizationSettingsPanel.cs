@@ -46,7 +46,7 @@ public sealed class OptimizationSettingsPanel : IDisposable
     internal static string GetSearchSectionKeywords(OptimizationPanelSection section)
         => section switch
         {
-            OptimizationPanelSection.Texture => "texture optimization downscale compress gpu vram format mip",
+            OptimizationPanelSection.Texture => "texture optimization downscale compress cpu bc7f vram format mip",
             OptimizationPanelSection.Model => "model optimization decimation triangles tris mesh gpu",
             _ => string.Empty,
         };
@@ -62,9 +62,8 @@ public sealed class OptimizationSettingsPanel : IDisposable
                 SettingsSearchTarget.Create("Max texture dimension", "maximum dimension limit size texture downscale"),
                 SettingsSearchTarget.Create("Behavior & Exceptions", "texture behavior exceptions preferred direct pairs keep original"),
                 SettingsSearchTarget.Create("Only downscale uncompressed", "uncompressed block compressed downscale texture"),
-                SettingsSearchTarget.Create("Texture compression", "compression bc format uncompressed gpu mipmap"),
+                SettingsSearchTarget.Create("Texture compression", "compression bc format uncompressed cpu bc7f mipmap"),
                 SettingsSearchTarget.Create("Compress uncompressed textures", "auto compress uncompressed textures bc formats map type"),
-                SettingsSearchTarget.Create("Use GPU texture processing", "gpu compression downscaling processing texture"),
                 SettingsSearchTarget.Create("Skip mipmaps for auto-compress", "skip mipmaps mipmap generation auto compress shimmering"),
                 SettingsSearchTarget.Create("Keep original texture files", "keep original textures downscale copy"),
                 SettingsSearchTarget.Create("Skip preferred/direct pairs", "preferred direct pair skip texture downscale"),
@@ -612,7 +611,6 @@ public sealed class OptimizationSettingsPanel : IDisposable
         var bg = new Vector4(baseColor.X, baseColor.Y, baseColor.Z, 0.12f);
         var border = new Vector4(baseColor.X, baseColor.Y, baseColor.Z, 0.32f);
         const string autoCompressDesc = "Converts uncompressed textures to BC formats based on map type. Runs after downscale/mip trim.";
-        const string gpuTextureDesc = "Uses the GPU for compression and downscaling on textures when available. May improve processing speed and reduce the performance loss during it.";
         const string skipMipsDesc = "Skips mipmap generation to speed up compression, but can cause shimmering.";
 
         DrawPanelBox("texture-compression-card", bg, border, 6f * scale, new Vector2(10f * scale, 6f * scale), () =>
@@ -643,28 +641,6 @@ public sealed class OptimizationSettingsPanel : IDisposable
                     }
                     UiSharedService.AttachToolTip($"{autoCompressDesc}\nRight-click to reset to default ({(TextureOptimizationDefaults.EnableUncompressedTextureCompression ? "On" : "Off")}).");
                 }, autoCompressDesc, searchAccent: baseColor);
-
-                DrawInlineDescriptionRow("Use GPU texture processing", () =>
-                {
-                    var gpuCompression = textureConfig.EnableGpuTextureProcessing;
-                    if (UiSharedService.CheckboxWithBorder("##texture-gpu-compress", ref gpuCompression, baseColor))
-                    {
-                        textureConfig.EnableGpuTextureProcessing = gpuCompression;
-                        _performanceConfigService.Save();
-                    }
-                    if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
-                    {
-                        textureConfig.EnableGpuTextureProcessing = TextureOptimizationDefaults.EnableGpuTextureProcessing;
-                        _performanceConfigService.Save();
-                    }
-                    UiSharedService.AttachToolTip($"{gpuTextureDesc}\nRight-click to reset to default ({(TextureOptimizationDefaults.EnableGpuTextureProcessing ? "On" : "Off")}).");
-                }, gpuTextureDesc,
-                drawLabelSuffix: () =>
-                {
-                    _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, UIColors.Get("LightlessYellow"));
-                    UiSharedService.AttachToolTip("CPU compression is still preferred (it's way faster, and more lightweight), use GPU only if you want less load (pretty insignificant) on the CPU during gameplay.");
-                },
-                searchAccent: baseColor);
 
                 DrawInlineDescriptionRow("Skip mipmaps for auto-compress", () =>
                 {

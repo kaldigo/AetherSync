@@ -670,6 +670,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             Logger,
             Mediator,
             _downloadManager,
+            _pairProcessingLimiter,
             new PairApplyDownloadStage.Runtime(
                 GetLogIdentifier,
                 () => PlayerName,
@@ -3179,15 +3180,11 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         var consumedForceApplyMods = realization.ConsumedForceApplyMods;
 
         using var applyProfile = _applyMetricsTracker.BeginProfile(lane, applicationBase);
-        IAsyncDisposable? concurrencyLease = null;
+        IAsyncDisposable? applicationLease = null;
         var applyTaskDispatched = false;
         Task? dispatchedApplicationTask = null;
         try
         {
-            // height payload parsing shares the pair processing limit
-            concurrencyLease = await _pairProcessingLimiter.AcquireAsync(operationToken).ConfigureAwait(false);
-            operationToken.ThrowIfCancellationRequested();
-
             var heightThresholdOutcome = await CheckHeightThresholdsAsync(
                 realization.DesiredData,
                 operationToken).ConfigureAwait(false);
@@ -3234,14 +3231,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 operationToken.ThrowIfCancellationRequested();
             }
 
-            var handlerForApply = _charaHandler;
-            if (handlerForApply is null || handlerForApply.Address == nint.Zero)
-            {
-                CacheApplyState(consumedForceApplyMods, "Handler not available for application", "HandlerUnavailable");
-                _applyMetricsTracker.RecordDrop(lane, "handler unavailable", applicationBase);
-                return;
-            }
-
             QueuePapMetadataPrewarm(moddedPaths, dispatchToken);
 
             await _applicationDispatchGate.WaitAsync(dispatchToken).ConfigureAwait(false);
@@ -3257,6 +3246,29 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 {
                     CacheApplyState(consumedForceApplyMods);
                     _applyMetricsTracker.RecordCancellation(lane, "operation canceled before apply dispatch", applicationBase);
+                    return;
+                }
+
+                using (OperationTimingProfile.MeasureCurrent("apply.wait_pair_slot"))
+                {
+                    applicationLease = await _pairProcessingLimiter
+                        .AcquireApplicationAsync(dispatchToken)
+                        .ConfigureAwait(false);
+                }
+                dispatchToken.ThrowIfCancellationRequested();
+
+                if (_applyReplayScheduler.HasPendingReplay && HasPreparedModStateDrifted(realization))
+                {
+                    RestoreApplyIntent(consumedForceApplyMods);
+                    _applyMetricsTracker.RecordDrop(lane, "desired mod state changed while waiting to apply", applicationBase);
+                    return;
+                }
+
+                var handlerForApply = _charaHandler;
+                if (handlerForApply is null || handlerForApply.Address == nint.Zero)
+                {
+                    CacheApplyState(consumedForceApplyMods, "Handler not available for application", "HandlerUnavailable");
+                    _applyMetricsTracker.RecordDrop(lane, "handler unavailable", applicationBase);
                     return;
                 }
 
@@ -3314,9 +3326,9 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             }
 
             _applyQueue.SignalIdleStateChanged();
-            if (concurrencyLease is not null)
+            if (applicationLease is not null)
             {
-                await concurrencyLease.DisposeAsync().ConfigureAwait(false);
+                await applicationLease.DisposeAsync().ConfigureAwait(false);
             }
 
             ClearActiveDownloadState(downloadSequence);
@@ -3670,7 +3682,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                             _ownedObjectSyncCoordinator,
                             applicationBase,
                             applyCompletedSuccessfully: true,
-                            CancellationToken.None).ConfigureAwait(false);
+                            token).ConfigureAwait(false);
                     }
 
                     await _frameworkCustomizationApplicator.ReapplyLivePoseAfterApplyAsync(
@@ -3678,7 +3690,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                         realization.Intent,
                         redrawDecision,
                         applicationBase,
-                        CancellationToken.None).ConfigureAwait(false);
+                        token).ConfigureAwait(false);
 
                     // Stash the snapshot builder for lazy building when the explorer is opened
                     _pendingSnapshotBuilder = _animationPolicy.LastSnapshotBuilder;
@@ -3715,6 +3727,12 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                         applyCompletedSuccessfully: false,
                         CancellationToken.None).ConfigureAwait(false);
                 }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                Logger.LogTrace("[{applicationId}] Deferred redraw cancelled for {handler}", _applicationId, GetLogIdentifier());
+                CacheApplyState(consumedForceApplyMods);
+                _applyMetricsTracker.RecordCancellation(lane, "deferred redraw canceled", applicationBase);
             }
             catch (Exception ex)
             {
