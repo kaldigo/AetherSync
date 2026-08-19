@@ -142,14 +142,17 @@ public sealed class UiService : DisposableMediatorSubscriberBase
 
         Mediator.Subscribe<OpenPostingDetailMessage>(this, msg => RunOnFramework(() =>
         {
-            var existing = _createdWindows.Find(p => p is PostingDetailUi ui && ui.PostingGuid == msg.Posting.Guid);
+            var existing = _createdWindows.Find(p => p is PostingDetailUi ui
+                && ui.PostingGuid == msg.Posting.Guid
+                && ui.IsPreview == msg.Preview);
             if (existing is PostingDetailUi found)
             {
+                found.UpdatePreview(msg.Posting, msg.Image, msg.Banner);
                 found.IsOpen = true;
                 return;
             }
 
-            AddCreatedWindow(_uiFactory.CreatePostingDetailUi(msg.Posting));
+            AddCreatedWindow(_uiFactory.CreatePostingDetailUi(msg.Posting, msg.Preview, msg.Image, msg.Banner));
         }));
 
         Mediator.Subscribe<RemoveWindowMessage>(this, (msg) => RunOnFramework(() =>

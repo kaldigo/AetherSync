@@ -11,6 +11,7 @@ using LightlessSync.PlayerData.Handlers;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.Chat;
 using LightlessSync.Services.Events;
+using LightlessSync.Services.Images;
 using LightlessSync.UI.Models;
 using LightlessSync.UtilsEnum.Enum;
 using LightlessSync.WebAPI.Files.Models;
@@ -265,8 +266,12 @@ public record RequestApplyMoodlesMessage(nint target, string data) : MessageBase
 public record OpenCommunityBoardMessage : MessageBase;
 public record OpenCreatePostingMessage : MessageBase;
 public record OpenEditPostingMessage(PostingDto Posting) : MessageBase;
-public record OpenPostingDetailMessage(PostingDto Posting) : MessageBase;
-public record ClosePostingDetailMessage(Guid PostingGuid) : MessageBase;
+public record OpenPostingDetailMessage(
+    PostingDto Posting,
+    bool Preview = false,
+    ImageAsset? Image = null,
+    ImageAsset? Banner = null) : MessageBase;
+public record ClosePostingDetailMessage(Guid PostingGuid, bool Preview = false) : MessageBase;
 public record CommunityBoardUpdatedMessage : MessageBase;
 #pragma warning restore S2094
 #pragma warning restore MA0048 // File name must match type name
