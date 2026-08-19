@@ -5,6 +5,77 @@ namespace LightlessSync.Services.TextureCompression;
 
 public sealed partial class TextureCompressionService
 {
+    private readonly record struct Bc7StreamingEncodeResult(
+        ScratchImage Image,
+        long MipGenerationTicks,
+        long CompressionTicks);
+
+    private bool TryEncodeBc7MipChainWithBc7f(
+        ScratchImage input,
+        int mipLevels,
+        FilterFlags mipFilter,
+        string outputPath,
+        CancellationToken token,
+        ref TextureTelemetryData telemetry)
+    {
+        if (!_bc7fEncoder.IsAvailable)
+        {
+            return false;
+        }
+
+        var result = _bc7fEncoder.TryEncodeMipChain(input, mipLevels, mipFilter, token);
+        if (result is null)
+        {
+            return false;
+        }
+
+        using var compressed = result.Value.Image;
+        TextureProcessingTelemetry.AddTicks(
+            ref telemetry,
+            TextureTelemetryStage.MipGeneration,
+            result.Value.MipGenerationTicks);
+        TextureProcessingTelemetry.AddTicks(
+            ref telemetry,
+            TextureTelemetryStage.Compress,
+            result.Value.CompressionTicks);
+        SaveBc7fOutput(compressed, outputPath, ref telemetry);
+        return true;
+    }
+
+    private bool TryEncodeBc7WithBc7f(
+        ScratchImage input,
+        string outputPath,
+        CancellationToken token,
+        ref TextureTelemetryData telemetry)
+    {
+        if (!_bc7fEncoder.IsAvailable)
+        {
+            return false;
+        }
+
+        var compressStart = TextureProcessingTelemetry.BeginStage();
+        using var compressed = _bc7fEncoder.TryEncode(input, token);
+        if (compressed is null)
+        {
+            return false;
+        }
+
+        TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.Compress, compressStart);
+        SaveBc7fOutput(compressed, outputPath, ref telemetry);
+        return true;
+    }
+
+    private void SaveBc7fOutput(
+        ScratchImage compressed,
+        string outputPath,
+        ref TextureTelemetryData telemetry)
+    {
+        var saveStart = TextureProcessingTelemetry.BeginStage();
+        TexFileHelper.Save(outputPath, compressed);
+        TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.Save, saveStart);
+        _logger.LogDebug("CPU BC7 compression for {Path} used bc7f.", outputPath);
+    }
+
     private enum Bc7fSourceLayout
     {
         Rgba32 = 0,
@@ -27,15 +98,13 @@ public sealed partial class TextureCompressionService
             or DXGIFormat.B8G8R8X8UNorm;
     }
 
-    private sealed class Bc7FCpuEncoderBackend : IStreamingBc7CpuEncoderBackend
+    private sealed class Bc7FEncoder
     {
         private readonly ILogger _logger;
         private int _availabilityLogged;
 
-        public Bc7FCpuEncoderBackend(ILogger logger)
+        public Bc7FEncoder(ILogger logger)
             => _logger = logger;
-
-        public string Name => "bc7f";
 
         public bool IsAvailable
         {

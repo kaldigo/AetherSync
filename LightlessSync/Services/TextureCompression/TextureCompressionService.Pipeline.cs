@@ -12,7 +12,6 @@ public sealed partial class TextureCompressionService
         CancellationToken token,
         bool requestRedraw = true,
         bool includeMipMaps = true,
-        bool allowGpuCompression = true,
         bool allowPenumbraMutation = false)
     {
         if (requests.Count == 0)
@@ -22,6 +21,7 @@ public sealed partial class TextureCompressionService
 
         var total = requests.Count;
         var completed = 0;
+        var convertedAny = false;
 
         foreach (var request in requests)
         {
@@ -39,49 +39,37 @@ public sealed partial class TextureCompressionService
                 continue;
             }
 
-            if (!requestRedraw)
+            if (!TryGetDxgiTarget(sanitizedRequest.Target, out var targetFormat))
             {
-                if (!TryGetDxgiTarget(sanitizedRequest.Target, out var targetFormat))
-                {
-                    _logger.LogWarning("Unsupported compression target {Target} requested.", sanitizedRequest.Target);
-                    completed++;
-                    continue;
-                }
-
-                if (await TryRunDirectConversionAsync(
-                        sanitizedRequest,
-                        textureType,
-                        targetFormat,
-                        total,
-                        completed,
-                        progress,
-                        token,
-                        includeMipMaps,
-                        allowGpuCompression,
-                        allowPenumbraMutation)
-                    .ConfigureAwait(false))
-                {
-                    completed++;
-                    continue;
-                }
-
-                _logger.LogWarning("Automatic conversion failed for {Path}; skipping conversion.", sanitizedRequest.PrimaryFilePath);
+                _logger.LogWarning("Unsupported compression target {Target} requested.", sanitizedRequest.Target);
                 completed++;
                 continue;
             }
 
-            await RunPenumbraConversionAsync(
+            if (await TryRunDirectConversionAsync(
                     sanitizedRequest,
                     textureType,
+                    targetFormat,
                     total,
                     completed,
                     progress,
                     token,
                     includeMipMaps,
                     allowPenumbraMutation)
-                .ConfigureAwait(false);
+                .ConfigureAwait(false))
+            {
+                convertedAny = true;
+                completed++;
+                continue;
+            }
 
+            _logger.LogWarning("Automatic conversion failed for {Path}; skipping conversion.", sanitizedRequest.PrimaryFilePath);
             completed++;
+        }
+
+        if (requestRedraw && convertedAny)
+        {
+            _ipcManager.Penumbra.RequestImmediateRedraw(0, RedrawType.Redraw);
         }
     }
 
@@ -123,68 +111,4 @@ public sealed partial class TextureCompressionService
         return true;
     }
 
-    private async Task RunPenumbraConversionAsync(
-        TextureCompressionRequest request,
-        TextureType targetType,
-        int total,
-        int completedBefore,
-        IProgress<TextureConversionProgress>? progress,
-        CancellationToken token,
-        bool includeMipMaps,
-        bool allowPenumbraMutation)
-    {
-        var primaryPath = request.PrimaryFilePath;
-        if (!_fileCacheManager.CanMutateManagedFilePath(primaryPath, allowPenumbraMutation))
-        {
-            _logger.LogWarning("Refusing Penumbra texture conversion outside allowed managed roots: {Path}", primaryPath);
-            return;
-        }
-
-        var telemetry = default(TextureTelemetryData);
-        if (TryGetDxgiTarget(request.Target, out var requestedFormat))
-        {
-            telemetry.Format = requestedFormat;
-        }
-
-        var displayJob = new TextureConversionJob(
-            primaryPath,
-            primaryPath,
-            targetType,
-            IncludeMipMaps: includeMipMaps,
-            request.DuplicateFilePaths);
-
-        progress?.Report(new TextureConversionProgress(completedBefore, total, displayJob));
-
-        var backupStart = TextureProcessingTelemetry.BeginStage();
-        var backupPath = await CreateBackupCopyAsync(primaryPath, token).ConfigureAwait(false);
-        TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.CpuProcess, backupStart);
-        var redrawConversionJob = displayJob with { InputFile = backupPath };
-
-        try
-        {
-            await WaitForAccessAsync(primaryPath, token).ConfigureAwait(false);
-            var penumbraStart = TextureProcessingTelemetry.BeginStage();
-            await _ipcManager.Penumbra.ConvertTextureFiles(_logger, new[] { redrawConversionJob }, null, token, requestRedraw: true).ConfigureAwait(false);
-            TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.Penumbra, penumbraStart);
-
-            if (!IsValidConversionResult(displayJob.OutputFile))
-            {
-                throw new InvalidOperationException($"Penumbra conversion produced no output for {displayJob.OutputFile}.");
-            }
-
-            UpdateFileCache(displayJob, allowPenumbraMutation);
-
-            progress?.Report(new TextureConversionProgress(completedBefore + 1, total, displayJob));
-            TextureProcessingTelemetry.Log(_logger, LogLevel.Debug, "penumbra", "compress", telemetry, displayJob.OutputFile);
-        }
-        catch (Exception ex)
-        {
-            await RestoreFromBackupAsync(backupPath, displayJob.OutputFile, displayJob.DuplicateTargets, ex, token, allowPenumbraMutation).ConfigureAwait(false);
-            throw;
-        }
-        finally
-        {
-            CleanupBackup(backupPath);
-        }
-    }
 }

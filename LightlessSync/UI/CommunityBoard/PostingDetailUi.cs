@@ -40,7 +40,11 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
     private readonly IpcCallerLifestream _lifestreamIpc;
     private readonly AnimatedHeader _animatedHeader = new();
 
+    private readonly bool _isPreview;
+
     private PostingDto _posting;
+    private ImageAsset? _imageOverride;
+    private ImageAsset? _bannerOverride;
     private string _passwordInput = string.Empty;
     private string _joinError = string.Empty;
     private bool _isJoining;
@@ -73,10 +77,11 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         PairUiService pairUiService,
         IpcCallerLifestream lifestreamIpc,
         PostingDto posting,
+        bool isPreview,
+        ImageAsset? imageOverride,
+        ImageAsset? bannerOverride,
         PerformanceCollectorService performanceCollectorService)
-        : base(logger, mediator,
-            $"Posting: {TrimTitle(posting.Title)}##LightlessSyncPostingDetail{posting.Guid:N}",
-            performanceCollectorService)
+        : base(logger, mediator, BuildWindowName(posting, isPreview), performanceCollectorService)
     {
         _apiController = apiController;
         _uiSharedService = uiSharedService;
@@ -86,6 +91,9 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         _pairUiService = pairUiService;
         _lifestreamIpc = lifestreamIpc;
         _posting = posting;
+        _isPreview = isPreview;
+        _imageOverride = imageOverride;
+        _bannerOverride = bannerOverride;
 
         _animatedHeader.Height = 90f;
         _animatedHeader.EnableBottomGradient = true;
@@ -102,18 +110,38 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         Mediator.Subscribe<DisconnectedMessage>(this, _ => IsOpen = false);
         Mediator.Subscribe<CommunityBoardUpdatedMessage>(this, _ =>
         {
+            if (_isPreview)
+                return;
+
             var updated = _manager.FindByGuid(_posting.Guid);
             if (updated != null)
                 _posting = updated;
         });
         Mediator.Subscribe<ClosePostingDetailMessage>(this, msg =>
         {
-            if (msg.PostingGuid == _posting.Guid)
+            if (msg.PostingGuid == _posting.Guid && msg.Preview == _isPreview)
                 IsOpen = false;
         });
     }
 
     public Guid PostingGuid => _posting.Guid;
+
+    public bool IsPreview => _isPreview;
+
+    public void UpdatePreview(PostingDto posting, ImageAsset? imageOverride, ImageAsset? bannerOverride)
+    {
+        if (!_isPreview)
+            return;
+
+        _posting = posting;
+        _imageOverride = imageOverride;
+        _bannerOverride = bannerOverride;
+    }
+
+    private static string BuildWindowName(PostingDto posting, bool isPreview)
+        => isPreview
+            ? $"Posting preview##LightlessSyncPostingPreview{posting.Guid:N}"
+            : $"Posting: {TrimTitle(posting.Title)}##LightlessSyncPostingDetail{posting.Guid:N}";
 
     public override void OnClose()
     {
@@ -127,8 +155,8 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
 
     protected override void DrawInternal()
     {
-        IDalamudTextureWrap? texture = _imageAssets.GetTexture(_manager.GetImage(_posting));
-        IDalamudTextureWrap? bannerTexture = _imageAssets.GetTexture(_manager.GetBanner(_posting));
+        IDalamudTextureWrap? texture = _imageAssets.GetTexture(_imageOverride ?? _manager.GetImage(_posting));
+        IDalamudTextureWrap? bannerTexture = _imageAssets.GetTexture(_bannerOverride ?? _manager.GetBanner(_posting));
 
         var contentWidth = ImGui.GetContentRegionAvail().X;
         if (bannerTexture != null)
@@ -460,7 +488,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
 
     private bool CanTeleport(PostingLocationDto loc)
     {
-        if (!_lifestreamIpc.APIAvailable) return false;
+        if (_isPreview || !_lifestreamIpc.APIAvailable) return false;
         return loc.Type switch
         {
             0 => BuildHousingAddress(loc) != null,
@@ -753,7 +781,11 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
             ImGui.Separator();
             ImGuiHelpers.ScaledDummy(12f);
 
-            if (IsOwn)
+            if (_isPreview)
+            {
+                DrawPreviewNotice();
+            }
+            else if (IsOwn)
             {
                 DrawOwnerActions();
             }
@@ -765,6 +797,17 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         finally
         {
             ImGui.Unindent(inset);
+        }
+    }
+
+    private static void DrawPreviewNotice()
+    {
+        const string notice = "Preview of your posting as others will open it. Actions are hidden while previewing.";
+        using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, 0.55f))
+        {
+            var size = ImGui.CalcTextSize(notice);
+            ImGui.SetCursorPosX(MathF.Max(0f, ImGui.GetCursorPosX() + ((ImGui.GetContentRegionAvail().X - size.X) * 0.5f)));
+            ImGui.TextUnformatted(notice);
         }
     }
 

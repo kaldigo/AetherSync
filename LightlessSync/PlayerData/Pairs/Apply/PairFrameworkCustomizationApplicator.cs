@@ -94,6 +94,10 @@ internal sealed class PairFrameworkCustomizationApplicator(
         {
             await ipcManager.LivePose.ReapplyRetainedPoseAsync(handler, token).ConfigureAwait(false);
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "[{applicationId}] Failed to restore LivePose state for {handler}", applicationId, runtime.GetLogIdentifier());

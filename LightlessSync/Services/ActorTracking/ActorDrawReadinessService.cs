@@ -119,6 +119,15 @@ public sealed class ActorDrawReadinessService(
                     }
 
                     lastQuery = query;
+                    if (ShouldStopForUnavailableTarget(options, query.Address))
+                    {
+                        callerLogger.LogTrace(
+                            "[{operationId}] Draw wait stopped because {handler} is no longer available",
+                            operationId,
+                            handler);
+                        return false;
+                    }
+
                     if (!query.IsDrawing)
                     {
                         if (waitedMs >= Math.Min(options.TimeoutMs, 1000))
@@ -344,6 +353,9 @@ public sealed class ActorDrawReadinessService(
             or NativeObjectDrawCondition.ModelInSlotLoaded
             or NativeObjectDrawCondition.ModelFilesInSlotLoaded;
 
+    internal static bool ShouldStopForUnavailableTarget(ActorDrawWaitOptions options, nint address)
+        => options.StopWhenTargetUnavailable && address == nint.Zero;
+
     private static Task DelayAsync(int delayMs, CancellationToken token)
         => delayMs > 0 ? Task.Delay(delayMs, token) : Task.CompletedTask;
 
@@ -387,16 +399,17 @@ public sealed class ActorDrawReadinessService(
         int InitialDelayMs,
         bool WaitForDrawObjectLink,
         bool IncludeGlobalDrawBlock,
+        bool StopWhenTargetUnavailable,
         int GlobalBlockRetryLimit,
         int GlobalBlockRetryDelayMs)
     {
         public static ActorDrawWaitOptions TargetOnly(int timeoutMs, int pollIntervalMs = DefaultPollIntervalMs)
-            => new(timeoutMs, pollIntervalMs, InitialDelayMs: 0, WaitForDrawObjectLink: true, IncludeGlobalDrawBlock: false, GlobalBlockRetryLimit: 0, DefaultGlobalBlockRetryDelayMs);
+            => new(timeoutMs, pollIntervalMs, InitialDelayMs: 0, WaitForDrawObjectLink: true, IncludeGlobalDrawBlock: false, StopWhenTargetUnavailable: false, GlobalBlockRetryLimit: 0, DefaultGlobalBlockRetryDelayMs);
 
         public static ActorDrawWaitOptions AfterMutation(int timeoutMs, int pollIntervalMs = DefaultPollIntervalMs)
-            => new(timeoutMs, pollIntervalMs, InitialDelayMs: pollIntervalMs, WaitForDrawObjectLink: true, IncludeGlobalDrawBlock: false, GlobalBlockRetryLimit: 0, DefaultGlobalBlockRetryDelayMs);
+            => new(timeoutMs, pollIntervalMs, InitialDelayMs: pollIntervalMs, WaitForDrawObjectLink: true, IncludeGlobalDrawBlock: false, StopWhenTargetUnavailable: true, GlobalBlockRetryLimit: 0, DefaultGlobalBlockRetryDelayMs);
 
         public static ActorDrawWaitOptions WithGlobalBlockRetry(int timeoutMs, int pollIntervalMs = DefaultPollIntervalMs)
-            => new(timeoutMs, pollIntervalMs, InitialDelayMs: pollIntervalMs, WaitForDrawObjectLink: true, IncludeGlobalDrawBlock: true, GlobalBlockRetryLimit: 2, DefaultGlobalBlockRetryDelayMs);
+            => new(timeoutMs, pollIntervalMs, InitialDelayMs: pollIntervalMs, WaitForDrawObjectLink: true, IncludeGlobalDrawBlock: true, StopWhenTargetUnavailable: false, GlobalBlockRetryLimit: 2, DefaultGlobalBlockRetryDelayMs);
     }
 }

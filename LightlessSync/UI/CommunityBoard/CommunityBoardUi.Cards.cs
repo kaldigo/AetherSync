@@ -94,9 +94,9 @@ public partial class CommunityBoardUi
             return;
         }
 
-        var gap = 10f * scale;
+        var gap = PostingCard.ColumnGap * scale;
         var avail = ImGui.GetContentRegionAvail().X;
-        var colWidth = MathF.Max(280f * scale, (avail - gap) / 2f);
+        var colWidth = PostingCard.ColumnWidth(avail);
 
         for (var i = 0; i < filtered.Count; i++)
         {

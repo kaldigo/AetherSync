@@ -8,6 +8,7 @@ using LightlessSync.API.Dto.CommunityBoard;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services;
 using LightlessSync.Services.CommunityBoard;
+using LightlessSync.Services.Images;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Services;
 using LightlessSync.UI.Style;
@@ -30,6 +31,7 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
     private readonly DalamudUtilService _dalamudUtilService;
     private readonly PairUiService _pairUiService;
     private readonly UiSharedService _uiSharedService;
+    private readonly PostingPreview _preview;
     private readonly AnimatedHeader _animatedHeader = new();
 
     private PostingFormState _state = new();
@@ -52,6 +54,7 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
         CommunityBoardManager manager,
         DalamudUtilService dalamudUtilService,
         PairUiService pairUiService,
+        ImageAssetService imageAssets,
         PerformanceCollectorService performanceCollectorService)
         : base(logger, mediator, "Create Posting###LightlessSyncCreatePosting", performanceCollectorService)
     {
@@ -61,6 +64,7 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
         _manager = manager;
         _dalamudUtilService = dalamudUtilService;
         _pairUiService = pairUiService;
+        _preview = new PostingPreview("create", manager, imageAssets, uiSharedService, mediator);
 
         _animatedHeader.Height = 85f;
         _animatedHeader.EnableBottomGradient = true;
@@ -96,11 +100,13 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
         _pendingImport = null;
         _missingImportFiles = new();
         _animatedHeader.EnableParticles = _configService.Current.EnableParticleEffects;
+        _preview.Release();
     }
 
     public override void OnClose()
     {
         _animatedHeader.ClearParticles();
+        _preview.Release();
         base.OnClose();
     }
 
@@ -120,6 +126,8 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
         ImGuiHelpers.ScaledDummy(22f);
         ImGui.Separator();
         ImGuiHelpers.ScaledDummy(14f);
+
+        _preview.Draw(_state, original: null);
 
         DrawForm();
 
@@ -148,9 +156,10 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
 
         var available = ImGui.GetContentRegionAvail();
         var footerHeight = 80f * scale;
+        var scrollHeight = MathF.Max(120f * scale, available.Y - footerHeight);
 
         using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(36f, 18f) * scale))
-        using (var scroll = ImRaii.Child("##posting_form_scroll", new Vector2(available.X, available.Y - footerHeight), false,
+        using (var scroll = ImRaii.Child("##posting_form_scroll", new Vector2(available.X, scrollHeight), false,
                    ImGuiWindowFlags.AlwaysUseWindowPadding))
         {
             if (!scroll) return;

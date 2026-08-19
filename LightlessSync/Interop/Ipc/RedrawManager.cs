@@ -82,6 +82,7 @@ public class RedrawManager(
 
             if (!invoked || !actionApplied)
             {
+                actionCts.Token.ThrowIfCancellationRequested();
                 if (!invoked)
                 {
                     logger.LogDebug("[{applicationId}] Redraw action skipped because target was unavailable or still drawing for {handler}", applicationId, handler);
@@ -108,9 +109,12 @@ public class RedrawManager(
 
                 if (!drawCompleted)
                 {
+                    waitCts.Token.ThrowIfCancellationRequested();
                     logger.LogDebug("[{applicationId}] Redraw draw wait did not complete for {handler}", applicationId, handler);
                 }
             }
+
+            token.ThrowIfCancellationRequested();
         }
         finally
         {

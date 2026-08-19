@@ -5,261 +5,74 @@ using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Services.PairProcessing;
 
+/// <summary> controls pair download and application permits under shared resource limits </summary>
 public sealed class PairProcessingLimiter : DisposableMediatorSubscriberBase
 {
-    private const int HardLimit = TransferConcurrencyLimits.MaxConcurrentPairApplications;
     private readonly LightlessConfigService _configService;
-    private readonly Lock _limitLock = new();
-    private readonly CancellationTokenSource _disposeCts = new();
-    private readonly SemaphoreSlim _semaphore;
-    private CancellationTokenSource _waitCancellationCts = new();
-    private int _currentLimit;
-    private int _pendingReductions;
-    private int _waiting;
-    private int _inFlight;
-    private int _isDisposed;
-    private bool _enabled;
+    private readonly PairProcessingPermitQueue _queue;
 
-    public PairProcessingLimiter(ILogger<PairProcessingLimiter> logger, LightlessMediator mediator, LightlessConfigService configService)
+    public PairProcessingLimiter(
+        ILogger<PairProcessingLimiter> logger,
+        LightlessMediator mediator,
+        LightlessConfigService configService)
         : base(logger, mediator)
     {
         _configService = configService;
-        _currentLimit = CalculateLimit();
-        _enabled = _configService.Current.EnablePairProcessingLimiter;
-        _semaphore = new SemaphoreSlim(_currentLimit, HardLimit);
+        var laneLimit = GetLaneLimit();
+        _queue = new PairProcessingPermitQueue(
+            laneLimit,
+            GetCombinedLimit(laneLimit),
+            configService.Current.EnablePairProcessingLimiter);
 
-        Mediator.Subscribe<PairProcessingLimitChangedMessage>(this, _ => UpdateSemaphoreLimit());
+        Mediator.Subscribe<PairProcessingLimitChangedMessage>(this, _ => UpdateLimits());
     }
 
-    public ValueTask<IAsyncDisposable> AcquireAsync(CancellationToken cancellationToken)
-        => WaitInternalAsync(cancellationToken);
+    internal ValueTask<IAsyncDisposable> AcquireDownloadAsync(CancellationToken token)
+        => _queue.AcquireAsync(PairProcessingWorkKind.Download, token);
+
+    internal ValueTask<IAsyncDisposable> AcquireApplicationAsync(CancellationToken token)
+        => _queue.AcquireAsync(PairProcessingWorkKind.Application, token);
 
     public PairProcessingLimiterSnapshot GetSnapshot()
     {
-        lock (_limitLock)
-        {
-            var waiting = Math.Max(0, Volatile.Read(ref _waiting));
-            var inFlight = Math.Max(0, Volatile.Read(ref _inFlight));
-            return new PairProcessingLimiterSnapshot(_enabled, _enabled ? _currentLimit : HardLimit, inFlight, waiting);
-        }
+        var snapshot = _queue.GetSnapshot();
+        return new PairProcessingLimiterSnapshot(
+            snapshot.IsEnabled,
+            snapshot.DownloadLimit,
+            snapshot.ApplicationLimit,
+            snapshot.CombinedLimit,
+            snapshot.ActiveDownloads,
+            snapshot.ActiveApplications,
+            snapshot.WaitingDownloads,
+            snapshot.WaitingApplications);
     }
 
-    private bool IsDisposed => Volatile.Read(ref _isDisposed) != 0;
-
-    private async ValueTask<IAsyncDisposable> WaitInternalAsync(CancellationToken token)
+    private void UpdateLimits()
     {
-        if (IsDisposed)
-        {
-            return NoopReleaser.Instance;
-        }
-
-        CancellationToken waitCancellationToken;
-        CancellationTokenSource linkedTokenSource;
-        lock (_limitLock)
-        {
-            if (IsDisposed || !_enabled)
-            {
-                return NoopReleaser.Instance;
-            }
-
-            waitCancellationToken = _waitCancellationCts.Token;
-            linkedTokenSource = CancellationTokenSource.CreateLinkedTokenSource(
-                token,
-                _disposeCts.Token,
-                waitCancellationToken);
-        }
-
-        Interlocked.Increment(ref _waiting);
-        try
-        {
-            await _semaphore.WaitAsync(linkedTokenSource.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (
-            (_disposeCts.IsCancellationRequested || waitCancellationToken.IsCancellationRequested)
-            && !token.IsCancellationRequested)
-        {
-            return NoopReleaser.Instance;
-        }
-        catch (ObjectDisposedException) when (_disposeCts.IsCancellationRequested || IsDisposed)
-        {
-            return NoopReleaser.Instance;
-        }
-        finally
-        {
-            linkedTokenSource.Dispose();
-            Interlocked.Decrement(ref _waiting);
-        }
-
-        lock (_limitLock)
-        {
-            if (IsDisposed || !_enabled || waitCancellationToken.IsCancellationRequested)
-            {
-                TryReleaseSemaphore();
-                return NoopReleaser.Instance;
-            }
-
-            _inFlight++;
-            return new Releaser(this);
-        }
+        var enabled = _configService.Current.EnablePairProcessingLimiter;
+        var laneLimit = GetLaneLimit();
+        var combinedLimit = GetCombinedLimit(laneLimit);
+        _queue.Configure(laneLimit, laneLimit, combinedLimit, enabled);
+        Logger.LogDebug(
+            "Pair processing limits updated: enabled={enabled}, downloads={downloads}, applications={applications}, combined={combined}",
+            enabled,
+            laneLimit,
+            laneLimit,
+            combinedLimit);
     }
 
-    private void UpdateSemaphoreLimit()
-    {
-        lock (_limitLock)
-        {
-            if (IsDisposed)
-            {
-                return;
-            }
+    private int GetLaneLimit()
+        => TransferConcurrencyLimits.ClampConcurrentPairApplications(
+            _configService.Current.MaxConcurrentPairApplications);
 
-            var currentConfig = _configService.Current;
-            var enabled = currentConfig.EnablePairProcessingLimiter;
-            var desiredLimit = TransferConcurrencyLimits.ClampConcurrentPairApplications(
-                currentConfig.MaxConcurrentPairApplications);
-
-            if (enabled == _enabled && desiredLimit == _currentLimit)
-                return;
-
-            if (_enabled && !enabled)
-            {
-                _enabled = false;
-                CancelCurrentWaitersUnsafe();
-            }
-
-            ApplyLimitUnsafe(desiredLimit);
-            _enabled = enabled;
-        }
-    }
-
-    private void ApplyLimitUnsafe(int desiredLimit)
-    {
-        if (desiredLimit == _currentLimit)
-            return;
-
-        if (desiredLimit > _currentLimit)
-        {
-            var increment = desiredLimit - _currentLimit;
-            var canceledReductions = Math.Min(increment, _pendingReductions);
-            _pendingReductions -= canceledReductions;
-            increment -= canceledReductions;
-            if (increment > 0)
-            {
-                TryReleaseSemaphore(increment);
-            }
-        }
-        else
-        {
-            var remaining = _currentLimit - desiredLimit;
-            while (remaining > 0 && _semaphore.Wait(0))
-            {
-                remaining--;
-            }
-
-            _pendingReductions += remaining;
-        }
-
-        _currentLimit = desiredLimit;
-        Logger.LogDebug("Pair processing concurrency updated to {limit} (pending reductions: {pending})", _currentLimit, _pendingReductions);
-    }
-
-    private void CancelCurrentWaitersUnsafe()
-    {
-        var previous = _waitCancellationCts;
-        _waitCancellationCts = new CancellationTokenSource();
-        previous.Cancel();
-        previous.Dispose();
-    }
-
-    private int CalculateLimit()
-    {
-        var configured = _configService.Current.MaxConcurrentPairApplications;
-        return TransferConcurrencyLimits.ClampConcurrentPairApplications(configured);
-    }
-
-    private void TryReleaseSemaphore(int count = 1)
-    {
-        if (count <= 0)
-        {
-            return;
-        }
-
-        try
-        {
-            _semaphore.Release(count);
-        }
-        catch (SemaphoreFullException ex)
-        {
-            Logger.LogDebug(ex, "Attempted to release {count} pair processing slots but semaphore is already at the hard limit", count);
-        }
-        catch (ObjectDisposedException)
-        {
-        }
-    }
-
-    private void ReleaseOne()
-    {
-        lock (_limitLock)
-        {
-            _inFlight = Math.Max(0, _inFlight - 1);
-            if (IsDisposed)
-                return;
-
-            if (_pendingReductions > 0)
-            {
-                _pendingReductions--;
-                return;
-            }
-
-            TryReleaseSemaphore();
-        }
-    }
+    internal static int GetCombinedLimit(int laneLimit)
+        => laneLimit + 1;
 
     protected override void Dispose(bool disposing)
     {
-        if (!disposing)
-        {
-            base.Dispose(disposing);
-            return;
-        }
-
-        lock (_limitLock)
-        {
-            if (IsDisposed)
-            {
-                return;
-            }
-
-            Volatile.Write(ref _isDisposed, 1);
-            _disposeCts.Cancel();
-            _waitCancellationCts.Cancel();
-        }
+        if (disposing)
+            _queue.Dispose();
 
         base.Dispose(disposing);
-        _semaphore.Dispose();
-        _disposeCts.Dispose();
-        _waitCancellationCts.Dispose();
-    }
-
-    private sealed class Releaser(PairProcessingLimiter owner) : IAsyncDisposable
-    {
-        private PairProcessingLimiter? _owner = owner;
-
-        public ValueTask DisposeAsync()
-        {
-            Interlocked.Exchange(ref _owner, null)?.ReleaseOne();
-            return ValueTask.CompletedTask;
-        }
-    }
-
-    private sealed class NoopReleaser : IAsyncDisposable
-    {
-        public static readonly NoopReleaser Instance = new();
-
-        private NoopReleaser()
-        {
-        }
-
-        public ValueTask DisposeAsync()
-            => ValueTask.CompletedTask;
     }
 }
