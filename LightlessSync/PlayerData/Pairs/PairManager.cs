@@ -1675,7 +1675,8 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         }
 
         var wasEffectivelyPaused = pair.IsEffectivelyPaused;
-        if (pair.UserPair.OwnPermissions.IsPaused() != dto.Permissions.IsPaused())
+        var wasOwnPaused = pair.UserPair.OwnPermissions.IsPaused();
+        if (wasOwnPaused != dto.Permissions.IsPaused())
         {
             Mediator.Publish(new ClearProfileUserDataMessage(dto.User));
         }
@@ -1686,6 +1687,11 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             pair.UserPair.OwnPermissions.IsDisableAnimations(),
             pair.UserPair.OwnPermissions.IsDisableSounds(),
             pair.UserPair.OwnPermissions.IsDisableVFX());
+
+        if (wasOwnPaused && !pair.UserPair.OwnPermissions.IsPaused())
+        {
+            Mediator.Publish(new PairManuallyUnpausedMessage(dto.User));
+        }
 
         var effectivePaused = pair.IsEffectivelyPaused;
         var pauseTransition = pair.SetRuntimePaused(effectivePaused);

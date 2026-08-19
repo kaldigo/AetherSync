@@ -425,6 +425,8 @@ public sealed class PairListFlyoutMenuRenderer
             ImGui.CloseCurrentPopup();
         }
 
+        DrawAutoPauseSnoozeAction();
+
         if (_uiSharedService.IconTextButton(FontAwesomeIcon.Truck, "Blacklist Pair", _menuWidth, true))
         {
             _ = _blacklistService.BlockAsync(_pair.UserData.UID);
@@ -435,6 +437,43 @@ public sealed class PairListFlyoutMenuRenderer
         DrawOptimizationActions();
         DrawPermissionActions();
         DrawLocationSharingMenu();
+    }
+
+    private void DrawAutoPauseSnoozeAction()
+    {
+        var config = _performanceConfigService.Current;
+        var autoPauseEnabled = config.AutoPausePlayersExceedingThresholds
+            || config.AutoPausePlayersExceedingHeightThresholds;
+        var uid = _pair.UserData.UID;
+        var isSnoozed = config.AutoPauseSnoozedUntil.TryGetValue(uid, out var snoozedUntil)
+            && DateTime.UtcNow < snoozedUntil;
+
+        if (!autoPauseEnabled && !isSnoozed)
+        {
+            return;
+        }
+
+        if (isSnoozed)
+        {
+            var remaining = AutoPauseSnoozeDisplay.FormatRemaining(snoozedUntil - DateTime.UtcNow);
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.TimesCircle, $"End auto-pause snooze ({remaining})", _menuWidth, true))
+            {
+                config.AutoPauseSnoozedUntil.Remove(uid);
+                _performanceConfigService.Save();
+                ImGui.CloseCurrentPopup();
+            }
+            AttachTooltip("tt_snooze_clear", "Ends the temporary exemption early. This pair can be auto-paused again as soon as they exceed a threshold.", 62f);
+            return;
+        }
+
+        var duration = AutoPauseSnoozeDisplay.FormatDuration(config.AutoPauseSnoozeDurationMinutes);
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Clock, $"Allow for {duration}", _menuWidth, true))
+        {
+            _mediator.Publish(new SnoozeAutoPauseMessage(_pair.UserData));
+            ImGui.CloseCurrentPopup();
+        }
+        AttachTooltip("tt_snooze_allow", $"Unpauses this pair and exempts them from threshold auto-pause for {duration}." + Environment.NewLine +
+            "Unlike whitelisting, this expires on its own and can be revoked from here or the performance settings.", 62f);
     }
 
     private void DrawOptimizationActions()
