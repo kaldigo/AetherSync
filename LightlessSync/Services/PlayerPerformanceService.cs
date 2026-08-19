@@ -59,6 +59,9 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
 
         Mediator.Subscribe<UnpauseMessage>(this, msg => RemoveTrackedPlayer(msg.UserData.UID));
         Mediator.Subscribe<CyclePauseMessage>(this, msg => RemoveTrackedPlayer(msg.UserData.UID));
+        Mediator.Subscribe<PairManuallyUnpausedMessage>(this, msg => RemoveTrackedPlayer(msg.UserData.UID));
+        Mediator.Subscribe<SnoozeAutoPauseMessage>(this, msg => SnoozeAutoPause(msg.UserData, msg.Minutes));
+        Mediator.Subscribe<AddPerformanceWhitelistMessage>(this, msg => AddPerformanceWhitelist(msg.UserData, msg.ThresholdKind));
         Mediator.Subscribe<PairRemovedMessage>(this, msg => RemoveHeightThresholdState(msg.UserData.UID));
         _playerPerformanceConfigService.ConfigSave += HandlePerformanceConfigChanged;
         _playerPerformanceConfigService.ConfigReload += HandlePerformanceConfigChanged;
@@ -99,6 +102,9 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         Mediator.Publish(new HeightThresholdPolicyChangedMessage());
     }
 
+    private bool IsAutoPauseSuppressed(string uid)
+        => IsWithinAutoPauseSnooze(uid) || IsWithinAutoPauseGracePeriod(uid);
+
     private bool IsWithinAutoPauseGracePeriod(string uid)
     {
         if (!_autoPauseGraceUntil.TryGetValue(uid, out var until))
@@ -113,6 +119,95 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
 
         _autoPauseGraceUntil.TryRemove(uid, out _);
         return false;
+    }
+
+    private bool IsWithinAutoPauseSnooze(string uid)
+        => TryGetAutoPauseSnooze(uid, out _);
+
+    public bool TryGetAutoPauseSnooze(string uid, out DateTime untilUtc)
+    {
+        untilUtc = default;
+        if (string.IsNullOrEmpty(uid))
+        {
+            return false;
+        }
+
+        if (!_playerPerformanceConfigService.Current.AutoPauseSnoozedUntil.TryGetValue(uid, out var until)
+            || DateTime.UtcNow >= until)
+        {
+            return false;
+        }
+
+        untilUtc = until;
+        return true;
+    }
+
+    public void SnoozeAutoPause(UserData userData, int? minutes = null)
+    {
+        var uid = userData.UID;
+        if (string.IsNullOrEmpty(uid))
+        {
+            return;
+        }
+
+        var config = _playerPerformanceConfigService.Current;
+        var duration = Math.Clamp(
+            minutes ?? config.AutoPauseSnoozeDurationMinutes,
+            AutoPauseSnoozeDisplay.MinimumMinutes,
+            AutoPauseSnoozeDisplay.MaximumMinutes);
+        config.AutoPauseSnoozedUntil[uid] = DateTime.UtcNow.AddMinutes(duration);
+        config.AutoPausedPlayers.Remove(uid);
+        _playerPerformanceConfigService.Save();
+
+        _pendingHeightAutoPauseUntil.TryRemove(uid, out _);
+        ClearHeightThresholdDiagnostic(uid);
+        _warnedForPlayers.TryRemove(uid, out _);
+
+        Logger.LogInformation("AUTO-PAUSE SNOOZE: Suppressing auto-pause for UID {uid} for {minutes} minute(s)", uid, duration);
+        Mediator.Publish(new UnpauseMessage(userData));
+    }
+
+    public void AddPerformanceWhitelist(UserData userData, PerformanceThresholdKind thresholdKind)
+    {
+        var uid = userData.UID;
+        if (string.IsNullOrEmpty(uid))
+        {
+            return;
+        }
+
+        var config = _playerPerformanceConfigService.Current;
+        var whitelist = thresholdKind == PerformanceThresholdKind.Height
+            ? config.HeightAutoPauseIgnoredUIDs
+            : config.UIDsToIgnore;
+
+        if (!whitelist.Contains(uid, StringComparer.Ordinal))
+        {
+            whitelist.Add(uid);
+        }
+
+        config.AutoPauseSnoozedUntil.Remove(uid);
+        config.AutoPausedPlayers.Remove(uid);
+        _playerPerformanceConfigService.Save();
+
+        _pendingHeightAutoPauseUntil.TryRemove(uid, out _);
+        ClearHeightThresholdDiagnostic(uid);
+        _warnedForPlayers.TryRemove(uid, out _);
+
+        Logger.LogInformation("PERFORMANCE WHITELIST: Added UID {uid} to the {kind} whitelist", uid, thresholdKind);
+        Mediator.Publish(new UnpauseMessage(userData));
+    }
+
+    public void ClearAutoPauseSnooze(string uid)
+    {
+        if (string.IsNullOrEmpty(uid))
+        {
+            return;
+        }
+
+        if (_playerPerformanceConfigService.Current.AutoPauseSnoozedUntil.Remove(uid))
+        {
+            _playerPerformanceConfigService.Save();
+        }
     }
 
     private readonly record struct CharacterDataPerformanceDataView(CharacterData CharacterData) : IPlayerPerformanceDataView
@@ -449,6 +544,7 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
 
         _pendingHeightAutoPauseUntil.TryRemove(uid, out _);
         _autoPauseGraceUntil.TryRemove(uid, out _);
+        ClearAutoPauseSnooze(uid);
         if (warningRemoved)
         {
             Mediator.Publish(new PairPerformanceMetricsChangedMessage());
@@ -506,8 +602,8 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         if (IsIgnoredPlayer(config, pairHandler))
             return true;
 
-        // skip auto pause while the player is within their post-unpause grace period
-        if (IsWithinAutoPauseGracePeriod(pairHandler.UserData.UID))
+        // skip auto pause while the player is snoozed or within their post-unpause grace period
+        if (IsAutoPauseSuppressed(pairHandler.UserData.UID))
             return true;
 
         bool isPrefPerm = pairHandler.HasStickyPermissions;
@@ -592,8 +688,8 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         if (IsIgnoredPlayer(config, pairHandler))
             return true;
 
-        // skip auto pause while the player is within their post-unpause grace period
-        if (IsWithinAutoPauseGracePeriod(pairHandler.UserData.UID))
+        // skip auto pause while the player is snoozed or within their post-unpause grace period
+        if (IsAutoPauseSuppressed(pairHandler.UserData.UID))
             return true;
 
         bool isPrefPerm = pairHandler.HasStickyPermissions;
@@ -950,6 +1046,11 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
             return PlayerHeightThresholdDisposition.PreferredPermissionsExcluded;
         }
 
+        if (IsWithinAutoPauseSnooze(pairHandler.UserData.UID))
+        {
+            return PlayerHeightThresholdDisposition.AutoPauseSnoozed;
+        }
+
         return IsWithinAutoPauseGracePeriod(pairHandler.UserData.UID)
             ? PlayerHeightThresholdDisposition.AutoPauseGracePeriod
             : null;
@@ -974,7 +1075,8 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
             warningMessage,
             pairHandler.UserData,
             pairHandler.IsPaused,
-            pairHandler.PlayerName));
+            pairHandler.PlayerName,
+            PerformanceThresholdKind.Height));
 
         Mediator.Publish(new EventMessage(new Event(pairHandler.PlayerName, pairHandler.UserData, nameof(PlayerPerformanceService), EventSeverity.Warning,
             $"Exceeds height threshold: {details}")));
@@ -998,7 +1100,8 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
                 message,
                 pairHandler.UserData,
                 true,
-                pairHandler.PlayerName));
+                pairHandler.PlayerName,
+                PerformanceThresholdKind.Height));
         }
 
         Mediator.Publish(new PauseMessage(pairHandler.UserData));
@@ -1142,6 +1245,8 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
 
     private void ProcessExpirations()
     {
+        ProcessSnoozeExpirations();
+
         var config = _playerPerformanceConfigService.Current;
         if (config.AutoPausedPlayers.Count == 0) return;
 
@@ -1166,6 +1271,28 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
             }
             _playerPerformanceConfigService.Save();
         }
+    }
+
+    private void ProcessSnoozeExpirations()
+    {
+        var config = _playerPerformanceConfigService.Current;
+        if (config.AutoPauseSnoozedUntil.Count == 0) return;
+
+        var now = DateTime.UtcNow;
+        var expired = config.AutoPauseSnoozedUntil
+            .Where(entry => now >= entry.Value)
+            .Select(entry => entry.Key)
+            .ToList();
+
+        if (expired.Count == 0) return;
+
+        foreach (var uid in expired)
+        {
+            Logger.LogInformation("AUTO-PAUSE SNOOZE: Expired for UID {uid}", uid);
+            config.AutoPauseSnoozedUntil.Remove(uid);
+        }
+
+        _playerPerformanceConfigService.Save();
     }
 
     protected override void Dispose(bool disposing)
@@ -1205,6 +1332,7 @@ internal enum PlayerHeightThresholdDisposition
     WarningOnly,
     PreferredPermissionsExcluded,
     AutoPauseGracePeriod,
+    AutoPauseSnoozed,
     AutoPauseRequested,
     AlreadyPaused,
     AutoPausePending,

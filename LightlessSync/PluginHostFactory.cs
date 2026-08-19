@@ -542,7 +542,8 @@ internal static class PluginHostFactory
             sp.GetRequiredService<LightlessMediator>(),
             sp.GetRequiredService<PairRequestService>(),
             sp.GetRequiredService<PairUiService>(),
-            sp.GetRequiredService<BlacklistService>()));
+            sp.GetRequiredService<BlacklistService>(),
+            sp.GetRequiredService<PlayerPerformanceConfigService>()));
 
         services.AddSingleton(sp =>
         {

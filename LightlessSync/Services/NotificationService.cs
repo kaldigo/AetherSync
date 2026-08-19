@@ -12,6 +12,7 @@ using LightlessSync.Services.Mediator;
 using LightlessSync.UI;
 using LightlessSync.UI.Models;
 using LightlessSync.UI.Services;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using NotificationType = LightlessSync.LightlessConfiguration.Models.NotificationType;
@@ -30,6 +31,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
     private readonly PairRequestService _pairRequestService;
     private readonly HashSet<string> _shownPairRequestNotifications = [];
     private readonly PairUiService _pairUiService;
+    private readonly PlayerPerformanceConfigService _playerPerformanceConfigService;
 
     public NotificationService(
         ILogger<NotificationService> logger,
@@ -41,7 +43,8 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         LightlessMediator mediator,
         PairRequestService pairRequestService,
         PairUiService pairUiService,
-        BlacklistService blacklistService) : base(logger, mediator)
+        BlacklistService blacklistService,
+        PlayerPerformanceConfigService playerPerformanceConfigService) : base(logger, mediator)
     {
         _logger = logger;
         _configService = configService;
@@ -52,6 +55,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         _pairRequestService = pairRequestService;
         _pairUiService = pairUiService;
         _blacklistService = blacklistService;
+        _playerPerformanceConfigService = playerPerformanceConfigService;
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
@@ -690,7 +694,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
             && _configService.Current.UseLightlessNotifications 
             && _configService.Current.ShowPerformanceNotificationActions)
         {
-            var actions = CreatePerformanceActions(msg.UserData, msg.IsPaused, msg.PlayerName);
+            var actions = CreatePerformanceActions(msg.UserData, msg.IsPaused, msg.PlayerName, msg.ThresholdKind);
             var notification = new LightlessNotification
             {
                 Title = msg.Title,
@@ -715,7 +719,14 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         }
     }
 
-    private List<LightlessNotificationAction> CreatePerformanceActions(UserData userData, bool isPaused, string playerName)
+    private static string DescribeThreshold(PerformanceThresholdKind thresholdKind)
+        => thresholdKind == PerformanceThresholdKind.Height ? "height" : "performance";
+
+    private List<LightlessNotificationAction> CreatePerformanceActions(
+        UserData userData,
+        bool isPaused,
+        string playerName,
+        PerformanceThresholdKind thresholdKind)
     {
         var actions = new List<LightlessNotificationAction>();
 
@@ -723,31 +734,68 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         {
             actions.Add(new LightlessNotificationAction
             {
-                Label = "Unpause",
-                Icon = FontAwesomeIcon.Play,
+                Label = "Add to whitelist",
+                Icon = FontAwesomeIcon.UserCheck,
                 Color = UIColors.Get("LightlessGreen"),
                 IsPrimary = true,
                 OnClick = (notification) =>
                 {
                     try
                     {
-                        Mediator.Publish(new UnpauseMessage(userData));
+                        Mediator.Publish(new AddPerformanceWhitelistMessage(userData, thresholdKind));
                         DismissNotification(notification);
-                        
+
                         var displayName = GetUserDisplayName(userData, playerName);
                         ShowNotification(
-                            "Player Unpaused",
-                            $"Successfully unpaused {displayName}",
+                            "Player Whitelisted",
+                            $"{displayName} was unpaused and will no longer be auto-paused by {DescribeThreshold(thresholdKind)} thresholds",
                             NotificationType.Info,
                             TimeSpan.FromSeconds(3));
                     }
                     catch (Exception ex)
                     {
-                        _logger.LogError(ex, "Failed to unpause player {uid}", userData.UID);
+                        _logger.LogError(ex, "Failed to whitelist player {uid}", userData.UID);
                         var displayName = GetUserDisplayName(userData, playerName);
                         ShowNotification(
-                            "Unpause Failed",
-                            $"Failed to unpause {displayName}",
+                            "Whitelist Failed",
+                            $"Failed to whitelist {displayName}",
+                            NotificationType.Error,
+                            TimeSpan.FromSeconds(5));
+                    }
+                }
+            });
+
+            var snoozeMinutes = Math.Clamp(
+                _playerPerformanceConfigService.Current.AutoPauseSnoozeDurationMinutes,
+                AutoPauseSnoozeDisplay.MinimumMinutes,
+                AutoPauseSnoozeDisplay.MaximumMinutes);
+            actions.Add(new LightlessNotificationAction
+            {
+                Label = $"Allow {AutoPauseSnoozeDisplay.FormatDuration(snoozeMinutes)}",
+                Icon = FontAwesomeIcon.Clock,
+                Color = UIColors.Get("LightlessBlue"),
+                IsPrimary = false,
+                OnClick = (notification) =>
+                {
+                    try
+                    {
+                        Mediator.Publish(new SnoozeAutoPauseMessage(userData, snoozeMinutes));
+                        DismissNotification(notification);
+
+                        var displayName = GetUserDisplayName(userData, playerName);
+                        ShowNotification(
+                            "Auto-pause Snoozed",
+                            $"{displayName} will not be auto-paused for {AutoPauseSnoozeDisplay.FormatDuration(snoozeMinutes)}",
+                            NotificationType.Info,
+                            TimeSpan.FromSeconds(3));
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(ex, "Failed to snooze auto-pause for player {uid}", userData.UID);
+                        var displayName = GetUserDisplayName(userData, playerName);
+                        ShowNotification(
+                            "Snooze Failed",
+                            $"Failed to snooze auto-pause for {displayName}",
                             NotificationType.Error,
                             TimeSpan.FromSeconds(5));
                     }

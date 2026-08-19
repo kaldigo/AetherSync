@@ -68,4 +68,6 @@ public class PlayerPerformanceConfig : ILightlessConfiguration
     public int AutoPauseGracePeriodMinutes { get; set; } = 0;
     public Dictionary<string, DateTime> AutoPausedPlayers { get; set; } = new(StringComparer.Ordinal);
     public List<AutoPauseHistoryEntry> AutoPauseHistory { get; set; } = [];
+    public int AutoPauseSnoozeDurationMinutes { get; set; } = 30;
+    public Dictionary<string, DateTime> AutoPauseSnoozedUntil { get; set; } = new(StringComparer.Ordinal);
 }

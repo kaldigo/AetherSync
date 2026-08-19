@@ -109,8 +109,14 @@ public record HaltScanMessage(string Source) : SameThreadMessage;
 public record NotificationMessage
     (string Title, string Message, NotificationType Type, TimeSpan? TimeShownOnScreen = null,
      List<LightlessNotificationAction>? Actions = null, UserData? ProfileUser = null) : MessageBase;
+public enum PerformanceThresholdKind
+{
+    Performance,
+    Height,
+}
 public record PerformanceNotificationMessage
-    (string Title, string Message, UserData UserData, bool IsPaused, string PlayerName) : MessageBase;
+    (string Title, string Message, UserData UserData, bool IsPaused, string PlayerName,
+     PerformanceThresholdKind ThresholdKind = PerformanceThresholdKind.Performance) : MessageBase;
 public record CreateCacheForObjectMessage(GameObjectHandler ObjectToCreateFor) : SameThreadMessage;
 public record ClearCacheForObjectMessage(GameObjectHandler ObjectToCreateFor) : SameThreadMessage;
 public record PairOutboundLiveStateDeltaMessage(
@@ -163,6 +169,9 @@ public record UserDecorationUpdatedMessage(UserData UserData) : MessageBase;
 public record CyclePauseMessage(UserData UserData) : MessageBase;
 public record PauseMessage(UserData UserData) : MessageBase;
 public record UnpauseMessage(UserData UserData) : MessageBase;
+public record PairManuallyUnpausedMessage(UserData UserData) : SameThreadMessage;
+public record SnoozeAutoPauseMessage(UserData UserData, int? Minutes = null) : MessageBase;
+public record AddPerformanceWhitelistMessage(UserData UserData, PerformanceThresholdKind ThresholdKind) : MessageBase;
 public record ShowQuickProfileOnHoverMessage(Pair Pair) : SameThreadMessage;
 public record HideQuickProfileOnHoverMessage(string Uid) : SameThreadMessage;
 public record CompactUiBoundsChangedMessage(Vector2 Size, Vector2 Position) : SameThreadMessage;
