@@ -36,14 +36,6 @@ public sealed class TransfersSettingsTab
         DownloadSpeeds.MBps,
     ];
 
-    private static readonly InfoCalloutStyle SettingsCardInfoCalloutStyle = new()
-    {
-        TopSpacing = 0f,
-        BottomSpacing = 0f,
-        PaddingX = 14f,
-        PaddingY = 12f,
-    };
-
     private Task<List<string>?>? _downloadServersTask;
     private Task<List<string>?>? _speedTestTask;
     private CancellationTokenSource? _speedTestCts;
@@ -975,18 +967,7 @@ public sealed class TransfersSettingsTab
     }
 
     private static void DrawNestedToggleRow(float contentStartX, string id, string label, ref bool value, Action<bool> onChanged)
-    {
-        var scale = ImGuiHelpers.GlobalScale;
-        SetCardContentStart(contentStartX);
-        if (UiSharedService.ToggleSwitch(id, ref value))
-        {
-            onChanged(value);
-        }
-
-        ImGui.SameLine(0f, 10f * scale);
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted(label);
-    }
+        => SettingsToggleRow.Draw(contentStartX, id, label, ref value, onChanged);
 
     private readonly record struct SettingsCardLayout(
         SettingsCardStyle Style,
@@ -1036,7 +1017,7 @@ public sealed class TransfersSettingsTab
     private static void DrawSettingsCardInfoCallout(float contentStartX, float contentWidth, Vector4 accent, params string[] sections)
     {
         AddSettingsCardSectionSpacing(contentStartX);
-        InfoCallout.Draw("INFO", sections, accent, contentWidth, SettingsCardInfoCalloutStyle);
+        InfoCallout.Draw(sections, accent, contentWidth, InfoCalloutStyle.InsideCard);
     }
 
     private void PruneInvalidDownloads()

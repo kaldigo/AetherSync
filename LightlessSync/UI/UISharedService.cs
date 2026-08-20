@@ -134,6 +134,28 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
             }));
         });
 
+        string settingsRowTitleFontPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.Fonts),
+            "NotoSans-Bold.ttf");
+        SettingsRowTitleFont = _pluginInterface.UiBuilder.FontAtlas.NewDelegateFontHandle(e =>
+        {
+            e.OnPreBuild(tk =>
+            {
+                SafeFontConfig config = new()
+                {
+                    SizePx = UiBuilder.DefaultFontSizePx,
+                };
+
+                if (File.Exists(settingsRowTitleFontPath))
+                {
+                    tk.AddFontFromFile(settingsRowTitleFontPath, config);
+                    return;
+                }
+
+                tk.AddDalamudAssetFont(Dalamud.DalamudAsset.NotoSansCjkMedium, config);
+            });
+        });
+
         GameFont = _pluginInterface.UiBuilder.FontAtlas.NewGameFontHandle(new(GameFontFamilyAndSize.Axis12));
         IconFont = _pluginInterface.UiBuilder.IconFontFixedWidthHandle;
     }
@@ -154,6 +176,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
 
     public IFontHandle UidFont { get; init; }
     public IFontHandle MediumFont { get; init; }
+    public IFontHandle SettingsRowTitleFont { get; init; }
 
     public Dictionary<ushort, string> WorldData => _dalamudUtil.WorldData.Value;
     public Dictionary<uint, string> DataCenterData => _dalamudUtil.DataCenterData.Value;
@@ -995,7 +1018,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
     public static bool ToggleSwitch(string label, ref bool value, Vector4? accentColor = null)
     {
         var accent = accentColor ?? UIColors.Get("LightlessPurple");
-        return SegmentedToggle.Draw(label, ref value, accent);
+        return ToggleSwitchControl.Draw(label, ref value, accent);
     }
 
     public static bool SliderInt(string label, ref int value, int min, int max, string format = "%d", ImGuiSliderFlags flags = ImGuiSliderFlags.None)
@@ -1679,58 +1702,14 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
     {
         if (InfoCalloutScope.IsEnabled)
         {
-
             var helpStartY = ImGui.GetCursorScreenPos().Y;
-            var hasPendingCard = SettingsCardScope.TryConsumePendingCard(helpStartY, out var pendingCard);
             var sections = SplitTooltipSections(helpText);
-            if (sections.Length > 0)
+            if (SettingsCardScope.TryDrawPendingCardDescription(sections, helpStartY))
             {
-                var cardStyle = new SettingsCardStyle();
-                if (hasPendingCard)
-                {
-                    var contentInsetX = cardStyle.ContentInsetX * ImGuiHelpers.GlobalScale;
-                    ImGui.SetCursorScreenPos(new Vector2(
-                        pendingCard.Min.X + contentInsetX,
-                        helpStartY));
-                }
-
-                var infoAccent = hasPendingCard
-                    ? pendingCard.AccentColor
-                    : accentColor ?? UIColors.Get("LightlessPurpleActive");
-                InfoCalloutStyle? nestedCalloutStyle = hasPendingCard
-                    ? new InfoCalloutStyle
-                    {
-                        TopSpacing = 8f,
-                        BottomSpacing = 0f,
-                        PaddingX = 14f,
-                        PaddingY = 12f,
-                    }
-                    : null;
-                var calloutRect = InfoCallout.Draw(
-                    "INFO",
-                    sections,
-                    infoAccent,
-                    hasPendingCard
-                        ? pendingCard.Width - ((cardStyle.ContentInsetX * ImGuiHelpers.GlobalScale) * 2f)
-                        : null,
-                    nestedCalloutStyle);
-                if (hasPendingCard)
-                {
-                    var scale = ImGuiHelpers.GlobalScale;
-                    var bottomPadding = cardStyle.BottomPadding * scale;
-                    ImGui.Dummy(new Vector2(0f, bottomPadding));
-                    var cardMax = new Vector2(
-                        pendingCard.Min.X + pendingCard.Width,
-                        calloutRect.Max.Y + bottomPadding);
-                    SettingsCardScope.DrawBackgroundCard(
-                        pendingCard.Title,
-                        pendingCard.AccentColor,
-                        pendingCard.Min,
-                        cardMax,
-                        cardStyle);
-                }
+                return;
             }
 
+            InfoCallout.Draw(sections, accentColor ?? UIColors.Get("LightlessPurpleActive"));
             return;
         }
 
@@ -2317,6 +2296,7 @@ private static void SetOptionalContentStart(float? contentStartX)
         UidFont.Dispose();
         GameFont.Dispose();
         MediumFont.Dispose();
+        SettingsRowTitleFont.Dispose();
     }
 
     private static void CenterWindow(float width, float height, ImGuiCond cond = ImGuiCond.None)

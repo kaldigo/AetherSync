@@ -27,14 +27,6 @@ public sealed partial class PerformanceSettingsTab
         "Whitelisted UIDs",
     ];
 
-    private static readonly InfoCalloutStyle SettingsCardInfoCalloutStyle = new()
-    {
-        TopSpacing = 0f,
-        BottomSpacing = 0f,
-        PaddingX = 14f,
-        PaddingY = 12f,
-    };
-
     private string _uidToAddForIgnore = string.Empty;
     private int _selectedEntry = -1;
 
@@ -839,15 +831,7 @@ public sealed partial class PerformanceSettingsTab
     }
 
     private static void DrawNestedToggleRow(float contentStartX, string id, string label, ref bool value, Action<bool> onChanged)
-    {
-        ImGui.SetCursorPosX(contentStartX);
-        if (UiSharedService.ToggleSwitch(id, ref value))
-        {
-            onChanged(value);
-        }
-
-        DrawSettingsCardRowLabel(label);
-    }
+        => SettingsToggleRow.Draw(contentStartX, id, label, ref value, onChanged);
 
     private static void DrawIntInputRow(
         float contentStartX,
@@ -925,6 +909,6 @@ public sealed partial class PerformanceSettingsTab
     private static void DrawSettingsCardInfoCallout(float contentStartX, float contentWidth, params string[] sections)
     {
         AddSettingsCardSectionSpacing(contentStartX);
-        InfoCallout.Draw("INFO", sections, UIColors.Get("LightlessPurpleActive"), contentWidth, SettingsCardInfoCalloutStyle);
+        InfoCallout.Draw(sections, UIColors.Get("LightlessPurpleActive"), contentWidth, InfoCalloutStyle.InsideCard);
     }
 }

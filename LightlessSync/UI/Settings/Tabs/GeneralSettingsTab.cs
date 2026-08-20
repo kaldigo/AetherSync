@@ -491,18 +491,7 @@ public sealed partial class GeneralSettingsTab
     }
 
     private static void DrawNestedToggleRow(float contentStartX, string id, string label, ref bool value, Action<bool> onChanged)
-    {
-        var scale = ImGuiHelpers.GlobalScale;
-        ImGui.SetCursorPosX(contentStartX);
-        if (UiSharedService.ToggleSwitch(id, ref value))
-        {
-            onChanged(value);
-        }
-
-        ImGui.SameLine(0f, 10f * scale);
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted(label);
-    }
+        => SettingsToggleRow.Draw(contentStartX, id, label, ref value, onChanged);
 
     private void DrawLightfinderSection(string? unifiedSection = null)
     {
@@ -1031,14 +1020,6 @@ public sealed partial class GeneralSettingsTab
         DrawLightfinderIconPreferenceCard(ref useIcon);
     }
 
-    private static readonly InfoCalloutStyle SettingsCardInfoCalloutStyle = new()
-    {
-        TopSpacing = 0f,
-        BottomSpacing = 0f,
-        PaddingX = 14f,
-        PaddingY = 12f,
-    };
-
     private readonly record struct SettingsCardLayout(
         SettingsCardStyle Style,
         Vector2 Min,
@@ -1079,7 +1060,7 @@ public sealed partial class GeneralSettingsTab
     private void DrawSettingsCardInfoCallout(float contentStartX, float contentWidth, params string[] sections)
     {
         AddSettingsCardSectionSpacing(contentStartX);
-        InfoCallout.Draw("INFO", sections, UIColors.Get("LightlessPurpleActive"), contentWidth, SettingsCardInfoCalloutStyle);
+        InfoCallout.Draw(sections, UIColors.Get("LightlessPurpleActive"), contentWidth, InfoCalloutStyle.InsideCard);
     }
 
     private void DrawLightfinderIconPreferenceCard(ref bool useIcon)

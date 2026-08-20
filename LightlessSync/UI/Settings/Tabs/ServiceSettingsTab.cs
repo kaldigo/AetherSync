@@ -35,24 +35,12 @@ public sealed class ServiceSettingsTab
         "Deletion",
     ];
 
-    private static readonly InfoCalloutStyle SettingsCardInfoCalloutStyle = new()
-    {
-        TopSpacing = 0f,
-        BottomSpacing = 0f,
-        PaddingX = 14f,
-        PaddingY = 12f,
-    };
-
     private static readonly SettingsCardStyle DeletionSettingsCardStyle = new()
     {
         BackgroundColor = new Vector4(0.13f, 0.07f, 0.08f, 0.97f),
-        HeaderBackgroundColor = new Vector4(0.42f, 0.10f, 0.13f, 0.98f),
         BorderColor = new Vector4(0.92f, 0.31f, 0.34f, 1.0f),
-        HeaderDividerColor = new Vector4(0.76f, 0.24f, 0.26f, 1.0f),
         BodyThemeBlend = 0f,
-        HeaderThemeBlend = 0f,
         BorderAlpha = 0.52f,
-        HeaderDividerAlpha = 0.36f,
     };
 
     private bool _deleteAccountPopupModalShown = false;
@@ -1095,18 +1083,7 @@ public sealed class ServiceSettingsTab
     }
 
     private static void DrawNestedToggleRow(float contentStartX, string id, string label, ref bool value, Action<bool> onChanged)
-    {
-        var scale = ImGuiHelpers.GlobalScale;
-        SetCardContentStart(contentStartX);
-        if (UiSharedService.ToggleSwitch(id, ref value))
-        {
-            onChanged(value);
-        }
-
-        ImGui.SameLine(0f, 10f * scale);
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted(label);
-    }
+        => SettingsToggleRow.Draw(contentStartX, id, label, ref value, onChanged);
 
     private static bool DrawTextInputRow(
         float contentStartX,
@@ -1193,7 +1170,7 @@ public sealed class ServiceSettingsTab
     private static void DrawSettingsCardInfoCallout(float contentStartX, float contentWidth, Vector4 accent, params string[] sections)
     {
         AddSettingsCardSectionSpacing(contentStartX);
-        InfoCallout.Draw("INFO", sections, accent, contentWidth, SettingsCardInfoCalloutStyle);
+        InfoCallout.Draw(sections, accent, contentWidth, InfoCalloutStyle.InsideCard);
     }
 
     private void DrawMessageCard(string title, Vector4 accent, Vector4 messageAccent, params string[] sections)

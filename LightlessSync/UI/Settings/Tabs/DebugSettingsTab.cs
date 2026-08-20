@@ -25,21 +25,9 @@ public sealed class DebugSettingsTab
         TopPadding = 9f,
         BottomPadding = 10f,
         HeaderGap = 8f,
-        TitleInsetX = 12f,
-        TitleInsetY = 8f,
         ContentInsetX = 12f,
         Rounding = 7f,
         BorderAlpha = 0.30f,
-        HeaderDividerAlpha = 0.18f,
-        HeaderMinHeight = 31f,
-    };
-
-    private static readonly InfoCalloutStyle DebugCardInfoCalloutStyle = new()
-    {
-        TopSpacing = 0f,
-        BottomSpacing = 0f,
-        PaddingX = 14f,
-        PaddingY = 12f,
     };
 
     private readonly record struct DebugCardLayout(
@@ -1445,7 +1433,7 @@ public sealed class DebugSettingsTab
     private static void DrawDebugCardInfoCallout(in DebugCardLayout layout, params string[] sections)
     {
         AddDebugCardSpacing(layout.ContentStartX);
-        InfoCallout.Draw("INFO", sections, UIColors.Get("LightlessPurpleActive"), layout.ContentWidth, DebugCardInfoCalloutStyle);
+        InfoCallout.Draw(sections, UIColors.Get("LightlessPurpleActive"), layout.ContentWidth, InfoCalloutStyle.InsideCard);
     }
 
     private static void SetDebugCardContentStart(float contentStartX)

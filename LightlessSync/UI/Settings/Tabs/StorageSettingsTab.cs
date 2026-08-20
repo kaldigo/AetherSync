@@ -36,14 +36,6 @@ public sealed class StorageSettingsTab
         "Storage Clearing",
     ];
 
-    private static readonly InfoCalloutStyle _settingsCardInfoCalloutStyle = new()
-    {
-        TopSpacing = 0f,
-        BottomSpacing = 0f,
-        PaddingX = 14f,
-        PaddingY = 12f,
-    };
-
     private static readonly (BtrfsCompressionAlgorithm Algo, string Label, string Detail)[] _btrfsCompressionOptions =
     [
         (BtrfsCompressionAlgorithm.None, "Off",            "No compression. Uses more disk space."),
@@ -531,13 +523,9 @@ public sealed class StorageSettingsTab
         var style = new SettingsCardStyle
         {
             BackgroundColor = new Vector4(0.12f, 0.11f, 0.06f, 0.97f),
-            HeaderBackgroundColor = new Vector4(0.38f, 0.32f, 0.10f, 0.98f),
             BorderColor = new Vector4(0.92f, 0.85f, 0.35f, 1.0f),
-            HeaderDividerColor = new Vector4(0.72f, 0.65f, 0.25f, 1.0f),
             BodyThemeBlend = 0f,
-            HeaderThemeBlend = 0f,
             BorderAlpha = 0.52f,
-            HeaderDividerAlpha = 0.36f,
         };
 
         var layout = BeginSettingsCard(title, style);
@@ -598,13 +586,9 @@ public sealed class StorageSettingsTab
         var style = new SettingsCardStyle
         {
             BackgroundColor = new Vector4(0.13f, 0.07f, 0.08f, 0.97f),
-            HeaderBackgroundColor = new Vector4(0.42f, 0.10f, 0.13f, 0.98f),
             BorderColor = new Vector4(0.92f, 0.31f, 0.34f, 1.0f),
-            HeaderDividerColor = new Vector4(0.76f, 0.24f, 0.26f, 1.0f),
             BodyThemeBlend = 0f,
-            HeaderThemeBlend = 0f,
             BorderAlpha = 0.52f,
-            HeaderDividerAlpha = 0.36f,
         };
         var layout = BeginSettingsCard(title, style);
 
@@ -689,22 +673,11 @@ public sealed class StorageSettingsTab
     private static void DrawSettingsCardInfoCallout(float contentStartX, float contentWidth, params string[] sections)
     {
         AddSettingsCardSectionSpacing(contentStartX);
-        InfoCallout.Draw("INFO", sections, UIColors.Get("LightlessPurpleActive"), contentWidth, _settingsCardInfoCalloutStyle);
+        InfoCallout.Draw(sections, UIColors.Get("LightlessPurpleActive"), contentWidth, InfoCalloutStyle.InsideCard);
     }
 
     private static void DrawNestedToggleRow(float contentStartX, string id, string label, ref bool value, Action<bool> onChanged)
-    {
-        var scale = ImGuiHelpers.GlobalScale;
-        ImGui.SetCursorPosX(contentStartX);
-        if (UiSharedService.ToggleSwitch(id, ref value))
-        {
-            onChanged(value);
-        }
-
-        ImGui.SameLine(0f, 10f * scale);
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted(label);
-    }
+        => SettingsToggleRow.Draw(contentStartX, id, label, ref value, onChanged);
 
     private void ApplyBtrfsCompressionConfig(BtrfsCompressionAlgorithm algorithm)
     {

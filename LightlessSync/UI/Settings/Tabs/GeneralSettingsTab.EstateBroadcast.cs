@@ -59,7 +59,13 @@ public sealed partial class GeneralSettingsTab
         var accent = UIColors.Get("LightlessPurple");
         var layout = BeginSettingsCard(title);
 
-        if (UiSharedService.ToggleSwitch("##automatic-estate-broadcasting", ref enabled))
+        if (SettingsCardScope.DrawHeaderToggle(
+                "##automatic-estate-broadcasting",
+                ref enabled,
+                accent,
+                layout.Min,
+                layout.Width,
+                layout.Style))
         {
             _ctx.EstateBroadcastCoordinator.SetEnabled(enabled);
         }

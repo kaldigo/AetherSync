@@ -24,14 +24,6 @@ public sealed class DiagnosticsSettingsTab
         "Network Operations",
     ];
 
-    private static readonly InfoCalloutStyle _settingsCardInfoCalloutStyle = new()
-    {
-        TopSpacing = 0f,
-        BottomSpacing = 0f,
-        PaddingX = 14f,
-        PaddingY = 12f,
-    };
-
     private readonly SettingsContext _ctx;
     private readonly IProgress<(int, int, FileCacheEntity)> _diagValidationProgress;
 
@@ -208,9 +200,8 @@ public sealed class DiagnosticsSettingsTab
         var validationStyle = new SettingsCardStyle
         {
             BackgroundColor = new Vector4(0.12f, 0.11f, 0.06f, 0.97f),
-            HeaderBackgroundColor = new Vector4(0.38f, 0.32f, 0.10f, 0.98f),
             BorderColor = new Vector4(0.92f, 0.85f, 0.35f, 1.0f),
-            HeaderDividerColor = new Vector4(0.72f, 0.65f, 0.25f, 1.0f),
+            BodyThemeBlend = 0f,
         };
         var vLayout = BeginSettingsCard(validationTitle, validationStyle);
         SetCardContentStart(vLayout.ContentStartX);
@@ -222,13 +213,9 @@ public sealed class DiagnosticsSettingsTab
         var clearingStyle = new SettingsCardStyle
         {
             BackgroundColor = new Vector4(0.13f, 0.07f, 0.08f, 0.97f),
-            HeaderBackgroundColor = new Vector4(0.42f, 0.10f, 0.13f, 0.98f),
             BorderColor = new Vector4(0.92f, 0.31f, 0.34f, 1.0f),
-            HeaderDividerColor = new Vector4(0.76f, 0.24f, 0.26f, 1.0f),
             BodyThemeBlend = 0f,
-            HeaderThemeBlend = 0f,
             BorderAlpha = 0.52f,
-            HeaderDividerAlpha = 0.36f,
         };
         var cLayout = BeginSettingsCard(clearingTitle, clearingStyle);
         SetCardContentStart(cLayout.ContentStartX);
@@ -243,9 +230,8 @@ public sealed class DiagnosticsSettingsTab
         var style = new SettingsCardStyle
         {
             BackgroundColor = new Vector4(0.07f, 0.13f, 0.08f, 0.97f),
-            HeaderBackgroundColor = new Vector4(0.10f, 0.38f, 0.15f, 0.98f),
             BorderColor = new Vector4(0.35f, 0.92f, 0.45f, 1.0f),
-            HeaderDividerColor = new Vector4(0.25f, 0.72f, 0.35f, 1.0f),
+            BodyThemeBlend = 0f,
         };
         var layout = BeginSettingsCard(title, style);
 
@@ -1201,6 +1187,6 @@ public sealed class DiagnosticsSettingsTab
     private static void DrawSettingsCardInfoCallout(float contentStartX, float contentWidth, params string[] sections)
     {
         AddSettingsCardSectionSpacing(contentStartX);
-        InfoCallout.Draw("INFO", sections, UIColors.Get("LightlessPurpleActive"), contentWidth, _settingsCardInfoCalloutStyle);
+        InfoCallout.Draw(sections, UIColors.Get("LightlessPurpleActive"), contentWidth, InfoCalloutStyle.InsideCard);
     }
 }

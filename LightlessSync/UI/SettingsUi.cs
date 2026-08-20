@@ -632,7 +632,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
             {
                 using var infoCalloutScope = InfoCalloutScope.Push();
                 using var settingsPageChromeScope = SettingsPageChromeScope.Push();
-                using var settingsCardScope = SettingsCardScope.Push();
+                using var settingsCardScope = SettingsCardScope.Push(_uiShared.SettingsRowTitleFont);
                 using var settingsActionButtonScope = SettingsActionButtonScope.Push();
                 using var settingsComboScope = SettingsComboScope.Push();
                 using var settingsSliderScope = SettingsSliderScope.Push();
