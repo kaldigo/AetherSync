@@ -298,7 +298,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         WindowBuilder.For(this)
             .AllowPinning(true)
             .AllowClickthrough(false)
-            .SetSizeConstraints(new Vector2(1520f, 900f), new Vector2(1800f, 1200f))
+            .SetSizeConstraints(new Vector2(1200f, 800f), new Vector2(1800f, 1200f))
             .AddTitleBarButton(FontAwesomeIcon.FileAlt, "View Update Notes", () => Mediator.Publish(new UiToggleMessage(typeof(UpdateNotesUi))))
             .Apply();
 
