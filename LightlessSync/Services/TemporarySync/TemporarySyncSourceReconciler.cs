@@ -25,6 +25,7 @@ internal sealed class TemporarySyncSourceReconciler(
     private DateTimeOffset _candidateSince;
     private DateTimeOffset _lastSentAt;
     private DateTimeOffset? _retryAt;
+    private DateTimeOffset? _rateLimitUntil;
     private long _revision;
     private bool _currentKnown;
 
@@ -44,6 +45,7 @@ internal sealed class TemporarySyncSourceReconciler(
         _candidateSince = default;
         _lastSentAt = default;
         _retryAt = null;
+        _rateLimitUntil = null;
         _revision = 0;
         _currentKnown = true;
         UpdateCandidate();
@@ -66,6 +68,9 @@ internal sealed class TemporarySyncSourceReconciler(
             || _observation.Status == TemporarySyncObservationStatus.Unavailable
             || _candidateClaims is null)
             return null;
+
+        if (_rateLimitUntil is { } rateLimitUntil && rateLimitUntil > now)
+            return rateLimitUntil;
 
         if (_retryAt is { } retryAt && retryAt > now)
             return retryAt;
@@ -104,6 +109,7 @@ internal sealed class TemporarySyncSourceReconciler(
         _sentClaims = [.. claim.ObservedHashedCids];
         _lastSentAt = now;
         _retryAt = null;
+        _rateLimitUntil = null;
         _currentKnown = true;
     }
 
@@ -111,6 +117,11 @@ internal sealed class TemporarySyncSourceReconciler(
     {
         _currentKnown = false;
         _retryAt = now + FailureRetryDelay;
+    }
+
+    public void RecordRateLimit(DateTimeOffset retryAt)
+    {
+        _rateLimitUntil = retryAt;
     }
 
     private void UpdateCandidate()

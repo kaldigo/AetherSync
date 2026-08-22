@@ -155,6 +155,20 @@ public partial class ApiController
         => session.InvokeAsync<IReadOnlyList<TemporarySyncPairDto>>(
             nameof(TemporarySyncUpdateClaims), [dto], cancellationToken);
 
+    public Task<TemporarySyncClaimUpdateResultDto> TemporarySyncUpdateClaimsV2(TemporarySyncClaimDto dto)
+    {
+        var session = ConnectionSession
+            ?? throw new InvalidOperationException("No connected API session is available.");
+        return TemporarySyncUpdateClaimsV2(session, dto, CancellationToken.None);
+    }
+
+    internal Task<TemporarySyncClaimUpdateResultDto> TemporarySyncUpdateClaimsV2(
+        ApiConnectionSession session,
+        TemporarySyncClaimDto dto,
+        CancellationToken cancellationToken)
+        => session.InvokeAsync<TemporarySyncClaimUpdateResultDto>(
+            nameof(TemporarySyncUpdateClaimsV2), [dto], cancellationToken);
+
     public Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncClearClaims(TemporarySyncSource source)
     {
         var session = ConnectionSession
@@ -169,17 +183,22 @@ public partial class ApiController
         => session.InvokeAsync<IReadOnlyList<TemporarySyncPairDto>>(
             nameof(TemporarySyncClearClaims), [source], cancellationToken);
 
-    internal async Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncClearOrConfirmEmptyClaims(
+    internal async Task<TemporarySyncClaimUpdateResultDto> TemporarySyncClearOrConfirmEmptyClaims(
         ApiConnectionSession session,
         TemporarySyncClaimDto emptyClaim,
         CancellationToken cancellationToken)
     {
         try
         {
-            return await TemporarySyncClearClaims(
+            IReadOnlyList<TemporarySyncPairDto> pairs = await TemporarySyncClearClaims(
                 session,
                 emptyClaim.Source,
                 cancellationToken).ConfigureAwait(false);
+            return new TemporarySyncClaimUpdateResultDto
+            {
+                Status = TemporarySyncClaimUpdateStatus.Accepted,
+                Pairs = [.. pairs],
+            };
         }
         catch (HubException) when (!session.Lifetime.IsCancellationRequested)
         {
@@ -187,7 +206,7 @@ public partial class ApiController
             // it when the claim already expired or never committed. A
             // revisioned empty replacement confirms the desired state and
             // returns the repair snapshot in that ambiguous case.
-            return await TemporarySyncUpdateClaims(
+            return await TemporarySyncUpdateClaimsV2(
                 session,
                 emptyClaim,
                 cancellationToken).ConfigureAwait(false);

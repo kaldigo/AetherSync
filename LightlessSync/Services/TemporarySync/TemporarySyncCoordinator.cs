@@ -267,18 +267,36 @@ internal sealed class TemporarySyncCoordinator : MediatorSubscriberBase, IHosted
     {
         try
         {
-            var pairs = claim.ObservedHashedCids.Count == 0
+            TemporarySyncClaimUpdateResultDto result = claim.ObservedHashedCids.Count == 0
                 ? await _apiController.TemporarySyncClearOrConfirmEmptyClaims(
                     session,
                     claim,
                     hostCancellationToken).ConfigureAwait(false)
-                : await _apiController.TemporarySyncUpdateClaims(
+                : await _apiController.TemporarySyncUpdateClaimsV2(
                     session,
                     claim,
                     hostCancellationToken).ConfigureAwait(false);
 
+            if (result.Status == TemporarySyncClaimUpdateStatus.RateLimited)
+            {
+                var retryAfter = TimeSpan.FromMilliseconds(Math.Max(1, result.RetryAfterMilliseconds));
+                source.RecordRateLimit(_timeProvider.GetUtcNow() + retryAfter);
+                _apiController.ReconcileTemporarySyncPairs(session, result.Pairs);
+                Logger.LogDebug(
+                    "Temporary-sync {Source} claim update deferred for {RetryAfterMilliseconds} ms",
+                    claim.Source,
+                    result.RetryAfterMilliseconds);
+                return true;
+            }
+
+            if (result.Status != TemporarySyncClaimUpdateStatus.Accepted)
+            {
+                throw new InvalidOperationException(
+                    $"Temporary-sync {claim.Source} returned an invalid update status: {result.Status}");
+            }
+
             source.RecordSuccess(claim, _timeProvider.GetUtcNow());
-            _apiController.ReconcileTemporarySyncPairs(session, pairs);
+            _apiController.ReconcileTemporarySyncPairs(session, result.Pairs);
             Logger.LogTrace(
                 "Asserted {Count} temporary-sync {Source} claims",
                 claim.ObservedHashedCids.Count,
