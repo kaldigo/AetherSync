@@ -424,38 +424,32 @@ public static class SettingsHelper
 
     public static void AppendPairApplyMetricsClipboard(StringBuilder sb, PairApplyMetricsInfo metrics)
     {
-        if (metrics.Lanes.Count == 0)
+        if (!metrics.HasData)
         {
             sb.AppendLine("No apply metrics available.");
             return;
         }
 
-        foreach (var lane in metrics.Lanes)
+        sb.AppendLine($"Dispatch Count: {metrics.DispatchCount.ToString(CultureInfo.InvariantCulture)}");
+        sb.AppendLine($"Drop Count: {metrics.DropCount.ToString(CultureInfo.InvariantCulture)}");
+        sb.AppendLine($"Cancel Count: {metrics.CancelCount.ToString(CultureInfo.InvariantCulture)}");
+        if (!string.IsNullOrEmpty(metrics.LastDropReason))
         {
-            sb.AppendLine($"{lane.Lane} Lane");
-            sb.AppendLine($"Dispatch Count: {lane.DispatchCount.ToString(CultureInfo.InvariantCulture)}");
-            sb.AppendLine($"Drop Count: {lane.DropCount.ToString(CultureInfo.InvariantCulture)}");
-            sb.AppendLine($"Cancel Count: {lane.CancelCount.ToString(CultureInfo.InvariantCulture)}");
-            if (!string.IsNullOrEmpty(lane.LastDropReason))
-            {
-                sb.AppendLine($"Last Drop Reason: {lane.LastDropReason}");
-            }
+            sb.AppendLine($"Last Drop Reason: {metrics.LastDropReason}");
+        }
 
-            if (!string.IsNullOrEmpty(lane.LastCancelReason))
-            {
-                sb.AppendLine($"Last Cancel Reason: {lane.LastCancelReason}");
-            }
+        if (!string.IsNullOrEmpty(metrics.LastCancelReason))
+        {
+            sb.AppendLine($"Last Cancel Reason: {metrics.LastCancelReason}");
+        }
 
-            if (lane.StageDurations.Count > 0)
+        if (metrics.StageDurations.Count > 0)
+        {
+            sb.AppendLine("Stage Totals:");
+            foreach (var stage in metrics.StageDurations)
             {
-                sb.AppendLine("Stage Totals:");
-                foreach (var stage in lane.StageDurations)
-                {
-                    sb.AppendLine($"- {stage.Stage}: {stage.TotalDurationMs.ToString(CultureInfo.InvariantCulture)} ms");
-                }
+                sb.AppendLine($"- {stage.Stage}: {stage.TotalDurationMs.ToString(CultureInfo.InvariantCulture)} ms");
             }
-
-            sb.AppendLine();
         }
     }
 

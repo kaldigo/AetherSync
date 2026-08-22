@@ -4,10 +4,10 @@ using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto.User;
 using LightlessSync.PlayerData.Factories;
+using LightlessSync.PlayerData.Integrations;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI;
-using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 
@@ -16,51 +16,42 @@ namespace LightlessSync.PlayerData.Pairs;
 /// <summary>
 ///     pair model that owns received state and delegates runtime lifecycle
 /// </summary>
-public class Pair
+public class Pair : IPairRuntimeOwner
 {
-    private readonly ILogger<Pair>                      _logger;
-    private readonly LightlessMediator                  _mediator;
-    private readonly PairRuntimeController              _runtime;
-    private readonly ServerConfigurationManager         _serverConfigurationManager;
-    private readonly string                             _pairUid;
-    private readonly Lock                               _receivedStateLock = new();
+    private readonly ILogger<Pair> _logger;
+    private readonly LightlessMediator _mediator;
+    private readonly PairRuntimeController _runtime;
+    private readonly ServerConfigurationManager _serverConfigurationManager;
+    private readonly string _pairUid;
+    private readonly Lock _receivedStateLock = new();
     private readonly ConcurrentDictionary<string, byte> _forceOriginalTextureHashes = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, byte> _forceOriginalModelHashes   = new(StringComparer.OrdinalIgnoreCase);
-    private readonly PairLiveState                      _receivedState = new();
-    private readonly PairRelationshipState              _relationships;
-    private bool _hasReceivedState;
+    private readonly ConcurrentDictionary<string, byte> _forceOriginalModelHashes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly CharacterSyncAlgebra _characterSyncAlgebra;
+    private readonly InboundDesiredStateReducer _inboundDesiredStateReducer;
+    private readonly PairRelationshipState _relationships;
+    private InboundDesiredState _inboundDesiredState;
+    private long _lastDataReceivedTicks;
     private long _originalAssetOverrideVersion;
-    private CharacterData? _lastReceivedCharacterData;
-    private bool _lastReceivedCharacterDataDirty;
-    private PairInboundUpdateType _lastReceivedUpdateType = PairInboundUpdateType.Full;
-    private PairInboundDeltaHint[] _lastReceivedDeltaHints = Array.Empty<PairInboundDeltaHint>();
-    private bool _hasReceivedBaseline;
-    private readonly List<PairReceivedUpdate> _pendingBeforeBaseline = new();
-    private const int MaxPendingBeforeBaselineUpdates = 32;
     private UserFullPairDto _userPair;
 
     private const int _lightlessPrefixColor = 708;
 
     internal Pair(
         ILogger<Pair> logger,
-        ILoggerFactory loggerFactory,
         UserFullPairDto userPair,
         PairHandlerFactory cachedPlayerFactory,
-        LightlessMediator mediator,
-        PairRuntimeDisposalService runtimeDisposalService,
-        ServerConfigurationManager serverConfigurationManager)
+        LightlessMediator mediator, PairRuntimeDisposalService runtimeDisposalService,
+        ServerConfigurationManager serverConfigurationManager, CharacterSyncAlgebra characterSyncAlgebra)
     {
-        _logger                     = logger;
-        ArgumentNullException.ThrowIfNull(userPair);
-        _pairUid                    = userPair.User.UID;
-        _userPair                   = userPair;
-        _relationships              = new(userPair.OwnPermissions, userPair.OtherPermissions);
-        _mediator                   = mediator;
-        _runtime                    = new PairRuntimeController(
-            loggerFactory.CreateLogger<PairRuntimeController>(),
-            this,
-            cachedPlayerFactory,
-            runtimeDisposalService);
+        _logger = logger;
+        _pairUid = userPair.User.UID;
+        _userPair = userPair;
+        _relationships = new PairRelationshipState(userPair.OwnPermissions, userPair.OtherPermissions);
+        _mediator = mediator;
+        _characterSyncAlgebra = characterSyncAlgebra;
+        _inboundDesiredStateReducer = new InboundDesiredStateReducer(characterSyncAlgebra);
+        _inboundDesiredState = InboundDesiredState.Initial();
+        _runtime = new PairRuntimeController(this, () => cachedPlayerFactory.Create(this), runtimeDisposalService);
         _serverConfigurationManager = serverConfigurationManager;
     }
 
@@ -68,82 +59,104 @@ public class Pair
     public IndividualPairStatus IndividualPairStatus => UserPair.IndividualPairStatus;
     public bool IsDirectlyPaired => IndividualPairStatus != IndividualPairStatus.None;
     public bool IsOneSidedPair => IndividualPairStatus == IndividualPairStatus.OneSided;
-    public bool HasPersistentConnection => UserPair.Groups.Count != 0 || IndividualPairStatus != IndividualPairStatus.None;
+
+    public bool HasPersistentConnection =>
+        UserPair.Groups.Count != 0 || IndividualPairStatus != IndividualPairStatus.None;
     public bool HasTemporaryConnection => _relationships.HasTemporaryConnection;
     public bool IsTemporaryOnly => HasTemporaryConnection && !HasPersistentConnection;
     public TemporarySyncSource TemporarySources => _relationships.TemporarySources;
     public bool IsOnline => _runtime.IsOnline;
     public ClientCapabilitiesDto? Capabilities => _runtime.Capabilities;
-    public bool IsPaired => IndividualPairStatus == IndividualPairStatus.Bidirectional || UserPair.Groups.Count != 0 || HasTemporaryConnection;
+
+    public bool IsPaired =>
+        IndividualPairStatus == IndividualPairStatus.Bidirectional || UserPair.Groups.Count != 0 || HasTemporaryConnection;
     public bool IsPaused => UserPair.OwnPermissions.IsPaused();
     internal bool IsEffectivelyPaused => IsEffectivelyPausedWithOwnPaused(UserPair.OwnPermissions.IsPaused());
     public bool IsVisible => _runtime.GetCachedPlayerValue(static handler => handler.IsVisible, false);
     public CharacterData? LastReceivedCharacterData => GetOrCreateLastReceivedCharacterData();
-    public string? PlayerName => _runtime.GetCachedPlayerValue(static handler => handler.PlayerName ?? string.Empty, string.Empty);
+
+    public string? PlayerName =>
+        _runtime.GetCachedPlayerValue(static handler => handler.PlayerName ?? string.Empty, string.Empty);
     public nint PlayerCharacter => _runtime.GetCachedPlayerValue(static handler => handler.PlayerCharacter, nint.Zero);
-    public long LastAppliedDataBytes => _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedDataBytes, -1L);
-    public long LastAppliedDataTris => _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedDataTris, -1L);
-    public long LastAppliedApproximateEffectiveTris => _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedApproximateEffectiveTris, -1L);
-    public long LastAppliedApproximateVRAMBytes => _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedApproximateVRAMBytes, -1L);
-    public long LastAppliedApproximateEffectiveVRAMBytes => _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedApproximateEffectiveVRAMBytes, -1L);
-    public IReadOnlyDictionary<string, string>? LastAppliedModPaths => _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedModPaths, null);
-    public string? LastAppliedManipulationData => _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedManipulationData, null);
-    public AnimationValidationSnapshot? LastAnimationValidationSnapshot => _runtime.GetCachedPlayerValue(static handler => handler.LastAnimationValidationSnapshot, null);
+
+    public long LastAppliedDataBytes =>
+        _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedDataBytes, -1L);
+
+    public long LastAppliedDataTris =>
+        _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedDataTris, -1L);
+
+    public long LastAppliedApproximateEffectiveTris =>
+        _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedApproximateEffectiveTris, -1L);
+
+    public long LastAppliedApproximateVRAMBytes =>
+        _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedApproximateVRAMBytes, -1L);
+
+    public long LastAppliedApproximateEffectiveVRAMBytes =>
+        _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedApproximateEffectiveVRAMBytes, -1L);
+
+    public IReadOnlyDictionary<string, string>? LastAppliedModPaths =>
+        _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedModPaths, null);
+
+    public string? LastAppliedManipulationData =>
+        _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedManipulationData, null);
+
+    public AnimationValidationSnapshot? LastAnimationValidationSnapshot =>
+        _runtime.GetCachedPlayerValue(static handler => handler.LastAnimationValidationSnapshot, null);
     public string Ident => _runtime.Ident;
     public string LastKnownIdent => _runtime.LastKnownIdent;
-    public uint PlayerCharacterId => _runtime.GetCachedPlayerValue(static handler => handler.PlayerCharacterId, uint.MaxValue);
+
+    public uint PlayerCharacterId =>
+        _runtime.GetCachedPlayerValue(static handler => handler.PlayerCharacterId, uint.MaxValue);
     public PairUniqueIdentifier UniqueIdent => new(_pairUid);
     public UserData UserData => _userPair.User;
     public UserFullPairDto UserPair => _userPair;
-    internal PairSoundActivityInfo? RecentSoundActivity => _runtime.GetCachedPlayerValue(
-        static handler => handler is PairHandler pairHandler ? pairHandler.GetRecentSoundActivity() : null,
-        null);
-
     internal bool HasReceivedState
     {
         get
         {
             lock (_receivedStateLock)
             {
-                return _hasReceivedState;
+                return _inboundDesiredState.HasState;
             }
         }
     }
-    public long OriginalAssetOverrideVersion => Interlocked.Read(ref _originalAssetOverrideVersion);
 
-    public bool ShouldUseOriginalAsset(string hash, string gamePath)
+    internal DateTime? LastDataReceivedAt
     {
-        if (string.IsNullOrWhiteSpace(hash) || string.IsNullOrWhiteSpace(gamePath))
+        get
         {
-            return false;
+            var ticks = Interlocked.Read(ref _lastDataReceivedTicks);
+            return ticks == 0 ? null : new DateTime(ticks, DateTimeKind.Utc);
         }
-
-        if (AssetPathClassifier.IsTexturePath(gamePath))
-        {
-            return ShouldUseOriginalTexture(hash);
-        }
-
-        if (AssetPathClassifier.IsModelPath(gamePath))
-        {
-            return ShouldUseOriginalModel(hash);
-        }
-
-        return false;
     }
 
+    string IPairRuntimeOwner.RuntimeUid => _pairUid;
+    bool IPairRuntimeOwner.IsEffectivelyPaused => IsEffectivelyPaused;
+
+    public long OriginalAssetOverrideVersion => Interlocked.Read(ref _originalAssetOverrideVersion);
+
     public bool ShouldUseOriginalTexture(string hash)
-        => !string.IsNullOrWhiteSpace(hash) && _forceOriginalTextureHashes.ContainsKey(hash);
+    {
+        return !string.IsNullOrWhiteSpace(hash) && _forceOriginalTextureHashes.ContainsKey(hash);
+    }
 
     public bool ShouldUseOriginalModel(string hash)
-        => !string.IsNullOrWhiteSpace(hash) && _forceOriginalModelHashes.ContainsKey(hash);
+    {
+        return !string.IsNullOrWhiteSpace(hash) && _forceOriginalModelHashes.ContainsKey(hash);
+    }
 
     public void SetUseOriginalTextureOverrides(IEnumerable<string> hashes, bool useOriginal)
-        => SetUseOriginalOverrides(_forceOriginalTextureHashes, hashes, useOriginal, ref _originalAssetOverrideVersion);
+    {
+        SetUseOriginalOverrides(_forceOriginalTextureHashes, hashes, useOriginal, ref _originalAssetOverrideVersion);
+    }
 
     public void SetUseOriginalModelOverrides(IEnumerable<string> hashes, bool useOriginal)
-        => SetUseOriginalOverrides(_forceOriginalModelHashes, hashes, useOriginal, ref _originalAssetOverrideVersion);
+    {
+        SetUseOriginalOverrides(_forceOriginalModelHashes, hashes, useOriginal, ref _originalAssetOverrideVersion);
+    }
 
-    private static void SetUseOriginalOverrides(ConcurrentDictionary<string, byte> store, IEnumerable<string> hashes, bool useOriginal, ref long overrideVersion)
+    private static void SetUseOriginalOverrides(ConcurrentDictionary<string, byte> store, IEnumerable<string> hashes,
+        bool useOriginal, ref long overrideVersion)
     {
         var changed = false;
         foreach (var hash in hashes)
@@ -171,37 +184,34 @@ public class Pair
 
     public void AddContextMenu(IMenuOpenedArgs args)
     {
-        var playerObjectId = GetCachedPlayerValue(static handler => handler.PlayerObjectId, 0UL);
+        var playerObjectId = _runtime.GetCachedPlayerValue(static handler => handler.PlayerObjectId, 0UL);
         if (playerObjectId == 0
-            || (args.Target is not MenuTargetDefault target)
-            || target.TargetObjectId != playerObjectId
-            || IsPaused)
+            || (args.Target is not MenuTargetDefault target) ||
+            target.TargetObjectId != playerObjectId ||
+            IsPaused)
         {
             return;
         }
 
-        if (!IsPaused)
-        {
-            UiSharedService.AddContextMenuItem(args, name: "Open Profile", prefixChar: 'L', colorMenuItem: _lightlessPrefixColor, onClick: () =>
+        UiSharedService.AddContextMenuItem(args, "Open Profile", 'L', _lightlessPrefixColor, () =>
             {
                 _mediator.Publish(new ProfileOpenRequestedMessage(this));
                 return Task.CompletedTask;
             });
 
-            UiSharedService.AddContextMenuItem(args, name: "Reapply last data", prefixChar: 'L', colorMenuItem: _lightlessPrefixColor, onClick: () =>
+        UiSharedService.AddContextMenuItem(args, "Reapply last data", 'L', _lightlessPrefixColor, () =>
             {
                 ApplyLastReceivedData(forced: true);
                 return Task.CompletedTask;
             });
-        }
 
-        UiSharedService.AddContextMenuItem(args, name: "Change Permissions", prefixChar: 'L', colorMenuItem: _lightlessPrefixColor, onClick: () =>
+        UiSharedService.AddContextMenuItem(args, "Change Permissions", 'L', _lightlessPrefixColor, () =>
         {
             _mediator.Publish(new OpenPermissionWindow(this));
             return Task.CompletedTask;
         });
 
-        UiSharedService.AddContextMenuItem(args, name: "Cycle Pause State", prefixChar: 'L', colorMenuItem: _lightlessPrefixColor, onClick: () =>
+        UiSharedService.AddContextMenuItem(args, "Cycle Pause State", 'L', _lightlessPrefixColor, () =>
         {
             _mediator.Publish(new CyclePauseMessage(UserData));
             return Task.CompletedTask;
@@ -210,217 +220,56 @@ public class Pair
 
     internal void ApplyReceivedUpdate(PairReceivedUpdate update)
     {
-        var shouldDispatch = false;
-        PairInboundUpdateType dispatchUpdateType = default;
-        PairInboundDeltaHint[] dispatchDeltaHints = Array.Empty<PairInboundDeltaHint>();
+        ClearUploading();
 
         lock (_receivedStateLock)
         {
-            if (update.UpdateType != PairInboundUpdateType.Full && !CanApplyDeltaBeforeBaselineUnsafe(update))
-            {
-                _pendingBeforeBaseline.Add(update);
-                if (_pendingBeforeBaseline.Count > MaxPendingBeforeBaselineUpdates)
-                {
-                    var droppedCount = _pendingBeforeBaseline.Count - MaxPendingBeforeBaselineUpdates;
-                    _pendingBeforeBaseline.RemoveRange(0, droppedCount);
-                }
+            var transition = update.IsFull
+                ? _inboundDesiredStateReducer.Replace(_inboundDesiredState, update.Baseline!)
+                : _inboundDesiredStateReducer.Patch(_inboundDesiredState, update.Patch);
+            _inboundDesiredState = transition.State;
 
-                _logger.LogDebug(
-                    "Buffering inbound {type} for {uid} until full baseline is received",
-                    update.UpdateType,
+            if (transition.Disposition == InboundDesiredMutationDisposition.BufferedUntilBaseline)
+            {
+                _logger.LogDebug("Buffering inbound {type} for {uid} until full baseline is received", "patch",
                     update.User.UID);
                 return;
             }
 
-            if (update.UpdateType == PairInboundUpdateType.Full)
+            if (transition.Disposition != InboundDesiredMutationDisposition.Changed)
             {
-                if (update.FullCharacterData is null)
+                if (!update.Patch.IsEmpty)
                 {
-                    _logger.LogDebug("Received full character data for {uid} without payload, skipping", update.User.UID);
-                    return;
+                    _logger.LogTrace("Received unchanged {type} update for {uid}, skipping apply",
+                        update.IsFull ? "full state" : "patch", update.User.UID);
                 }
 
-                ReplaceReceivedCharacterDataUnsafe(update.FullCharacterData);
-                if (_pendingBeforeBaseline.Count > 0)
-                {
-                    var bufferedUpdates = _pendingBeforeBaseline.ToArray();
-                    _pendingBeforeBaseline.Clear();
-                    foreach (var bufferedUpdate in bufferedUpdates)
-                    {
-                        ApplyReceivedUpdateCoreUnsafe(bufferedUpdate);
-                    }
-                }
-
-                _lastReceivedUpdateType = PairInboundUpdateType.Full;
-                _lastReceivedDeltaHints = NormalizeDeltaHints(update.DeltaHints);
-                dispatchUpdateType = _lastReceivedUpdateType;
-                dispatchDeltaHints = _lastReceivedDeltaHints;
-                shouldDispatch = true;
-            }
-            else if (ApplyReceivedUpdateCoreUnsafe(update))
-            {
-                _lastReceivedUpdateType = update.UpdateType;
-                _lastReceivedDeltaHints = NormalizeDeltaHints(update.DeltaHints);
-                dispatchUpdateType = _lastReceivedUpdateType;
-                dispatchDeltaHints = _lastReceivedDeltaHints;
-                shouldDispatch = true;
+                return;
             }
         }
 
-        if (shouldDispatch)
-        {
-            ApplyCurrentState(dispatchUpdateType, update.User.UID, dispatchDeltaHints);
-        }
+        Interlocked.Exchange(ref _lastDataReceivedTicks, DateTime.UtcNow.Ticks);
+        ApplyCurrentState();
     }
 
-    private bool ApplyReceivedUpdateCoreUnsafe(PairReceivedUpdate update)
+    private void ApplyCurrentState()
     {
-        switch (update.UpdateType)
+        if (!_runtime.TryInvokeCachedPlayer(static handler => handler.ApplyLastReceivedData()))
         {
-            case PairInboundUpdateType.VisualBatch:
-                if (update.VisualPayload is null)
-                {
-                    return false;
-                }
-
-                _receivedState.ApplyVisualBatch(update.VisualPayload);
-                MarkReceivedCharacterDataDirty();
-                return true;
-            case PairInboundUpdateType.VisualSingle:
-                if (!TryApplyVisualSinglePayload(update))
-                {
-                    return false;
-                }
-
-                MarkReceivedCharacterDataDirty();
-                return true;
-            case PairInboundUpdateType.Mods:
-                if (update.ModPayload is null)
-                {
-                    return false;
-                }
-
-                _receivedState.ApplyModBatch(update.ModPayload);
-                if (update.HasManipulationUpdate)
-                {
-                    _receivedState.TryApplySingleVisual(
-                        PairChangeTypeRules.ResolveTargetObjectKind(PairChangeType.Manipulation, ObjectKind.Player),
-                        PairChangeType.Manipulation,
-                        update.ManipulationData);
-                }
-
-                MarkReceivedCharacterDataDirty();
-                return true;
-            default:
-                return false;
+            _logger.LogTrace("Received desired state for {uid} without active pair runtime", _pairUid);
         }
-    }
-
-    private bool CanApplyDeltaBeforeBaselineUnsafe(PairReceivedUpdate update)
-    {
-        if (update.UpdateType == PairInboundUpdateType.Full)
-        {
-            return true;
-        }
-
-        if (_hasReceivedBaseline)
-        {
-            return true;
-        }
-
-        // allow small updates to apply without waiting for full data
-        if (update.UpdateType == PairInboundUpdateType.VisualSingle && update.VisualPayload?.TryGetSingleEntry(out var entry) == true && entry is not null)
-        {
-            return entry.Type is PairChangeType.Honorific or PairChangeType.Moodles or PairChangeType.PetNames or PairChangeType.Heels;
-        }
-
-        if (update.UpdateType == PairInboundUpdateType.VisualBatch && update.VisualPayload?.Entries is { Count: > 0 } entries)
-        {
-            return entries.All(e => e.Type is PairChangeType.Honorific or PairChangeType.Moodles or PairChangeType.PetNames or PairChangeType.Heels);
-        }
-
-        return false;
-    }
-
-    private void ApplyCurrentState(
-        PairInboundUpdateType updateType,
-        string sourceUid,
-        IReadOnlyList<PairInboundDeltaHint>? deltaHints)
-    {
-        if (!_runtime.TryInvokeCachedPlayer(handler =>
-        {
-            handler.ApplyCurrentReceivedState(updateType, deltaHints);
-        }))
-        {
-            var scheduledReplay = _runtime.TryScheduleApplyLatestStateWhenRuntimeReady();
-            _logger.LogTrace("Received {type} data for {uid} without active pair runtime", updateType, sourceUid);
-            if (scheduledReplay)
-            {
-                _logger.LogTrace("Queued latest state replay after runtime init for {uid}", sourceUid);
-            }
-        }
-    }
-
-    private bool TryApplyVisualSinglePayload(PairReceivedUpdate update)
-    {
-        var visualPayload = update.VisualPayload;
-        if (visualPayload is null)
-        {
-            _logger.LogDebug("Received visual single data for {uid} without payload, skipping", update.User.UID);
-            return false;
-        }
-
-        if (visualPayload.TryGetSingleEntry(out var entry))
-        {
-            if (entry is null)
-            {
-                _logger.LogDebug("Received visual single data for {uid} without usable payload, skipping", update.User.UID);
-                return false;
-            }
-
-            if (_receivedState.IsNoOpSingleVisual(entry.Type, entry.Data))
-            {
-                _logger.LogTrace("Received unchanged visual single {type} for {uid}, skipping apply", entry.Type, update.User.UID);
-                return false;
-            }
-
-            if (!_receivedState.TryApplySingleVisual(entry.TargetObject, entry.Type, entry.Data))
-            {
-                _logger.LogDebug("Received visual single data for {uid} without usable payload, skipping", update.User.UID);
-                return false;
-            }
-
-            return true;
-        }
-
-        if (visualPayload.Entries.Count == 0)
-        {
-            _logger.LogDebug("Received visual single data for {uid} without usable payload, skipping", update.User.UID);
-            return false;
-        }
-
-        _receivedState.ApplyVisualBatch(visualPayload);
-        return true;
     }
 
     public void ApplyLastReceivedData(bool forced = false)
     {
-        PairInboundUpdateType updateType;
-        PairInboundDeltaHint[] deltaHints;
-        lock (_receivedStateLock)
-        {
-            updateType = _lastReceivedUpdateType;
-            deltaHints = _lastReceivedDeltaHints;
-        }
-
-        _runtime.TryInvokeCachedPlayer(handler => handler.ApplyCurrentReceivedState(updateType, deltaHints, forced));
+        _runtime.TryInvokeCachedPlayer(handler => handler.ApplyLastReceivedData(forced));
     }
 
-    internal void ApplyLastReceivedDataAfterRuntimeTransition(Task transitionTask, bool forced = false)
+    internal void ApplyLastReceivedDataAfterRuntimeTransition(Task transitionTask)
     {
         if (transitionTask.IsCompletedSuccessfully)
         {
-            ApplyLastReceivedData(forced);
+            ApplyLastReceivedData();
             return;
         }
 
@@ -432,23 +281,28 @@ public class Pair
             }
             catch (Exception ex)
             {
-                _logger.LogDebug(ex, "Failed to wait for pause transition before replaying received data for {uid}", UserData.UID);
+                _logger.LogDebug(ex, "Failed to wait for pause transition before replaying received data for {uid}",
+                    UserData.UID);
             }
 
             if (!IsEffectivelyPaused)
             {
-                ApplyLastReceivedData(forced);
+                ApplyLastReceivedData();
             }
         });
     }
 
     internal bool IsEffectivelyPausedWithOwnPaused(bool ownPaused)
-        => ownPaused || UserPair.OtherPermissions.IsPaused();
+    {
+        return ownPaused || UserPair.OtherPermissions.IsPaused();
+    }
 
     public bool MatchesKnownIdent(string hashedCid)
-        => !string.IsNullOrWhiteSpace(hashedCid)
-            && (string.Equals(Ident, hashedCid, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(LastKnownIdent, hashedCid, StringComparison.OrdinalIgnoreCase));
+    {
+        return !string.IsNullOrWhiteSpace(hashedCid) &&
+               (string.Equals(Ident, hashedCid, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(LastKnownIdent, hashedCid, StringComparison.OrdinalIgnoreCase));
+    }
 
     internal Task SetRuntimePaused(bool paused)
     {
@@ -461,112 +315,70 @@ public class Pair
         return transitionTask ?? Task.CompletedTask;
     }
 
-    internal void ReplaceReceivedCharacterData(CharacterData data)
+    /// <summary>
+    /// Confirmed pause means the other player is no longer sending data. Clear the baseline, because
+    /// it's no longer kept up to date by those updates.
+    ///
+    /// This is important for auto-pause. If someone gets auto-paused because of perf thresholds,
+    /// unpausing needs to not try to apply the same pre-pause data, or else they'll instantly get
+    /// paused again!
+    /// </summary>
+    internal Task EnterConfirmedPause()
     {
         lock (_receivedStateLock)
         {
-            ReplaceReceivedCharacterDataUnsafe(data);
-        }
-    }
-
-    internal void ClearReceivedCharacterData()
-    {
-        lock (_receivedStateLock)
-        {
-            _receivedState.Clear();
-            _lastReceivedCharacterData = null;
-            _lastReceivedCharacterDataDirty = false;
-            _lastReceivedUpdateType = PairInboundUpdateType.Full;
-            _lastReceivedDeltaHints = Array.Empty<PairInboundDeltaHint>();
-            _hasReceivedState = false;
-            _hasReceivedBaseline = false;
-            _pendingBeforeBaseline.Clear();
-        }
-
-        var clearedOverrides = !_forceOriginalTextureHashes.IsEmpty || !_forceOriginalModelHashes.IsEmpty;
-        _forceOriginalTextureHashes.Clear();
-        _forceOriginalModelHashes.Clear();
-        if (clearedOverrides)
-        {
-            Interlocked.Increment(ref _originalAssetOverrideVersion);
-        }
-    }
-
-    internal PairInboundDeltaState CreateReceivedDeltaSnapshot(IReadOnlyList<PairInboundDeltaHint> deltaHints)
-    {
-        lock (_receivedStateLock)
-        {
-            return _receivedState.CreateDeltaSnapshot(deltaHints);
-        }
-    }
-
-    private static PairInboundDeltaHint[] NormalizeDeltaHints(IReadOnlyList<PairInboundDeltaHint>? deltaHints)
-    {
-        if (deltaHints is not { Count: > 0 })
-        {
-            return Array.Empty<PairInboundDeltaHint>();
-        }
-
-        if (deltaHints is PairInboundDeltaHint[] array)
-        {
-            return array;
-        }
-
-        var normalized = new List<PairInboundDeltaHint>(deltaHints.Count);
-        var seen = new HashSet<PairInboundDeltaHint>();
-        foreach (var hint in deltaHints)
-        {
-            if (seen.Add(hint))
+            if (_inboundDesiredState.HasState)
             {
-                normalized.Add(hint);
+                _logger.LogDebug("Invalidating received baseline for {uid} because the pair is now paused", UserData.UID);
+                _inboundDesiredState = _inboundDesiredStateReducer.Clear();
             }
         }
 
-        return normalized.Count == 0 ? Array.Empty<PairInboundDeltaHint>() : [.. normalized];
+        _runtime.TryInvokeCachedPlayer(static handler => handler.InvalidateRemoteBaseline());
+        return SetRuntimePaused(true);
     }
 
-    private void MarkReceivedCharacterDataDirty()
+    internal bool TryCaptureReceivedState(out InboundDesiredState state)
     {
-        _hasReceivedState = true;
-        _lastReceivedCharacterDataDirty = true;
+        lock (_receivedStateLock)
+        {
+            state = _inboundDesiredState;
+            return _inboundDesiredState.HasState;
+        }
     }
 
     private CharacterData? GetOrCreateLastReceivedCharacterData()
     {
         lock (_receivedStateLock)
         {
-            if (!_lastReceivedCharacterDataDirty)
-            {
-                return _lastReceivedCharacterData;
-            }
-
-            _lastReceivedCharacterData = _receivedState.CreateCharacterDataSnapshot();
-            _lastReceivedCharacterDataDirty = false;
-            return _lastReceivedCharacterData;
+            return _inboundDesiredState.HasState
+                ? _characterSyncAlgebra.ExportFull(
+                    _characterSyncAlgebra.ApplyPatch(CharacterSyncAlgebra.Empty, _inboundDesiredState.Authority).Snapshot)
+                : null;
         }
     }
 
     public string SetOnlineState(OnlineUserIdentDto dto)
-        => _runtime.SetOnlineState(dto);
-
-    public void ReleaseCachedPlayer()
-        => _runtime.ReleaseCachedPlayer();
-
-    internal async Task ClearRuntimeDataAsync(string reason, CancellationToken cancellationToken)
     {
-        ClearReceivedCharacterData();
-        try
-        {
-            await _runtime.ClearCachedPlayerAsync(reason, cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            ClearReceivedCharacterData();
-        }
+        return _runtime.SetOnlineState(dto);
     }
 
-    public Task<bool> EnsureCachedPlayerAsync()
-        => _runtime.EnsureCachedPlayerAsync();
+    internal bool TryReleaseCachedPlayer(PairRuntimeLease lease)
+    {
+        return _runtime.TryReleaseCachedPlayer(lease);
+    }
+
+    internal Task ClearRuntimeEffectsAsync(string reason, CancellationToken cancellationToken = default)
+    {
+        return _runtime.ClearCachedPlayerAsync(reason, cancellationToken);
+    }
+
+    internal Task<bool> EnsureCachedPlayerAsync(CancellationToken cancellationToken = default)
+    {
+        return _runtime.EnsureCachedPlayerAsync(cancellationToken);
+    }
+
+    internal bool HasUnresolvedRuntimeLifetime => _runtime.HasUnresolvedRuntimeLifetime;
 
     public string? GetNote()
     {
@@ -574,7 +386,9 @@ public class Pair
     }
 
     public string GetPlayerNameHash()
-        => _runtime.GetCachedPlayerValue(static handler => handler.PlayerNameHash, string.Empty);
+    {
+        return _runtime.GetCachedPlayerValue(static handler => handler.PlayerNameHash, string.Empty);
+    }
 
     public bool HasAnyConnection()
     {
@@ -602,14 +416,12 @@ public class Pair
                 includePerformanceMetrics ? handler.LastAppliedDataTris : -1L,
                 includePerformanceMetrics ? handler.LastAppliedApproximateEffectiveTris : -1L,
                 includePerformanceMetrics ? handler.LastAppliedApproximateVRAMBytes : -1L,
-                includePerformanceMetrics ? handler.LastAppliedApproximateEffectiveVRAMBytes : -1L,
-                soundActivity);
+                includePerformanceMetrics ? handler.LastAppliedApproximateEffectiveVRAMBytes : -1L, soundActivity);
         }
     }
 
     internal void UpdatePersistentPair(UserFullPairDto userPair)
     {
-        ArgumentNullException.ThrowIfNull(userPair);
         if (!string.Equals(userPair.User.UID, _pairUid, StringComparison.Ordinal))
         {
             throw new InvalidOperationException($"Cannot replace pair {_pairUid} with user {userPair.User.UID}");
@@ -630,10 +442,7 @@ public class Pair
         _userPair = _userPair with { User = user };
     }
 
-    internal bool AddPersistentGroup(
-        string groupId,
-        UserPermissions ownPermissions,
-        UserPermissions otherPermissions)
+    internal bool AddPersistentGroup(string groupId, UserPermissions ownPermissions, UserPermissions otherPermissions)
     {
         if (UserPair.Groups.Contains(groupId, StringComparer.Ordinal))
         {
@@ -658,9 +467,7 @@ public class Pair
     }
 
     internal void SetPersistentPairState(
-        IndividualPairStatus status,
-        UserPermissions ownPermissions,
-        UserPermissions otherPermissions)
+        IndividualPairStatus status, UserPermissions ownPermissions, UserPermissions otherPermissions)
     {
         UserPair.IndividualPairStatus = status;
         _relationships.SetPersistent(ownPermissions, otherPermissions);
@@ -686,9 +493,7 @@ public class Pair
     }
 
     internal bool SetTemporaryState(
-        TemporarySyncSource sources,
-        UserPermissions ownPermissions,
-        UserPermissions otherPermissions)
+        TemporarySyncSource sources, UserPermissions ownPermissions, UserPermissions otherPermissions)
     {
         if (!_relationships.SetTemporary(sources, ownPermissions, otherPermissions))
         {
@@ -714,14 +519,8 @@ public class Pair
     }
 
     public void MarkOffline()
-        => _runtime.MarkOffline();
-
-    internal void MarkSessionUnavailable()
-        => _runtime.MarkSessionUnavailable();
-
-    public void SetNote(string note)
     {
-        _serverConfigurationManager.SetNoteForUid(UserData.UID, note);
+        _runtime.MarkOffline();
     }
 
     internal void RefreshRenderedSkeletonSnapshot()
@@ -734,9 +533,9 @@ public class Pair
         _runtime.TryInvokeCachedPlayer(static handler => handler.SetUploading(uploading: true));
     }
 
-    internal void LoadCachedCharacterData(CharacterData data)
+    private void ClearUploading()
     {
-        _runtime.TryInvokeCachedPlayer(handler => handler.LoadCachedCharacterData(data));
+        _runtime.TryInvokeCachedPlayer(static handler => handler.SetUploading(false));
     }
 
     internal void ClearRecentSoundActivity()
@@ -776,31 +575,14 @@ public class Pair
                 handler.GetApplyMetrics(),
                 handler.GetVisibilityDebugInfo(),
                 handler.GetHeightThresholdDebugInfo(),
-                handler.PenumbraCollectionId,
-                handler.LastKnownObjectIndex,
-                handler.GetDownloadManagerDiagnostics()),
+                handler.PenumbraCollectionId, handler.LastKnownObjectIndex, handler.GetDownloadManagerDiagnostics()),
             PairDebugInfo.Empty);
     }
 
-    private void ReplaceReceivedCharacterDataUnsafe(CharacterData data)
-    {
-        _receivedState.ReplaceWith(data);
-        _lastReceivedCharacterData = data.DeepClone();
-        _lastReceivedCharacterDataDirty = false;
-        _hasReceivedState = true;
-        _hasReceivedBaseline = true;
-        _pendingBeforeBaseline.Clear();
-    }
-
-    private T GetCachedPlayerValue<T>(Func<IPairHandler, T> selector, T fallback)
-        => _runtime.GetCachedPlayerValue(selector, fallback);
-
     internal bool TryLeaseCachedPlayer(out PairRuntimeLease lease)
-        => _runtime.TryLeaseCachedPlayer(out lease);
-
-    internal bool IsCurrentRuntimeHandler(IPairHandler handler)
-        => _runtime.IsCurrentHandler(handler);
-
+    {
+        return _runtime.TryLeaseCachedPlayer(out lease);
+    }
 }
 
 internal readonly record struct PairDisplayRuntimeState(

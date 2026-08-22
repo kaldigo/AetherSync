@@ -1,6 +1,14 @@
+using LightlessSync.WebAPI.SignalR;
 using System.Net;
 
 namespace LightlessSync.WebAPI.SignalR.Utils;
+
+public enum AuthFailureContext
+{
+    AuthenticationEndpoint,
+    OAuthMaintenanceEndpoint,
+    SignalRTransport
+}
 
 public enum AuthFailureKind
 {
@@ -8,9 +16,11 @@ public enum AuthFailureKind
     None,
     /// <summary>5xx, network/transport error, unknown status. Plugin should retry.</summary>
     Transient,
-    /// <summary>401 (EXCLUDING bans); session should be invalidated so user signs in again.</summary>
+
+    /// <summary>The authentication endpoint rejected the credentials; sign in again.</summary>
     Invalidate,
-    /// <summary>403, or a 401-with-ban-message. Cases where signing in again won't help.</summary>
+
+    /// <summary>A request that will not recover by retrying, such as a ban response.</summary>
     Reject,
 }
 
@@ -27,10 +37,15 @@ public sealed record AuthFailure(AuthFailureKind Kind, HttpStatusCode? Status, s
 /// </summary>
 public static class AuthFailureClassifier
 {
-    public static AuthFailure FromException(Exception? ex, string? bodyHint = null)
-        => FromResponse(ExtractStatus(ex), bodyHint);
+    public static AuthFailure FromException(Exception? ex, string? bodyHint = null,
+        AuthFailureContext context = AuthFailureContext.AuthenticationEndpoint)
+    {
+        var authFailure = ExtractAuthFailure(ex);
+        return authFailure ?? FromResponse(ExtractStatus(ex), bodyHint, context);
+    }
 
-    public static AuthFailure FromResponse(HttpStatusCode? status, string? body)
+    public static AuthFailure FromResponse(HttpStatusCode? status, string? body,
+        AuthFailureContext context = AuthFailureContext.AuthenticationEndpoint)
     {
         if (status is null)
             return new(AuthFailureKind.Transient, null, body);
@@ -39,16 +54,37 @@ public static class AuthFailureClassifier
         if (code >= 200 && code < 300)
             return new(AuthFailureKind.None, status, body);
 
-        return status switch
+        return (status, context) switch
         {
-            HttpStatusCode.Unauthorized when LooksLikeBanResponse(body)
+            (HttpStatusCode.Unauthorized, _) when LooksLikeBanResponse(body)
                 => new(AuthFailureKind.Reject, status, body),
-            HttpStatusCode.Unauthorized
+            (HttpStatusCode.Unauthorized, AuthFailureContext.SignalRTransport) => new AuthFailure(AuthFailureKind.Transient,
+                status, body),
+            (HttpStatusCode.Forbidden, AuthFailureContext.SignalRTransport) => new AuthFailure(AuthFailureKind.Transient,
+                status, body),
+            (HttpStatusCode.Forbidden, AuthFailureContext.OAuthMaintenanceEndpoint) => new AuthFailure(
+                AuthFailureKind.Transient, status, body),
+            (HttpStatusCode.Unauthorized, _)
                 => new(AuthFailureKind.Invalidate, status, body),
-            HttpStatusCode.Forbidden
+            (HttpStatusCode.Forbidden, _)
                 => new(AuthFailureKind.Reject, status, body),
             _ => new(AuthFailureKind.Transient, status, body),
         };
+    }
+
+    private static AuthFailure? ExtractAuthFailure(Exception? ex)
+    {
+        while (ex is not null)
+        {
+            if (ex is LightlessAuthFailureException auth)
+            {
+                return auth.Failure;
+            }
+
+            ex = ex.InnerException;
+        }
+
+        return null;
     }
 
     private static HttpStatusCode? ExtractStatus(Exception? ex)

@@ -1,3 +1,4 @@
+using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Plugin;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.PlayerData.Handlers;
@@ -11,50 +12,84 @@ using Penumbra.Api.IpcSubscribers;
 
 namespace LightlessSync.Interop.Ipc.Penumbra;
 
-public sealed class PenumbraRedraw : PenumbraBase
+public sealed class PenumbraRedraw(
+    ILogger logger,
+    IDalamudPluginInterface pluginInterface,
+    DalamudUtilService dalamudUtil,
+    LightlessMediator mediator,
+    RedrawManager redrawManager) : PenumbraBase(logger, dalamudUtil, mediator)
 {
-    private readonly RedrawManager _redrawManager;
-    private readonly RedrawObject _penumbraRedraw;
-    private readonly EventSubscriber<nint, int> _penumbraObjectIsRedrawn;
+    private readonly RedrawObject _penumbraRedraw = new(pluginInterface);
 
-    public PenumbraRedraw(
-        ILogger logger,
-        IDalamudPluginInterface pluginInterface,
-        DalamudUtilService dalamudUtil,
-        LightlessMediator mediator,
-        RedrawManager redrawManager) : base(logger, pluginInterface, dalamudUtil, mediator)
-    {
-        _redrawManager = redrawManager;
-
-        _penumbraRedraw = new RedrawObject(pluginInterface);
-        _penumbraObjectIsRedrawn = GameObjectRedrawn.Subscriber(pluginInterface, HandlePenumbraRedrawEvent);
-    }
-
-    public override string Name => "Penumbra.Redraw";
+    private readonly EventSubscriber<nint, int> _penumbraObjectIsRedrawn = GameObjectRedrawn.Subscriber(pluginInterface,
+        (objectAddress, objectTableIndex) =>
+            mediator.Publish(new PenumbraRedrawMessage(objectAddress, objectTableIndex, false)));
 
     public void CancelPendingRedraws()
-        => _redrawManager.Cancel();
-
-    public void RequestImmediateRedraw(int objectIndex, RedrawType redrawType)
     {
+        redrawManager.Cancel();
+    }
+
+    public bool TryRequestImmediateRedraw(int objectIndex, RedrawType redrawType)
+    {
+        using var profile = LightlessProfiler.Measure(ProfileZone.PairDirectRedrawRequest);
         if (!IsAvailable)
         {
-            return;
+            return false;
         }
 
         _penumbraRedraw.Invoke(objectIndex, redrawType);
+        return true;
+    }
+
+    public Task<bool> TryRequestImmediateRedrawAsync(int objectIndex, RedrawType redrawType, CancellationToken token)
+    {
+        return DalamudUtil.RunOnFrameworkAsync(() => TryRequestImmediateRedraw(objectIndex, redrawType), token);
     }
 
     public Task RedrawAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)
         => RedrawAsync(logger, handler, applicationId, shouldRedraw: null, token);
 
-    internal Task RedrawIfNeededAsync(
+    internal Task<bool> RunRedrawOperationAsync(
         ILogger logger,
-        GameObjectHandler handler,
-        Guid applicationId,
-        Func<bool> shouldRedraw,
+        GameObjectHandler handler, Guid applicationId, Func<ICharacter, bool> operation, CancellationToken token)
+    {
+        if (!IsAvailable || DalamudUtil.IsZoning)
+        {
+            return Task.FromResult(false);
+        }
+
+        return redrawManager.RunWithRedrawSlotAsync(
+            redrawToken => redrawManager.PenumbraRedrawInternalAsync(logger, handler, applicationId, operation, redrawToken),
+            token);
+    }
+
+    /// <summary>
+    /// Performs a hard redraw without acquiring another pair-apply permit.
+    /// It still waits for the target to become ready and for the redraw to finish.
+    /// </summary>
+    internal Task<bool> RunApplicationBoundRedrawOperationAsync(ILogger logger, GameObjectHandler handler,
+        Guid applicationId, Func<ICharacter, bool> operation, CancellationToken token)
+    {
+        if (!IsAvailable || DalamudUtil.IsZoning)
+        {
+            return Task.FromResult(false);
+        }
+
+        return redrawManager.PenumbraRedrawInternalAsync(logger, handler, applicationId, operation, token);
+    }
+
+    internal Task<PenumbraRedrawOperationResult> RunApplicationBoundRedrawOperationAsync(ILogger logger,
+        GameObjectHandler handler, Guid applicationId, Func<ICharacter, PenumbraRedrawOperationResult> operation,
         CancellationToken token)
-        => RedrawAsync(logger, handler, applicationId, shouldRedraw, token);
+    {
+        if (!IsAvailable || DalamudUtil.IsZoning)
+        {
+            return Task.FromResult(PenumbraRedrawOperationResult.Failed);
+        }
+
+        return redrawManager.PenumbraRedrawInternalAsync(logger, handler, applicationId, operation, token);
+    }
 
     private async Task RedrawAsync(
         ILogger logger,
@@ -68,8 +103,7 @@ public sealed class PenumbraRedraw : PenumbraBase
             return;
         }
 
-        await _redrawManager.RunWithRedrawSlotAsync(
-            redrawToken => _redrawManager.PenumbraRedrawInternalAsync(logger, handler, applicationId, chara =>
+        await RunRedrawOperationAsync(logger, handler, applicationId, chara =>
             {
                 if (shouldRedraw is not null && !shouldRedraw())
                 {
@@ -80,45 +114,8 @@ public sealed class PenumbraRedraw : PenumbraBase
                 logger.LogDebug("[{ApplicationId}] Calling on IPC: PenumbraRedraw", applicationId);
                 _penumbraRedraw.Invoke(chara.ObjectIndex, RedrawType.Redraw);
                 return true;
-            }, redrawToken),
-            token).ConfigureAwait(false);
-    }
-
-    public async Task<bool> RedrawDirectAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)
-    {
-        if (!IsAvailable)
-        {
-            logger.LogDebug("[{ApplicationId}] PenumbraRedrawDirect skipped: Penumbra IPC unavailable", applicationId);
-            return false;
-        }
-
-        if (DalamudUtil.IsZoning)
-        {
-            logger.LogDebug("[{ApplicationId}] PenumbraRedrawDirect skipped: zoning", applicationId);
-            return false;
-        }
-
-        token.ThrowIfCancellationRequested();
-        return await DalamudUtil.RunOnFrameworkThread(() =>
-        {
-            using var profile = LightlessProfiler.Measure(ProfileZone.PairDirectRedrawRequest);
-            if (!IpcTargetResolver.TryGetCharacter(handler, out var chara))
-            {
-                logger.LogDebug("[{ApplicationId}] PenumbraRedrawDirect skipped: redraw target is not a character ({Handler})", applicationId, handler);
-                return false;
-            }
-
-            logger.LogDebug("[{ApplicationId}] Calling on IPC: PenumbraRedrawDirect", applicationId);
-            _penumbraRedraw.Invoke(chara.ObjectIndex, RedrawType.Redraw);
-            return true;
-        }, token).ConfigureAwait(false);
-    }
-
-    private void HandlePenumbraRedrawEvent(IntPtr objectAddress, int objectTableIndex)
-        => Mediator.Publish(new PenumbraRedrawMessage(objectAddress, objectTableIndex, false));
-
-    protected override void HandleStateChange(IpcConnectionState previous, IpcConnectionState current)
-    {
+            }, token)
+            .ConfigureAwait(false);
     }
 
     public override void Dispose()

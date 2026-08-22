@@ -1,4 +1,3 @@
-using LightlessSync.API.Data;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.FileCache;
 using LightlessSync.PlayerData.Data;
@@ -26,23 +25,19 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
         public string ResolvedPath { get; }
     }
 
-    public readonly record struct ObjectSnapshot(
-        HashSet<FileReplacement> LocalReplacements,
-        List<FileReplacementData> ApiReplacements);
-
     private readonly FileCacheManager _fileCacheManager;
     private readonly Dictionary<ObjectKind, Dictionary<string, CachedReplacement>> _cachedReplacements = [];
     private readonly Lock _stateLock = new();
 
     public LocalPairModStateCache(
-        ILogger<LocalPairModStateCache> logger,
-        LightlessMediator mediator,
-        FileCacheManager fileCacheManager) : base(logger, mediator)
+        ILogger<LocalPairModStateCache> logger, LightlessMediator mediator, FileCacheManager fileCacheManager) : base(logger,
+        mediator)
     {
         _fileCacheManager = fileCacheManager;
 
         Mediator.Subscribe<TrackedModResourceObservedMessage>(this, HandleTrackedModResourceObserved);
-        Mediator.Subscribe<CreateCacheForObjectMessage>(this, msg => InvalidateObjectState(msg.ObjectToCreateFor.ObjectKind));
+        Mediator.Subscribe<CreateCacheForObjectMessage>(this,
+            msg => InvalidateObjectState(msg.ObjectToCreateFor.ObjectKind));
         Mediator.Subscribe<ClearCacheForObjectMessage>(this, msg => InvalidateObjectState(msg.ObjectToCreateFor.ObjectKind));
         Mediator.Subscribe<ClassJobChangedMessage>(this, msg =>
         {
@@ -77,8 +72,7 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
     }
 
     public void ReplaceObjectState(
-        ObjectKind objectKind,
-        IReadOnlyCollection<FileReplacement> replacements,
+        ObjectKind objectKind, IReadOnlyCollection<FileReplacement> replacements,
         IReadOnlySet<string> activeTransientGamePaths)
     {
         lock (_stateLock)
@@ -87,20 +81,18 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
         }
     }
 
-    public bool TryCaptureObjectSnapshot(ObjectKind objectKind, out ObjectSnapshot snapshot)
+    public bool TryCaptureObjectSnapshot(ObjectKind objectKind, IReadOnlySet<string>? activeTransientGamePaths,
+        out HashSet<FileReplacement> snapshot)
     {
         lock (_stateLock)
         {
             if (!_cachedReplacements.TryGetValue(objectKind, out var state))
             {
-                snapshot = default;
+                snapshot = [];
                 return false;
             }
 
-            var localReplacements = BuildLocalReplacements(state);
-            snapshot = new ObjectSnapshot(
-                localReplacements,
-                BuildApiReplacements(localReplacements));
+            snapshot = BuildLocalReplacements(state, activeTransientGamePaths);
             return true;
         }
     }
@@ -110,34 +102,6 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
         lock (_stateLock)
         {
             _cachedReplacements.Clear();
-        }
-    }
-
-    public void ReconcileObservedTransientPaths(ObjectKind objectKind, IReadOnlySet<string> activeTransientGamePaths)
-    {
-        lock (_stateLock)
-        {
-            if (!_cachedReplacements.TryGetValue(objectKind, out var state)
-                || state.Count == 0)
-            {
-                return;
-            }
-
-            foreach (var (key, entry) in state.ToArray())
-            {
-                foreach (var staleGamePath in entry.TransientManagedGamePaths
-                    .Where(gamePath => !activeTransientGamePaths.Contains(gamePath))
-                    .ToArray())
-                {
-                    entry.TransientManagedGamePaths.Remove(staleGamePath);
-                    entry.GamePaths.Remove(staleGamePath);
-                }
-
-                if (entry.GamePaths.Count == 0)
-                {
-                    state.Remove(key);
-                }
-            }
         }
     }
 
@@ -173,8 +137,7 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
         if (!replacement.IsFileSwap)
         {
             var hashesByPath = _fileCacheManager.GetFileHashesByPaths([replacement.ResolvedPath]);
-            if (!hashesByPath.TryGetValue(replacement.ResolvedPath, out var hash)
-                || string.IsNullOrEmpty(hash))
+            if (!hashesByPath.TryGetValue(replacement.ResolvedPath, out var hash) || string.IsNullOrEmpty(hash))
             {
                 if (message.IsTransientManaged)
                 {
@@ -196,7 +159,7 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
             }
             else
             {
-                string gamePath = FileReplacement.NormalizeGamePath(message.GamePath);
+                var gamePath = FileReplacement.NormalizeGamePath(message.GamePath);
                 if (GetMatchingObservedReplacement(state, replacement, gamePath) is { } entry)
                 {
                     SetTransientManaged(entry, gamePath, message.IsTransientManaged);
@@ -204,7 +167,8 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
                 }
 
                 RemoveGamePaths(state, replacement.GamePaths);
-                AddReplacement(state, replacement, replacement.GamePaths, message.IsTransientManaged ? replacement.GamePaths : null);
+                AddReplacement(state, replacement, replacement.GamePaths,
+                    message.IsTransientManaged ? replacement.GamePaths : null);
                 refreshTrackedState = message.IsTransientManaged;
             }
         }
@@ -220,10 +184,10 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
         FileReplacement replacement,
         string gamePath)
     {
-        string key = BuildReplacementKey(replacement.IsFileSwap, replacement.ResolvedPath);
-        return state.TryGetValue(key, out CachedReplacement? entry)
-            && entry.GamePaths.Contains(gamePath)
-            && (entry.IsFileSwap || string.Equals(entry.Hash, replacement.Hash, StringComparison.OrdinalIgnoreCase))
+        var key = BuildReplacementKey(replacement.IsFileSwap, replacement.ResolvedPath);
+        return state.TryGetValue(key, out var entry) &&
+               entry.GamePaths.Contains(gamePath) &&
+               (entry.IsFileSwap || string.Equals(entry.Hash, replacement.Hash, StringComparison.OrdinalIgnoreCase))
             ? entry
             : null;
     }
@@ -255,8 +219,7 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
     }
 
     private static void AddSeededReplacement(
-        Dictionary<string, CachedReplacement> state,
-        FileReplacement replacement,
+        Dictionary<string, CachedReplacement> state, FileReplacement replacement,
         IReadOnlySet<string> activeTransientGamePaths)
     {
         List<string>? transientManagedPaths = null;
@@ -274,9 +237,7 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
 
     private static void AddReplacement(
         Dictionary<string, CachedReplacement> state,
-        FileReplacement replacement,
-        IEnumerable<string> gamePaths,
-        IEnumerable<string>? transientManagedPaths)
+        FileReplacement replacement, IEnumerable<string> gamePaths, IEnumerable<string>? transientManagedPaths)
     {
         var key = BuildReplacementKey(replacement.IsFileSwap, replacement.ResolvedPath);
         if (!state.TryGetValue(key, out var entry))
@@ -306,9 +267,7 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
         }
     }
 
-    private static void RemoveGamePaths(
-        Dictionary<string, CachedReplacement>? state,
-        IEnumerable<string> gamePaths)
+    private static void RemoveGamePaths(Dictionary<string, CachedReplacement>? state, IEnumerable<string> gamePaths)
     {
         if (state is null || state.Count == 0)
         {
@@ -336,34 +295,13 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
         }
     }
 
-    private static List<FileReplacementData> BuildApiReplacements(IEnumerable<FileReplacement> localReplacements)
+    private static string BuildReplacementKey(bool isFileSwap, string resolvedPath)
     {
-        var fileReplacements = localReplacements
-            .Where(f => f.HasFileReplacement && !f.IsFileSwap)
-            .GroupBy(f => f.Hash, StringComparer.OrdinalIgnoreCase)
-            .Select(g => new FileReplacementData
-            {
-                GamePaths = g.SelectMany(f => f.GamePaths)
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .OrderBy(static path => path, StringComparer.OrdinalIgnoreCase)
-                    .ToArray(),
-                Hash = g.First().Hash,
-            })
-            .OrderBy(static replacement => replacement.Hash, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        fileReplacements.AddRange(localReplacements
-            .Where(f => f.IsFileSwap)
-            .Select(f => f.ToFileReplacementDto())
-            .OrderBy(static replacement => replacement.FileSwapPath, StringComparer.OrdinalIgnoreCase));
-
-        return fileReplacements;
+        return $"{(isFileSwap ? "swap" : "file")}:{resolvedPath}";
     }
 
-    private static string BuildReplacementKey(bool isFileSwap, string resolvedPath)
-        => $"{(isFileSwap ? "swap" : "file")}:{resolvedPath}";
-
-    private static HashSet<FileReplacement> BuildLocalReplacements(Dictionary<string, CachedReplacement>? state)
+    private static HashSet<FileReplacement> BuildLocalReplacements(Dictionary<string, CachedReplacement>? state,
+        IReadOnlySet<string>? activeTransientGamePaths = null)
     {
         if (state is null || state.Count == 0)
         {
@@ -373,10 +311,16 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
         var localReplacements = new HashSet<FileReplacement>(FileReplacementComparer.Instance);
         foreach (var entry in state.Values.OrderBy(static entry => entry.ResolvedPath, StringComparer.Ordinal))
         {
-            var replacement = new FileReplacement([.. entry.GamePaths], entry.ResolvedPath)
+            var gamePaths = activeTransientGamePaths is null
+                ? entry.GamePaths
+                : entry.GamePaths.Where(gamePath =>
+                    !entry.TransientManagedGamePaths.Contains(gamePath) || activeTransientGamePaths.Contains(gamePath));
+            var replacement = new FileReplacement([.. gamePaths], entry.ResolvedPath) { Hash = entry.Hash };
+            if (replacement.GamePaths.Count == 0)
             {
-                Hash = entry.Hash,
-            };
+                continue;
+            }
+
             localReplacements.Add(replacement);
         }
 

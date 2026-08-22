@@ -1,5 +1,6 @@
 ﻿using Dalamud.Plugin;
 using Dalamud.Plugin.Ipc;
+using LightlessSync.API.Data.Enum;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
@@ -7,119 +8,87 @@ using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Interop.Ipc;
 
-public sealed class IpcCallerHeels : IpcServiceBase
+public sealed class IpcCallerHeels : IpcServiceBase, ISimpleHeelsCharacterIpc
 {
-    private static readonly IpcServiceDescriptor HeelsDescriptor = new("SimpleHeels", "Simple Heels", new Version(0, 0, 0, 0));
-
-    private readonly ILogger<IpcCallerHeels> _logger;
-    private readonly LightlessMediator _lightlessMediator;
     private readonly DalamudUtilService _dalamudUtil;
     private readonly ICallGateSubscriber<(int, int)> _heelsGetApiVersion;
     private readonly ICallGateSubscriber<string> _heelsGetOffset;
-    private readonly ICallGateSubscriber<string, object?> _heelsOffsetUpdate;
     private readonly ICallGateSubscriber<int, string, object?> _heelsRegisterPlayer;
     private readonly ICallGateSubscriber<int, object?> _heelsUnregisterPlayer;
 
-    public IpcCallerHeels(ILogger<IpcCallerHeels> logger, IDalamudPluginInterface pi, DalamudUtilService dalamudUtil, LightlessMediator lightlessMediator)
-        : base(logger, lightlessMediator, pi, HeelsDescriptor)
+    public IpcCallerHeels(ILogger<IpcCallerHeels> logger, IDalamudPluginInterface pi, DalamudUtilService dalamudUtil,
+        LightlessMediator lightlessMediator) : base(logger, lightlessMediator, pi,
+        new IpcServiceDescriptor("SimpleHeels", "Simple Heels", new Version(0, 0, 0, 0)))
     {
-        _logger = logger;
-        _lightlessMediator = lightlessMediator;
         _dalamudUtil = dalamudUtil;
         _heelsGetApiVersion = pi.GetIpcSubscriber<(int, int)>("SimpleHeels.ApiVersion");
         _heelsGetOffset = pi.GetIpcSubscriber<string>("SimpleHeels.GetLocalPlayer");
         _heelsRegisterPlayer = pi.GetIpcSubscriber<int, string, object?>("SimpleHeels.RegisterPlayer");
         _heelsUnregisterPlayer = pi.GetIpcSubscriber<int, object?>("SimpleHeels.UnregisterPlayer");
-        _heelsOffsetUpdate = pi.GetIpcSubscriber<string, object?>("SimpleHeels.LocalChanged");
-
-        _heelsOffsetUpdate.Subscribe(HeelsOffsetChange);
+        SubscribeIpc(pi.GetIpcSubscriber<string, object?>("SimpleHeels.LocalChanged"), HeelsOffsetChange);
 
         CheckAPI();
     }
+
     protected override IpcConnectionState EvaluateState()
     {
-        var state = base.EvaluateState();
-        if (state != IpcConnectionState.Available)
-        {
-            return state;
-        }
-
-        try
-        {
-            return _heelsGetApiVersion.InvokeFunc() is { Item1: 2, Item2: >= 1 }
+        return EvaluateAvailableState(() => _heelsGetApiVersion.InvokeFunc() is { Item1: 2, Item2: >= 1 }
                 ? IpcConnectionState.Available
-                : IpcConnectionState.VersionMismatch;
-        }
-        catch (Exception ex)
+                : IpcConnectionState.VersionMismatch);
+    }
+
+    protected override void OnConnectionStateChanged(IpcConnectionState previous, IpcConnectionState current)
+    {
+        base.OnConnectionStateChanged(previous, current);
+        if (current == IpcConnectionState.Available)
         {
-            _logger.LogDebug(ex, "Failed to query SimpleHeels API version");
-            return IpcConnectionState.Error;
+            Mediator.Publish(new CharacterIntegrationReadyMessage(PairChangeType.Heels));
+        }
+        else if (CharacterIntegrationIpcState.IsMissingOrDisabled(current))
+        {
+            Mediator.Publish(new CharacterIntegrationDisabledMessage(PairChangeType.Heels));
         }
     }
 
-    private void HeelsOffsetChange(string offset)
+    private void HeelsOffsetChange(string _)
     {
-        _lightlessMediator.Publish(new HeelsOffsetMessage());
+        Mediator.Publish(new HeelsOffsetMessage());
     }
 
-    public async Task<string> GetOffsetAsync()
+    ValueTask<string> ISimpleHeelsCharacterIpc.CaptureOffsetAsync(CancellationToken cancellationToken)
     {
-        if (!APIAvailable) return string.Empty;
-        return await _dalamudUtil.RunOnFrameworkThread(_heelsGetOffset.InvokeFunc).ConfigureAwait(false);
+        return new ValueTask<string>(CaptureAuthoritativeAsync(async () =>
+            {
+                var offset = await _dalamudUtil.RunOnFrameworkThread(_heelsGetOffset.InvokeFunc).ConfigureAwait(false);
+                if (string.IsNullOrEmpty(offset))
+                {
+                    throw new InvalidOperationException("SimpleHeels returned no data for the local player.");
+                }
+
+                return offset;
+            })
+            .WaitAsync(cancellationToken));
     }
 
-    public async Task RestoreOffsetForPlayerAsync(IntPtr character, CancellationToken cancellationToken = default)
+    bool ISimpleHeelsCharacterIpc.TryRestoreOnFrameworkThread(int objectIndex)
     {
-        if (!APIAvailable) return;
-        await _dalamudUtil.RunOnFrameworkThread(
-            () => RestoreOffsetForPlayerOnFrameworkThread(character),
-            cancellationToken).ConfigureAwait(false);
-    }
-
-    public async Task SetOffsetForPlayerAsync(IntPtr character, string data)
-    {
-        if (!APIAvailable) return;
-        await _dalamudUtil.RunOnFrameworkThread(() => SetOffsetForPlayerOnFrameworkThread(character, data)).ConfigureAwait(false);
-    }
-
-    internal void RestoreOffsetForPlayerOnFrameworkThread(IntPtr character)
-    {
-        if (!APIAvailable) return;
-
-        if (!IpcTargetResolver.TryGetGameObjectIndex(_dalamudUtil, character, out var objectIndex))
-            return;
-
-        _logger.LogTrace("Restoring Heels data to {chara}", character.ToString("X"));
-        _heelsUnregisterPlayer.InvokeAction(objectIndex);
-    }
-
-    internal void SetOffsetForPlayerOnFrameworkThread(IntPtr character, string data)
-    {
-        if (!APIAvailable) return;
-
-        if (!IpcTargetResolver.TryGetGameObjectIndex(_dalamudUtil, character, out var objectIndex))
-            return;
-
-        if (string.IsNullOrWhiteSpace(data))
+        return CallIpcOr(() =>
         {
-            _logger.LogTrace("Restoring Heels data to {chara}", character.ToString("X"));
+            _dalamudUtil.EnsureIsOnFramework();
+            Logger.LogTrace("Restoring Heels data for object index {objectIndex}", objectIndex);
             _heelsUnregisterPlayer.InvokeAction(objectIndex);
-        }
-        else
-        {
-            _logger.LogTrace("Applying Heels data to {chara}", character.ToString("X"));
-            _heelsRegisterPlayer.InvokeAction(objectIndex, data);
-        }
+            return true;
+        }, false, "Could not restore Heels data for object index {objectIndex}", objectIndex);
     }
 
-    protected override void Dispose(bool disposing)
+    bool ISimpleHeelsCharacterIpc.TryApplyOnFrameworkThread(int objectIndex, string data)
     {
-        base.Dispose(disposing);
-        if (!disposing)
+        return CallIpcOr(() =>
         {
-            return;
-        }
-
-        _heelsOffsetUpdate.Unsubscribe(HeelsOffsetChange);
+            _dalamudUtil.EnsureIsOnFramework();
+            Logger.LogTrace("Applying Heels data for object index {objectIndex}", objectIndex);
+            _heelsRegisterPlayer.InvokeAction(objectIndex, data);
+            return true;
+        }, false, "Could not apply Heels data for object index {objectIndex}", objectIndex);
     }
 }

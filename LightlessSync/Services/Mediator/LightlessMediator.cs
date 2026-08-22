@@ -1,45 +1,42 @@
-﻿using LightlessSync.LightlessConfiguration;
-using LightlessSync.Services.Diagnostics.Profiling;
-using Microsoft.Extensions.Hosting;
-using Microsoft.Extensions.Logging;
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using System.Reflection;
 using System.Text;
 using System.Threading.Channels;
+using LightlessSync.LightlessConfiguration;
+using LightlessSync.Services.Diagnostics.Profiling;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Services.Mediator;
 
-public sealed class LightlessMediator : IHostedService
+public sealed class LightlessMediator(
+    ILogger<LightlessMediator> logger,
+    PerformanceCollectorService performanceCollector,
+    LightlessConfigService lightlessConfigService) : IHostedService
 {
     private readonly Lock _addRemoveLock = new();
     private readonly ConcurrentDictionary<object, DateTime> _lastErrorTime = [];
-    private readonly ILogger<LightlessMediator> _logger;
     private readonly CancellationTokenSource _queueCts = new();
-    private readonly Channel<MessageBase> _messageChannel = Channel.CreateUnbounded<MessageBase>(new UnboundedChannelOptions()
-    {
-        SingleReader = true,
-        SingleWriter = false,
-    });
-    private readonly PerformanceCollectorService _performanceCollector;
-    private readonly LightlessConfigService _lightlessConfigService;
+
+    private readonly Channel<(MessageBase Message, IMediatorExecutionGuard? Guard)> _messageChannel =
+        Channel.CreateUnbounded<(MessageBase, IMediatorExecutionGuard?)>(
+            new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
     private readonly ConcurrentDictionary<Type, HashSet<SubscriberAction>> _subscriberDict = [];
     private readonly ConcurrentDictionary<Type, SubscriberAction[]> _subscriberCache = [];
     private readonly TaskCompletionSource _processQueueStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly ConcurrentDictionary<Type, Action<IReadOnlyList<SubscriberAction>, MessageBase>> _executeDelegates = new();
+
+    private readonly ConcurrentDictionary<Type, Action<IReadOnlyList<SubscriberAction>, MessageBase>> _executeDelegates =
+        new();
     private Task? _queueTask;
-    public LightlessMediator(ILogger<LightlessMediator> logger, PerformanceCollectorService performanceCollector, LightlessConfigService lightlessConfigService)
-    {
-        _logger = logger;
-        _performanceCollector = performanceCollector;
-        _lightlessConfigService = lightlessConfigService;
-    }
 
     public void PrintSubscriberInfo()
     {
         foreach (var subscriber in _subscriberDict.SelectMany(c => c.Value.Select(v => v.Subscriber))
-            .DistinctBy(p => p).OrderBy(p => p.GetType().FullName, StringComparer.Ordinal).ToList())
+                     .DistinctBy(p => p)
+                     .OrderBy(p => p.GetType().FullName, StringComparer.Ordinal)
+                     .ToList())
         {
-            _logger.LogInformation("Subscriber {type}: {sub}", subscriber.GetType().Name, subscriber.ToString());
+            logger.LogInformation("Subscriber {type}: {sub}", subscriber.GetType().Name, subscriber.ToString());
             StringBuilder sb = new();
             sb.Append("=> ");
             foreach (var item in _subscriberDict.Where(item => item.Value.Any(v => v.Subscriber == subscriber)).ToList())
@@ -48,8 +45,8 @@ public sealed class LightlessMediator : IHostedService
             }
 
             if (!string.Equals(sb.ToString(), "=> ", StringComparison.Ordinal))
-                _logger.LogInformation("{sb}", sb.ToString());
-            _logger.LogInformation("---");
+                logger.LogInformation("{sb}", sb.ToString());
+            logger.LogInformation("---");
         }
     }
 
@@ -61,16 +58,16 @@ public sealed class LightlessMediator : IHostedService
         }
         else
         {
-            _messageChannel.Writer.TryWrite(message);
+            _messageChannel.Writer.TryWrite((message, MediatorExecutionScope.Capture()));
         }
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
-        _logger.LogInformation("Starting LightlessMediator");
+        logger.LogInformation("Starting LightlessMediator");
         _queueTask = RunQueueAsync(_queueCts.Token);
 
-        _logger.LogInformation("Started LightlessMediator");
+        logger.LogInformation("Started LightlessMediator");
 
         return Task.CompletedTask;
     }
@@ -96,18 +93,31 @@ public sealed class LightlessMediator : IHostedService
             var reader = _messageChannel.Reader;
             while (await reader.WaitToReadAsync(token).ConfigureAwait(false))
             {
-                HashSet<MessageBase> processedMessages = [];
-                while (reader.TryRead(out var message))
+                HashSet<(MessageBase, MediatorExecutionLifetime?)> processedMessages = [];
+                while (reader.TryRead(out var queuedMessage))
                 {
-                    if (!processedMessages.Add(message)) { continue; }
+                    var message = queuedMessage.Message;
 
-                    ExecuteMessage(message);
+                    if (queuedMessage.Guard is { } guard)
+                    {
+                        guard.TryRun(() =>
+                        {
+                            if (processedMessages.Add((message, guard.Lifetime)))
+                            {
+                                ExecuteMessage(message);
+                            }
+                        });
+                    }
+                    else if (processedMessages.Add((message, null)))
+                    {
+                        ExecuteMessage(message);
+                    }
                 }
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            _logger.LogInformation("LightlessMediator stopped");
+            logger.LogInformation("LightlessMediator stopped");
         }
     }
 
@@ -142,8 +152,7 @@ public sealed class LightlessMediator : IHostedService
     {
         lock (_addRemoveLock)
         {
-
-            _logger.LogDebug("unsubscribed from {num}", _subscriberDict.Count);
+            logger.LogDebug("unsubscribed from {num}", _subscriberDict.Count);
             foreach (Type kvp in _subscriberDict.Select(k => k.Key))
             {
                 int unSubbed = _subscriberDict[kvp]?.RemoveWhere(p => p.Subscriber == subscriber) ?? 0;
@@ -159,7 +168,7 @@ public sealed class LightlessMediator : IHostedService
     {
         using var profile = LightlessProfiler.Measure(ProfileZone.MediatorDispatch);
         var msgType = message.GetType();
-        if (!_subscriberDict.TryGetValue(msgType, out HashSet<SubscriberAction>? subscribers) || subscribers == null || subscribers.Count == 0)
+        if (!_subscriberDict.TryGetValue(msgType, out var subscribers) || subscribers.Count == 0)
             return;
 
         if (!_subscriberCache.TryGetValue(msgType, out var cached))
@@ -195,8 +204,8 @@ public sealed class LightlessMediator : IHostedService
     private Action<IReadOnlyList<SubscriberAction>, MessageBase> CreateExecutor(Type messageType)
     {
         var method = GetType()
-            .GetMethod(nameof(CreateExecutorGeneric), BindingFlags.Public | BindingFlags.Instance)?
-            .MakeGenericMethod(messageType);
+            .GetMethod(nameof(CreateExecutorGeneric), BindingFlags.Public | BindingFlags.Instance)
+            ?.MakeGenericMethod(messageType);
 
         if (method == null)
             throw new InvalidOperationException($"Unable to create executor for {messageType.Name}");
@@ -217,10 +226,11 @@ public sealed class LightlessMediator : IHostedService
         {
             try
             {
-                if (_lightlessConfigService.Current.LogPerformance && !skipPerf)
+                if (lightlessConfigService.Current.LogPerformance && !skipPerf)
                 {
                     var isSameThread = message.KeepThreadContext ? "$" : string.Empty;
-                    _performanceCollector.LogPerformance(this, $"{isSameThread}Execute>{message.GetType().Name}+{subscriber.Subscriber.GetType().Name}>{subscriber.Subscriber}",
+                    performanceCollector.LogPerformance(this,
+                        $"{isSameThread}Execute>{message.GetType().Name}+{subscriber.Subscriber.GetType().Name}>{subscriber.Subscriber}",
                         () => ((Action<T>)subscriber.Action).Invoke(message));
                 }
                 else
@@ -230,10 +240,11 @@ public sealed class LightlessMediator : IHostedService
             }
             catch (Exception ex)
             {
-                if (_lastErrorTime.TryGetValue(subscriber, out var lastErrorTime) && lastErrorTime.Add(TimeSpan.FromSeconds(10)) > DateTime.UtcNow)
+                if (_lastErrorTime.TryGetValue(subscriber, out var lastErrorTime) &&
+                    lastErrorTime.Add(TimeSpan.FromSeconds(10)) > DateTime.UtcNow)
                     continue;
 
-                _logger.LogError(ex.InnerException ?? ex, "Error executing {type} for subscriber {subscriber}",
+                logger.LogError(ex.InnerException ?? ex, "Error executing {type} for subscriber {subscriber}",
                     message.GetType().Name, subscriber.Subscriber.GetType().Name);
                 _lastErrorTime[subscriber] = DateTime.UtcNow;
             }
@@ -242,19 +253,13 @@ public sealed class LightlessMediator : IHostedService
 
     public void StartQueueProcessing()
     {
-        _logger.LogInformation("Starting Message Queue Processing");
+        logger.LogInformation("Starting Message Queue Processing");
         _processQueueStarted.TrySetResult();
     }
 
-    public sealed class SubscriberAction
+    public sealed class SubscriberAction(IMediatorSubscriber subscriber, object action)
     {
-        public SubscriberAction(IMediatorSubscriber subscriber, object action)
-        {
-            Subscriber = subscriber;
-            Action = action;
-        }
-
-        public object Action { get; }
-        public IMediatorSubscriber Subscriber { get; }
+        public object Action { get; } = action;
+        public IMediatorSubscriber Subscriber { get; } = subscriber;
     }
 }

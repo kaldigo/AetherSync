@@ -46,7 +46,6 @@ public sealed class ImageAssetService : IDisposable
     public ImageAsset GetEmbedded(string key, Func<byte[]> loadBytes)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(key);
-        ArgumentNullException.ThrowIfNull(loadBytes);
 
         string assetKey = $"embedded:{key}";
         RegisterSource(assetKey, ImageAssetSource.Embedded(loadBytes), replace: false);

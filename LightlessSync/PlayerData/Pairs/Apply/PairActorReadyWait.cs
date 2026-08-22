@@ -6,52 +6,31 @@ using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.PlayerData.Pairs;
 
-/// <summary> shared actor ready wait used by player and owned object apply paths </summary>
+/// <summary>Waits up to a timeout for the same player object to become ready for apply.</summary>
 internal readonly record struct PairActorReadyWaitRequest(
     Guid ApplicationId,
     GameObjectHandler Handler,
     int TotalTimeoutMs,
     int DrawTimeoutMs,
-    int FullyLoadedTimeoutMs,
-    bool RequireFullyLoaded,
     string Context,
     TimeSpan PollInterval,
-    bool WaitWhileZoning,
-    Func<bool>? CanContinue);
+    bool WaitWhileZoning);
 
 internal static class PairActorReadyWait
 {
     public static async Task<bool> WaitAsync(
         ILogger logger,
         DalamudUtilService dalamudUtil,
-        ActorObjectService actorObjectService,
-        ActorDrawReadinessService actorDrawReadiness,
-        PairActorReadyWaitRequest request,
-        CancellationToken token)
-    {
-        return await WaitForHandlerAsync(logger, dalamudUtil, actorObjectService, actorDrawReadiness, request, token).ConfigureAwait(false);
-    }
-
-    private static async Task<bool> WaitForHandlerAsync(
-        ILogger logger,
-        DalamudUtilService dalamudUtil,
-        ActorObjectService actorObjectService,
         ActorDrawReadinessService actorDrawReadiness,
         PairActorReadyWaitRequest request,
         CancellationToken token)
     {
         var timeoutAt = Environment.TickCount64 + Math.Max(1, request.TotalTimeoutMs);
         var addressChangeCount = 0;
-        var fullyLoadedFailCount = 0;
         var zeroAddressPollCount = 0;
         var zoningPollCount = 0;
         while (!token.IsCancellationRequested)
         {
-            if (request.CanContinue is not null && !request.CanContinue())
-            {
-                return false;
-            }
-
             if (request.WaitWhileZoning && dalamudUtil.ShouldBlockPairApplyDuringLoadScreen)
             {
                 zoningPollCount++;
@@ -95,27 +74,10 @@ internal static class PairActorReadyWait
             var currentAddress = request.Handler.Address;
             if (drawCompleted && currentAddress == expectedAddress)
             {
-                if (!request.RequireFullyLoaded)
+                if (request.Handler.Address == currentAddress)
                 {
                     return true;
                 }
-
-                var fullyLoadedStepTimeoutMs = Math.Min(Math.Min(request.FullyLoadedTimeoutMs, 1000), GetRemainingMs(timeoutAt));
-                bool fullyLoaded;
-                using (OperationTimingProfile.MeasureCurrent("draw.fully_loaded"))
-                {
-                    fullyLoaded = await actorObjectService
-                        .WaitForFullyLoadedAsync(currentAddress, token, fullyLoadedStepTimeoutMs)
-                        .ConfigureAwait(false);
-                }
-
-                if (fullyLoaded && request.Handler.Address == currentAddress)
-                {
-                    return true;
-                }
-
-                fullyLoadedFailCount++;
-                OperationTimingProfile.CountCurrent("draw.fully_loaded_retry");
                 currentAddress = request.Handler.Address;
             }
 
@@ -129,15 +91,13 @@ internal static class PairActorReadyWait
 
             if (Environment.TickCount64 >= timeoutAt)
             {
-                logger.LogDebug("[{applicationId}] {context} timed out waiting for ready state on {handler} addr=0x{address:X} (zeroPolls={zeroPolls}, zoningPolls={zoningPolls}, addressChanges={addressChanges}, fullyLoadedRetries={fullyLoadedRetries})",
+                logger.LogDebug(
+                    "[{applicationId}] {context} timed out waiting for ready state on {handler} addr=0x{address:X} (zeroPolls={zeroPolls}, zoningPolls={zoningPolls}, addressChanges={addressChanges})",
                     request.ApplicationId,
                     request.Context,
                     request.Handler,
                     (long)expectedAddress,
-                    zeroAddressPollCount,
-                    zoningPollCount,
-                    addressChangeCount,
-                    fullyLoadedFailCount);
+                    zeroAddressPollCount, zoningPollCount, addressChangeCount);
                 return false;
             }
 

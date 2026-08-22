@@ -4189,7 +4189,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
         public DownloadProgress(FileDownloadStatus status, long? reportIntervalTicks = null)
         {
-            _status = status ?? throw new ArgumentNullException(nameof(status));
+            _status = status;
             _reportIntervalTicks = reportIntervalTicks ?? DefaultReportIntervalTicks;
         }
 

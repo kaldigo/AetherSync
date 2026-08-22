@@ -18,6 +18,41 @@ namespace LightlessSync.WebAPI;
 #pragma warning disable MA0040
 public partial class ApiController
 {
+    internal Task<bool> TryPushSelectedCharacterData(CharacterData data, List<UserData> recipients)
+    {
+        return PushCharacterData(data, recipients);
+    }
+
+    internal Task<bool> TryPushSelectedVisualBatch(PairOutboundDto<PairVisualDeltaDto> dto)
+    {
+        return TryPairPushVisualDelta(dto);
+    }
+
+    internal Task<bool> TryPushSelectedMods(UserModDataMessageDto dto)
+    {
+        return TryPairPushModDelta(dto);
+    }
+
+    internal Task<bool> TryPushSelectedCharacterData(ApiConnectionSession session, CharacterData data,
+        List<UserData> recipients, CancellationToken cancellationToken)
+    {
+        return TryPushSelectedCharacterDataExactAsync(session, data, recipients, cancellationToken);
+    }
+
+    internal Task<bool> TryPushSelectedVisualBatch(ApiConnectionSession session, PairOutboundDto<PairVisualDeltaDto> dto,
+        CancellationToken cancellationToken)
+    {
+        return TryPushPairSyncPayloadExactAsync(session, nameof(PairPushVisualDelta), dto.Recipients, dto, cancellationToken,
+            "visual delta");
+    }
+
+    internal Task<bool> TryPushSelectedMods(ApiConnectionSession session, UserModDataMessageDto dto,
+        CancellationToken cancellationToken)
+    {
+        return TryPushPairSyncPayloadExactAsync(session, nameof(PairPushModDelta), dto.Recipients, dto, cancellationToken,
+            "mod delta");
+    }
+
     public async Task<bool> PushCharacterData(
         CharacterData data,
         List<UserData> visibleCharacters)
@@ -394,6 +429,48 @@ public partial class ApiController
         }, new(StringComparer.Ordinal)));
     }
 
+    private async Task<bool> TryUserSetPairPermissionsAsync(ApiConnectionSession session, UserPermissionsDto userPermissions,
+        CancellationToken cancellationToken)
+    {
+        List<string> trackedPauseRequestUids = [];
+        try
+        {
+            if (!ReferenceEquals(session, ConnectionSession))
+            {
+                return false;
+            }
+
+            var dto = new BulkPermissionsDto(
+                new Dictionary<string, UserPermissions>(StringComparer.Ordinal)
+                {
+                    { userPermissions.User.UID, userPermissions.Permissions }
+                }, new Dictionary<string, GroupUserPreferredPermissions>(StringComparer.Ordinal));
+            trackedPauseRequestUids = TrackBulkPauseRequests(dto);
+            await session.InvokeAsync(nameof(SetBulkPermissions), [dto], cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException ex)
+        {
+            CancelTrackedPauseRequests(trackedPauseRequestUids);
+            if (IsExpectedConnectionCancellation())
+            {
+                Logger.LogDebug(ex, "Set permissions cancelled during connection shutdown");
+            }
+            else
+            {
+                Logger.LogWarning(ex, "Set permissions cancelled");
+            }
+
+            return false;
+        }
+        catch (Exception ex)
+        {
+            CancelTrackedPauseRequests(trackedPauseRequestUids);
+            Logger.LogWarning(ex, "Failed to set permissions");
+            return false;
+        }
+    }
+
     private List<string> TrackBulkPauseRequests(BulkPermissionsDto dto)
     {
         var trackedUids = new HashSet<string>(StringComparer.Ordinal);
@@ -497,6 +574,52 @@ public partial class ApiController
         }
 
         return await TryUserPushDataAsync(new UserCharaDataMessageDto(visibleCharacters, character, censusDto)).ConfigureAwait(false);
+    }
+
+    private async Task<bool> TryPushSelectedCharacterDataExactAsync(ApiConnectionSession session, CharacterData character,
+        List<UserData> recipients, CancellationToken cancellationToken)
+    {
+        if (recipients.Count == 0)
+        {
+            return false;
+        }
+
+        CensusDataDto? censusDto = null;
+        if (_serverManager.SendCensusData && _lastCensus != null)
+        {
+            censusDto = new CensusDataDto((ushort)_dalamudUtil.GetWorldId(), _lastCensus.RaceId, _lastCensus.TribeId,
+                _lastCensus.Gender);
+        }
+
+        Logger.LogInformation("Pushing character data for {hash} to {charas}", character.DataHash.Value,
+            string.Join(", ", recipients.Select(static recipient => recipient.AliasOrUID)));
+        return await TryPushPairSyncPayloadExactAsync(session, nameof(UserPushData), recipients,
+                new UserCharaDataMessageDto(recipients, character, censusDto), cancellationToken, "full character data")
+            .ConfigureAwait(false);
+    }
+
+    private async Task<bool> TryPushPairSyncPayloadExactAsync<T>(ApiConnectionSession session, string method,
+        List<UserData> recipients, T payload, CancellationToken cancellationToken, string description) where T : notnull
+    {
+        if (recipients.Count == 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            await session.InvokeAsync(method, [payload], cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception exception) when (IsMissingHubRoute(exception))
+        {
+            Logger.LogDebug("Pair {description} route unavailable on server", description);
+            return false;
+        }
     }
 
     private async Task<bool> TryUserPushDataAsync(UserCharaDataMessageDto dto)

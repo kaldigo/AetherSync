@@ -37,8 +37,6 @@ public sealed class AssetProcessingQueue : IDisposable
         string? label = null,
         AssetProcessingPriority priority = AssetProcessingPriority.Background)
     {
-        if (work is null) throw new ArgumentNullException(nameof(work));
-
         var completion = new TaskCompletionSource<object?>(
             TaskCreationOptions.RunContinuationsAsynchronously);
 

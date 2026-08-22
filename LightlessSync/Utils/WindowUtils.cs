@@ -14,7 +14,7 @@ public sealed class WindowBuilder
 
     private WindowBuilder(Window window)
     {
-        _window = window ?? throw new ArgumentNullException(nameof(window));
+        _window = window;
     }
 
     public static WindowBuilder For(Window window) => new(window);
@@ -136,7 +136,7 @@ public static class WindowUtils
             ServerState.Forbidden => string.IsNullOrEmpty(authFailureMessage)
                 ? "The server didn't accept this account. The linked Discord or XIVAuth account may no longer be available, or access to this server may have been restricted. Check your linked account, or contact a moderator if this is unexpected."
                 : authFailureMessage + "\n\nIf this is unexpected, contact a moderator.",
-            ServerState.Offline => "Your selected Lightless server is currently offline.",
+            ServerState.Offline => "The connection to your selected Lightless server is currently unavailable.",
             ServerState.VersionMisMatch =>
                 "Your plugin or the server you are connecting to is out of date. Please update your plugin now. If you already did so, contact the server provider to update their server to the latest version.",
             ServerState.RateLimited => "You are rate limited for (re)connecting too often. Disconnect, wait 10 minutes and try again.",

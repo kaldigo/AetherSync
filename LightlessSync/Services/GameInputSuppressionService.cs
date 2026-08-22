@@ -119,8 +119,6 @@ internal sealed unsafe class GameInputSuppressionService : IGameInputSuppression
 
     public IGameInputSuppressionLease BeginKeyboardSuppression(IEnumerable<SeVirtualKey> keys)
     {
-        ArgumentNullException.ThrowIfNull(keys);
-
         var normalizedKeys = keys
             .Where(static key => key != SeVirtualKey.NO_KEY)
             .Distinct()

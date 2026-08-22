@@ -8,7 +8,7 @@ public abstract class MediatorSubscriberBase : IMediatorSubscriber
     {
         Logger = logger;
 
-        Logger.LogTrace("Creating {type} ({this})", GetType().Name, this);
+        Logger.LogTrace("Creating {type}", GetType().Name);
         Mediator = mediator;
     }
 

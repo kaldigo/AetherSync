@@ -1,125 +1,77 @@
-using LightlessSync.API.Data;
 using LightlessSync.API.Data.Enum;
+using LightlessSync.PlayerData.Integrations;
 
 namespace LightlessSync.PlayerData.Pairs;
 
-/// <summary> typed player apply state with lazy compatibility export </summary>
-internal sealed class PairPlayerApplyState
+/// <summary>Fields already applied to the player, plus a snapshot rebuilt for comparison and redraw planning.</summary>
+internal readonly record struct PairPlayerAcknowledgedState(CharacterSyncPatch Patch, CharacterSyncSnapshot Snapshot);
+
+internal sealed class PairPlayerApplyState(CharacterSyncAlgebra algebra)
 {
-    private readonly Lock _stateLock = new();
-    private readonly PairLiveState _liveState = new();
+    private CharacterSyncPatch _acknowledged = CharacterSyncPatch.Empty;
+    private readonly Dictionary<PairChangeType, CharacterSyncSnapshot> _deferredDesiredSnapshots = [];
 
-    private CharacterData? _compatibilitySnapshot;
-    private bool _hasState;
+    public bool HasState => !_acknowledged.IsEmpty;
 
-    public bool HasState
+    public PairPlayerAcknowledgedState CaptureAcknowledged()
     {
-        get
+        return new PairPlayerAcknowledgedState(_acknowledged,
+            algebra.ApplyPatch(CharacterSyncAlgebra.Empty, _acknowledged).Snapshot);
+    }
+
+    public bool IsFieldCurrent(CharacterSyncSnapshot appliedSnapshot, PairChangeType type)
+    {
+        var acknowledged = CaptureAcknowledged();
+        return acknowledged.Patch.Fields.Any(field => field.Type == type) &&
+               !algebra.HasPlayerRealizationDifference(acknowledged.Snapshot, appliedSnapshot, type);
+    }
+
+    public void ClearApplied()
+    {
+        _acknowledged = CharacterSyncPatch.Empty;
+        _deferredDesiredSnapshots.Clear();
+    }
+
+    public PairChangeType Invalidate(PairChangeType types)
+    {
+        _acknowledged = _acknowledged.Remove(_acknowledged.Fields.Where(field => types.Has(field.Type)));
+        foreach (var type in types.EnumerateInOrder())
         {
-            lock (_stateLock)
-            {
-                return _hasState;
-            }
+            _deferredDesiredSnapshots.Remove(type);
+        }
+
+        return types;
+    }
+
+    public void ApplySuccessfulFields(CharacterSyncSnapshot desired, PairChangeType types)
+    {
+        var selected = algebra.EnumerateBindings(types)
+            .SelectMany(field =>
+                field.ObjectKinds
+                    .Where(objectKind => objectKind == ObjectKind.Player || field.Type == PairChangeType.ModdedPaths)
+                    .Select(objectKind => new CharacterFieldKey(field.Type, objectKind)));
+        var patch = algebra.CreatePatch(desired, selected);
+        _acknowledged = _acknowledged.Overlay(patch);
+        ForgetDeferred(types);
+    }
+
+    public void Defer(PairChangeType type, CharacterSyncSnapshot desiredSnapshot)
+    {
+        _deferredDesiredSnapshots[type] = desiredSnapshot;
+    }
+
+    public void ForgetDeferred(PairChangeType types)
+    {
+        foreach (var type in types.EnumerateInOrder())
+        {
+            _deferredDesiredSnapshots.Remove(type);
         }
     }
 
-    public string? CurrentDataHash
+    public bool ShouldAttempt(PairChangeType type, CharacterSyncSnapshot desiredSnapshot, bool forceReplay = false)
     {
-        get
-        {
-            lock (_stateLock)
-            {
-                return _hasState ? _liveState.ComputeCompatibilityDataHash() : null;
-            }
-        }
-    }
-
-    public void Clear()
-    {
-        lock (_stateLock)
-        {
-            _liveState.Clear();
-            _compatibilitySnapshot = null;
-            _hasState = false;
-        }
-    }
-
-    public void ReplaceWith(CharacterData data)
-    {
-        lock (_stateLock)
-        {
-            ReplaceWithUnsafe(data);
-        }
-    }
-
-    public CharacterData CreateCompatibilitySnapshot(bool clone = true)
-    {
-        lock (_stateLock)
-        {
-            if (!_hasState)
-            {
-                return new CharacterData();
-            }
-
-            _compatibilitySnapshot ??= _liveState.CreateCharacterDataSnapshot();
-            return clone ? _liveState.CreateCharacterDataSnapshot() : _compatibilitySnapshot;
-        }
-    }
-
-    public CharacterData CreateComparableSnapshot(Action<CharacterData> normalizeComparableData)
-    {
-        var snapshot = CreateCompatibilitySnapshot(clone: true);
-        normalizeComparableData(snapshot);
-        return snapshot;
-    }
-
-    public string? ComputeProjectedDataHash(PairInboundUpdate inboundUpdate)
-    {
-        lock (_stateLock)
-        {
-            if (!CanProjectUnsafe(inboundUpdate))
-            {
-                return null;
-            }
-
-            var projectedState = CreateProjectedStateUnsafe(inboundUpdate);
-            return projectedState.ComputeCompatibilityDataHash();
-        }
-    }
-
-    public IReadOnlyList<ObjectKind> GetFileReplacementKinds()
-    {
-        lock (_stateLock)
-        {
-            return _hasState ? _liveState.GetFileReplacementKinds() : Array.Empty<ObjectKind>();
-        }
-    }
-
-    private bool CanProjectUnsafe(PairInboundUpdate inboundUpdate)
-        => _hasState
-            || inboundUpdate.CharacterData is not null
-            || inboundUpdate.DeltaState is { IsEmpty: false };
-
-    private void ReplaceWithUnsafe(CharacterData data)
-    {
-        _liveState.ReplaceWith(data);
-        _compatibilitySnapshot = _liveState.CreateCharacterDataSnapshot();
-        _hasState = true;
-    }
-
-    private PairLiveState CreateProjectedStateUnsafe(PairInboundUpdate inboundUpdate)
-    {
-        var projected = _hasState ? _liveState.CreateClone() : new PairLiveState();
-
-        if (inboundUpdate.CharacterData is not null)
-        {
-            projected.ReplaceWith(inboundUpdate.CharacterData);
-        }
-        else if (inboundUpdate.DeltaState is { IsEmpty: false } deltaState)
-        {
-            projected.ApplyInboundDelta(deltaState);
-        }
-
-        return projected;
+        return forceReplay ||
+               !_deferredDesiredSnapshots.TryGetValue(type, out var deferredDesired) ||
+               algebra.HasPlayerRealizationDifference(deferredDesired, desiredSnapshot, type);
     }
 }

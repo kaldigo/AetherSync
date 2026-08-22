@@ -13,7 +13,7 @@ using Microsoft.Extensions.Logging;
 using System.Collections.Immutable;
 namespace LightlessSync.Services;
 
-public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
+public sealed class CharacterAnalyzer : DisposableMediatorSubscriberBase
 {
     private static readonly IReadOnlyDictionary<ObjectKind, List<FileReplacementData>> EmptyFileReplacements
         = new Dictionary<ObjectKind, List<FileReplacementData>>();
@@ -24,8 +24,9 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
     private readonly Dictionary<ObjectKind, List<FileReplacementData>> _currentFileReplacements = [];
     private readonly Dictionary<ObjectKind, List<LocalFileReplacementData>> _currentLocalFileReplacements = [];
     private readonly SemaphoreSlim _baseAnalysisGate = new(1, 1);
+    private readonly RuntimeScopeWorkTracker _workTracker = new();
     private CancellationTokenSource? _analysisCts;
-    private CancellationTokenSource _baseAnalysisCts = new();
+    private CancellationTokenSource? _baseAnalysisCts;
     private CharacterAnalysisSummary _latestSummary = CharacterAnalysisSummary.Empty;
 
     public CharacterAnalyzer(
@@ -36,57 +37,58 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
         ILocalCharacterDataSnapshotProvider localCharacterDataSnapshotProvider)
         : base(logger, mediator)
     {
-        Mediator.Subscribe<LocalCharacterDataSnapshotUpdatedMessage>(this, HandleLocalCharacterDataSnapshotUpdated);
-        Mediator.Subscribe<ModelDecimationCompletedMessage>(this, (msg) =>
-        {
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await RefreshEntryByHashAsync(msg.Hash, msg.SourcePath, CancellationToken.None, force: true).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    Logger.LogWarning(ex, "Failed to refresh model analysis for {Hash}", msg.Hash);
-                }
-            });
-        });
+        Mediator.Subscribe<LocalOutboundStateCommittedMessage>(this, HandleLocalOutboundStateCommitted);
+        Mediator.Subscribe<ModelDecimationCompletedMessage>(this, HandleModelDecimationCompleted);
         _fileCacheManager = fileCacheManager;
         _localCharacterDataSnapshotProvider = localCharacterDataSnapshotProvider;
         _xivDataAnalyzer = modelAnalyzer;
     }
 
     public int CurrentFile { get; internal set; }
-    public bool IsAnalysisRunning => _analysisCts != null;
+    public bool IsAnalysisRunning => Volatile.Read(ref _analysisCts) is not null;
     public int TotalFiles { get; internal set; }
     internal Dictionary<ObjectKind, Dictionary<string, FileDataEntry>> LastAnalysis { get; } = [];
     public CharacterAnalysisSummary LatestSummary => _latestSummary;
+
     public void CancelAnalyze()
     {
-        _analysisCts?.CancelDispose();
-        _analysisCts = null;
+        Cancel(Interlocked.Exchange(ref _analysisCts, null));
     }
-    public async Task ComputeAnalysis(bool print = true, bool recalculate = false)
+
+    public Task ComputeAnalysis(bool print = true, bool recalculate = false)
     {
+        return _workTracker.TryRun(token => ComputeAnalysisCoreAsync(print, recalculate, token), out var worker)
+            ? worker
+            : Task.CompletedTask;
+    }
+
+    private async Task ComputeAnalysisCoreAsync(bool print, bool recalculate, CancellationToken shutdownToken)
+    {
+        using var analysisCts = new CancellationTokenSource();
+        Cancel(Interlocked.Exchange(ref _analysisCts, analysisCts));
+        using var linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(analysisCts.Token, shutdownToken);
+        var cancelToken = linkedCancellation.Token;
+        var scanHalted = false;
+
         Logger.LogDebug("=== Calculating Character Analysis ===");
-        _analysisCts = _analysisCts?.CancelRecreate() ?? new();
-        var cancelToken = _analysisCts.Token;
-        var allFiles = LastAnalysis.SelectMany(v => v.Value.Select(d => d.Value)).ToList();
-
-        var remaining = allFiles.Where(c => !c.IsComputed || recalculate).ToList();
-
-        if (remaining.Count == 0)
-            return;
-
-        TotalFiles = remaining.Count;
-        CurrentFile = 0;
-
-        Logger.LogDebug("=== Computing {amount} remaining files ===", remaining.Count);
-
-        Mediator.Publish(new HaltScanMessage(nameof(CharacterAnalyzer)));
-
         try
         {
+            var allFiles = LastAnalysis.SelectMany(static value => value.Value.Select(static data => data.Value)).ToList();
+            var remaining = allFiles.Where(file => !file.IsComputed || recalculate).ToList();
+
+            if (remaining.Count == 0)
+            {
+                return;
+            }
+
+            TotalFiles = remaining.Count;
+            CurrentFile = 0;
+
+            Logger.LogDebug("=== Computing {amount} remaining files ===", remaining.Count);
+
+            Mediator.Publish(new HaltScanMessage(nameof(CharacterAnalyzer)));
+            scanHalted = true;
+
             foreach (var file in remaining)
             {
                 cancelToken.ThrowIfCancellationRequested();
@@ -112,20 +114,40 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
         }
         finally
         {
-            Mediator.Publish(new ResumeScanMessage(nameof(CharacterAnalyzer)));
+            if (scanHalted)
+            {
+                Mediator.Publish(new ResumeScanMessage(nameof(CharacterAnalyzer)));
+            }
+
+            Interlocked.CompareExchange(ref _analysisCts, null, analysisCts);
         }
 
         RecalculateSummary();
         Mediator.Publish(new CharacterDataAnalyzedMessage());
-        _analysisCts.CancelDispose();
-        _analysisCts = null;
         if (print) PrintAnalysis();
     }
 
-    public void Dispose()
+    public Task ShutdownAsync()
     {
-        _analysisCts.CancelDispose();
-        _baseAnalysisCts.CancelDispose();
+        return _workTracker.ShutdownAsync();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        base.Dispose(disposing);
+        if (!disposing)
+        {
+            return;
+        }
+
+        try
+        {
+            _workTracker.Dispose();
+        }
+        finally
+        {
+            _baseAnalysisGate.Dispose();
+        }
     }
 
     public async Task UpdateFileEntriesAsync(IEnumerable<string> filePaths, CancellationToken token, bool force = false)
@@ -189,22 +211,57 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
         }
     }
 
-    private void HandleLocalCharacterDataSnapshotUpdated(LocalCharacterDataSnapshotUpdatedMessage message)
+    private void HandleLocalOutboundStateCommitted(LocalOutboundStateCommittedMessage message)
     {
         if (!message.FileReplacementsInvalidated)
         {
             return;
         }
 
-        _baseAnalysisCts = _baseAnalysisCts.CancelRecreate();
-        var token = _baseAnalysisCts.Token;
-        _ = Task.Run(() => ProcessLocalCharacterDataSnapshotUpdateAsync(message, token));
+        var refreshCancellation = new CancellationTokenSource();
+        Cancel(Interlocked.Exchange(ref _baseAnalysisCts, refreshCancellation));
+        if (!_workTracker.TryRun(token => ProcessLocalCharacterDataSnapshotUpdateAsync(message, refreshCancellation, token),
+                refreshCancellation.Token, out _))
+        {
+            Interlocked.CompareExchange(ref _baseAnalysisCts, null, refreshCancellation);
+            refreshCancellation.CancelDispose();
+        }
     }
 
-    private async Task ProcessLocalCharacterDataSnapshotUpdateAsync(
-        LocalCharacterDataSnapshotUpdatedMessage message,
+    private static void Cancel(CancellationTokenSource? cancellation)
+    {
+        try
+        {
+            cancellation?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private void HandleModelDecimationCompleted(ModelDecimationCompletedMessage message)
+    {
+        _workTracker.TryRun(async token =>
+        {
+            try
+            {
+                await RefreshEntryByHashAsync(message.Hash, message.SourcePath, token, true).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+            }
+            catch (Exception exception)
+            {
+                Logger.LogWarning(exception, "Failed to refresh model analysis for {Hash}", message.Hash);
+            }
+        }, out _);
+    }
+
+    private async Task ProcessLocalCharacterDataSnapshotUpdateAsync(LocalOutboundStateCommittedMessage message,
+        CancellationTokenSource refreshCancellation,
         CancellationToken token)
     {
+        using var ownedRefreshCancellation = refreshCancellation;
         var enteredGate = false;
         try
         {
@@ -214,12 +271,6 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
             var snapshot = _localCharacterDataSnapshotProvider.CurrentSnapshot;
             var fileReplacements = snapshot?.FileReplacements ?? EmptyFileReplacements;
             var localFileReplacements = _localCharacterDataSnapshotProvider.CurrentLocalFileReplacements;
-
-            if (message.IsReseed || message.ChangedObjectKinds.Count == 0)
-            {
-                await ApplyFullFileStateAsync(fileReplacements, localFileReplacements, token).ConfigureAwait(false);
-                return;
-            }
 
             await ApplyChangedObjectFileStateAsync(fileReplacements, localFileReplacements, message.ChangedObjectKinds, token).ConfigureAwait(false);
         }
@@ -237,6 +288,8 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
             {
                 _baseAnalysisGate.Release();
             }
+
+            Interlocked.CompareExchange(ref _baseAnalysisCts, null, refreshCancellation);
         }
     }
 
@@ -338,63 +391,6 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
         {
             await UpdateFileEntriesAsync(new[] { sourcePath }, token, force).ConfigureAwait(false);
         }
-    }
-
-    private async Task ApplyFullFileStateAsync(
-        IReadOnlyDictionary<ObjectKind, List<FileReplacementData>> fileReplacements,
-        IReadOnlyDictionary<ObjectKind, List<LocalFileReplacementData>> localFileReplacements,
-        CancellationToken token)
-    {
-        if (HaveEqualFileReplacementMaps(_currentFileReplacements, fileReplacements)
-            && HaveEqualLocalFileReplacementMaps(_currentLocalFileReplacements, localFileReplacements))
-        {
-            return;
-        }
-
-        var nextFileReplacements = new Dictionary<ObjectKind, List<FileReplacementData>>();
-        var nextAnalysis = new Dictionary<ObjectKind, Dictionary<string, FileDataEntry>>();
-
-        foreach (var (objectKind, replacements) in fileReplacements)
-        {
-            token.ThrowIfCancellationRequested();
-
-            var replacementCopy = CloneFileReplacementData(replacements);
-            if (replacementCopy.Count == 0)
-            {
-                continue;
-            }
-
-            nextFileReplacements[objectKind] = replacementCopy;
-            localFileReplacements.TryGetValue(objectKind, out var localReplacements);
-            var analysis = await BuildFileDataEntriesAsync(replacementCopy, localReplacements ?? [], token).ConfigureAwait(false);
-            if (analysis.Count > 0)
-            {
-                nextAnalysis[objectKind] = analysis;
-            }
-        }
-
-        token.ThrowIfCancellationRequested();
-
-        _currentFileReplacements.Clear();
-        foreach (var (objectKind, replacements) in nextFileReplacements)
-        {
-            _currentFileReplacements[objectKind] = replacements;
-        }
-
-        _currentLocalFileReplacements.Clear();
-        foreach (var (objectKind, replacements) in localFileReplacements)
-        {
-            _currentLocalFileReplacements[objectKind] = CloneLocalFileReplacementData(replacements);
-        }
-
-        LastAnalysis.Clear();
-        foreach (var (objectKind, analysis) in nextAnalysis)
-        {
-            LastAnalysis[objectKind] = analysis;
-        }
-
-        RecalculateSummary();
-        Mediator.Publish(new CharacterDataAnalyzedMessage());
     }
 
     private async Task ApplyChangedObjectFileStateAsync(
@@ -770,40 +766,6 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
         }
 
         return grouped;
-    }
-
-    private static bool HaveEqualFileReplacementMaps(
-        IReadOnlyDictionary<ObjectKind, List<FileReplacementData>> currentReplacements,
-        IReadOnlyDictionary<ObjectKind, List<FileReplacementData>> newReplacements)
-    {
-        foreach (var objectKind in Enum.GetValues<ObjectKind>())
-        {
-            currentReplacements.TryGetValue(objectKind, out var currentList);
-            newReplacements.TryGetValue(objectKind, out var newList);
-            if (!HaveEqualFileReplacementSets(currentList, newList))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private static bool HaveEqualLocalFileReplacementMaps(
-        IReadOnlyDictionary<ObjectKind, List<LocalFileReplacementData>> currentReplacements,
-        IReadOnlyDictionary<ObjectKind, List<LocalFileReplacementData>> newReplacements)
-    {
-        foreach (var objectKind in Enum.GetValues<ObjectKind>())
-        {
-            currentReplacements.TryGetValue(objectKind, out var currentList);
-            newReplacements.TryGetValue(objectKind, out var newList);
-            if (!HaveEqualLocalFileReplacementSets(currentList, newList))
-            {
-                return false;
-            }
-        }
-
-        return true;
     }
 
     private static bool HaveEqualFileReplacementSets(

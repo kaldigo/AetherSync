@@ -86,7 +86,7 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
         _configService = configService;
         _mediator = mediator;
         _pairUiService = pairUiService;
-        _uiBuilder = pluginInterface.UiBuilder ?? throw new ArgumentNullException(nameof(pluginInterface));
+        _uiBuilder = pluginInterface.UiBuilder;
         _lastRenderer = _configService.Current.LightfinderLabelRenderer;
     }
 

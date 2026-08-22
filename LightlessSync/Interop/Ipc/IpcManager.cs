@@ -10,8 +10,8 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
 {
     private static readonly TimeSpan ApiStateCheckInterval = TimeSpan.FromSeconds(10);
 
-    private bool _wasInitialized;
     private int _nextPeriodicApiStateCheckIndex;
+    private bool _criticalPluginsReady;
     private readonly IDalamudPluginInterface _pluginInterface;
     private readonly PerformanceCollectorService _performanceCollector;
     private readonly IIpcService[] _ipcServices;
@@ -28,10 +28,9 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
         IpcCallerHonorific honorificIpc,
         IpcCallerMoodles moodlesIpc,
         IpcCallerPetNames ipcCallerPetNames,
-        IpcCallerBrio ipcCallerBrio,
-        IpcCallerLifestream ipcCallerLifestream,
-        IDalamudPluginInterface pluginInterface,
-        PerformanceCollectorService performanceCollector) : base(logger, mediator)
+        IpcCallerPulsar pulsarIpc,
+        IpcCallerBrio ipcCallerBrio, IpcCallerLifestream ipcCallerLifestream, IEnumerable<IIpcService> ipcServices,
+        IDalamudPluginInterface pluginInterface, PerformanceCollectorService performanceCollector) : base(logger, mediator)
     {
         _pluginInterface = pluginInterface;
         _performanceCollector = performanceCollector;
@@ -43,32 +42,17 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
         Honorific = honorificIpc;
         Moodles = moodlesIpc;
         PetNames = ipcCallerPetNames;
+        Pulsar = pulsarIpc;
         Brio = ipcCallerBrio;
         Lifestream = ipcCallerLifestream;
-        _ipcServices =
-        [
-            Penumbra,
-            Glamourer,
-            Heels,
-            LivePose,
-            CustomizePlus,
-            Honorific,
-            Moodles,
-            PetNames,
-            Brio,
-            Lifestream,
-        ];
+        _ipcServices = ipcServices.ToArray();
         _periodicApiStateChecks = _ipcServices.Select(static service => new PeriodicIpcCheck(service)).ToArray();
         _pluginInterface.ActivePluginsChanged += OnActivePluginsChanged;
 
-        _wasInitialized = Initialized;
-        if (_wasInitialized)
-        {
-            Mediator.Publish(new PenumbraInitializedMessage());
-        }
+        PublishCriticalReadyIfNeeded();
 
-        Mediator.Subscribe<DelayedFrameworkUpdateMessage>(this, (_) =>
-            _performanceCollector.LogPerformance(this, $"DelayedFrameworkUpdate", PeriodicApiStateCheck));
+        Mediator.Subscribe<DelayedFrameworkUpdateMessage>(this,
+            (_) => _performanceCollector.LogPerformance(this, $"DelayedFrameworkUpdate", PeriodicApiStateCheck));
 
         ScheduleInitialPeriodicChecks();
     }
@@ -83,6 +67,7 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
     public IpcCallerPenumbra Penumbra { get; }
     public IpcCallerMoodles Moodles { get; }
     public IpcCallerPetNames PetNames { get; }
+    public IpcCallerPulsar Pulsar { get; }
     public IpcCallerBrio Brio { get; }
     public IpcCallerLifestream Lifestream { get; }
 
@@ -92,12 +77,13 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
         {
             ["initialized"] = Initialized,
             ["services"] = _ipcServices.Select(s => new Dictionary<string, object?>
-            {
-                ["name"] = s.Descriptor.DisplayName,
-                ["minimumVersion"] = s.Descriptor.MinimumVersion.ToString(),
-                ["state"] = s.State.ToString(),
-                ["available"] = s.APIAvailable,
-            }).ToList(),
+                {
+                    ["name"] = s.Descriptor.DisplayName,
+                    ["minimumVersion"] = s.Descriptor.MinimumVersion.ToString(),
+                    ["state"] = s.State.ToString(),
+                    ["available"] = s.APIAvailable
+                })
+                .ToList()
         };
     }
 
@@ -112,7 +98,7 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
 
         _performanceCollector.LogPerformance(this, $"DelayedFrameworkUpdate>{check.Name}", check.Check);
         check.ScheduleNext(now);
-        PublishInitializedIfNeeded();
+        PublishCriticalReadyIfNeeded();
     }
 
     private void ScheduleInitialPeriodicChecks()
@@ -156,15 +142,15 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
         return null;
     }
 
-    private void PublishInitializedIfNeeded()
+    private void PublishCriticalReadyIfNeeded()
     {
-        var initialized = Initialized;
-        if (initialized && !_wasInitialized)
+        var ready = Initialized;
+        if (ready && !_criticalPluginsReady)
         {
-            Mediator.Publish(new PenumbraInitializedMessage());
+            Mediator.Publish(new CriticalPluginsReadyMessage());
         }
 
-        _wasInitialized = initialized;
+        _criticalPluginsReady = ready;
     }
 
     protected override void Dispose(bool disposing)
@@ -185,7 +171,9 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
         public string Name { get; } = $"{service.Descriptor.DisplayName} API";
 
         public bool IsDue(long now)
-            => now >= _nextDueTick;
+        {
+            return now >= _nextDueTick;
+        }
 
         public void Check()
         {
@@ -200,16 +188,19 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
         }
 
         public void ScheduleNext(long now)
-            => _nextDueTick = now + (long)ApiStateCheckInterval.TotalMilliseconds;
+        {
+            _nextDueTick = now + (long)ApiStateCheckInterval.TotalMilliseconds;
+        }
 
         public void ScheduleNextAt(long tick)
-            => _nextDueTick = tick;
+        {
+            _nextDueTick = tick;
+        }
 
         public void ScheduleFullCheckNow()
         {
             _forceFullCheck = true;
             _nextDueTick = Environment.TickCount64;
         }
-
     }
 }

@@ -5,6 +5,7 @@ using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.FileCache;
 using LightlessSync.UI.FreyjaUI;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 using System.Globalization;
@@ -14,7 +15,7 @@ using System.Text.Json;
 
 namespace LightlessSync.UI.Settings.Tabs;
 
-public sealed class DiagnosticsSettingsTab
+internal sealed class DiagnosticsSettingsTab : IDisposable
 {
     private static readonly string[] _sectionOrder =
     [
@@ -26,6 +27,7 @@ public sealed class DiagnosticsSettingsTab
 
     private readonly SettingsContext _ctx;
     private readonly IProgress<(int, int, FileCacheEntity)> _diagValidationProgress;
+    private readonly RuntimeScopeWorkTracker _workTracker;
 
     private CancellationTokenSource? _diagValidationCts;
     private Task<List<FileCacheManager.ValidationFailure>>? _diagValidationTask;
@@ -40,9 +42,10 @@ public sealed class DiagnosticsSettingsTab
     private string? _doctorResult = null;
     private string? _doctorStatus = null;
 
-    public DiagnosticsSettingsTab(SettingsContext ctx)
+    public DiagnosticsSettingsTab(SettingsContext ctx, RuntimeScopeWorkTracker workTracker)
     {
         _ctx = ctx;
+        _workTracker = workTracker;
         _diagValidationProgress = new Progress<(int, int, FileCacheEntity)>(v => _diagCurrentProgress = v);
     }
 
@@ -106,18 +109,16 @@ public sealed class DiagnosticsSettingsTab
     }
 
 
-    public void OnOpen()
-    {
-        _diagSpeedTestCts = new();
-    }
-
     public void OnClose()
     {
         _diagDownloadServersTask = null;
-        _diagSpeedTestTask = null;
         _diagSpeedTestCts?.Cancel();
-        _diagSpeedTestCts?.Dispose();
-        _diagSpeedTestCts = null;
+    }
+
+    public void Dispose()
+    {
+        Interlocked.Exchange(ref _diagValidationCts, null)?.Dispose();
+        Interlocked.Exchange(ref _diagSpeedTestCts, null)?.Dispose();
     }
 
     public void Draw(ref string lastTab, string? unifiedSection = null)
@@ -361,10 +362,14 @@ public sealed class DiagnosticsSettingsTab
             SetCardContentStart(contentStartX);
             if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Check, "Start File Storage Validation"))
             {
-                _diagValidationCts?.Cancel();
-                _diagValidationCts?.Dispose();
-                _diagValidationCts = new CancellationTokenSource();
-                _diagValidationTask = Task.Run(() => _ctx.FileCacheManager.ValidateLocalIntegrity(_diagValidationProgress, _diagValidationCts.Token));
+                _diagValidationCts = _diagValidationCts.CancelRecreate();
+                var validationToken = _diagValidationCts.Token;
+                if (!_workTracker.TryRun(
+                        token => _ctx.FileCacheManager.ValidateLocalIntegrity(_diagValidationProgress, token),
+                        validationToken, out _diagValidationTask))
+                {
+                    _diagValidationTask = null;
+                }
             }
         }
 
@@ -428,21 +433,25 @@ public sealed class DiagnosticsSettingsTab
             SetCardContentStart(contentStartX);
             if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Trash, "Clear local storage") && UiSharedService.CtrlPressed())
             {
-                _ = Task.Run(() =>
+                _workTracker.TryRun(token =>
                 {
                     foreach (var file in Directory.GetFiles(_ctx.ConfigService.Current.CacheFolder))
                     {
+                        token.ThrowIfCancellationRequested();
                         try { File.Delete(file); }
-                        catch (IOException) {}
+                        catch (IOException) { }
                     }
 
                     foreach (var directory in Directory.GetDirectories(_ctx.ConfigService.Current.CacheFolder))
                     {
-                        try { Directory.Delete(directory, recursive: true); }
-                        catch (IOException) {}
-                        catch (UnauthorizedAccessException) {}
+                        token.ThrowIfCancellationRequested();
+                        try { Directory.Delete(directory, true); }
+                        catch (IOException) { }
+                        catch (UnauthorizedAccessException) { }
                     }
-                });
+
+                    return Task.CompletedTask;
+                }, out _);
             }
         }
 
@@ -467,7 +476,7 @@ public sealed class DiagnosticsSettingsTab
             SetCardContentStart(contentStartX);
             if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Sync, "Update Download Server List"))
             {
-                _diagDownloadServersTask = GetDownloadServerList();
+                _workTracker.TryRun(GetDownloadServerList, out _diagDownloadServersTask);
             }
         }
 
@@ -483,8 +492,9 @@ public sealed class DiagnosticsSettingsTab
                 SetCardContentStart(contentStartX);
                 if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.ArrowRight, "Start Speed Test##diag"))
                 {
-                    _diagSpeedTestTask = RunSpeedTest(_diagDownloadServersTask.Result!,
-                        _diagSpeedTestCts?.Token ?? CancellationToken.None);
+                    _diagSpeedTestCts = _diagSpeedTestCts.CancelRecreate();
+                    _workTracker.TryRun(token => RunSpeedTest(_diagDownloadServersTask.Result!, token),
+                        _diagSpeedTestCts.Token, out _diagSpeedTestTask);
                 }
             }
             else if (!_diagSpeedTestTask.IsCompleted)
@@ -495,8 +505,6 @@ public sealed class DiagnosticsSettingsTab
                 if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Ban, "Cancel Speed Test##diag"))
                 {
                     _diagSpeedTestCts?.Cancel();
-                    _diagSpeedTestCts?.Dispose();
-                    _diagSpeedTestCts = new();
                 }
             }
 
@@ -531,7 +539,7 @@ public sealed class DiagnosticsSettingsTab
             if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.FileArchive, "Generate Diagnostics Report"))
             {
                 _diagnosticsReportResult = null;
-                _diagnosticsReportTask = GenerateDiagnosticsReportAsync();
+                _workTracker.TryRun(_ => GenerateDiagnosticsReportAsync(), out _diagnosticsReportTask);
             }
         }
 
@@ -586,7 +594,7 @@ public sealed class DiagnosticsSettingsTab
             {
                 _doctorResult = null;
                 _doctorStatus = null;
-                _doctorTask = RunDoctorAsync();
+                _workTracker.TryRun(RunDoctorAsync, out _doctorTask);
             }
         }
 
@@ -691,16 +699,17 @@ public sealed class DiagnosticsSettingsTab
         return speedTestResults;
     }
 
-    private async Task<List<string>?> GetDownloadServerList()
+    private async Task<List<string>?> GetDownloadServerList(CancellationToken token)
     {
         try
         {
             var result = await _ctx.FileTransferOrchestrator.SendRequestAsync(HttpMethod.Get,
-                    new Uri(_ctx.FileTransferOrchestrator.FilesCdnUri!, "files/downloadServers"), CancellationToken.None)
+                    new Uri(_ctx.FileTransferOrchestrator.FilesCdnUri!, "files/downloadServers"), token)
                 .ConfigureAwait(false);
             result.EnsureSuccessStatusCode();
             return await JsonSerializer
-                .DeserializeAsync<List<string>>(await result.Content.ReadAsStreamAsync().ConfigureAwait(false))
+                .DeserializeAsync<List<string>>(await result.Content.ReadAsStreamAsync(token).ConfigureAwait(false),
+                    cancellationToken: token)
                 .ConfigureAwait(false);
         }
         catch (Exception)
@@ -1003,7 +1012,7 @@ public sealed class DiagnosticsSettingsTab
         }
     }
 
-    private async Task<string?> RunDoctorAsync()
+    private async Task<string?> RunDoctorAsync(CancellationToken cancellationToken)
     {
         try
         {
@@ -1022,13 +1031,13 @@ public sealed class DiagnosticsSettingsTab
             sb.AppendLine("=== STORAGE VALIDATION ===");
             try
             {
-                using var validationCts = new CancellationTokenSource();
                 var validationProgress = new Progress<(int current, int total, FileCacheEntity entity)>(p =>
                 {
                     _doctorStatus = $"[1/4] Validating storage: {p.current}/{p.total} files...";
                 });
                 var validationResult = await Task.Run(() =>
-                    _ctx.FileCacheManager.ValidateLocalIntegrity(validationProgress, validationCts.Token)).ConfigureAwait(false);
+                        _ctx.FileCacheManager.ValidateLocalIntegrity(validationProgress, cancellationToken))
+                    .ConfigureAwait(false);
 
                 if (validationResult.Count > 0)
                 {
@@ -1047,6 +1056,7 @@ public sealed class DiagnosticsSettingsTab
             sb.AppendLine();
 
             _doctorStatus = "[2/4] Rebuilding file cache index...";
+            cancellationToken.ThrowIfCancellationRequested();
             sb.AppendLine("=== FILE CACHE INDEX REBUILD ===");
             try
             {
@@ -1084,11 +1094,12 @@ public sealed class DiagnosticsSettingsTab
                 if (_ctx.ApiController.IsConnected)
                 {
                     _doctorStatus = "[3/4] Fetching server list...";
-                    var servers = await GetDownloadServerList().ConfigureAwait(false);
+                    var servers = await GetDownloadServerList(cancellationToken).ConfigureAwait(false);
                     if (servers != null && servers.Count > 0)
                     {
                         _doctorStatus = $"[3/4] Running speed test on {servers.Count} servers...";
-                        using var speedTestCts = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+                        using var speedTestCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                        speedTestCts.CancelAfter(TimeSpan.FromMinutes(5));
                         var speedResults = await RunSpeedTest(servers, speedTestCts.Token).ConfigureAwait(false);
                         if (speedResults != null && speedResults.Count > 0)
                         {
@@ -1123,6 +1134,7 @@ public sealed class DiagnosticsSettingsTab
             sb.AppendLine("========================================");
 
             _doctorStatus = "[4/4] Generating diagnostics report...";
+            cancellationToken.ThrowIfCancellationRequested();
             await File.WriteAllTextAsync(doctorResultsPath, sb.ToString()).ConfigureAwait(false);
 
             _doctorStatus = "[4/4] Packaging report with logs...";

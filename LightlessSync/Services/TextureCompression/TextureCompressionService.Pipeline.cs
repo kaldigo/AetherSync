@@ -69,7 +69,7 @@ public sealed partial class TextureCompressionService
 
         if (requestRedraw && convertedAny)
         {
-            _ipcManager.Penumbra.RequestImmediateRedraw(0, RedrawType.Redraw);
+            await _ipcManager.Penumbra.TryRequestImmediateRedrawAsync(0, RedrawType.Redraw, token).ConfigureAwait(false);
         }
     }
 

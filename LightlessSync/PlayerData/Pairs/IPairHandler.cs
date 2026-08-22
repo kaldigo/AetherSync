@@ -1,17 +1,14 @@
-using LightlessSync.API.Data;
-
 namespace LightlessSync.PlayerData.Pairs;
 
 /// <summary>
 ///     orchestrates the lifecycle of a paired character
 /// </summary>
-public interface IPairHandler : IDisposable, IPairPerformanceSubject
+public interface IPairHandler : IPairPerformanceSubject
 {
     new string Ident { get; }
     bool Initialized { get; }
     bool IsVisible { get; }
-    bool ScheduledForDeletion { get; set; }
-    CharacterData? LastReceivedCharacterData { get; }
+    bool ScheduledForDeletion { get; }
     long LastAppliedDataBytes { get; }
     new string? PlayerName { get; }
     string PlayerNameHash { get; }
@@ -42,18 +39,18 @@ public interface IPairHandler : IDisposable, IPairPerformanceSubject
     AnimationValidationSnapshot? LastAnimationValidationSnapshot { get; }
     Task RefreshRenderedSkeletonSnapshotAsync();
 
-    Task InitializeAsync();
-    void ApplyCurrentReceivedState(PairInboundUpdateType updateType, IReadOnlyList<PairInboundDeltaHint>? deltaHints, bool forceApplyCustomization = false);
+    Task InitializeAsync(CancellationToken cancellationToken = default);
     void ApplyLastReceivedData(bool forced = false);
-    void PrepareForDetachedDisposal();
-    Task CancelDetachedDisposal();
-    bool TryGetPendingPauseTransition(out Task transitionTask);
-    Task EnsurePerformanceMetricsAsync(CancellationToken cancellationToken);
-    bool FetchPerformanceMetricsFromCache();
-    void LoadCachedCharacterData(CharacterData data);
+    void InvalidateRemoteBaseline();
+    Task RetireAsync(string reason);
+
+    Task RetireAsync(string reason, CancellationToken cancellationToken)
+    {
+        return RetireAsync(reason);
+    }
+
     void SetUploading(bool uploading);
     Task SetPaused(bool paused);
-    Task ClearRetainedCharacterDataAsync(string reason, CancellationToken cancellationToken);
     PairVisibilityDebugInfo GetVisibilityDebugInfo();
     PairHeightThresholdDebugInfo GetHeightThresholdDebugInfo();
     Dictionary<string, object?>? GetDownloadManagerDiagnostics();

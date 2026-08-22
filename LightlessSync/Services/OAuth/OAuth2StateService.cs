@@ -125,8 +125,10 @@ public sealed class OAuth2StateService : DisposableMediatorSubscriberBase
     {
         try
         {
-            await _tokenProvider.TryUpdateOAuth2LoginTokenAsync(server, forced: true).ConfigureAwait(false);
-            await _apiController.Value.CreateConnectionsAsync().ConfigureAwait(false);
+            if (await _tokenProvider.TryUpdateOAuth2LoginTokenAsync(server, true).ConfigureAwait(false))
+            {
+                await _apiController.Value.CreateConnectionsAsync().ConfigureAwait(false);
+            }
         }
         finally
         {

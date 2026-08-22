@@ -56,6 +56,8 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
 
         try
         {
+            // GetOrUpdateToken handles a rejected access-token renewal by trying fresh authentication.
+            // Notify only if that fresh authentication fails, not before the fallback runs.
             if (!isRenewal)
             {
                 _logger.LogDebug("GetNewToken: Requesting");
@@ -144,18 +146,14 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
 
             _logger.LogError(ex, "GetNewToken: Failure to get token");
 
-            if (isRenewal)
-                Mediator.Publish(new NotificationMessage("Session expired", "Your sign-in session expired. Open Lightless (/light) to sign in again.",
-                NotificationType.Error));
-            else
+            if (!isRenewal)
                 Mediator.Publish(new NotificationMessage("Sign-in failed", "Couldn't sign in to Lightless. Open Lightless (/light) to see the error.",
                 NotificationType.Error));
-            Mediator.Publish(new DisconnectedMessage());
-            throw new LightlessAuthFailureException(response);
+            var failure = AuthFailureClassifier.FromResponse(ex.StatusCode, response);
+            throw new LightlessAuthFailureException(response, failure);
         }
         catch (HttpRequestException)
         {
-            _tokenCache.TryRemove(identifier, out _);
             throw;
         }
         return response;
@@ -235,14 +233,26 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
                     _logger.LogWarning("GetOrUpdate: Cached token is unreadable, requesting a new token");
                     _tokenCache.TryRemove(jwtIdentifier, out _);
                 }
-                else if (jwt.ValidTo == DateTime.MinValue || jwt.ValidTo.Subtract(TimeSpan.FromMinutes(5)) > DateTime.UtcNow)
-                {
-                    return token;
-                }
                 else
                 {
-                    _logger.LogDebug("GetOrUpdate: Cached token requires renewal, token valid to: {valid}, UtcTime is {utcTime}", jwt.ValidTo, DateTime.UtcNow);
-                    renewal = true;
+                    var action = ConnectionRecoveryPolicy.GetCachedAccessTokenAction(jwt.ValidTo, DateTime.UtcNow);
+                    if (action == CachedAccessTokenAction.UseCurrent)
+                    {
+                        return token;
+                    }
+
+                    if (action == CachedAccessTokenAction.RequestNew)
+                    {
+                        _logger.LogDebug("GetOrUpdate: Cached token expired, requesting a new token");
+                        _tokenCache.TryRemove(jwtIdentifier, out _);
+                    }
+                    else
+                    {
+                        _logger.LogDebug(
+                            "GetOrUpdate: Cached token requires renewal, token valid to: {valid}, UtcTime is {utcTime}",
+                            jwt.ValidTo, DateTime.UtcNow);
+                        renewal = true;
+                    }
                 }
             }
             else
@@ -251,7 +261,19 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
             }
 
             _logger.LogTrace("GetOrUpdate: Getting new token");
-            return await GetNewToken(renewal, jwtIdentifier, ct).ConfigureAwait(false);
+            try
+            {
+                return await GetNewToken(renewal, jwtIdentifier, ct).ConfigureAwait(false);
+            }
+            catch (LightlessAuthFailureException ex) when (renewal &&
+                                                           ConnectionRecoveryPolicy
+                                                               .ShouldRequestNewAccessTokenAfterRenewalFailure(ex.Failure))
+            {
+                _logger.LogInformation(
+                    "Access-token renewal was rejected; requesting a new token with the login credential");
+                _tokenCache.TryRemove(jwtIdentifier, out _);
+                return await GetNewToken(false, jwtIdentifier, ct).ConfigureAwait(false);
+            }
         }
         finally
         {
@@ -259,12 +281,13 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
         }
     }
 
-    public async Task<bool> TryUpdateOAuth2LoginTokenAsync(ServerStorage currentServer, bool forced = false)
+    public async Task<bool> TryUpdateOAuth2LoginTokenAsync(ServerStorage currentServer, bool forced = false,
+        CancellationToken cancellationToken = default)
     {
-        await _tokenUpdateLock.WaitAsync().ConfigureAwait(false);
+        await _tokenUpdateLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            return await TryUpdateOAuth2LoginTokenCoreAsync(currentServer, forced).ConfigureAwait(false);
+            return await TryUpdateOAuth2LoginTokenCoreAsync(currentServer, forced, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -272,7 +295,8 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
         }
     }
 
-    private async Task<bool> TryUpdateOAuth2LoginTokenCoreAsync(ServerStorage currentServer, bool forced)
+    private async Task<bool> TryUpdateOAuth2LoginTokenCoreAsync(ServerStorage currentServer, bool forced,
+        CancellationToken cancellationToken)
     {
         var oauth2 = _serverManager.GetOAuth2(out _);
         if (oauth2 == null) return false;
@@ -284,13 +308,16 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
             return false;
         }
 
-        if (!forced)
+        var utcNow = DateTime.UtcNow;
+        var action = ConnectionRecoveryPolicy.GetOAuthLoginTokenAction(jwt.ValidTo, utcNow, forced);
+        if (action == OAuthLoginTokenAction.UseCurrent)
         {
-            if (jwt.ValidTo == DateTime.MinValue || jwt.ValidTo.Subtract(TimeSpan.FromDays(7)) > DateTime.UtcNow)
-                return true;
+            return true;
+        }
 
-            if (jwt.ValidTo < DateTime.UtcNow)
-                return false;
+        if (action == OAuthLoginTokenAction.Reauthenticate)
+        {
+            return false;
         }
 
         if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(currentServer.ServerUri, out var baseUri))
@@ -299,31 +326,71 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
         var tokenUri = LightlessAuth.RenewOAuthTokenFullPath(baseUri);
         using HttpRequestMessage request = new(HttpMethod.Post, tokenUri);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", oauth2.Value.OAuthToken);
-        using var result = await _httpClient.SendAsync(request).ConfigureAwait(false);
 
-        if (!result.IsSuccessStatusCode)
+        bool CanContinueWithCurrent(AuthFailure failure)
         {
-            _logger.LogWarning("Could not renew OAuth2 Login token, error code {error}", result.StatusCode);
-            var failure = AuthFailureClassifier.FromResponse(result.StatusCode, body: null);
-            if (failure.ShouldInvalidateOAuthSession)
+            return ConnectionRecoveryPolicy.CanUseExistingOAuthLoginToken(jwt.ValidTo, DateTime.UtcNow, forced, failure);
+        }
+
+        try
+        {
+            using var result = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            var body = await result.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+
+            if (!result.IsSuccessStatusCode)
             {
-                _serverManager.InvalidateOAuthSession(currentServer);
+                _logger.LogWarning("Could not renew OAuth2 Login token, error code {error}", result.StatusCode);
+                var failure = AuthFailureClassifier.FromResponse(result.StatusCode, body,
+                    AuthFailureContext.OAuthMaintenanceEndpoint);
+                if (failure.ShouldInvalidateOAuthSession)
+                {
+                    _serverManager.InvalidateOAuthSession(currentServer);
+                    return false;
+                }
+
+                if (CanContinueWithCurrent(failure))
+                {
+                    _logger.LogWarning(
+                        "OAuth2 login token renewal was unavailable; continuing with the current valid token");
+                    return true;
+                }
+
+                return false;
+            }
+
+            if (!ServerConfigurationMaintenance.TryReadOAuthToken(body, out _))
+            {
+                _logger.LogWarning("Could not renew OAuth2 Login token, service returned an unreadable token");
+                var failure = new AuthFailure(AuthFailureKind.Transient, result.StatusCode,
+                    "Unreadable OAuth login token response");
+                return CanContinueWithCurrent(failure);
+            }
+
+            currentServer.OAuthToken = body;
+            _serverManager.Save();
+
+            return true;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            var failure = new AuthFailure(AuthFailureKind.Transient, null, "OAuth login token renewal timed out");
+            if (CanContinueWithCurrent(failure))
+            {
+                _logger.LogWarning("OAuth2 login token renewal timed out; continuing with the current valid token");
+                return true;
             }
             return false;
         }
-
-        var newToken = await result.Content.ReadAsStringAsync().ConfigureAwait(false);
-        if (!ServerConfigurationMaintenance.TryReadOAuthToken(newToken, out _))
+        catch (HttpRequestException ex)
         {
-            _logger.LogWarning("Could not renew OAuth2 Login token, service returned an unreadable token");
-            currentServer.OAuthToken = null;
-            _serverManager.Save();
+            var failure = AuthFailureClassifier.FromException(ex, context: AuthFailureContext.OAuthMaintenanceEndpoint);
+            if (CanContinueWithCurrent(failure))
+            {
+                _logger.LogWarning(ex, "OAuth2 login token renewal failed; continuing with the current valid token");
+                return true;
+            }
+
             return false;
         }
-
-        currentServer.OAuthToken = newToken;
-        _serverManager.Save();
-
-        return true;
     }
 }

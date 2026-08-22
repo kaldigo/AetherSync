@@ -1,5 +1,6 @@
 using LightlessSync.API.Data;
 using LightlessSync.API.Data.Enum;
+using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto;
 using LightlessSync.API.Dto.CharaData;
 using LightlessSync.API.Dto.Chat;
@@ -187,28 +188,18 @@ public partial class ApiController
     public Task Client_UserReceiveCharacterData(OnlineUserCharaDataDto dataDto)
     {
         Logger.LogTrace("Client_UserReceiveCharacterData: {user}", dataDto.User);
-        DispatchPairSyncDataWork(dataDto.User.UID, "receive character data", () => _pairManager.ReceiveInboundUpdate(PairReceivedUpdate.FromFullCharacterData(dataDto)));
+        DispatchPairSyncDataWork(dataDto.User.UID, "receive character data",
+            () => _pairManager.ReceiveFullCharacterData(dataDto));
         return Task.CompletedTask;
     }
 
     public Task Client_TemporarySyncPairChanged(TemporarySyncPairDto dto)
-        => QueueTemporarySyncPairChanged(origin: null, callbackScope: null, dto);
-
-    private Task Client_TemporarySyncPairChanged(
-        TransportHandle origin,
-        object callbackScope,
-        TemporarySyncPairDto dto)
-        => QueueTemporarySyncPairChanged(origin, callbackScope, dto);
-
-    private Task QueueTemporarySyncPairChanged(
-        TransportHandle? origin,
-        object? callbackScope,
-        TemporarySyncPairDto dto)
     {
-        if (origin is not null
-            && (callbackScope is null || !IsCurrentCallbackScope(origin, callbackScope)))
-            return Task.CompletedTask;
+        return QueueTemporarySyncPairChanged(dto);
+    }
 
+    private Task QueueTemporarySyncPairChanged(TemporarySyncPairDto dto)
+    {
         if (dto.Sources == TemporarySyncSource.None)
         {
             Logger.LogWarning(
@@ -227,11 +218,9 @@ public partial class ApiController
 
         DispatchPairInboundWork(dto.User.User.UID, "temporary pair changed", () =>
         {
-            if (origin is not null
-                && (callbackScope is null || !IsCurrentCallbackScope(origin, callbackScope)))
-                return;
-
-            _pairManager.UpdateTemporaryPair(ReconcileTemporaryPairPermissions(dto));
+            var reconciled = ReconcileTemporaryPairPermissions(dto);
+            _pairManager.UpdateTemporaryPair(reconciled);
+            ObserveCommittedOwnPauseState(reconciled.User.User.UID);
         });
         return Task.CompletedTask;
     }
@@ -251,8 +240,12 @@ public partial class ApiController
                     return;
             }
 
-            _pairManager.ReconcileTemporaryPairs(
-                pairs.Select(ReconcileTemporaryPairPermissions).ToArray());
+            var reconciledPairs = pairs.Select(ReconcileTemporaryPairPermissions).ToArray();
+            _pairManager.ReconcileTemporaryPairs(reconciledPairs);
+            foreach (var pair in reconciledPairs)
+            {
+                ObserveCommittedOwnPauseState(pair.User.User.UID);
+            }
         }
         finally
         {
@@ -282,21 +275,21 @@ public partial class ApiController
         Logger.LogTrace("Client_PairReceiveVisualSingle: {user}, types={types}",
             dataDto.User,
             dataDto.Payload.Types);
-        DispatchPairSyncDataWork(dataDto.User.UID, "receive visual single", () => _pairManager.ReceiveInboundUpdate(PairReceivedUpdate.FromVisualSingle(dataDto)));
+        DispatchPairSyncDataWork(dataDto.User.UID, "receive visual single", () => _pairManager.ReceiveVisualUpdate(dataDto));
         return Task.CompletedTask;
     }
 
     public Task Client_PairReceiveVisualDelta(PairInboundDto<PairVisualDeltaDto> dataDto)
     {
         Logger.LogTrace("Client_PairReceiveVisualDelta: {user}, types={types}", dataDto.User, dataDto.Payload.Types);
-        DispatchPairSyncDataWork(dataDto.User.UID, "receive visual delta", () => _pairManager.ReceiveInboundUpdate(PairReceivedUpdate.FromVisualBatch(dataDto)));
+        DispatchPairSyncDataWork(dataDto.User.UID, "receive visual delta", () => _pairManager.ReceiveVisualUpdate(dataDto));
         return Task.CompletedTask;
     }
 
     public Task Client_PairReceiveModDelta(OnlineUserModDataDto dataDto)
     {
         Logger.LogTrace("Client_PairReceiveModDelta: {user}", dataDto.User);
-        DispatchPairSyncDataWork(dataDto.User.UID, "receive mod delta", () => _pairManager.ReceiveInboundUpdate(PairReceivedUpdate.FromMod(dataDto)));
+        DispatchPairSyncDataWork(dataDto.User.UID, "receive mod delta", () => _pairManager.ReceiveModDelta(dataDto));
         return Task.CompletedTask;
     }
 
@@ -403,8 +396,18 @@ public partial class ApiController
                 dto = dto with { Permissions = permissions };
 
             _pairManager.UpdateSelfPairPermissions(dto);
+            ObserveCommittedOwnPauseState(dto.User.UID);
         });
         return Task.CompletedTask;
+    }
+
+    private void ObserveCommittedOwnPauseState(string uid)
+    {
+        var pair = _pairManager.GetPairByUID(uid);
+        if (pair is not null)
+        {
+            _pauseService.ObserveConfirmedOwnPauseState(uid, pair.UserPair.OwnPermissions.IsPaused());
+        }
     }
 
     public Task Client_GposeLobbyJoin(UserData userData)
@@ -454,224 +457,6 @@ public partial class ApiController
         Logger.LogDebug($"{nameof(Client_ApplyMoodles)}: {source.AliasOrUID} {data}");
         ExecuteSafely(() => Mediator.Publish(new ApplyMoodlesMessage(source, data)));
         return Task.CompletedTask;
-    }
-
-    public void OnDownloadReady(Action<Guid> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_DownloadReady), act);
-    }
-
-    public void OnGroupChangePermissions(Action<GroupPermissionDto> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_GroupChangePermissions), act);
-    }
-
-    public void OnGroupChangeUserPairPermissions(Action<GroupPairUserPermissionDto> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_GroupChangeUserPairPermissions), act);
-    }
-
-    public void OnGroupDelete(Action<GroupDto> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_GroupDelete), act);
-    }
-
-    public void OnGroupPairChangeUserInfo(Action<GroupPairUserInfoDto> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_GroupPairChangeUserInfo), act);
-    }
-
-    public void OnGroupPairJoined(Action<GroupPairFullInfoDto> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_GroupPairJoined), act);
-    }
-
-    public void OnGroupPairLeft(Action<GroupPairDto> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_GroupPairLeft), act);
-    }
-
-    public void OnGroupSendFullInfo(Action<GroupFullInfoDto> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_GroupSendFullInfo), act);
-    }
-
-    public void OnGroupSendInfo(Action<GroupInfoDto> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_GroupSendInfo), act);
-    }
-
-
-    public void OnGroupUpdateProfile(Action<GroupProfileDto> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_GroupSendProfile), act);
-    }
-
-    public void OnReceiveServerMessage(Action<MessageSeverity, string> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_ReceiveServerMessage), act);
-    }
-
-    public void OnReceiveBroadcastPairRequest(Action<UserPairNotificationDto> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_ReceiveBroadcastPairRequest), act);
-    }
-
-    public void OnUpdateSystemInfo(Action<SystemInfoDto> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_UpdateSystemInfo), act);
-    }
-
-    public void OnUpdateUserIndividualPairStatusDto(Action<UserIndividualPairStatusDto> action)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_UpdateUserIndividualPairStatusDto), action);
-    }
-
-    public void OnUserAddClientPair(Action<UserPairDto> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_UserAddClientPair), act);
-    }
-
-    public void OnTemporarySyncPairChanged(Action<TemporarySyncPairDto> act)
-    {
-        if (_initialized) return;
-        CheckConnection();
-        _lightlessHub!.On(nameof(Client_TemporarySyncPairChanged), act);
-    }
-
-    public void OnUserDefaultPermissionUpdate(Action<DefaultPermissionsDto> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_UserUpdateDefaultPermissions), act);
-    }
-
-    public void OnUserReceiveCharacterData(Action<OnlineUserCharaDataDto> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_UserReceiveCharacterData), act);
-    }
-
-    public void OnPairReceiveVisualSingle(Action<PairInboundDto<PairVisualDeltaDto>> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_PairReceiveVisualSingle), act);
-    }
-
-    public void OnPairReceiveVisualDelta(Action<PairInboundDto<PairVisualDeltaDto>> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_PairReceiveVisualDelta), act);
-    }
-
-    public void OnPairReceiveModDelta(Action<OnlineUserModDataDto> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_PairReceiveModDelta), act);
-    }
-
-    public void OnUserReceiveUploadStatus(Action<UserDto> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_UserReceiveUploadStatus), act);
-    }
-
-    public void OnUserRemoveClientPair(Action<UserDto> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_UserRemoveClientPair), act);
-    }
-
-    public void OnUserSendOffline(Action<UserDto> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_UserSendOffline), act);
-    }
-
-    public void OnUserSendOnline(Action<OnlineUserIdentDto> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_UserSendOnline), act);
-    }
-
-    public void OnUserUpdateDecoration(Action<UserDecorationDto> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_UserUpdateDecoration), act);
-    }
-
-    public void OnUserUpdateOtherPairPermissions(Action<UserPermissionsDto> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_UserUpdateOtherPairPermissions), act);
-    }
-
-    public void OnUserUpdateProfile(Action<UserDto> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_UserUpdateProfile), act);
-    }
-
-    public void OnUserUpdateSelfPairPermissions(Action<UserPermissionsDto> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_UserUpdateSelfPairPermissions), act);
-    }
-
-    public void OnGposeLobbyJoin(Action<UserData> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_GposeLobbyJoin), act);
-    }
-
-    public void OnGposeLobbyLeave(Action<UserData> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_GposeLobbyLeave), act);
-    }
-
-    public void OnGposeLobbyPushCharacterData(Action<CharaDataDownloadDto> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_GposeLobbyPushCharacterData), act);
-    }
-
-    public void OnGposeLobbyPushPoseData(Action<UserData, PoseData> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_GposeLobbyPushPoseData), act);
-    }
-
-    public void OnGposeLobbyPushWorldData(Action<UserData, WorldData> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_GposeLobbyPushWorldData), act);
-    }
-
-    public void OnReceiveLocation(Action<LocationDto, DateTimeOffset> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_SendLocationToClient), act);
-    }
-
-    public void OnApplyMoodles(Action<UserData, string> act)
-    {
-        if (_initialized) return;
-        _lightlessHub!.On(nameof(Client_ApplyMoodles), act);
     }
 
     private void ExecuteSafely(Action act)

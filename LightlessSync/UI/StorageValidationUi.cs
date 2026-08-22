@@ -1,3 +1,5 @@
+using System.Numerics;
+using System.Reflection;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility;
@@ -9,18 +11,17 @@ using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Style;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
-using System.Numerics;
-using System.Reflection;
 
 namespace LightlessSync.UI;
 
-public class StorageValidationUi : WindowMediatorSubscriberBase
+internal sealed class StorageValidationUi : WindowMediatorSubscriberBase
 {
     private readonly FileCacheManager _fileCacheManager;
     private readonly LightlessConfigService _configService;
     private readonly UiSharedService _uiShared;
 
     private readonly IProgress<(int completed, int total, FileCacheEntity current)> _validationProgress;
+    private readonly RuntimeScopeWorkTracker _workTracker = new();
     private CancellationTokenSource? _validationCts;
     private Task<List<FileCacheManager.ValidationFailure>>? _validationTask;
     private (int completed, int total, FileCacheEntity? current) _currentProgress;
@@ -31,10 +32,9 @@ public class StorageValidationUi : WindowMediatorSubscriberBase
         ILogger<StorageValidationUi> logger,
         LightlessMediator mediator,
         FileCacheManager fileCacheManager,
-        LightlessConfigService configService,
-        UiSharedService uiShared,
-        PerformanceCollectorService performanceCollectorService)
-        : base(logger, mediator, "Lightless Sync — Storage Validation (0%)###StorageValidationWindow", performanceCollectorService)
+        LightlessConfigService configService, UiSharedService uiShared,
+        PerformanceCollectorService performanceCollectorService, ShutdownParticipants shutdownParticipants) : base(logger,
+        mediator, "Lightless Sync — Storage Validation (0%)###StorageValidationWindow", performanceCollectorService)
     {
         _fileCacheManager = fileCacheManager;
         _configService = configService;
@@ -55,6 +55,7 @@ public class StorageValidationUi : WindowMediatorSubscriberBase
             .Apply();
 
         Mediator.Subscribe<StartStorageValidationMessage>(this, _ => StartValidation());
+        shutdownParticipants.Register(ShutdownAsync);
     }
 
     public override void PreDraw()
@@ -63,8 +64,8 @@ public class StorageValidationUi : WindowMediatorSubscriberBase
 
         if (_validationTask == null || !_validationTask.IsCompleted)
         {
-            var percent = _currentProgress.total > 0 
-                ? (int)((float)_currentProgress.completed / _currentProgress.total * 100) 
+            var percent = _currentProgress.total > 0
+                ? (int)((float)_currentProgress.completed / _currentProgress.total * 100)
                 : 0;
             WindowName = $"Lightless Sync — Storage Validation ({percent}%)###StorageValidationWindow";
         }
@@ -91,46 +92,70 @@ public class StorageValidationUi : WindowMediatorSubscriberBase
 
     private void StartValidation()
     {
-        if (_validationTask != null && !_validationTask.IsCompleted)
+        if (_validationTask is { IsCompleted: false })
+        {
             return;
+        }
 
         _currentProgress = (0, 0, null);
         _hasShownCompletion = false;
         _needsInitialPosition = true;
 
-        _validationCts?.Cancel();
-        _validationCts?.Dispose();
-        _validationCts = new CancellationTokenSource();
-        var token = _validationCts.Token;
-
-        _validationTask = Task.Run(async () =>
-        {
-            var result = await _fileCacheManager.ValidateLocalIntegrity(_validationProgress, token);
-            if (!token.IsCancellationRequested)
+        var cancellation = new CancellationTokenSource();
+        Interlocked.Exchange(ref _validationCts, cancellation)?.Dispose();
+        if (!_workTracker.TryRun(async token =>
             {
-                var ver = Assembly.GetExecutingAssembly().GetName().Version;
-                var currentVersion = ver == null ? string.Empty : $"{ver.Major}.{ver.Minor}.{ver.Build}";
-                _configService.Current.LastValidatedVersion = currentVersion;
-                _configService.Current.SkippedInitialValidation = false;
-                _configService.Save();
-            }
+                var result = await _fileCacheManager.ValidateLocalIntegrity(_validationProgress, token);
+                if (!token.IsCancellationRequested)
+                {
+                    _configService.Current.LastValidatedVersion =
+                        Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? string.Empty;
+                    _configService.Current.SkippedInitialValidation = false;
+                    _configService.Save();
+                }
 
-            return result;
-        }, token);
+                return result;
+            }, cancellation.Token, out _validationTask))
+        {
+            _validationTask = null;
+            return;
+        }
 
         IsOpen = true;
+    }
+
+    public Task ShutdownAsync()
+    {
+        return _workTracker.ShutdownAsync();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (!disposing)
+        {
+            base.Dispose(disposing);
+            return;
+        }
+
+        try
+        {
+            _workTracker.Dispose();
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _validationCts, null)?.Dispose();
+            base.Dispose(disposing);
+        }
     }
 
     private void CancelValidation()
     {
         _validationCts?.Cancel();
 
-        var ver = Assembly.GetExecutingAssembly().GetName().Version;
-        var currentVersion = ver == null ? string.Empty : $"{ver.Major}.{ver.Minor}.{ver.Build}";
-        _configService.Current.LastValidatedVersion = currentVersion;
+        _configService.Current.LastValidatedVersion =
+            Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? string.Empty;
         _configService.Current.SkippedInitialValidation = true;
         _configService.Save();
-
     }
 
     protected override void DrawInternal()
@@ -212,11 +237,11 @@ public class StorageValidationUi : WindowMediatorSubscriberBase
                     ImGui.SameLine();
                     ImGui.TextColored(UIColors.Get("LightlessYellow"), "Validation Complete with Issues");
                     ImGuiHelpers.ScaledDummy(5);
-                    
+
                     var missing = failures.Count(f => f.FailureReason == FileCacheManager.ValidationFailure.Reason.Missing);
                     var mismatch = failures.Count(f => f.FailureReason == FileCacheManager.ValidationFailure.Reason.HashMismatch);
                     var errors = failures.Count(f => f.FailureReason == FileCacheManager.ValidationFailure.Reason.Error);
-                    
+
                     UiSharedService.TextWrapped($"Removed {failures.Count} invalid files:");
                     using (ImRaii.PushIndent(10f))
                     {

@@ -1,27 +1,25 @@
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.PlayerData.Factories;
-using LightlessSync.Services;
+using LightlessSync.PlayerData.Integrations;
 using LightlessSync.Services.Animation;
 using LightlessSync.Services.Diagnostics;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Text;
-using ApiCharacterData = LightlessSync.API.Data.CharacterData;
 using ObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
+using PairChangeType = LightlessSync.API.Data.Enum.PairChangeType;
 
 namespace LightlessSync.PlayerData.Pairs;
 
 internal sealed partial class PairAnimationPolicy
 {
-    private static readonly string _papRebuildRootDirectory = Path.Combine(Path.GetTempPath(), "lightlesssync", "pap-rebuild");
     private static readonly ConcurrentDictionary<string, AnimationInflightOperation<PapHavokRebuildResult>> _papRebuildSharedInflight = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, PapSharedRebuildCacheEntry> _papRebuildSharedCache = new(StringComparer.Ordinal);
     private static readonly SemaphoreSlim _papRepairSemaphore = new(1, 1);
     private readonly Func<string>? _getLogIdentifier;
-    private readonly string _papRebuildPathScope = Guid.NewGuid().ToString("N");
+    private readonly PairPapRebuildArtifactStore? _papRebuildArtifacts;
     private readonly ConcurrentDictionary<string, byte> _blockedPapHashes = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, PapRebuildCacheEntry> _papRebuildCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, PapRebuildUnchangedCacheEntry> _papRebuildUnchangedCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, AnimationInflightOperation<PapRebuildWorkResult>> _papRebuildInflight = new(StringComparer.Ordinal);
     private IncomingPapRebuildSnapshot? _lastIncomingPapRebuildSnapshot;
@@ -43,7 +41,6 @@ internal sealed partial class PairAnimationPolicy
         List<KeyValuePair<(string GamePath, string? Hash), string>> Entries,
         string? PapPath,
         PapRebuildObjectContext RebuildContext);
-    private readonly record struct PapRebuildCacheEntry(string Path, DateTime CreatedUtc);
     private readonly record struct PapRebuildUnchangedCacheEntry(string Reason, DateTime CreatedUtc);
     private readonly record struct PapRepairFitCandidate(PapGroupInfo Group, string CacheKey, PapMetadataLoadResult LoadResult);
     private readonly record struct PapRebuildWorkResult(bool Success, string? RebuiltPapPath, string Reason, bool FreshlyRebuilt);
@@ -73,15 +70,16 @@ internal sealed partial class PairAnimationPolicy
 
     public PairAnimationPolicy(
         ILogger logger,
-        PapAnimationService papAnimationService,
-        LightlessConfigService configService,
+        PapAnimationService papAnimationService, LightlessConfigService configService,
+        PapRebuildArtifactProcessScope papRebuildProcessScope,
         Func<string> getLogIdentifier)
     {
-        _logger               = logger;
-        _papAnimationService  = papAnimationService;
-        _configService        = configService;
-        _getLogIdentifier     = getLogIdentifier;
-        _papRebuildPathScope  = BuildPapRebuildPathScope(getLogIdentifier());
+        _logger = logger;
+        _papAnimationService = papAnimationService;
+        _configService = configService;
+        _getLogIdentifier = getLogIdentifier;
+        _papRebuildArtifacts = papRebuildProcessScope.CreateStore(
+            BuildPapRebuildPathScope(getLogIdentifier()), _papRebuildCacheTtl, logger);
     }
 
     private bool IsBlockedPapHashInternal(string hash)
@@ -90,21 +88,12 @@ internal sealed partial class PairAnimationPolicy
     private string GetLogIdentifierSafe()
         => _getLogIdentifier?.Invoke() ?? "<unknown>";
 
-    private void ClearIncomingPapRebuildCache(bool deleteRebuiltFiles)
+    private void ClearIncomingPapRebuildCache()
     {
-        if (deleteRebuiltFiles && _papRebuildCache.Count > 0)
-        {
-            foreach (var rebuiltPapPath in _papRebuildCache.Values
-                         .Select(static entry => entry.Path)
-                         .Distinct(StringComparer.OrdinalIgnoreCase))
-            {
-                TryDeletePapRebuildFile(rebuiltPapPath, _logger);
-            }
-
-            TryDeletePapRebuildDirectoriesIfEmpty();
-        }
-
-        _papRebuildCache.Clear();
+        // Do not delete rebuilt PAP files here because Penumbra may still use
+        // their paths. Dispose attempts to delete them after the temporary
+        // collection has been cleaned up.
+        _papRebuildArtifacts?.ClearLookups();
         _papRebuildUnchangedCache.Clear();
         _blockedPapHashes.Clear();
         _lastIncomingPapRebuildSnapshot = null;
@@ -121,7 +110,7 @@ internal sealed partial class PairAnimationPolicy
         {
             _lastAnimMode = cfg.AnimationValidationModeV2;
 
-            ClearIncomingPapRebuildCache(deleteRebuiltFiles: true);
+            ClearIncomingPapRebuildCache();
 
             logger.LogDebug(
                 "{handler}: Cleared incoming animation caches due to setting change (mode={mode})",
@@ -132,14 +121,14 @@ internal sealed partial class PairAnimationPolicy
 
     private int RemovePapGroupFromApply(
         IEnumerable<KeyValuePair<(string GamePath, string? Hash), string>> group,
-        Dictionary<(string GamePath, string? Hash), string> animationMappings,
-        PairModApplyState modApplyState)
-        => RemoveMappingsFromApply(group, animationMappings, modApplyState);
+        Dictionary<(string GamePath, string? Hash), string> animationMappings)
+    {
+        return RemoveMappingsFromApply(group, animationMappings);
+    }
 
     private static int RemoveMappingsFromApply(
         IEnumerable<KeyValuePair<(string GamePath, string? Hash), string>> mappings,
-        Dictionary<(string GamePath, string? Hash), string> animationMappings,
-        PairModApplyState modApplyState)
+        Dictionary<(string GamePath, string? Hash), string> animationMappings)
     {
         var keysToRemove = mappings.Select(static entry => entry.Key).ToList();
         if (keysToRemove.Count == 0)
@@ -148,40 +137,7 @@ internal sealed partial class PairAnimationPolicy
         foreach (var key in keysToRemove)
             animationMappings.Remove(key);
 
-        RemovePathsFromModState(modApplyState, keysToRemove.Select(static key => key.GamePath));
         return keysToRemove.Count;
-    }
-
-    private static void RemovePathsFromModState(PairModApplyState modApplyState, IEnumerable<string> gamePaths)
-    {
-        var removedPaths = new HashSet<string>(gamePaths.Where(static path => !string.IsNullOrWhiteSpace(path)), StringComparer.OrdinalIgnoreCase);
-        if (removedPaths.Count == 0)
-            return;
-
-        foreach (var list in modApplyState.FileReplacements.Values)
-        {
-            for (int i = list.Count - 1; i >= 0; i--)
-            {
-                var replacement = list[i];
-                if (replacement.GamePaths.Length == 0)
-                    continue;
-
-                var filteredPaths = replacement.GamePaths
-                    .Where(path => !removedPaths.Contains(path))
-                    .ToArray();
-
-                if (filteredPaths.Length == replacement.GamePaths.Length)
-                    continue;
-
-                if (filteredPaths.Length == 0 && string.IsNullOrEmpty(replacement.FileSwapPath))
-                {
-                    list.RemoveAt(i);
-                    continue;
-                }
-
-                replacement.GamePaths = filteredPaths;
-            }
-        }
     }
 
     private static string BuildPapGroupDecisionKey(ObjectKind objectKind, string hash, string? targetSkeletonKind)
@@ -308,33 +264,29 @@ internal sealed partial class PairAnimationPolicy
             filteredFallbackVanillaSkeletonGamePaths);
     }
 
-    private static string? ResolvePrimaryTargetFamilyCode(
-        ApiCharacterData desiredData,
-        PairModApplyState modApplyState,
+    private static string? ResolvePrimaryTargetFamilyCode(CharacterSyncSnapshot desiredSnapshot,
         ObjectKind objectKind)
     {
-        if (desiredData.GlamourerData.TryGetValue(objectKind, out var glamourerString)
-            && AnimationTargetUtility.TryGetPrimaryFamilyCode(glamourerString, out var primaryFamilyCode))
+        var glamourerString = desiredSnapshot.GetString(PairChangeType.Glamourer, objectKind);
+        if (AnimationTargetUtility.TryGetPrimaryFamilyCode(glamourerString, out var primaryFamilyCode))
         {
             return primaryFamilyCode;
         }
 
-        if (!modApplyState.FileReplacements.TryGetValue(objectKind, out var replacements))
-            return null;
-
-        var familyCodes = AnimationTargetUtility.CollectFamilyCodes(replacements.SelectMany(static replacement => replacement.GamePaths))
+        var familyCodes = AnimationTargetUtility.CollectFamilyCodes(
+                desiredSnapshot.GetFiles(PairChangeType.ModdedPaths, objectKind)
+                    .SelectMany(static replacement => replacement.GamePaths))
             .ToList();
         return familyCodes.Count == 1 ? familyCodes[0] : null;
     }
 
-    private static string? ResolvePrimaryTargetFaceSkeletonGamePath(
-        ApiCharacterData desiredData,
+    private static string? ResolvePrimaryTargetFaceSkeletonGamePath(CharacterSyncSnapshot desiredSnapshot,
         string? primaryFamilyCode,
         ObjectKind objectKind)
     {
+        var glamourerString = desiredSnapshot.GetString(PairChangeType.Glamourer, objectKind);
         if (string.IsNullOrWhiteSpace(primaryFamilyCode)
             || !primaryFamilyCode.StartsWith("c", StringComparison.OrdinalIgnoreCase)
-            || !desiredData.GlamourerData.TryGetValue(objectKind, out var glamourerString)
             || !AnimationTargetUtility.TryGetPrimaryFaceSkeletonGamePath(glamourerString, primaryFamilyCode, out var primaryFaceGamePath))
         {
             return null;
@@ -408,18 +360,17 @@ internal sealed partial class PairAnimationPolicy
         return dedupedSources;
     }
 
-    private static List<AnimationSkeletonSourceFile> CollectSklbSources(
-        ApiCharacterData desiredData,
-        PairModApplyState modApplyState,
+    private static List<AnimationSkeletonSourceFile> CollectSklbSources(CharacterSyncSnapshot desiredSnapshot,
         Dictionary<(string GamePath, string? Hash), string> animationMappings,
         ObjectKind objectKind)
     {
-        if (!modApplyState.FileReplacements.TryGetValue(objectKind, out var replacements))
+        var replacements = desiredSnapshot.GetFiles(PairChangeType.ModdedPaths, objectKind);
+        if (replacements.IsDefaultOrEmpty)
             return [];
 
         Dictionary<string, AnimationSkeletonSourceFile> result = new(StringComparer.OrdinalIgnoreCase);
-        var primaryFamilyCode = ResolvePrimaryTargetFamilyCode(desiredData, modApplyState, objectKind);
-        var primaryFaceGamePath = ResolvePrimaryTargetFaceSkeletonGamePath(desiredData, primaryFamilyCode, objectKind);
+        var primaryFamilyCode = ResolvePrimaryTargetFamilyCode(desiredSnapshot, objectKind);
+        var primaryFaceGamePath = ResolvePrimaryTargetFaceSkeletonGamePath(desiredSnapshot, primaryFamilyCode, objectKind);
         foreach (var replacement in replacements)
         {
             if (string.IsNullOrWhiteSpace(replacement.Hash))
@@ -446,9 +397,7 @@ internal sealed partial class PairAnimationPolicy
         return PreferPrimaryTargetSkeletonSources(result.Values.ToList(), primaryFamilyCode, primaryFaceGamePath);
     }
 
-    private static List<string> CollectFallbackVanillaSkeletonGamePaths(
-        ApiCharacterData desiredData,
-        PairModApplyState modApplyState,
+    private static List<string> CollectFallbackVanillaSkeletonGamePaths(CharacterSyncSnapshot desiredSnapshot,
         ObjectKind objectKind)
     {
         List<string> result = [];
@@ -463,15 +412,16 @@ internal sealed partial class PairAnimationPolicy
         void AddFamilyCode(string familyCode)
             => AddGamePath(AnimationTargetUtility.BuildVanillaSkeletonGamePath(familyCode));
 
-        var primaryFamilyCode = ResolvePrimaryTargetFamilyCode(desiredData, modApplyState, objectKind);
+        var primaryFamilyCode = ResolvePrimaryTargetFamilyCode(desiredSnapshot, objectKind);
         if (!string.IsNullOrWhiteSpace(primaryFamilyCode))
         {
             AddFamilyCode(primaryFamilyCode);
-            AddGamePath(ResolvePrimaryTargetFaceSkeletonGamePath(desiredData, primaryFamilyCode, objectKind));
+            AddGamePath(ResolvePrimaryTargetFaceSkeletonGamePath(desiredSnapshot, primaryFamilyCode, objectKind));
             return result;
         }
 
-        if (!modApplyState.FileReplacements.TryGetValue(objectKind, out var replacements))
+        var replacements = desiredSnapshot.GetFiles(PairChangeType.ModdedPaths, objectKind);
+        if (replacements.IsDefaultOrEmpty)
             return result;
 
         var fallbackFamilyCodes = AnimationTargetUtility.CollectFamilyCodes(replacements.SelectMany(static replacement => replacement.GamePaths))
@@ -501,17 +451,21 @@ internal sealed partial class PairAnimationPolicy
     }
 
     private static Dictionary<ObjectKind, PapRebuildObjectContext> BuildPapRebuildObjectContexts(
-        ApiCharacterData desiredData,
-        PairModApplyState modApplyState,
+        CharacterSyncSnapshot desiredSnapshot,
         Dictionary<(string GamePath, string? Hash), string> animationMappings)
     {
         Dictionary<ObjectKind, PapRebuildObjectContext> result = [];
 
-        foreach (var objectKind in modApplyState.FileReplacements.Keys)
+        foreach (var objectKind in PairTrackedObjectKinds.All)
         {
-            var incomingSklbFiles = CollectSklbSources(desiredData, modApplyState, animationMappings, objectKind);
+            if (desiredSnapshot.GetFiles(PairChangeType.ModdedPaths, objectKind).IsDefaultOrEmpty)
+            {
+                continue;
+            }
+
+            var incomingSklbFiles = CollectSklbSources(desiredSnapshot, animationMappings, objectKind);
             var incomingSkeletonSignature = BuildIncomingSkeletonSignature(incomingSklbFiles);
-            var fallbackVanillaSkeletonGamePaths = CollectFallbackVanillaSkeletonGamePaths(desiredData, modApplyState, objectKind);
+            var fallbackVanillaSkeletonGamePaths = CollectFallbackVanillaSkeletonGamePaths(desiredSnapshot, objectKind);
             var targetSkeletonSignature = BuildTargetSkeletonSignature(
                 incomingSkeletonSignature,
                 fallbackVanillaSkeletonGamePaths);
@@ -552,22 +506,14 @@ internal sealed partial class PairAnimationPolicy
     private bool TryGetCachedPapRebuildPath(string cacheKey, out string rebuiltPapPath)
     {
         rebuiltPapPath = string.Empty;
-
-        if (!_papRebuildCache.TryGetValue(cacheKey, out var cached))
-            return false;
-
-        if ((DateTime.UtcNow - cached.CreatedUtc) > _papRebuildCacheTtl || !File.Exists(cached.Path))
-        {
-            RemovePapRebuildCacheEntry(cacheKey, cached.Path);
-            return false;
-        }
-
-        rebuiltPapPath = cached.Path;
-        return true;
+        return _papRebuildArtifacts?.TryGet(cacheKey, out rebuiltPapPath) == true;
     }
 
     private void StorePapRebuildPath(string cacheKey, string rebuiltPapPath)
-        => _papRebuildCache[cacheKey] = new PapRebuildCacheEntry(rebuiltPapPath, DateTime.UtcNow);
+    {
+        (_papRebuildArtifacts ?? throw new InvalidOperationException("Incoming animation policy not configured")).Store(
+            cacheKey, rebuiltPapPath);
+    }
 
     private static async Task<(byte[]? Bytes, PapFileLayout? Layout, string? FailureReason)> ReadPapHavokBytesForRebuildAsync(
         string? papPath,
@@ -719,180 +665,17 @@ internal sealed partial class PairAnimationPolicy
         return AnimationCacheUtility.HashSignature(builder);
     }
 
-    private string GetPapRebuildDirectory()
-        => Path.Combine(_papRebuildRootDirectory, _papRebuildPathScope);
-
     private string GetPapRebuildPath(string cacheKey)
     {
-        var rebuildDirectory = GetPapRebuildDirectory();
-        Directory.CreateDirectory(rebuildDirectory);
-        return Path.Combine(rebuildDirectory, cacheKey + ".pap");
-    }
-
-    private void RemovePapRebuildCacheEntry(string cacheKey, string? rebuiltPapPath)
-    {
-        _papRebuildCache.TryRemove(cacheKey, out _);
-        TryDeletePapRebuildFile(rebuiltPapPath, _logger);
-        TryDeletePapRebuildDirectoriesIfEmpty();
-    }
-
-    private void TryDeletePapRebuildDirectoriesIfEmpty()
-    {
-        TryDeletePapRebuildDirectoryIfEmpty(GetPapRebuildDirectory(), _logger);
-        TryDeletePapRebuildDirectoryIfEmpty(_papRebuildRootDirectory, _logger);
-    }
-
-    private static void TryDeletePapRebuildFile(string? path, ILogger? logger)
-    {
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
-            return;
-
-        try
-        {
-            File.Delete(path);
-        }
-        catch (Exception ex)
-        {
-            logger?.LogDebug(ex, "Failed deleting rebuilt PAP temp file {path}", path);
-        }
-    }
-
-    private static void TryDeletePapRebuildDirectory(string? path, bool recursive, ILogger? logger)
-    {
-        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
-            return;
-
-        try
-        {
-            Directory.Delete(path, recursive);
-        }
-        catch (Exception ex)
-        {
-            logger?.LogDebug(ex, "Failed deleting rebuilt PAP temp directory {path}", path);
-        }
-    }
-
-    private static void TryDeletePapRebuildDirectoryIfEmpty(string? path, ILogger? logger)
-    {
-        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
-            return;
-
-        try
-        {
-            if (Directory.EnumerateFileSystemEntries(path).Any())
-                return;
-
-            Directory.Delete(path);
-        }
-        catch (Exception ex)
-        {
-            logger?.LogDebug(ex, "Failed deleting empty rebuilt PAP temp directory {path}", path);
-        }
+        return (_papRebuildArtifacts ?? throw new InvalidOperationException("Incoming animation policy not configured"))
+            .AllocatePath(cacheKey);
     }
 
     private void DisposeIncomingPapRebuildCache()
     {
-        ClearIncomingPapRebuildCache(deleteRebuiltFiles: false);
-
-        TryDeletePapRebuildDirectory(GetPapRebuildDirectory(), recursive: true, _logger);
-        TryDeletePapRebuildDirectoriesIfEmpty();
+        ClearIncomingPapRebuildCache();
+        _papRebuildArtifacts?.Dispose();
     }
-
-    private static void CleanupPapRebuildTempFiles(ILogger? logger, bool staleOnly)
-    {
-        if (!Directory.Exists(_papRebuildRootDirectory))
-            return;
-
-        var cutoffUtc = DateTime.UtcNow - _papRebuildCacheTtl;
-        var deletedFiles = 0;
-        var deletedDirectories = 0;
-
-        List<string> files;
-        try
-        {
-            files = Directory.EnumerateFiles(_papRebuildRootDirectory, "*.pap", SearchOption.AllDirectories).ToList();
-        }
-        catch (Exception ex)
-        {
-            logger?.LogDebug(ex, "Failed enumerating rebuilt PAP temp files under {path}", _papRebuildRootDirectory);
-            return;
-        }
-
-        foreach (var file in files)
-        {
-            try
-            {
-                var info = new FileInfo(file);
-                if (staleOnly && info.LastWriteTimeUtc > cutoffUtc)
-                    continue;
-
-                info.Delete();
-                deletedFiles++;
-            }
-            catch (Exception ex)
-            {
-                logger?.LogDebug(ex, "Failed deleting stale rebuilt PAP temp file {path}", file);
-            }
-        }
-
-        List<string> directories;
-        try
-        {
-            directories = Directory.EnumerateDirectories(_papRebuildRootDirectory, "*", SearchOption.AllDirectories)
-                .OrderByDescending(static path => path.Length)
-                .ToList();
-        }
-        catch (Exception ex)
-        {
-            logger?.LogDebug(ex, "Failed enumerating rebuilt PAP temp directories under {path}", _papRebuildRootDirectory);
-            directories = [];
-        }
-
-        foreach (var directory in directories)
-        {
-            try
-            {
-                if (Directory.EnumerateFileSystemEntries(directory).Any())
-                    continue;
-
-                Directory.Delete(directory);
-                deletedDirectories++;
-            }
-            catch (Exception ex)
-            {
-                logger?.LogDebug(ex, "Failed deleting stale rebuilt PAP temp directory {path}", directory);
-            }
-        }
-
-        try
-        {
-            if (!Directory.EnumerateFileSystemEntries(_papRebuildRootDirectory).Any())
-            {
-                Directory.Delete(_papRebuildRootDirectory);
-                deletedDirectories++;
-            }
-        }
-        catch (Exception ex)
-        {
-            logger?.LogDebug(ex, "Failed deleting rebuilt PAP temp root directory {path}", _papRebuildRootDirectory);
-        }
-
-        if (deletedFiles > 0 || deletedDirectories > 0)
-        {
-            logger?.LogDebug(
-                staleOnly
-                    ? "Cleaned stale rebuilt PAP temp files (files={files}, directories={directories})"
-                    : "Cleaned rebuilt PAP temp files on shutdown (files={files}, directories={directories})",
-                deletedFiles,
-                deletedDirectories);
-        }
-    }
-
-    internal static void CleanupStalePapRebuildTempFiles(ILogger? logger)
-        => CleanupPapRebuildTempFiles(logger, staleOnly: true);
-
-    internal static void CleanupAllPapRebuildTempFiles(ILogger? logger)
-        => CleanupPapRebuildTempFiles(logger, staleOnly: false);
 
     private static string BuildIncomingSkeletonSignature(
         IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles)
@@ -928,15 +711,15 @@ internal sealed partial class PairAnimationPolicy
         return AnimationCacheUtility.HashSignature(builder);
     }
 
-    private static List<PapGroupInfo> CollectPapGroups(
-        PairModApplyState modApplyState,
+    private static List<PapGroupInfo> CollectPapGroups(CharacterSyncSnapshot desiredSnapshot,
         Dictionary<(string GamePath, string? Hash), string> animationMappings,
         IReadOnlyDictionary<ObjectKind, PapRebuildObjectContext> objectContexts)
     {
         Dictionary<(ObjectKind ObjectKind, string Hash, string TargetSkeletonKind), List<KeyValuePair<(string GamePath, string? Hash), string>>> groupedEntries = [];
 
-        foreach (var (objectKind, replacements) in modApplyState.FileReplacements)
+        foreach (var objectKind in PairTrackedObjectKinds.All)
         {
+            var replacements = desiredSnapshot.GetFiles(PairChangeType.ModdedPaths, objectKind);
             foreach (var replacement in replacements)
             {
                 if (string.IsNullOrWhiteSpace(replacement.Hash))
@@ -1055,12 +838,11 @@ internal sealed partial class PairAnimationPolicy
         ILogger logger,
         PapGroupInfo group,
         Dictionary<(string GamePath, string? Hash), string> animationMappings,
-        PairModApplyState modApplyState,
         string reason,
         string? papPathForLog = null,
         bool detailedRebuildLog = false)
     {
-        var removedCount = RemovePapGroupFromApply(group.Entries, animationMappings, modApplyState);
+        var removedCount = RemovePapGroupFromApply(group.Entries, animationMappings);
         LogBlockedPap(logger, group, reason, papPathForLog, detailedRebuildLog);
         return removedCount;
     }
@@ -1069,7 +851,6 @@ internal sealed partial class PairAnimationPolicy
         string fingerprint,
         IReadOnlyList<PapGroupInfo> papGroups,
         Dictionary<(string GamePath, string? Hash), string> animationMappings,
-        PairModApplyState modApplyState,
         out int removedCount,
         out int reusedRebuiltPapCount,
         out int blockedPapCount)
@@ -1129,7 +910,7 @@ internal sealed partial class PairAnimationPolicy
         }
 
         foreach (var blockedGroup in blockedGroups)
-            removedCount += RemovePapGroupFromApply(blockedGroup.Entries, animationMappings, modApplyState);
+            removedCount += RemovePapGroupFromApply(blockedGroup.Entries, animationMappings);
 
         foreach (var (group, rebuiltPapPath) in rebuiltGroups)
             ReplacePapGroupPath(group.Entries, animationMappings, rebuiltPapPath);
@@ -1148,9 +929,7 @@ internal sealed partial class PairAnimationPolicy
             new Dictionary<string, IncomingPapRebuildDecision>(decisions, StringComparer.OrdinalIgnoreCase));
     }
 
-    private async Task<int> StripIncompatiblePapCoreAsync(
-        ApiCharacterData desiredData,
-        PairModApplyState modApplyState,
+    private async Task<int> StripIncompatiblePapCoreAsync(CharacterSyncSnapshot desiredSnapshot,
         Dictionary<(string GamePath, string? Hash), string> animationMappings,
         CancellationToken token)
     {
@@ -1171,8 +950,8 @@ internal sealed partial class PairAnimationPolicy
             return 0;
         }
 
-        var objectContexts = BuildPapRebuildObjectContexts(desiredData, modApplyState, animationMappings);
-        var papGroups = CollectPapGroups(modApplyState, animationMappings, objectContexts);
+        var objectContexts = BuildPapRebuildObjectContexts(desiredSnapshot, animationMappings);
+        var papGroups = CollectPapGroups(desiredSnapshot, animationMappings, objectContexts);
 
         if (papGroups.Count == 0)
         {
@@ -1180,9 +959,8 @@ internal sealed partial class PairAnimationPolicy
             return 0;
         }
 
-        // Parse incoming SKLB files early so the snapshot always has bone counts,
-        // even on early-return paths in validate or repair mode.
-        // The result is reused later in the standard validation path.
+        // Parse SKLB files before validation so the report includes bone counts
+        // even if validation returns early. The parsed files are reused below.
         Dictionary<string, List<ushort>>? earlyParsedBoneIndices;
         using (OperationTimingProfile.MeasureCurrent("penumbra.sklb_parse"))
         {
@@ -1195,7 +973,7 @@ internal sealed partial class PairAnimationPolicy
             {
                 snapshotBuilder.AddPairDataSkeleton(bucket, indices.Count);
 
-                // Check if this bucket came from a base body SKLB
+                // Record base-body SKLBs separately in the report.
                 foreach (var (_, ctx) in objectContexts)
                 {
                     var matchingSklb = ctx.IncomingSklbFiles.FirstOrDefault(
@@ -1210,7 +988,7 @@ internal sealed partial class PairAnimationPolicy
         }
         else
         {
-            // No SKLB files in pair data
+            // No readable SKLB files were found.
             foreach (var (_, ctx) in objectContexts)
             {
                 foreach (var sklb in ctx.IncomingSklbFiles)
@@ -1237,7 +1015,6 @@ internal sealed partial class PairAnimationPolicy
                     incomingPapFingerprint,
                     papGroups,
                     animationMappings,
-                    modApplyState,
                     out var snapshotRemovedCount,
                     out var snapshotReusedRebuiltPapCount,
                     out var snapshotBlockedPapCount))
@@ -1265,7 +1042,6 @@ internal sealed partial class PairAnimationPolicy
                     logger,
                     group,
                     animationMappings,
-                    modApplyState,
                     reason,
                     group.PapPath,
                     detailedRebuildLog: true);
@@ -1732,7 +1508,7 @@ internal sealed partial class PairAnimationPolicy
             if (string.IsNullOrEmpty(papPath))
             {
                 const string missingReason = "PAP file missing on disk";
-                removed += BlockPapGroupFromApply(logger, group, animationMappings, modApplyState, missingReason);
+                removed += BlockPapGroupFromApply(logger, group, animationMappings, missingReason);
                 snapshotBuilder.AddBlockedPap(hash, GetPapGroupGamePaths(group), missingReason);
                 continue;
             }
@@ -1749,7 +1525,6 @@ internal sealed partial class PairAnimationPolicy
                     logger,
                     group,
                     animationMappings,
-                    modApplyState,
                     sizeCheckReason,
                     papPath);
                 snapshotBuilder.AddBlockedPap(hash, GetPapGroupGamePaths(group), sizeCheckReason);
@@ -1759,7 +1534,7 @@ internal sealed partial class PairAnimationPolicy
             if (papLength < 512)
             {
                 var tooSmallReason = $"PAP too small ({papLength} bytes)";
-                removed += BlockPapGroupFromApply(logger, group, animationMappings, modApplyState, tooSmallReason, papPath);
+                removed += BlockPapGroupFromApply(logger, group, animationMappings, tooSmallReason, papPath);
                 snapshotBuilder.AddBlockedPap(hash, GetPapGroupGamePaths(group), tooSmallReason);
                 continue;
             }
@@ -1781,7 +1556,6 @@ internal sealed partial class PairAnimationPolicy
                     logger,
                     group,
                     animationMappings,
-                    modApplyState,
                     parseThrowReason,
                     papPath);
                 snapshotBuilder.AddBlockedPap(hash, GetPapGroupGamePaths(group), parseThrowReason);
@@ -1791,7 +1565,7 @@ internal sealed partial class PairAnimationPolicy
             if (papMetadata == null)
             {
                 const string parseFailedReason = "PAP metadata parse failed";
-                removed += BlockPapGroupFromApply(logger, group, animationMappings, modApplyState, parseFailedReason, papPath);
+                removed += BlockPapGroupFromApply(logger, group, animationMappings, parseFailedReason, papPath);
                 snapshotBuilder.AddBlockedPap(hash, GetPapGroupGamePaths(group), parseFailedReason);
                 continue;
             }
@@ -1865,7 +1639,7 @@ internal sealed partial class PairAnimationPolicy
 
                 var gamePaths = GetPapGroupGamePaths(group);
                 snapshotBuilder.AddBlockedPap(group.Hash, gamePaths, validationResult.Reason);
-                removed += RemovePapGroupFromApply(group.Entries, animationMappings, modApplyState);
+                removed += RemovePapGroupFromApply(group.Entries, animationMappings);
 
                 if (_blockedPapHashes.TryAdd(group.Hash, 0))
                 {
@@ -1883,7 +1657,7 @@ internal sealed partial class PairAnimationPolicy
         Dictionary<ObjectKind, PapRebuildObjectContext> objectContexts,
         PapAnimationService papAnimationService)
     {
-        // Collect all incoming SKLB files across all object kinds, preferring base/b0001 skeletons
+        // Collect readable SKLB files from every object kind.
         var sklbFiles = objectContexts.Values
             .SelectMany(static ctx => ctx.IncomingSklbFiles)
             .Where(static f => !string.IsNullOrWhiteSpace(f.ResolvedPath) && File.Exists(f.ResolvedPath))
@@ -1892,7 +1666,7 @@ internal sealed partial class PairAnimationPolicy
         if (sklbFiles.Count == 0)
             return null;
 
-        // Prefer base body skeletons
+        // If base-body skeletons exist, parse only those.
         var baseSklbs = sklbFiles
             .Where(static f =>
                 f.GamePath.Contains("/base/b", StringComparison.OrdinalIgnoreCase)

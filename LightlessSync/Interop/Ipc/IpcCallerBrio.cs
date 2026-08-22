@@ -85,8 +85,7 @@ public sealed class IpcCallerBrio : IpcServiceBase
             if (actors == null || actors.Length == 0) return [];
 
             var addresses = new List<nint>(actors.Length);
-            foreach (var actor in actors)
-                addresses.Add(actor.Address);
+            addresses.AddRange(actors.Select(actor => actor.Address));
             return addresses;
         }
         catch (Exception ex)
@@ -151,26 +150,39 @@ public sealed class IpcCallerBrio : IpcServiceBase
         });
     }
 
-    public async Task<bool> SetPoseAsync(nint address, string pose)
+    public async Task SetPoseAsync(IntPtr address, string pose)
     {
-        if (!APIAvailable) return false;
+        if (!APIAvailable)
+        {
+            return;
+        }
 
         var applicablePose = JsonNode.Parse(pose);
-        if (applicablePose == null) return false;
+        if (applicablePose == null)
+        {
+            return;
+        }
 
         var currentPoseJson = await _dalamudUtilService.RunOnFrameworkThread(() =>
         {
             var gameObject = _dalamudUtilService.CreateGposeGameObject(address);
             return gameObject == null ? null : _getPoseAsJson.Invoke(gameObject);
         }).ConfigureAwait(false);
-        if (string.IsNullOrEmpty(currentPoseJson)) return false;
+        if (string.IsNullOrEmpty(currentPoseJson))
+        {
+            return;
+        }
 
         var modelDifference = JsonNode.Parse(currentPoseJson)?["ModelDifference"];
-        if (modelDifference == null) return false;
+        if (modelDifference == null)
+        {
+            return;
+        }
+
         applicablePose["ModelDifference"] = modelDifference.DeepClone();
         var applicablePoseJson = applicablePose.ToJsonString();
 
-        return await _dalamudUtilService.RunOnFrameworkThread(() =>
+        await _dalamudUtilService.RunOnFrameworkThread(() =>
         {
             var gameObject = _dalamudUtilService.CreateGposeGameObject(address);
             if (gameObject == null) return false;
@@ -183,28 +195,12 @@ public sealed class IpcCallerBrio : IpcServiceBase
 
     protected override IpcConnectionState EvaluateState()
     {
-        var state = base.EvaluateState();
-        if (state != IpcConnectionState.Available)
-        {
-            return state;
-        }
-
-        try
+        return EvaluateAvailableState(() =>
         {
             var version = _apiVersion.Invoke();
-            return version.Breaking == 3 && version.Feature >= 0
+            return version is { Breaking: 3, Feature: >= 0 }
                 ? IpcConnectionState.Available
                 : IpcConnectionState.VersionMismatch;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "Failed to query Brio IPC version");
-            return IpcConnectionState.Error;
-        }
-    }
-
-    protected override void Dispose(bool disposing)
-    {
-        base.Dispose(disposing);
+        });
     }
 }

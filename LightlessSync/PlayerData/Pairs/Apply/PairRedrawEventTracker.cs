@@ -51,6 +51,11 @@ internal sealed class PairRedrawEventTracker : DisposableMediatorSubscriberBase
     {
         var address = handler.Address;
         var objectIndex = handler.ObjectIndex;
+        return CaptureBaseline(address, objectIndex);
+    }
+
+    internal PairRedrawEventBaseline CaptureBaseline(nint address, int objectIndex)
+    {
         if (address == nint.Zero)
         {
             return default;
@@ -76,7 +81,7 @@ internal sealed class PairRedrawEventTracker : DisposableMediatorSubscriberBase
         return ObserveRedrawAfter(baseline, currentAddress, currentObjectIndex);
     }
 
-    private PairRedrawEventObservation ObserveRedrawAfter(
+    internal PairRedrawEventObservation ObserveRedrawAfter(
         PairRedrawEventBaseline baseline,
         nint currentAddress,
         int currentObjectIndex)
@@ -156,7 +161,7 @@ internal sealed class PairRedrawEventTracker : DisposableMediatorSubscriberBase
             latestSequence);
     }
 
-    private void RecordRedraw(PenumbraRedrawMessage message)
+    internal void RecordRedraw(PenumbraRedrawMessage message)
     {
         var address = (nint)message.Address;
         if (address == nint.Zero || message.ObjTblIdx < 0)

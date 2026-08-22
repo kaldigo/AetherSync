@@ -4,16 +4,18 @@ using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.FileCache;
 using LightlessSync.UI.FreyjaUI;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Numerics;
 
 namespace LightlessSync.UI.Settings.Tabs;
 
-public sealed class StorageSettingsTab
+internal sealed class StorageSettingsTab : IDisposable
 {
     private readonly SettingsContext _ctx;
     private readonly IProgress<(int, int, FileCacheEntity)> _validationProgress;
-    
+    private readonly RuntimeScopeWorkTracker _workTracker;
+
     private CancellationTokenSource? _validationCts;
     private Task<List<FileCacheManager.ValidationFailure>>? _validationTask;
     private (int, int, FileCacheEntity) _currentProgress;
@@ -43,9 +45,10 @@ public sealed class StorageSettingsTab
         (BtrfsCompressionAlgorithm.Zstd, "zstd (level 3)", "~70% storage savings. Requires more CPU."),
     ];
 
-    public StorageSettingsTab(SettingsContext ctx)
+    public StorageSettingsTab(SettingsContext ctx, RuntimeScopeWorkTracker workTracker)
     {
         _ctx = ctx;
+        _workTracker = workTracker;
         _validationProgress = new Progress<(int, int, FileCacheEntity)>(v => _currentProgress = v);
     }
 
@@ -279,11 +282,7 @@ public sealed class StorageSettingsTab
         {
             if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.FileArchive, "Compact all files in storage"))
             {
-                _ = Task.Run(() =>
-                {
-                    _ctx.FileCompactor.CompactStorage(compress: true);
-                    _ctx.CacheMonitor.RecalculateFileCacheSize(CancellationToken.None);
-                });
+                StartStorageCompaction(true);
             }
             UiSharedService.AttachToolTip("This will run compression on all files in your current Lightless Storage." +
                                           Environment.NewLine
@@ -292,11 +291,7 @@ public sealed class StorageSettingsTab
             ImGui.SameLine();
             if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.File, "Decompact all files in storage"))
             {
-                _ = Task.Run(() =>
-                {
-                    _ctx.FileCompactor.CompactStorage(compress: false);
-                    _ctx.CacheMonitor.RecalculateFileCacheSize(CancellationToken.None);
-                });
+                StartStorageCompaction(false);
             }
             UiSharedService.AttachToolTip("This will run decompression on all files in your current Lightless Storage.");
         }
@@ -369,15 +364,17 @@ public sealed class StorageSettingsTab
             {
                 if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.FileArchive, "Compress & defrag existing files"))
                 {
-                    _btrfsDefragCts?.Cancel();
-                    _btrfsDefragCts?.Dispose();
-                    _btrfsDefragCts = new();
+                    _btrfsDefragCts = _btrfsDefragCts.CancelRecreate();
                     var token = _btrfsDefragCts.Token;
-                    _btrfsDefragTask = Task.Run(() =>
+                    if (!_workTracker.TryRun(cancellation =>
+                        {
+                            _ctx.BtrfsCompressionManager.CompressExistingFiles(cancellation);
+                            _ctx.CacheMonitor.RecalculateFileCacheSize(cancellation);
+                            return Task.CompletedTask;
+                        }, token, out _btrfsDefragTask))
                     {
-                        _ctx.BtrfsCompressionManager.CompressExistingFiles(token);
-                        _ctx.CacheMonitor.RecalculateFileCacheSize(token);
-                    }, cancellationToken: token);
+                        _btrfsDefragTask = null;
+                    }
                 }
                 UiSharedService.AttachToolTip(
                     "Compress and defragment all existing files in your Lightless Storage." + Environment.NewLine
@@ -535,11 +532,14 @@ public sealed class StorageSettingsTab
         {
             if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Check, "Start File Storage Validation"))
             {
-                _validationCts?.Cancel();
-                _validationCts?.Dispose();
-                _validationCts = new();
+                _validationCts = _validationCts.CancelRecreate();
                 var token = _validationCts.Token;
-                _validationTask = Task.Run(() => _ctx.FileCacheManager.ValidateLocalIntegrity(_validationProgress, token));
+                if (!_workTracker.TryRun(
+                        cancellation => _ctx.FileCacheManager.ValidateLocalIntegrity(_validationProgress, cancellation),
+                        token, out _validationTask))
+                {
+                    _validationTask = null;
+                }
             }
         }
 
@@ -606,15 +606,21 @@ public sealed class StorageSettingsTab
             AddSettingsCardSectionSpacing(layout.ContentStartX);
             if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Trash, "Clear local storage") && UiSharedService.CtrlPressed())
             {
-                _ = Task.Run(async () =>
+                _workTracker.TryRun(async token =>
                 {
                     try
                     {
-                        var clearResult = await _ctx.FileCacheManager.ClearLocalCacheStorageAsync().ConfigureAwait(false);
-                        _ctx.CacheMonitor.RecalculateFileCacheSize(CancellationToken.None);
+                        token.ThrowIfCancellationRequested();
+                        _ = await _ctx.FileCacheManager.ClearLocalCacheStorageAsync().ConfigureAwait(false);
+                        token.ThrowIfCancellationRequested();
+                        _ctx.CacheMonitor.RecalculateFileCacheSize(token);
                     }
-                    catch (Exception ex) { _ctx.Logger.LogWarning(ex, "Failed to clear storage"); }
-                });
+                    catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+                    catch (Exception ex)
+                    {
+                        _ctx.Logger.LogWarning(ex, "Failed to clear storage");
+                    }
+                }, out _);
             }
             UiSharedService.AttachToolTip("Hold CTRL while pressing the button.");
         }
@@ -623,6 +629,22 @@ public sealed class StorageSettingsTab
             "Lightless storage is self-clearing. You normally do not need to do this manually.");
 
         EndSettingsCard(title, accent, layout);
+    }
+
+    public void Dispose()
+    {
+        Interlocked.Exchange(ref _validationCts, null)?.Dispose();
+        Interlocked.Exchange(ref _btrfsDefragCts, null)?.Dispose();
+    }
+
+    private void StartStorageCompaction(bool compress)
+    {
+        _workTracker.TryRun(token =>
+        {
+            _ctx.FileCompactor.CompactStorage(compress);
+            _ctx.CacheMonitor.RecalculateFileCacheSize(token);
+            return Task.CompletedTask;
+        }, out _);
     }
 
     // ─── Card Layout Helpers ─────────────────────────────────────────

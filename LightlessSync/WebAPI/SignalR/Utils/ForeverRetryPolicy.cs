@@ -18,7 +18,8 @@ public class ForeverRetryPolicy : IRetryPolicy
     public TimeSpan? NextRetryDelay(RetryContext retryContext)
     {
         // No point to retry these failures
-        var failure = AuthFailureClassifier.FromException(retryContext.RetryReason);
+        var failure = AuthFailureClassifier.FromException(
+            retryContext.RetryReason, context: AuthFailureContext.SignalRTransport);
         if (failure.IsTerminal)
         {
             _mediator.Publish(new NotificationMessage("Account not accepted",

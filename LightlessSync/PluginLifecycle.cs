@@ -1,9 +1,10 @@
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
-using LightlessSync.PlayerData.Pairs;
+using LightlessSync.PlayerData.Integrations;
 using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Services.TextureCompression;
 using LightlessSync.Utils;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using OtterTex;
 using System.Runtime.ExceptionServices;
@@ -14,23 +15,19 @@ internal sealed class PluginLifecycle(
     IDalamudPluginInterface pluginInterface,
     IFramework framework,
     IGameLifecycle gameLifecycle,
-    Func<string, Action<LightlessPlugin>, IHost> hostFactory) : IAsyncDisposable
+    Func<string, ShutdownParticipants, IHost> hostFactory) : IAsyncDisposable
 {
     private const int TraceFileRetentionCount = 9;
     private const int TraceFileDeleteRetryCount = 5;
     private static readonly TimeSpan TraceFileDeleteRetryDelay = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan ExternalCleanupTimeout = TimeSpan.FromSeconds(30);
 
+    private readonly ShutdownParticipants _terminalShutdown = new();
     private IHost? _host;
-    private LightlessPlugin? _lightlessPlugin;
-    private readonly CancellationTokenSource _traceCleanupCancellation = new();
-    private Task? _traceCleanupTask;
     private int _disposeStarted;
     private bool _hostStartRequested;
+    private bool _hostStarted;
     private bool _nativeModulesInitialized;
-
-    private void TrackLightlessPlugin(LightlessPlugin plugin)
-        => _lightlessPlugin = plugin;
 
     public async Task LoadAsync(CancellationToken cancellationToken)
     {
@@ -40,13 +37,17 @@ internal sealed class PluginLifecycle(
         {
             InitializeNativeModules();
             var traceDirectory = EnsureTraceDirectory();
-            _host = hostFactory(traceDirectory, TrackLightlessPlugin);
+            await CleanupOldTraceFilesAsync(traceDirectory, cancellationToken).ConfigureAwait(false);
+
+            _host = hostFactory(traceDirectory, _terminalShutdown);
+
+            // Construct CharacterSyncAlgebra now to validate field registration.
+            // Its constructor does not initialize plugins or file transfers.
+            _ = _host.Services.GetRequiredService<CharacterSyncAlgebra>();
 
             _hostStartRequested = true;
             await _host.StartAsync(cancellationToken).ConfigureAwait(false);
-            _traceCleanupTask = Task.Run(
-                () => RunTraceCleanupAsync(traceDirectory, _traceCleanupCancellation.Token),
-                CancellationToken.None);
+            _hostStarted = true;
         }
         catch
         {
@@ -70,41 +71,15 @@ internal sealed class PluginLifecycle(
             return;
         }
 
-        Exception? failure = null;
-        await StopTraceCleanupAsync().ConfigureAwait(false);
-
-        if (_hostStartRequested && _host is not null)
-        {
-            if (_lightlessPlugin is not null)
-            {
-                var shutdownMode = PluginShutdownModeResolver.Resolve(gameLifecycle, framework);
-                if (shutdownMode == PluginShutdownMode.RestoreExternalState)
+        await ShutdownSequence.RunAsync(_hostStarted && _host is not null ? (Func<Task>)PreparePluginForUnloadAsync : null,
+                () => _hostStartRequested && _host is not null ? _host.StopAsync() : Task.CompletedTask,
+                _terminalShutdown.ShutdownAsync,
+                () => FrameworkThreadUtility.RunDuringShutdownAsync(framework, () => _host?.Dispose()), () =>
                 {
-                    using var cleanupCancellation = CancellationTokenSource.CreateLinkedTokenSource(
-                        gameLifecycle.GameShuttingDownToken,
-                        gameLifecycle.DalamudUnloadingToken);
-                    cleanupCancellation.CancelAfter(ExternalCleanupTimeout);
-                    failure = await CaptureFailureAsync(
-                        failure,
-                        () => _lightlessPlugin.PrepareForPluginUnloadAsync(shutdownMode, cleanupCancellation.Token)).ConfigureAwait(false);
-                }
-                else
-                {
-                    failure = await CaptureFailureAsync(
-                        failure,
-                        () => _lightlessPlugin.PrepareForPluginUnloadAsync(shutdownMode, CancellationToken.None)).ConfigureAwait(false);
-                }
-            }
-
-            failure = await CaptureFailureAsync(failure, () => _host.StopAsync()).ConfigureAwait(false);
-        }
-
-        failure = await DisposeFrameworkBoundServicesAsync(failure).ConfigureAwait(false);
-        failure = CaptureFailure(failure, () => PairAnimationPolicy.CleanupAllPapRebuildTempFiles(null));
-        failure = CaptureFailure(failure, UnloadNativeModules);
-        _traceCleanupCancellation.Dispose();
-
-        ThrowIfFailed(failure);
+                    UnloadNativeModules();
+                    return Task.CompletedTask;
+                })
+            .ConfigureAwait(false);
     }
 
     private void InitializeNativeModules()
@@ -114,8 +89,8 @@ internal sealed class PluginLifecycle(
             return;
         }
 
-        var pluginDirectory = pluginInterface.AssemblyLocation.DirectoryName
-            ?? throw new InvalidOperationException("plugin assembly directory is unavailable");
+        var pluginDirectory = pluginInterface.AssemblyLocation.DirectoryName ??
+                              throw new InvalidOperationException("plugin assembly directory is unavailable");
         _nativeModulesInitialized = true;
         NativeDll.Initialize(pluginDirectory);
         Bc7FNativeModule.Initialize(pluginDirectory);
@@ -142,27 +117,24 @@ internal sealed class PluginLifecycle(
         ThrowIfFailed(failure);
     }
 
-    private async Task<Exception?> DisposeFrameworkBoundServicesAsync(Exception? failure)
+    private async Task PreparePluginForUnloadAsync()
     {
-        try
+        var plugin = _host!.Services.GetRequiredService<LightlessPlugin>();
+        var shutdownMode = PluginShutdownModeResolver.Resolve(gameLifecycle, framework);
+        if (shutdownMode == PluginShutdownMode.LocalOnly)
         {
-            await FrameworkThreadUtility.RunDuringShutdownAsync(framework, () =>
-            {
-                failure = CaptureFailure(failure, () => _host?.Dispose());
-            }).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            failure ??= ex;
+            await plugin.PrepareForPluginUnloadAsync(shutdownMode, CancellationToken.None).ConfigureAwait(false);
+            return;
         }
 
-        return failure;
+        using var cleanupCancellation = CancellationTokenSource.CreateLinkedTokenSource(gameLifecycle.GameShuttingDownToken,
+            gameLifecycle.DalamudUnloadingToken);
+        cleanupCancellation.CancelAfter(ExternalCleanupTimeout);
+        await plugin.PrepareForPluginUnloadAsync(shutdownMode, cleanupCancellation.Token).ConfigureAwait(false);
     }
 
     private string EnsureTraceDirectory()
     {
-        Directory.CreateDirectory(pluginInterface.ConfigDirectory.FullName);
-
         var traceDirectory = Path.Join(pluginInterface.ConfigDirectory.FullName, "tracelog");
         Directory.CreateDirectory(traceDirectory);
         return traceDirectory;
@@ -175,53 +147,22 @@ internal sealed class PluginLifecycle(
                      .OrderByDescending(static file => file.LastWriteTimeUtc)
                      .Skip(TraceFileRetentionCount))
         {
-            await DeleteTraceFileWithRetryAsync(file, cancellationToken).ConfigureAwait(false);
-        }
-    }
-
-    private static async Task RunTraceCleanupAsync(string traceDirectory, CancellationToken cancellationToken)
-    {
-        try
-        {
-            await CleanupOldTraceFilesAsync(traceDirectory, cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            // shutting down
-        }
-        catch
-        {
-            // trace retention is best effort
-        }
-    }
-
-    private async Task StopTraceCleanupAsync()
-    {
-        _traceCleanupCancellation.Cancel();
-        if (_traceCleanupTask is not null)
-        {
-            await _traceCleanupTask.ConfigureAwait(false);
-        }
-    }
-
-    private static async Task DeleteTraceFileWithRetryAsync(FileInfo file, CancellationToken cancellationToken)
-    {
-        for (var attempt = 0; attempt < TraceFileDeleteRetryCount; ++attempt)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            try
+            for (var attempt = 1; attempt <= TraceFileDeleteRetryCount; ++attempt)
             {
-                file.Delete();
-                return;
-            }
-            catch when (attempt < TraceFileDeleteRetryCount - 1)
-            {
-                await Task.Delay(TraceFileDeleteRetryDelay, cancellationToken).ConfigureAwait(false);
-            }
-            catch
-            {
-                return;
+                cancellationToken.ThrowIfCancellationRequested();
+                try
+                {
+                    file.Delete();
+                    break;
+                }
+                catch when (attempt < TraceFileDeleteRetryCount)
+                {
+                    await Task.Delay(TraceFileDeleteRetryDelay, cancellationToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    break;
+                }
             }
         }
     }
@@ -231,20 +172,6 @@ internal sealed class PluginLifecycle(
         try
         {
             action();
-        }
-        catch (Exception ex)
-        {
-            failure ??= ex;
-        }
-
-        return failure;
-    }
-
-    private static async ValueTask<Exception?> CaptureFailureAsync(Exception? failure, Func<Task> action)
-    {
-        try
-        {
-            await action().ConfigureAwait(false);
         }
         catch (Exception ex)
         {

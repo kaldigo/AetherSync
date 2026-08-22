@@ -151,20 +151,24 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
         }
     }
 
-    public void MarkInactive(Guid id)
+    /// <summary>
+    /// Marks a collection for background deletion when its owner could not
+    /// confirm that deletion succeeded. Its saved record is kept for retries.
+    /// </summary>
+    public void RelinquishCollectionForCleanupRetry(Guid id)
     {
-        if (id == Guid.Empty) return;
-        var cleanupQueued = false;
+        if (id == Guid.Empty)
+        {
+            return;
+        }
+
         lock (_stateLock)
         {
             _activeCollections.Remove(id);
-            cleanupQueued = _inactiveCollections.Add(id);
+            _inactiveCollections.Add(id);
         }
 
-        if (cleanupQueued)
-        {
-            _inactiveCleanupSignal.Writer.TryWrite(0);
-        }
+        _inactiveCleanupSignal.Writer.TryWrite(0);
     }
 
     private void StartCleanupLoop()
@@ -243,7 +247,7 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
 
     private async Task RunPeriodicCleanupAsync(CancellationToken token)
     {
-        List<Guid> expired = PrepareExpiredSameProcessEntries();
+        var expired = PrepareEligibleCleanupRetries(DateTime.UtcNow);
         if (expired.Count == 0)
             return;
 
@@ -285,7 +289,7 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
         }
     }
 
-    private List<Guid> PrepareExpiredSameProcessEntries()
+    internal IReadOnlyList<Guid> PrepareEligibleCleanupRetries(DateTime utcNow)
     {
         lock (_stateLock)
         {
@@ -301,17 +305,17 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
                 return [];
             }
 
-            var now = DateTime.UtcNow;
+            var now = ToUtc(utcNow);
             changed |= EnsureEntryTimes(entries, now);
             changed |= RemovePreviousHostEntries(entries);
 
             var activeCollections = _activeCollections.ToHashSet();
             var cutoff = now - CleanupDelay;
-            var expired = entries
-                .Where(entry => entry.Id != Guid.Empty
-                    && !activeCollections.Contains(entry.Id)
-                    && entry.LastSeenAtUtc != DateTime.MinValue
-                    && ToUtc(entry.LastSeenAtUtc) <= cutoff)
+            var eligible = entries
+                .Where(entry => entry.Id != Guid.Empty &&
+                                !activeCollections.Contains(entry.Id) &&
+                                (_inactiveCollections.Contains(entry.Id) ||
+                                 (entry.LastSeenAtUtc != DateTime.MinValue && ToUtc(entry.LastSeenAtUtc) <= cutoff)))
                 .Select(entry => entry.Id)
                 .Distinct()
                 .ToList();
@@ -321,7 +325,7 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
                 _config.Save();
             }
 
-            return expired;
+            return eligible;
         }
     }
 
@@ -368,9 +372,11 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
 
             try
             {
-                PenumbraApiEc? result = await _ipc.Penumbra
-                    .RemoveTemporaryCollectionAsync(Logger, appId, id, token)
-                    .ConfigureAwait(false);
+                // Orphan records survive a Lightless reload and identify collections
+                // only by Penumbra's randomly generated GUID. This delete-only path
+                // may therefore remove a collection from an older Penumbra session.
+                // The checks above exclude collections owned by this Lightless run.
+                var result = await _ipc.Penumbra.RemoveTemporaryCollectionAsync(Logger, appId, id).ConfigureAwait(false);
                 if (result is not (PenumbraApiEc.Success or PenumbraApiEc.CollectionMissing))
                 {
                     Logger.LogDebug("Keeping {reason} temp collection {id} after cleanup returned {result}", reason, id, result);

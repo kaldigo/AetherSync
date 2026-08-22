@@ -75,6 +75,10 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="LightlessSync.Tests"/>
+  </ItemGroup>
+
   <Target Name="SetLightlessSourceRevisionId" BeforeTargets="InitializeSourceControlInformationFromSourceControlManager;InitializeSourceControlInformation" Condition="'$(SourceRevisionId)' == ''">
     <Exec Condition="'$(Configuration)' == 'Debug' and Exists('$(MSBuildProjectDirectory)/../.git')" Command="git describe --tags --dirty --always --long" WorkingDirectory="$(MSBuildProjectDirectory)/.." ConsoleToMsBuild="true" IgnoreExitCode="true" StandardOutputImportance="Low" StandardErrorImportance="Low">
       <Output TaskParameter="ConsoleOutput" ItemName="_LightlessGitDescribeOutput" />
@@ -114,6 +118,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\LightlessAPI\LightlessSyncAPI\LightlessSync.API.csproj" />
+    <ProjectReference Include="..\Pulsar.Api\Pulsar.Api.csproj"/>
     <ProjectReference Include="..\ASCF\src\ASCF\ASCF.csproj" />
     <ProjectReference Include="..\LightlessCompactor\LightlessCompactor.csproj" />
     <ProjectReference Include="..\LightlessCompactorWorker\LightlessCompactorWorker.csproj"

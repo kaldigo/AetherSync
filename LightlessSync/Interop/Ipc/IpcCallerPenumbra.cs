@@ -1,3 +1,4 @@
+using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Plugin;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.Interop.Ipc.Penumbra;
@@ -7,7 +8,6 @@ using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
 using Penumbra.Api.Enums;
-using Penumbra.Api.Helpers;
 using Penumbra.Api.IpcSubscribers;
 
 namespace LightlessSync.Interop.Ipc;
@@ -19,134 +19,200 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
     private readonly PenumbraCollections _collections;
     private readonly PenumbraResource _resources;
     private readonly PenumbraRedraw _redraw;
-    private readonly PenumbraTexture _textures;
+    private readonly PenumbraRuntimeLifetime _runtimeLifetime;
+    private readonly Stack<IDisposable> _eventSubscriptions = [];
 
     private readonly DalamudUtilService _dalamudUtil;
     private readonly GetEnabledState _penumbraEnabled;
     private readonly GetModDirectory _penumbraGetModDirectory;
     private readonly GetModList _penumbraGetModList;
     private readonly OpenMainWindow _penumbraOpenMainWindow;
-    private readonly EventSubscriber _penumbraInit;
-    private readonly EventSubscriber _penumbraDispose;
-    private readonly EventSubscriber<bool> _penumbraEnabledChanged;
-    private readonly EventSubscriber<string> _penumbraModAdded;
-    private readonly EventSubscriber<string> _penumbraModDeleted;
-    private readonly EventSubscriber<string, bool> _penumbraModDirectoryChanged;
-    private readonly EventSubscriber<string, string> _penumbraModMoved;
-    private readonly EventSubscriber<ModSettingChange, Guid, string, bool> _penumbraModSettingChanged;
 
+    private volatile bool _runtimeDisposed;
     private bool _shownPenumbraUnavailable;
-    private string? _modDirectory;
 
     internal IpcCallerPenumbra(
         ILogger<IpcCallerPenumbra> logger,
         IDalamudPluginInterface pluginInterface,
-        DalamudUtilService dalamudUtil,
-        LightlessMediator mediator,
-        RedrawManager redrawManager) : base(logger, mediator, pluginInterface, PenumbraDescriptor)
+        DalamudUtilService dalamudUtil, LightlessMediator mediator, RedrawManager redrawManager) : base(logger, mediator,
+        pluginInterface, PenumbraDescriptor)
     {
         _dalamudUtil = dalamudUtil;
+        _runtimeLifetime = new PenumbraRuntimeLifetime(() => State == IpcConnectionState.Available);
         _penumbraEnabled = new GetEnabledState(pluginInterface);
         _penumbraGetModDirectory = new GetModDirectory(pluginInterface);
         _penumbraGetModList = new GetModList(pluginInterface);
         _penumbraOpenMainWindow = new OpenMainWindow(pluginInterface);
-        _penumbraInit = Initialized.Subscriber(pluginInterface, HandlePenumbraInitialized);
-        _penumbraDispose = Disposed.Subscriber(pluginInterface, HandlePenumbraDisposed);
-        _penumbraEnabledChanged = EnabledChange.Subscriber(pluginInterface, HandlePenumbraEnabledChanged);
-        _penumbraModAdded = ModAdded.Subscriber(pluginInterface, modDirectory => Mediator.Publish(new PenumbraModAddedMessage(modDirectory)));
-        _penumbraModDeleted = ModDeleted.Subscriber(pluginInterface, modDirectory => Mediator.Publish(new PenumbraModDeletedMessage(modDirectory)));
-        _penumbraModDirectoryChanged = ModDirectoryChanged.Subscriber(pluginInterface, HandlePenumbraModDirectoryChanged);
-        _penumbraModMoved = ModMoved.Subscriber(pluginInterface, (previous, current) => Mediator.Publish(new PenumbraModMovedMessage(previous, current)));
-        _penumbraModSettingChanged = ModSettingChanged.Subscriber(pluginInterface, HandlePenumbraModSettingChanged);
-        _collections = RegisterInterop(new PenumbraCollections(logger, pluginInterface, dalamudUtil, mediator));
-        _resources = RegisterInterop(new PenumbraResource(logger, pluginInterface, dalamudUtil, mediator));
-        _redraw = RegisterInterop(new PenumbraRedraw(logger, pluginInterface, dalamudUtil, mediator, redrawManager));
-        _textures = RegisterInterop(new PenumbraTexture(logger, pluginInterface, dalamudUtil, mediator, _redraw));
 
-        SubscribeMediatorEvents();
+        try
+        {
+            _eventSubscriptions.Push(Initialized.Subscriber(pluginInterface, HandlePenumbraInitialized));
+            _eventSubscriptions.Push(Disposed.Subscriber(pluginInterface, HandlePenumbraDisposed));
+            _eventSubscriptions.Push(EnabledChange.Subscriber(pluginInterface, HandlePenumbraEnabledChanged));
+            _eventSubscriptions.Push(ModDirectoryChanged.Subscriber(pluginInterface, HandlePenumbraModDirectoryChanged));
+            _eventSubscriptions.Push(ModSettingChanged.Subscriber(pluginInterface, HandlePenumbraModSettingChanged));
+            _collections = RegisterInterop(new PenumbraCollections(logger, pluginInterface, dalamudUtil, mediator));
+            _resources = RegisterInterop(new PenumbraResource(logger, pluginInterface, dalamudUtil, mediator));
+            _redraw = RegisterInterop(new PenumbraRedraw(logger, pluginInterface, dalamudUtil, mediator, redrawManager));
+            RegisterInterop(new PenumbraTexture(logger, pluginInterface, dalamudUtil, mediator, _redraw));
 
-        CheckAPI();
-        CheckModDirectory();
+            SubscribeMediatorEvents();
+            CheckAPI();
+        }
+        catch (Exception constructionFailure)
+        {
+            try
+            {
+                Dispose();
+            }
+            catch (Exception disposalFailure)
+            {
+                throw new AggregateException(constructionFailure, disposalFailure);
+            }
+
+            throw;
+        }
     }
 
     public string? ModDirectory
     {
-        get => _modDirectory;
+        get;
         private set
         {
-            if (string.Equals(_modDirectory, value, StringComparison.Ordinal))
+            if (string.Equals(field, value, StringComparison.Ordinal))
             {
                 return;
             }
 
-            _modDirectory = value;
-            Mediator.Publish(new PenumbraDirectoryChangedMessage(_modDirectory));
+            field = value;
+            Mediator.Publish(new PenumbraDirectoryChangedMessage(field));
         }
     }
 
+    internal bool IsTemporaryCollectionCurrent(PenumbraTemporaryCollectionHandle handle)
+    {
+        return handle.IsCurrent(_runtimeLifetime);
+    }
+
     public Task<Guid> CreateTemporaryCollectionAsync(ILogger logger, string uid)
-        => _collections.CreateTemporaryCollectionAsync(logger, uid);
+    {
+        return _collections.CreateTemporaryCollectionAsync(logger, uid);
+    }
+
+    internal Task<PenumbraRuntimeResult<PenumbraTemporaryCollectionHandle>> CreateTemporaryCollectionForCurrentRuntimeAsync(
+        ILogger logger, string uid)
+    {
+        return _dalamudUtil.RunOnFrameworkThread(() => _runtimeLifetime.Execute(session =>
+            new PenumbraTemporaryCollectionHandle(_collections.CreateTemporaryCollectionOnFrameworkThread(logger, uid),
+                session)));
+    }
 
     public Task<PenumbraApiEc?> RemoveTemporaryCollectionAsync(
         ILogger logger,
-        Guid applicationId,
-        Guid collectionId,
-        CancellationToken cancellationToken = default)
-        => _collections.RemoveTemporaryCollectionAsync(logger, applicationId, collectionId, cancellationToken);
+        Guid applicationId, Guid collectionId, CancellationToken cancellationToken = default)
+    {
+        return _collections.RemoveTemporaryCollectionAsync(logger, applicationId, collectionId, cancellationToken);
+    }
+
+    internal Task<PenumbraRuntimeResult<PenumbraApiEc?>> RemoveTemporaryCollectionForHandleAsync(ILogger logger,
+        PenumbraTemporaryCollectionHandle handle, Guid applicationId)
+    {
+        return _dalamudUtil.RunOnFrameworkThread(() => handle.Execute(_runtimeLifetime,
+            () => _collections.RemoveTemporaryCollectionOnFrameworkThread(logger, applicationId, handle.CollectionId)));
+    }
+
+    public Task<bool> ApplyTemporaryCollectionStateAsync(ILogger logger, Guid applicationId,
+        PenumbraTemporaryCollectionState state)
+    {
+        return _collections.ApplyTemporaryCollectionStateAsync(logger, applicationId, state);
+    }
 
     public Task<bool> ApplyTemporaryCollectionStateAsync(
         ILogger logger,
-        Guid applicationId,
-        PenumbraTemporaryCollectionState state,
-        CancellationToken cancellationToken = default)
-        => _collections.ApplyTemporaryCollectionStateAsync(logger, applicationId, state, cancellationToken);
+        Guid applicationId, PenumbraTemporaryCollectionState state, CancellationToken cancellationToken)
+    {
+        return _collections.ApplyTemporaryCollectionStateAsync(logger, applicationId, state).WaitAsync(cancellationToken);
+    }
 
-    public Task<(bool ObjectValid, bool IndividualSet, Guid CollectionId, string CollectionName)?> GetCollectionForObjectAsync(int objectIndex)
-        => _collections.GetCollectionForObjectAsync(objectIndex);
+    internal PenumbraRuntimeResult<PenumbraTemporaryCollectionApplyResult>
+        ReconcileTemporaryCollectionStateForHandleOnFrameworkThread(ILogger logger, PenumbraTemporaryCollectionHandle handle,
+            Guid applicationId, PenumbraTemporaryCollectionState state)
+    {
+        if (state.CollectionId != handle.CollectionId)
+        {
+            throw new InvalidOperationException("The temporary collection state does not belong to its Penumbra handle.");
+        }
 
-    public Task<Dictionary<string, HashSet<string>>?> GetCharacterData(ILogger logger, GameObjectHandler handler)
-        => _resources.GetCharacterDataAsync(logger, handler);
+        return handle.Execute(_runtimeLifetime,
+            () => _collections.ReconcileTemporaryCollectionStateOnFrameworkThread(logger, applicationId, state));
+    }
+
+    public Task<( bool ObjectValid, bool IndividualSet, Guid CollectionId, string CollectionName )?>
+        GetCollectionForObjectAsync(int objectIndex)
+    {
+        return _collections.GetCollectionForObjectAsync(objectIndex);
+    }
+
+    public Task<Dictionary<string, HashSet<string>>?> GetCharacterData(GameObjectHandler handler)
+    {
+        return _resources.GetCharacterDataAsync(handler);
+    }
 
     public Task<Dictionary<string, HashSet<string>>?> GetGameObjectResourcePathsAsync(ILogger logger, ushort objectIndex)
-        => _resources.GetGameObjectResourcePathsAsync(logger, objectIndex);
+    {
+        return _resources.GetGameObjectResourcePathsAsync(logger, objectIndex);
+    }
 
-    public Task<Dictionary<string, HashSet<string>>?[]> GetGameObjectResourcePathsAsync(ushort[] objectIndices)
-        => _resources.GetGameObjectResourcePathsAsync(objectIndices);
-
-    public string GetMetaManipulations()
-        => _resources.GetMetaManipulations();
+    internal string GetMetaManipulationsForCapture()
+    {
+        return _resources.GetMetaManipulationsForCapture();
+    }
 
     public Task<(string[] forward, string[][] reverse)> ResolvePathsAsync(string[] forward, string[] reverse)
-        => _resources.ResolvePathsAsync(forward, reverse);
-
-    public string ResolveGameObjectPath(string gamePath, int objectIndex)
-        => _resources.ResolveGameObjectPath(gamePath, objectIndex);
-
-    public string[] ReverseResolveGameObjectPath(string moddedPath, int objectIndex)
-        => _resources.ReverseResolveGameObjectPath(moddedPath, objectIndex);
+    {
+        return _resources.ResolvePathsAsync(forward, reverse);
+    }
 
     public Task RedrawAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)
-        => _redraw.RedrawAsync(logger, handler, applicationId, token);
+    {
+        return _redraw.RedrawAsync(logger, handler, applicationId, token);
+    }
 
-    internal Task RedrawIfNeededAsync(
+    internal Task<bool> RunRedrawOperationAsync(ILogger logger, GameObjectHandler handler, Guid applicationId,
+        Func<ICharacter, bool> operation, CancellationToken token)
+    {
+        return _redraw.RunRedrawOperationAsync(logger, handler, applicationId, operation, token);
+    }
+
+    internal Task<bool> RunApplicationBoundRedrawOperationAsync(
         ILogger logger,
-        GameObjectHandler handler,
-        Guid applicationId,
-        Func<bool> shouldRedraw,
+        GameObjectHandler handler, Guid applicationId, Func<ICharacter, bool> operation, CancellationToken token)
+    {
+        return _redraw.RunApplicationBoundRedrawOperationAsync(logger, handler, applicationId, operation, token);
+    }
+
+    internal Task<PenumbraRedrawOperationResult> RunApplicationBoundRedrawOperationAsync(
+        ILogger logger,
+        GameObjectHandler handler, Guid applicationId, Func<ICharacter, PenumbraRedrawOperationResult> operation,
         CancellationToken token)
-        => _redraw.RedrawIfNeededAsync(logger, handler, applicationId, shouldRedraw, token);
+    {
+        return _redraw.RunApplicationBoundRedrawOperationAsync(logger, handler, applicationId, operation, token);
+    }
 
-    public Task<bool> RedrawDirectAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)
-        => _redraw.RedrawDirectAsync(logger, handler, applicationId, token);
+    /// <summary>
+    /// Calls Penumbra's index-based redraw IPC on the framework thread.
+    /// True means the IPC call returned; the redraw itself may still be queued.
+    /// The caller must validate the object before calling.
+    /// </summary>
+    public bool TryRequestImmediateRedraw(int objectIndex, RedrawType redrawType)
+    {
+        return _redraw.TryRequestImmediateRedraw(objectIndex, redrawType);
+    }
 
-    public void RequestImmediateRedraw(int objectIndex, RedrawType redrawType)
-        => _redraw.RequestImmediateRedraw(objectIndex, redrawType);
-
-    public Task ConvertTextureFiles(ILogger logger, IReadOnlyList<TextureConversionJob> jobs, IProgress<TextureConversionProgress>? progress, CancellationToken token, bool requestRedraw = true)
-        => _textures.ConvertTextureFilesAsync(logger, jobs, progress, token, requestRedraw);
-
-    public Task ConvertTextureFileDirectAsync(TextureConversionJob job, CancellationToken token)
-        => _textures.ConvertTextureFileDirectAsync(job, token);
+    public Task<bool> TryRequestImmediateRedrawAsync(int objectIndex, RedrawType redrawType, CancellationToken token)
+    {
+        return _redraw.TryRequestImmediateRedrawAsync(objectIndex, redrawType, token);
+    }
 
     public async Task<string?> GetModDisplayNameAsync(string modFolderName)
     {
@@ -214,16 +280,17 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
         }
     }
 
-    protected override bool IsPluginEnabled(IExposedPlugin plugin)
+    protected override IpcConnectionState EvaluateState()
     {
-        try
+        return EvaluateAvailableState(() =>
         {
-            return _penumbraEnabled.Invoke();
-        }
-        catch
-        {
-            return false;
-        }
+            if (_runtimeDisposed)
+            {
+                return IpcConnectionState.NotReady;
+            }
+
+            return _penumbraEnabled.Invoke() ? IpcConnectionState.Available : IpcConnectionState.PluginDisabled;
+        });
     }
 
     protected override void OnConnectionStateChanged(IpcConnectionState previous, IpcConnectionState current)
@@ -232,6 +299,7 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
 
         if (current == IpcConnectionState.Available)
         {
+            _runtimeLifetime.ObserveAvailable();
             _shownPenumbraUnavailable = false;
             if (string.IsNullOrEmpty(ModDirectory))
             {
@@ -249,8 +317,7 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
         }
 
         _shownPenumbraUnavailable = true;
-        Mediator.Publish(new NotificationMessage(
-            "Penumbra inactive",
+        Mediator.Publish(new NotificationMessage("Penumbra inactive",
             "Your Penumbra installation is not active or out of date. Update Penumbra and/or the Enable Mods setting in Penumbra to continue to use Lightless. If you just updated Penumbra, ignore this message.",
             NotificationType.Error));
     }
@@ -259,7 +326,7 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
     {
         Mediator.Subscribe<PenumbraRedrawCharacterMessage>(this, msg =>
         {
-            _redraw.RequestImmediateRedraw(msg.Character.ObjectIndex, RedrawType.AfterGPose);
+            _redraw.TryRequestImmediateRedraw(msg.Character.ObjectIndex, RedrawType.AfterGPose);
         });
 
         Mediator.Subscribe<DalamudLoginMessage>(this, _ => _shownPenumbraUnavailable = false);
@@ -267,18 +334,29 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
 
     private void HandlePenumbraInitialized()
     {
-        CheckAPI();
-        CheckModDirectory();
-        _redraw.RequestImmediateRedraw(0, RedrawType.Redraw);
-        Mediator.Publish(new PenumbraInitializedMessage());
+        _runtimeLifetime.Initialize(session =>
+        {
+            _runtimeDisposed = false;
+            CheckAPI();
+            CheckModDirectory();
+            _redraw.TryRequestImmediateRedraw(0, RedrawType.Redraw);
+            Mediator.Publish(new PenumbraInitializedMessage(session));
+        });
     }
 
     private void HandlePenumbraDisposed()
     {
-        _redraw.CancelPendingRedraws();
-        ModDirectory = string.Empty;
-        Mediator.Publish(new PenumbraDisposedMessage());
-        SetConnectionState(IpcConnectionState.NotReady);
+        _runtimeLifetime.Invalidate(session =>
+        {
+            _runtimeDisposed = true;
+            _redraw.CancelPendingRedraws();
+            ModDirectory = string.Empty;
+            SetConnectionState(IpcConnectionState.NotReady);
+            if (session is not null)
+            {
+                Mediator.Publish(new PenumbraDisposedMessage(session));
+            }
+        });
     }
 
     private void HandlePenumbraEnabledChanged(bool enabled)
@@ -293,7 +371,9 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
     }
 
     private void HandlePenumbraModDirectoryChanged(string path, bool valid)
-        => ModDirectory = valid ? NormalizeModDirectory(path) : string.Empty;
+    {
+        ModDirectory = valid ? NormalizeModDirectory(path) : string.Empty;
+    }
 
     private void HandlePenumbraModSettingChanged(ModSettingChange change, Guid _, string __, bool ___)
     {
@@ -306,25 +386,20 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
 
     protected override void Dispose(bool disposing)
     {
-        base.Dispose(disposing);
-
-        if (!disposing)
+        if (disposing)
         {
-            return;
+            _runtimeLifetime.Dispose();
+            while (_eventSubscriptions.TryPop(out var subscription))
+            {
+                subscription.Dispose();
+            }
         }
 
-        _penumbraModSettingChanged.Dispose();
-        _penumbraModMoved.Dispose();
-        _penumbraModDirectoryChanged.Dispose();
-        _penumbraModDeleted.Dispose();
-        _penumbraModAdded.Dispose();
-        _penumbraEnabledChanged.Dispose();
-        _penumbraDispose.Dispose();
-        _penumbraInit.Dispose();
+        base.Dispose(disposing);
     }
 
     private static string NormalizeModDirectory(string? path)
-        => string.IsNullOrWhiteSpace(path)
-            ? string.Empty
-            : Path.TrimEndingDirectorySeparator(path);
+    {
+        return string.IsNullOrWhiteSpace(path) ? string.Empty : path.ToLowerInvariant();
+    }
 }

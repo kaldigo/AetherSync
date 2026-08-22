@@ -60,7 +60,6 @@ public sealed class FileCacheMutationService : IDisposable
 
     internal bool AppendUpsert(FileCacheEntity entity)
     {
-        ArgumentNullException.ThrowIfNull(entity);
         lock (_ioLock)
         {
             try

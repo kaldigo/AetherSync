@@ -5,7 +5,7 @@ using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Services.PairProcessing;
 
-/// <summary> controls pair download and application permits under shared resource limits </summary>
+/// <summary>Limits how many pairs may prepare assets or apply data at once.</summary>
 public sealed class PairProcessingLimiter : DisposableMediatorSubscriberBase
 {
     private readonly LightlessConfigService _configService;
@@ -27,7 +27,7 @@ public sealed class PairProcessingLimiter : DisposableMediatorSubscriberBase
         Mediator.Subscribe<PairProcessingLimitChangedMessage>(this, _ => UpdateLimits());
     }
 
-    internal ValueTask<IAsyncDisposable> AcquireDownloadAsync(CancellationToken token)
+    internal ValueTask<IAsyncDisposable> AcquirePreparationAsync(CancellationToken token)
         => _queue.AcquireAsync(PairProcessingWorkKind.Download, token);
 
     internal ValueTask<IAsyncDisposable> AcquireApplicationAsync(CancellationToken token)

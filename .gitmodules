@@ -16,3 +16,6 @@
 [submodule "ASCF"]
 	path = ASCF
 	url = https://github.com/Abelfreyja/ASCF.git
+[submodule "Pulsar.Api"]
+	path = Pulsar.Api
+	url = https://github.com/Drovolon/Pulsar.Api.git

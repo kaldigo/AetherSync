@@ -107,85 +107,28 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
 
     private readonly record struct UploadSource(string Hash, FileCacheEntity Entity, string FilePath);
 
-    public sealed class PreparedCompressedUpload : IDisposable
+    internal sealed class PreparedUpload(
+        FileCacheManager owner,
+        string hash,
+        string filePath,
+        long length,
+        bool deleteOnDispose) : IDisposable
     {
-        private readonly FileCacheManager _owner;
-        private readonly bool _deleteOnDispose;
-        private bool _disposed;
+        private FileCacheManager? _deleteOwner = deleteOnDispose ? owner : null;
 
-        internal PreparedCompressedUpload(FileCacheManager owner, string filePath, long length, bool deleteOnDispose)
+        public string Hash { get; } = hash;
+        public long Length { get; } = length;
+
+        public FileStream OpenRead(long offset = 0)
         {
-            _owner = owner;
-            FilePath = filePath;
-            Length = length;
-            _deleteOnDispose = deleteOnDispose;
-        }
-
-        public long Length { get; }
-        private string FilePath { get; }
-
-        public FileStream OpenRead()
-            => OpenUploadReadStream(FilePath);
-
-        public void Dispose()
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            _disposed = true;
-            if (_deleteOnDispose)
-            {
-                _owner.TryDeleteTemporaryUploadFile(FilePath);
-            }
-        }
-    }
-
-    public sealed class PreparedAscfUpload : IDisposable
-    {
-        private readonly FileCacheManager _owner;
-        private bool _disposed;
-
-        internal PreparedAscfUpload(FileCacheManager owner, string blake3Hash, string filePath, long length)
-        {
-            _owner = owner;
-            Blake3Hash = blake3Hash;
-            FilePath = filePath;
-            Length = length;
-        }
-
-        public string Blake3Hash { get; }
-        public long Length { get; }
-        private string FilePath { get; }
-
-        public FileStream OpenRead()
-            => OpenUploadReadStream(FilePath);
-
-        public FileStream OpenRead(long offset)
-        {
-            var stream = OpenUploadReadStream(FilePath);
-            try
-            {
-                stream.Position = offset;
-                return stream;
-            }
-            catch
-            {
-                stream.Dispose();
-                throw;
-            }
+            var stream = OpenUploadReadStream(filePath);
+            stream.Position = offset;
+            return stream;
         }
 
         public void Dispose()
         {
-            if (_disposed)
-            {
-                return;
-            }
-
-            _disposed = true;
-            _owner.TryDeleteTemporaryUploadFile(FilePath);
+            Interlocked.Exchange(ref _deleteOwner, null)?.TryDeleteTemporaryUploadFile(filePath);
         }
     }
 
@@ -1024,17 +967,12 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
         return CreateFileCacheEntity(fi, prefixedPath);
     }
 
-    public bool HasFileCaches => !_fileCacheIndex.IsEmpty;
-
     public int FileCacheEntryCount => _fileCacheIndex.Count;
 
     public FileCacheEntity[] GetAllFileCaches() => _fileCacheIndex.GetEntriesSnapshot();
 
     public bool ContainsFileHash(string hash)
         => _fileCacheIndex.ContainsHash(NormalizeHash(hash));
-
-    public HashSet<string> GetKnownFileHashesSnapshot()
-        => _fileCacheIndex.GetHashesSnapshot();
 
     public List<FileCacheEntity> GetAllFileCachesByHash(string hash, bool ignoreCacheEntries = false, bool validate = true)
     {
@@ -1284,7 +1222,7 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
             UploadReadBufferSize,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
 
-    public async Task<PreparedAscfUpload> PrepareAscfUploadAsync(string fileHash, CancellationToken uploadToken)
+    internal async Task<PreparedUpload> PrepareAscfUploadAsync(string fileHash, CancellationToken uploadToken)
     {
         var source = ResolveUploadSource(fileHash);
         var tempPath = GetTemporaryAscfUploadPath(source.Hash);
@@ -1302,7 +1240,7 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
 
             var blake3Hash = NormalizeHash(result.Hashes.RequireHash(AscfRawHashAlgorithms.Blake3));
             UpdateSizeInfo(source.Hash, original: result.RawSize, compressed: result.StoredSize);
-            return new PreparedAscfUpload(this, blake3Hash, tempPath, result.StoredSize);
+            return new PreparedUpload(this, blake3Hash, tempPath, result.StoredSize, true);
         }
         catch
         {
@@ -1341,7 +1279,7 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
         throw new InvalidDataException($"Local upload source for {source.Hash} no longer matches its cache hash.");
     }
 
-    public async Task<PreparedCompressedUpload> PrepareCompressedUploadAsync(string fileHash, CancellationToken uploadToken)
+    internal async Task<PreparedUpload> PrepareCompressedUploadAsync(string fileHash, CancellationToken uploadToken)
     {
         fileHash = NormalizeHash(fileHash);
 
@@ -1350,7 +1288,7 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
             var compressedPath = await EnsureCompressedCacheFileAsync(fileHash, uploadToken).ConfigureAwait(false);
             var cachedCompressedSize = new FileInfo(compressedPath).Length;
             UpdateSizeInfo(fileHash, compressed: cachedCompressedSize);
-            return new PreparedCompressedUpload(this, compressedPath, cachedCompressedSize, deleteOnDispose: false);
+            return new PreparedUpload(this, fileHash, compressedPath, cachedCompressedSize, false);
         }
 
         var entity = GetFileCacheByHash(fileHash);
@@ -1361,7 +1299,7 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
         var tempPath = GetTemporaryUploadPath(fileHash);
         var (originalSize, compressedSize) = await WriteCompressedUploadFileAsync(fileHash, entity, fileCache, tempPath, notifyCacheInventory: false, uploadToken).ConfigureAwait(false);
         UpdateSizeInfo(fileHash, original: originalSize, compressed: compressedSize);
-        return new PreparedCompressedUpload(this, tempPath, compressedSize, deleteOnDispose: true);
+        return new PreparedUpload(this, fileHash, tempPath, compressedSize, true);
     }
 
     private static string GetTemporaryUploadPath(string hash)
@@ -1389,6 +1327,11 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
         }
 
         return GetPreferredFileCacheByHash(hash, cacheOnly: true) != null;
+    }
+
+    internal string? ResolveUsableManagedCachePathByHash(string hash)
+    {
+        return GetPreferredFileCacheByHash(hash, true)?.ResolvedFilepath;
     }
 
     private FileCacheEntity? GetPreferredFileCacheByHash(string hash, bool cacheOnly)
@@ -1666,9 +1609,6 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
 
     public Dictionary<string, FileCacheEntity?> RefreshFileCachesByPaths(string[] paths)
         => ResolveFileCachesByPaths(paths, FileCachePathResolveMode.CreateMissing | FileCachePathResolveMode.RefreshExisting);
-
-    public Dictionary<string, FileCacheEntity?> GetFileCachesByPaths(string[] paths)
-        => SyncFileCachesByPaths(paths);
 
     private Dictionary<string, FileCacheEntity?> ResolveFileCachesByPaths(string[] paths, FileCachePathResolveMode mode)
     {

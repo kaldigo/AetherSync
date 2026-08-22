@@ -34,8 +34,6 @@ public class DownloadFileTransfer : FileTransfer
 
     public void UpdateFromDto(DownloadFileDto dto)
     {
-        if (dto == null) throw new ArgumentNullException(nameof(dto));
-
         Dto.FileExists = dto.FileExists;
         Dto.Hash = dto.Hash;
         Dto.CDNDownloadUrl = dto.CDNDownloadUrl;

@@ -1,6 +1,6 @@
-using LightlessSync.API.Data;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.Interop.Ipc;
+using LightlessSync.PlayerData.Integrations;
 using LightlessSync.Services;
 using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Mediator;
@@ -10,839 +10,901 @@ using Penumbra.Api.Enums;
 
 namespace LightlessSync.PlayerData.Pairs;
 
-internal enum PairOwnedObjectLaneState
+internal readonly record struct PairOwnedObjectParentState(
+    bool CanObserveTarget,
+    nint PlayerAddress,
+    uint PlayerEntityId,
+    bool CanApplyNow)
 {
-    Unset,
-    Present,
-    Cleared,
-}
+    public bool AdmitsOwnedObjectApply => CanObserveTarget && CanApplyNow;
 
-internal readonly record struct PairOwnedObjectStringLaneSnapshot(
-    PairOwnedObjectLaneState State,
-    string Value);
+    public bool CanResolveOwnedObject =>
+        CanObserveTarget && ActorEntityIdUtils.IsValid(PlayerEntityId);
 
-internal readonly record struct PairOwnedObjectStateSnapshot(
-    ObjectKind ObjectKind,
-    PairOwnedObjectStringLaneSnapshot Glamourer,
-    PairOwnedObjectStringLaneSnapshot CustomizePlus);
-
-internal readonly record struct PairOwnedObjectApplyRequest(
-    Guid ApplicationId,
-    ObjectKind ObjectKind,
-    PairOwnedObjectStateSnapshot StateSnapshot,
-    PairApplyObjectChanges VisualChanges,
-    bool NeedsGlamourerReapply,
-    bool NeedsPenumbraRedraw);
-
-internal readonly record struct PairOwnedObjectUnrenderRevertRequest(
-    Guid ApplicationId,
-    ObjectKind ObjectKind,
-    Guid? CustomizeId,
-    bool HasGlamourerData,
-    string LastKnownName);
-
-internal readonly record struct PairOwnedObjectCleanupSnapshot(
-    ObjectKind ObjectKind,
-    Guid? CustomizeId,
-    bool HasGlamourerData,
-    string LastKnownName)
-{
-    public bool HasWork
-        => CustomizeId.HasValue
-            || HasGlamourerData && !string.IsNullOrWhiteSpace(LastKnownName);
-}
-
-/// <summary> caches owned object visual state and reapplies it when that object is rendered </summary>
-internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
-{
-    private readonly record struct PairOwnedObjectLaneMutation(
-        bool ReplaceAll,
-        bool HasGlamourerUpdate,
-        PairOwnedObjectStringLaneSnapshot Glamourer,
-        bool HasCustomizePlusUpdate,
-        PairOwnedObjectStringLaneSnapshot CustomizePlus);
-
-    private readonly ObjectKind _objectKind;
-    private readonly Func<string> _getLogIdentifier;
-    private readonly Func<bool> _isVisible;
-    private readonly Func<bool> _isPaused;
-    private readonly Func<nint> _getPlayerAddress;
-    private readonly Func<nint, Task<nint>> _resolveOwnedObjectAddressAsync;
-    private readonly ActorObjectService _actorObjectService;
-    private readonly DalamudUtilService _dalamudUtil;
-    private readonly IpcManager _ipcManager;
-    private readonly Func<bool> _canApplyNow;
-    private readonly Func<bool> _hasActiveModState;
-
-    private readonly Lock _stateLock = new();
-    private readonly Lock _applyLock = new();
-    private readonly CancellationTokenSource _disposeCts = new();
-    private CancellationTokenSource _operationCts = new();
-
-    private nint _renderedAddress;
-    private ushort _renderedObjectIndex;
-    private PairOwnedObjectLaneState _glamourerState;
-    private string _glamourerData = string.Empty;
-    private PairOwnedObjectLaneState _customizePlusState;
-    private string _customizePlusData = string.Empty;
-    private string _lastKnownName = string.Empty;
-    private Guid? _customizeId;
-    private Task? _applyRunnerTask;
-    private Task? _bindRunnerTask;
-    private Task? _bindingTransitionTask;
-    private bool _applyRequested;
-    private bool _bindRequested;
-    private bool _resolveCurrentAddressRequested;
-    private bool _glamourerReapplyRequested;
-    private bool _penumbraRedrawRequested;
-
-    private const int OwnedObjectDrawWaitTimeoutMs = 30000;
-    private const int OwnedObjectFullyLoadedTimeoutMs = 30000;
-    private static readonly TimeSpan OwnedObjectApplyPollInterval = TimeSpan.FromMilliseconds(100);
-
-    public PairOwnedObjectHandler(
-        ILogger logger,
-        LightlessMediator mediator,
-        ObjectKind objectKind,
-        Func<string> getLogIdentifier,
-        ActorObjectService actorObjectService,
-        DalamudUtilService dalamudUtil,
-        IpcManager ipcManager,
-        Func<bool> isVisible,
-        Func<bool> isPaused,
-        Func<nint> getPlayerAddress,
-        Func<nint, Task<nint>> resolveOwnedObjectAddressAsync,
-        Func<bool> canApplyNow,
-        Func<bool> hasActiveModState)
-        : base(logger, mediator)
+    public bool MatchesOwnerEntity(uint ownerEntityId)
     {
-        _objectKind = objectKind;
-        _getLogIdentifier = getLogIdentifier;
-        _actorObjectService = actorObjectService;
-        _isVisible = isVisible;
-        _isPaused = isPaused;
-        _getPlayerAddress = getPlayerAddress;
-        _resolveOwnedObjectAddressAsync = resolveOwnedObjectAddressAsync;
-        _dalamudUtil = dalamudUtil;
-        _ipcManager = ipcManager;
-        _canApplyNow = canApplyNow;
-        _hasActiveModState = hasActiveModState;
+        return ActorEntityIdUtils.IsValid(PlayerEntityId) && ownerEntityId == PlayerEntityId;
     }
 
-    public void RequestReapply()
+    public bool InvalidatesBindingFrom(PairOwnedObjectParentState previous)
     {
-        var (hasAlterations, needsGlamourerReapply) = GetReapplyState();
+        return !CanObserveTarget ||
+               (previous.PlayerAddress != nint.Zero &&
+                (previous.PlayerAddress != PlayerAddress || previous.PlayerEntityId != PlayerEntityId));
+    }
+}
 
-        if (!hasAlterations)
+/// <summary>
+/// Stores desired data for one owned-object kind and applies it to the object
+/// currently rendered for that slot. Cleanup and apply run one at a time.
+/// </summary>
+internal sealed class PairOwnedObjectHandler(
+    ILogger logger,
+    LightlessMediator mediator,
+    ObjectKind objectKind,
+    CharacterSyncAlgebra characterSyncAlgebra,
+    string pairIdentity,
+    ActorObjectService actorObjectService,
+    DalamudUtilService dalamudUtil,
+    IpcManager ipcManager,
+    PairCleanupQuiescenceGate cleanupQuiescenceGate,
+    PairHandlerRealizationLease handlerLease,
+    PairPenumbraSession penumbraSession,
+    PairIntegrationApplyRunner applyRunner,
+    PairIntegrationCleanupRunner cleanupRunner,
+    CancellationToken lifetimeToken,
+    Func<nint, CancellationToken, ValueTask<(bool Retry, ActorObjectService.ActorDescriptor? Descriptor)>>? resolveBinding =
+        null) : DisposableMediatorSubscriberBase(logger, mediator), IPairTargetEffectAdmission
+{
+    private const int OwnedObjectReadyTimeoutMs = 60000;
+    private static readonly TimeSpan OwnedObjectApplyPollInterval = TimeSpan.FromMilliseconds(100);
+
+    private sealed class Binding(
+        uint ownerEntityId,
+        string? targetDisplayName,
+        ActorLifetimeHandle? trackerLifetime,
+        PairTarget target)
+    {
+        public readonly uint OwnerEntityId = ownerEntityId;
+        public string? TargetDisplayName = targetDisplayName;
+        public readonly ActorLifetimeHandle? TrackerLifetime = trackerLifetime;
+        public readonly PairTarget Target = target;
+        public nint Address => Target.Address;
+        public int ObjectIndex => Target.ObjectIndex;
+    }
+
+    /// <summary>
+    /// Requests one lookup of the current owned-object slot. When
+    /// <see cref="RedrawIfResolved"/> is true, only the object found by this lookup
+    /// or a newer slot event is redrawn. If neither finds an object, a later summon
+    /// is not redrawn.
+    /// </summary>
+    private sealed record BindingResolutionRequest(nint PlayerAddress, bool RedrawIfResolved);
+
+    private readonly PairIntegrationEffectReceipts _effectReceipts = new();
+    private readonly PairOwnedObjectReconcileState _reconcileState = new(objectKind,
+        characterSyncAlgebra.OwnedObjectBindings, characterSyncAlgebra.OwnedObjectTypeMask);
+
+    private readonly Func<nint, CancellationToken, ValueTask<(bool Retry, ActorObjectService.ActorDescriptor? Descriptor)>>
+        _resolveBinding = resolveBinding ??
+                          ((address, token) =>
+                              ResolveBindingAsync(objectKind, dalamudUtil, actorObjectService, address, token));
+
+    private readonly CancellationTokenSource _transitionLifetimeSource =
+        CancellationTokenSource.CreateLinkedTokenSource(lifetimeToken);
+
+    private readonly SemaphoreSlim _transitionWake = new(0, 1);
+
+    private readonly Lock _stateGate = new();
+    private PairOwnedObjectParentState _parentState;
+    private Binding? _requestedBinding;
+    private Binding? _currentBinding;
+    private BindingResolutionRequest? _requestedResolution;
+    private bool _disposed;
+    private bool _transitionRunning;
+    private long _nextTargetIncarnation;
+    private Task _transitionTask = Task.CompletedTask;
+    private Task? _retirementTask;
+
+    public void ApplyDesiredPatch(CharacterSyncPatch patch, bool forceReplay = false)
+    {
+        var changed = _reconcileState.ApplyDesiredPatch(patch);
+        if (forceReplay)
+        {
+            RequestBootstrap();
+        }
+        else if (changed != PairChangeType.None)
+        {
+            if (CurrentBinding is null)
+            {
+                QueueResolveCurrentBinding();
+            }
+            else
+            {
+                RequestReconcile();
+            }
+        }
+    }
+
+    public void UpdateParentState(PairOwnedObjectParentState state)
+    {
+        var reopened = false;
+        lock (_stateGate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            var previous = _parentState;
+            _parentState = state;
+            reopened = !previous.CanObserveTarget && state.CanObserveTarget;
+            if (state.InvalidatesBindingFrom(previous))
+            {
+                _requestedResolution = null;
+                _requestedBinding = null;
+                SignalTransitionUnsafe();
+            }
+        }
+
+        if (reopened)
+        {
+            RequestBootstrap();
+        }
+    }
+
+    public bool MatchesRenderedAddress(nint address)
+    {
+        return CurrentBinding is { } current && current.Address == address;
+    }
+
+    public void RequestPluginReady(PairChangeType types)
+    {
+        if (!_reconcileState.SelectKnown(types))
         {
             return;
         }
 
-        QueueApply(
-            resolveCurrentAddress: true,
-            requestGlamourerReapply: needsGlamourerReapply,
-            requestPenumbraRedraw: false);
+        // A plugin-ready event must both replay the selected field and retry
+        // cleanup or apply work that was waiting for that plugin.
+        RequestReconcile();
+        QueueResolveCurrentBinding();
     }
 
     public void RequestBootstrap()
     {
-        var (hasAlterations, needsGlamourerReapply) = GetReapplyState();
-        var needsPenumbraRedraw = _hasActiveModState();
-        QueueApply(
-            resolveCurrentAddress: true,
-            requestGlamourerReapply: hasAlterations && needsGlamourerReapply,
-            requestPenumbraRedraw: needsPenumbraRedraw);
+        SelectKnownForBinding();
+        QueueResolveCurrentBinding();
     }
 
-    public void RequestBindCurrentAddress()
-        => QueueBindCurrentAddress();
-
-    public void RequestApplyIfRendered(bool requestGlamourerReapply)
-        => QueueApply(
-            resolveCurrentAddress: false,
-            requestGlamourerReapply: requestGlamourerReapply,
-            requestPenumbraRedraw: false);
-
-    public async Task RedrawIfRenderedAsync(Guid applicationId, CancellationToken token)
+    public async Task RedrawIfRenderedAsync(Guid applicationId, CancellationToken cancellationToken)
     {
-        if (!CanApply() || GetRenderedAddressOrZero() == nint.Zero)
+        if (!ParentState.AdmitsOwnedObjectApply)
         {
             return;
         }
 
-        var ready = await WaitUntilValidDrawObjectAsync(applicationId, token).ConfigureAwait(false);
-        if (!ready)
+        Logger.LogTrace(
+            "[{applicationId}] Probing for owned Penumbra redraw target {objectKind} on {handler}",
+            applicationId, objectKind, pairIdentity);
+        QueueResolveCurrentBinding(redrawIfResolved: true);
+        await WhenTransitionsIdleAsync().WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Redraws the currently rendered owned object during Penumbra cleanup.
+    /// Normal apply is blocked during cleanup, so this uses the cleanup path.
+    /// </summary>
+    internal async ValueTask RedrawCurrentTargetForStructuralCleanupAsync(Guid applicationId,
+        CancellationToken cancellationToken)
+    {
+        var binding = CurrentBinding;
+        if (binding is null)
         {
             return;
         }
 
-        var (hasObjectIndex, objectIndex) = await TryGetRenderedObjectIndexAsync().ConfigureAwait(false);
-        if (hasObjectIndex)
+        var cleanupTarget = binding.Target;
+        _ = await RunCleanupTargetAsync(cleanupTarget,
+                validated => _ = TryRequestImmediatePenumbraRedraw(validated.ObjectIndex, applicationId), cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public void HandleSlotChanged(OwnedObjectSlotChangedMessage message)
+    {
+        if (message.OwnedKind != objectKind)
         {
-            await RequestOwnedPenumbraRedrawAsync(applicationId, objectIndex, token).ConfigureAwait(false);
+            return;
+        }
+
+        if (CanBindObservation(message))
+        {
+            if (RequestBinding(message.CurrentAddress, message.CurrentObjectIndex, message.CurrentOwnerEntityId,
+                    ResolveTargetDisplayName(message.CurrentAddress, message.CurrentObjectIndex,
+                        message.CurrentOwnerEntityId, message.CurrentLifetime), message.CurrentLifetime))
+            {
+                SelectKnownForBinding();
+            }
+
+            return;
+        }
+
+        if (ShouldRetirePreviousBinding(message))
+        {
+            RequestBinding();
         }
     }
 
     public void Reset()
     {
-        RestartOperations();
-        SetRenderedBinding(nint.Zero, 0);
+        RequestBinding();
     }
 
-    public async Task StopOperationsAsync(CancellationToken token)
+    public void InvalidateRemoteBaseline()
     {
-        var pending = RestartOperations();
-        if (pending.Count > 0)
-        {
-            await Task.WhenAll(pending).WaitAsync(token).ConfigureAwait(false);
-        }
+        _reconcileState.ClearDesired();
     }
 
-    public void ClearRetainedState()
+    private void SelectKnownForBinding()
     {
-        Reset();
-        _disposeCts.Cancel();
-        _operationCts.Cancel();
-        lock (_stateLock)
-        {
-            _glamourerState = PairOwnedObjectLaneState.Unset;
-            _glamourerData = string.Empty;
-            _customizePlusState = PairOwnedObjectLaneState.Unset;
-            _customizePlusData = string.Empty;
-            _lastKnownName = string.Empty;
-            _customizeId = null;
-        }
+        _reconcileState.SelectKnown();
     }
 
-    public void AppendCleanupKinds(HashSet<ObjectKind> kinds)
+    private void QueueResolveCurrentBinding(bool redrawIfResolved = false)
     {
-        lock (_stateLock)
+        lock (_stateGate)
         {
-            if (HasAlterationsUnsafe() || _customizeId.HasValue)
+            // Do not discard a pending post-Penumbra-apply redraw when another
+            // binding lookup is requested.
+            redrawIfResolved |= _requestedResolution?.RedrawIfResolved == true;
+            _requestedResolution = null;
+            if (_disposed)
             {
-                kinds.Add(_objectKind);
+                return;
+            }
+
+            var parent = _parentState;
+            if (parent.CanResolveOwnedObject)
+            {
+                _requestedResolution = new BindingResolutionRequest(parent.PlayerAddress, redrawIfResolved);
+                SignalTransitionUnsafe();
             }
         }
     }
 
-    public bool TryAppendCustomizeId(List<Guid> customizeIds)
+    private async Task<bool> ResolveCurrentBindingAsync(BindingResolutionRequest request)
     {
-        lock (_stateLock)
+        var cancellationToken = _transitionLifetimeSource.Token;
+        try
         {
-            if (!_customizeId.HasValue)
-            {
-                return false;
-            }
-
-            customizeIds.Add(_customizeId.Value);
+            var resolved = await _resolveBinding(request.PlayerAddress, cancellationToken).ConfigureAwait(false);
+            return !resolved.Retry && CommitResolvedBinding(request, resolved.Descriptor);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
             return true;
         }
-    }
-
-    public PairOwnedObjectCleanupSnapshot CaptureCleanupSnapshot()
-    {
-        lock (_stateLock)
+        catch (Exception exception)
         {
-            return new PairOwnedObjectCleanupSnapshot(
-                _objectKind,
-                _customizeId,
-                _glamourerState == PairOwnedObjectLaneState.Present,
-                _lastKnownName);
+            Logger.LogDebug(exception, "Owned object resolution failed for {objectKind} on {handler}", objectKind,
+                pairIdentity);
+            return false;
         }
     }
 
-    internal async Task<(bool Success, ushort ObjectIndex)> TryGetRenderedObjectIndexAsync()
+    private static async ValueTask<(bool Retry, ActorObjectService.ActorDescriptor? Descriptor)> ResolveBindingAsync(
+        ObjectKind objectKind, DalamudUtilService dalamudUtil, ActorObjectService actorObjectService, nint playerAddress,
+        CancellationToken cancellationToken)
     {
-        lock (_stateLock)
-        {
-            if (_renderedAddress != nint.Zero && _renderedObjectIndex != 0)
+        var resolvedAddress = await (objectKind switch
             {
-                return (true, _renderedObjectIndex);
-            }
+                ObjectKind.Companion => dalamudUtil.GetCompanionAsync(playerAddress),
+                ObjectKind.FashionAccessory => dalamudUtil.GetFashionAccessoryAsync(playerAddress),
+                ObjectKind.MinionOrMount => dalamudUtil.GetMinionOrMountAsync(playerAddress),
+                ObjectKind.Pet => dalamudUtil.GetPetAsync(playerAddress),
+                _ => Task.FromResult(nint.Zero)
+            }).WaitAsync(cancellationToken)
+            .ConfigureAwait(false);
+        if (resolvedAddress == nint.Zero)
+        {
+            return (false, null);
         }
 
-        return await TryRefreshRenderedObjectIndexAsync().ConfigureAwait(false);
+        var resolved = await actorObjectService.TryResolveDescriptorByAddressAsync(resolvedAddress)
+            .WaitAsync(cancellationToken)
+            .ConfigureAwait(false);
+        return resolved.Success ? (false, resolved.Descriptor) : (true, null);
     }
 
-    public bool MatchesRenderedAddress(nint address)
-        => address != nint.Zero && GetRenderedAddressOrZero() == address;
-
-    public async Task RevertCustomizationAsync(Guid applicationId, CancellationToken token)
+    private bool CommitResolvedBinding(BindingResolutionRequest request, ActorObjectService.ActorDescriptor? descriptor)
     {
-        Guid? customizeId;
-        var hasGlamourerState = false;
-        var lastKnownName = string.Empty;
-        lock (_stateLock)
+        if (!cleanupQuiescenceGate.TryEnter(out var admission))
         {
-            customizeId = _customizeId;
-            hasGlamourerState = _glamourerState == PairOwnedObjectLaneState.Present;
-            lastKnownName = _lastKnownName;
+            return false;
         }
 
-        if (customizeId.HasValue)
+        using (admission)
         {
-            await PairVisualApplyHelper
-                .ApplyCustomizeOrRevertAsync(_ipcManager, nint.Zero, null, customizeId, token)
-                .ConfigureAwait(false);
-
-            lock (_stateLock)
+            lock (_stateGate)
             {
-                if (_customizeId == customizeId)
+                if (!ReferenceEquals(_requestedResolution, request))
                 {
-                    _customizeId = null;
-                }
-            }
-        }
-
-        var renderedAddress = await ResolveCurrentOwnedAddressForRevertAsync().ConfigureAwait(false);
-        var (hasObjectIndex, objectIndex) = await TryGetRenderedObjectIndexAsync().ConfigureAwait(false);
-        if (renderedAddress == nint.Zero || !hasObjectIndex)
-        {
-            if (hasGlamourerState && !string.IsNullOrWhiteSpace(lastKnownName))
-            {
-                token.ThrowIfCancellationRequested();
-                await _ipcManager.Glamourer.RevertByNameAsync(Logger, lastKnownName, applicationId, token).ConfigureAwait(false);
-            }
-
-            return;
-        }
-
-        if (hasGlamourerState)
-        {
-            token.ThrowIfCancellationRequested();
-            await PairVisualApplyHelper
-                .ApplyOwnedGlamourerOrRevertAsync(Logger, _ipcManager, objectIndex, null, applicationId, token)
-                .ConfigureAwait(false);
-        }
-
-    }
-
-    public PairApplyObjectChanges LoadFull(CharacterData data)
-    {
-        lock (_stateLock)
-        {
-            return ApplyMutationUnsafe(CreateFullMutation(data));
-        }
-    }
-
-    public PairApplyObjectChanges ApplyDelta(PairInboundDeltaState deltaState)
-    {
-        lock (_stateLock)
-        {
-            var mutation = CreateDeltaMutation(deltaState);
-            if (!mutation.HasGlamourerUpdate
-                && !mutation.HasCustomizePlusUpdate)
-            {
-                return PairApplyObjectChanges.None;
-            }
-
-            return ApplyMutationUnsafe(mutation);
-        }
-    }
-
-    public PairApplyObjectChanges ApplyInboundUpdate(PairInboundUpdate inboundUpdate)
-    {
-        if (inboundUpdate.CharacterData is not null)
-        {
-            return LoadFull(inboundUpdate.CharacterData);
-        }
-
-        if (inboundUpdate.DeltaState is { IsEmpty: false } deltaState)
-        {
-            return ApplyDelta(deltaState);
-        }
-
-        return PairApplyObjectChanges.None;
-    }
-
-    public void HandleSlotChanged(
-        nint previousAddress,
-        ushort previousObjectIndex,
-        nint currentAddress,
-        ushort currentObjectIndex)
-    {
-        PairOwnedObjectUnrenderRevertRequest? revertRequest = null;
-        if (previousAddress != nint.Zero
-            && TryCreateUnrenderRevertRequest(previousAddress, previousObjectIndex, out var request))
-        {
-            revertRequest = request;
-        }
-
-        var pending = RestartOperations();
-        SetRenderedBinding(currentAddress, currentObjectIndex);
-        var transition = RunBindingTransitionAsync(
-            pending,
-            revertRequest,
-            currentAddress,
-            _disposeCts.Token);
-        lock (_applyLock)
-        {
-            _bindingTransitionTask = transition;
-        }
-
-        _ = transition;
-    }
-
-    private void QueueApply(bool resolveCurrentAddress, bool requestGlamourerReapply, bool requestPenumbraRedraw)
-    {
-        Task? runnerTask = null;
-        lock (_applyLock)
-        {
-            _applyRequested = true;
-            _resolveCurrentAddressRequested |= resolveCurrentAddress;
-            _glamourerReapplyRequested |= requestGlamourerReapply;
-            _penumbraRedrawRequested |= requestPenumbraRedraw;
-            if (_applyRunnerTask is null || _applyRunnerTask.IsCompleted)
-            {
-                runnerTask = RunApplyLoopAsync();
-                _applyRunnerTask = runnerTask;
-            }
-        }
-
-        if (runnerTask is not null)
-        {
-            _ = runnerTask;
-        }
-    }
-
-    private void QueueBindCurrentAddress()
-    {
-        Task? runnerTask = null;
-        lock (_applyLock)
-        {
-            _bindRequested = true;
-            if (_bindRunnerTask is null || _bindRunnerTask.IsCompleted)
-            {
-                runnerTask = RunBindLoopAsync();
-                _bindRunnerTask = runnerTask;
-            }
-        }
-
-        if (runnerTask is not null)
-        {
-            _ = runnerTask;
-        }
-    }
-
-    private async Task RunApplyLoopAsync()
-    {
-        while (true)
-        {
-            bool resolveCurrentAddress;
-            bool requestGlamourerReapply;
-            bool requestPenumbraRedraw;
-            CancellationToken token;
-            lock (_applyLock)
-            {
-                if (!_applyRequested)
-                {
-                    _applyRunnerTask = null;
-                    return;
+                    return true;
                 }
 
-                resolveCurrentAddress = _resolveCurrentAddressRequested;
-                requestGlamourerReapply = _glamourerReapplyRequested;
-                requestPenumbraRedraw = _penumbraRedrawRequested;
-                token = _operationCts.Token;
-                _applyRequested = false;
-                _resolveCurrentAddressRequested = false;
-                _glamourerReapplyRequested = false;
-                _penumbraRedrawRequested = false;
-            }
-
-            await ApplyCurrentStateAsync(resolveCurrentAddress, requestGlamourerReapply, requestPenumbraRedraw, token).ConfigureAwait(false);
-        }
-    }
-
-    private async Task RunBindLoopAsync()
-    {
-        while (true)
-        {
-            CancellationToken token;
-            lock (_applyLock)
-            {
-                if (!_bindRequested)
+                if (descriptor is not { } target || !CanBindResolvedDescriptor(target))
                 {
-                    _bindRunnerTask = null;
-                    return;
+                    _requestedBinding = null;
+                    _requestedResolution = null;
+                    return true;
                 }
 
-                _bindRequested = false;
-                token = _operationCts.Token;
-            }
-
-            await BindCurrentAddressAsync(token).ConfigureAwait(false);
-        }
-    }
-
-    private async Task BindCurrentAddressAsync(CancellationToken token)
-    {
-        if (!_isVisible() || _isPaused())
-        {
-            return;
-        }
-
-        var playerAddress = _getPlayerAddress();
-        if (playerAddress == nint.Zero)
-        {
-            return;
-        }
-
-        try
-        {
-            var resolvedAddress = await ResolveCurrentOwnedAddressAsync(playerAddress, resolveCurrentAddress: true).ConfigureAwait(false);
-            token.ThrowIfCancellationRequested();
-            if (resolvedAddress != nint.Zero)
-            {
-                QueueRefreshForCurrentBinding();
-            }
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
-        {
-        }
-        catch (Exception ex)
-        {
-            Logger.LogDebug(ex,
-                "Owned object bind failed for {objectKind} on {handler}",
-                _objectKind,
-                _getLogIdentifier());
-        }
-    }
-
-    private async Task ApplyCurrentStateAsync(
-        bool resolveCurrentAddress,
-        bool requestGlamourerReapply,
-        bool requestPenumbraRedraw,
-        CancellationToken token)
-    {
-        var playerAddress = _getPlayerAddress();
-        if (!CanApply() || playerAddress == nint.Zero)
-        {
-            return;
-        }
-
-        try
-        {
-            var renderedAddress = await ResolveCurrentOwnedAddressAsync(playerAddress, resolveCurrentAddress).ConfigureAwait(false);
-            token.ThrowIfCancellationRequested();
-            if (renderedAddress == nint.Zero)
-            {
-                return;
-            }
-
-            if (!TryCreateApplyRequest(requestGlamourerReapply, requestPenumbraRedraw, out var request))
-            {
-                return;
-            }
-
-            await ExecuteApplyRequestAsync(request, token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
-        {
-        }
-        catch (Exception ex)
-        {
-            Logger.LogDebug(ex,
-                "Owned object apply failed for {objectKind} on {handler}",
-                _objectKind,
-                _getLogIdentifier());
-        }
-    }
-
-    private async Task<nint> ResolveCurrentOwnedAddressAsync(nint playerAddress, bool resolveCurrentAddress)
-    {
-        if (!resolveCurrentAddress)
-        {
-            return GetRenderedAddressOrZero();
-        }
-
-        var resolvedAddress = await _resolveOwnedObjectAddressAsync(playerAddress).ConfigureAwait(false);
-        var objectIndex = await ResolveRenderedObjectIndexAsync(resolvedAddress).ConfigureAwait(false);
-        SetRenderedBinding(resolvedAddress, objectIndex);
-        return resolvedAddress;
-    }
-
-    private void QueueRefreshForCurrentBinding()
-    {
-        var (hasAlterations, needsGlamourerReapply) = GetReapplyState();
-        var needsPenumbraRedraw = _hasActiveModState();
-        if (!hasAlterations && !needsPenumbraRedraw)
-        {
-            return;
-        }
-
-        QueueApply(
-            resolveCurrentAddress: false,
-            requestGlamourerReapply: needsGlamourerReapply,
-            requestPenumbraRedraw: needsPenumbraRedraw);
-    }
-
-    private async Task<nint> ResolveCurrentOwnedAddressForRevertAsync()
-    {
-        var renderedAddress = GetRenderedAddressOrZero();
-        if (renderedAddress != nint.Zero)
-        {
-            return renderedAddress;
-        }
-
-        var playerAddress = _getPlayerAddress();
-        if (playerAddress == nint.Zero)
-        {
-            return nint.Zero;
-        }
-
-        var resolvedAddress = await _resolveOwnedObjectAddressAsync(playerAddress).ConfigureAwait(false);
-        var objectIndex = await ResolveRenderedObjectIndexAsync(resolvedAddress).ConfigureAwait(false);
-        SetRenderedBinding(resolvedAddress, objectIndex);
-        return resolvedAddress;
-    }
-
-    private async Task<ushort> ResolveRenderedObjectIndexAsync(nint address)
-    {
-        var (success, runtimeState) = await _actorObjectService.TryGetObjectRuntimeStateAsync(address).ConfigureAwait(false);
-        return success ? runtimeState.ObjectIndex : (ushort)0;
-    }
-
-    private bool TryCreateApplyRequest(bool requestGlamourerReapply, bool requestPenumbraRedraw, out PairOwnedObjectApplyRequest request)
-    {
-        lock (_stateLock)
-        {
-            if (_renderedAddress == nint.Zero)
-            {
-                request = default;
-                return false;
-            }
-
-            if (!requestGlamourerReapply && !requestPenumbraRedraw && !HasAlterationsUnsafe())
-            {
-                request = default;
-                return false;
-            }
-
-            var stateSnapshot = CreateStateSnapshotUnsafe();
-            var visualChanges = BuildVisualChanges(stateSnapshot);
-            if (visualChanges == PairApplyObjectChanges.None && !requestGlamourerReapply && !requestPenumbraRedraw)
-            {
-                request = default;
-                return false;
-            }
-
-            request = new PairOwnedObjectApplyRequest(
-                Guid.NewGuid(),
-                _objectKind,
-                stateSnapshot,
-                visualChanges,
-                requestGlamourerReapply,
-                requestPenumbraRedraw);
-            return true;
-        }
-    }
-
-    private async Task<(bool Success, ushort ObjectIndex)> TryRefreshRenderedObjectIndexAsync()
-    {
-        var renderedAddress = GetRenderedAddressOrZero();
-        var (success, runtimeState) = await _actorObjectService.TryGetObjectRuntimeStateAsync(renderedAddress).ConfigureAwait(false);
-        if (success
-            && runtimeState.ObjectIndex != 0)
-        {
-            SetRenderedBinding(runtimeState.Address, runtimeState.ObjectIndex);
-            return (true, runtimeState.ObjectIndex);
-        }
-
-        return (false, 0);
-    }
-
-    private async Task RunBindingTransitionAsync(
-        IReadOnlyCollection<Task> pending,
-        PairOwnedObjectUnrenderRevertRequest? revertRequest,
-        nint currentAddress,
-        CancellationToken token)
-    {
-        try
-        {
-            if (pending.Count > 0)
-            {
-                await Task.WhenAll(pending).ConfigureAwait(false);
-            }
-
-            token.ThrowIfCancellationRequested();
-            if (revertRequest is { } request)
-            {
-                await RunUnrenderRevertAsync(request, token).ConfigureAwait(false);
-                token.ThrowIfCancellationRequested();
-            }
-
-            if (MatchesRenderedAddress(currentAddress) && CanApply())
-            {
-                QueueRefreshForCurrentBinding();
-            }
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
-        {
-        }
-    }
-
-    private void SetRenderedBinding(nint address, ushort objectIndex)
-        => SetRenderedBinding(address, objectIndex, refreshKnownBindingName: true);
-
-    private void RefreshRenderedBinding(nint address, ushort objectIndex)
-        => SetRenderedBinding(address, objectIndex, refreshKnownBindingName: false);
-
-    private void SetRenderedBinding(nint address, ushort objectIndex, bool refreshKnownBindingName)
-    {
-        lock (_stateLock)
-        {
-            var normalizedObjectIndex = address != nint.Zero ? objectIndex : (ushort)0;
-            var bindingChanged = _renderedAddress != address || _renderedObjectIndex != normalizedObjectIndex;
-            if (!bindingChanged
-                && (address == nint.Zero || (!refreshKnownBindingName && !string.IsNullOrWhiteSpace(_lastKnownName))))
-            {
-                return;
-            }
-
-            _renderedAddress = address;
-            _renderedObjectIndex = normalizedObjectIndex;
-            if (address != nint.Zero
-                && _actorObjectService.TryGetTrackedDescriptor(address, out var descriptor)
-                && !string.IsNullOrWhiteSpace(descriptor.Name))
-            {
-                _lastKnownName = descriptor.Name;
-            }
-        }
-    }
-
-    private async Task ExecuteApplyRequestAsync(PairOwnedObjectApplyRequest request, CancellationToken token)
-    {
-        if (!CanApply() || _getPlayerAddress() == nint.Zero)
-        {
-            return;
-        }
-
-        if (GetRenderedAddressOrZero() == nint.Zero)
-        {
-            Logger.LogTrace(
-                "[{applicationId}] Skipping owned apply for {objectKind} on {handler}: no rendered binding",
-                request.ApplicationId,
-                _objectKind,
-                _getLogIdentifier());
-            return;
-        }
-
-        var ready = await WaitUntilValidDrawObjectAsync(request.ApplicationId, token).ConfigureAwait(false);
-        if (!ready)
-        {
-            return;
-        }
-
-        try
-        {
-            if (request.VisualChanges != PairApplyObjectChanges.None)
-            {
-                await ApplyVisualStateAsync(request.ApplicationId, request.StateSnapshot, request.VisualChanges, token).ConfigureAwait(false);
-            }
-
-            if (request.NeedsGlamourerReapply)
-            {
-                var (hasObjectIndex, objectIndex) = await TryGetRenderedObjectIndexAsync().ConfigureAwait(false);
-                if (hasObjectIndex)
+                var existing = _requestedBinding;
+                if (existing is not null &&
+                    IsSamePhysicalTarget(existing, target.Address, target.ObjectIndex, target.OwnerEntityId,
+                        target.Lifetime))
                 {
-                    await RequestOwnedGlamourerReapplyAsync(request.ApplicationId, objectIndex, token).ConfigureAwait(false);
-                }
-            }
-
-            if (request.NeedsPenumbraRedraw)
-            {
-                var (hasObjectIndex, redrawObjectIndex) = await TryGetRenderedObjectIndexAsync().ConfigureAwait(false);
-                if (hasObjectIndex)
-                {
-                    await RequestOwnedPenumbraRedrawAsync(request.ApplicationId, redrawObjectIndex, token).ConfigureAwait(false);
-                }
-            }
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (Exception ex)
-        {
-            Logger.LogDebug(ex,
-                "[{applicationId}] Owned apply failed for {objectKind} on {handler}",
-                request.ApplicationId,
-                _objectKind,
-                _getLogIdentifier());
-        }
-    }
-
-    private async Task RunUnrenderRevertAsync(PairOwnedObjectUnrenderRevertRequest request, CancellationToken token)
-    {
-        try
-        {
-            if (request.CustomizeId.HasValue)
-            {
-                await PairVisualApplyHelper
-                    .ApplyCustomizeOrRevertAsync(_ipcManager, nint.Zero, null, request.CustomizeId, token)
-                    .ConfigureAwait(false);
-
-                token.ThrowIfCancellationRequested();
-                lock (_stateLock)
-                {
-                    if (_customizeId == request.CustomizeId)
+                    if (!string.IsNullOrWhiteSpace(target.Name))
                     {
-                        _customizeId = null;
+                        existing.TargetDisplayName = target.Name;
                     }
                 }
-            }
+                else
+                {
+                    _requestedBinding = CreateBindingUnsafe(target.Address, target.ObjectIndex, target.OwnerEntityId,
+                        target.Name, target.Lifetime);
+                }
 
-            if (request.HasGlamourerData && !string.IsNullOrWhiteSpace(request.LastKnownName))
-            {
-                await _ipcManager.Glamourer
-                    .RevertByNameAsync(Logger, request.LastKnownName, request.ApplicationId, token)
-                    .ConfigureAwait(false);
+                if (request.RedrawIfResolved)
+                {
+                    _reconcileState.RequestHardRedraw();
+                }
+
+                _requestedResolution = null;
+                return true;
             }
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
-        {
-        }
-        catch (Exception ex)
-        {
-            Logger.LogDebug(ex,
-                "[{applicationId}] Owned unrender revert failed for {objectKind} on {handler}",
-                request.ApplicationId,
-                request.ObjectKind,
-                _getLogIdentifier());
         }
     }
 
-    private async Task<bool> WaitUntilValidDrawObjectAsync(Guid applicationId, CancellationToken token)
+    private bool RequestBinding(nint address = default, ushort objectIndex = default, uint ownerEntityId = default,
+        string? displayName = null, ActorLifetimeHandle? trackerLifetime = null)
     {
-        var timeoutAt = Environment.TickCount64 + OwnedObjectDrawWaitTimeoutMs + OwnedObjectFullyLoadedTimeoutMs;
-        var lastDrawCondition = NativeObjectDrawCondition.ObjectZero;
-        while (!token.IsCancellationRequested)
+        lock (_stateGate)
         {
-            if (_dalamudUtil.ShouldBlockPairApplyDuringLoadScreen)
+            if (_disposed)
             {
-                timeoutAt = Environment.TickCount64 + OwnedObjectDrawWaitTimeoutMs + OwnedObjectFullyLoadedTimeoutMs;
-                await Task.Delay(OwnedObjectApplyPollInterval, token).ConfigureAwait(false);
+                return false;
+            }
+
+            // A slot event replaces a pending lookup. If a post-apply redraw was
+            // requested, redraw the new nonzero target; an empty slot cancels it.
+            var redrawIfResolved = address != nint.Zero && _requestedResolution?.RedrawIfResolved == true;
+            _requestedResolution = null;
+            if (address != nint.Zero &&
+                _requestedBinding is { } existing &&
+                IsSamePhysicalTarget(existing, address, objectIndex, ownerEntityId, trackerLifetime))
+            {
+                if (!string.IsNullOrWhiteSpace(displayName))
+                {
+                    existing.TargetDisplayName = displayName;
+                }
+
+                if (redrawIfResolved)
+                {
+                    _reconcileState.RequestHardRedraw();
+                    SignalTransitionUnsafe();
+                }
+
+                return false;
+            }
+
+            _requestedBinding = address == nint.Zero
+                ? null
+                : CreateBindingUnsafe(address, objectIndex, ownerEntityId, displayName, trackerLifetime);
+            if (redrawIfResolved)
+            {
+                _reconcileState.RequestHardRedraw();
+            }
+
+            SignalTransitionUnsafe();
+            return true;
+        }
+    }
+
+    private Binding? CurrentBinding
+    {
+        get
+        {
+            lock (_stateGate)
+            {
+                return _currentBinding;
+            }
+        }
+    }
+
+    internal Task WhenTransitionsIdleAsync()
+    {
+        lock (_stateGate)
+        {
+            return _transitionTask;
+        }
+    }
+
+    private void RequestReconcile()
+    {
+        lock (_stateGate)
+        {
+            if (!_disposed)
+            {
+                SignalTransitionUnsafe();
+            }
+        }
+    }
+
+    private void SignalTransitionUnsafe()
+    {
+        if (!_transitionRunning)
+        {
+            _transitionRunning = true;
+            _transitionTask = Task.Run(RunTargetTransitionsAsync);
+            return;
+        }
+
+        if (_transitionWake.CurrentCount == 0)
+        {
+            _transitionWake.Release();
+        }
+    }
+
+    private async Task RunTargetTransitionsAsync()
+    {
+        var cancellationToken = _transitionLifetimeSource.Token;
+        var reachedIdle = false;
+        try
+        {
+            while (_transitionWake.Wait(0)) { }
+
+            await ProcessTargetTransitionsAsync(cancellationToken).ConfigureAwait(false);
+            reachedIdle = true;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+        finally
+        {
+            if (!reachedIdle)
+            {
+                lock (_stateGate)
+                {
+                    _transitionRunning = false;
+                }
+            }
+        }
+    }
+
+    private async Task ProcessTargetTransitionsAsync(CancellationToken cancellationToken)
+    {
+        var retryImmediately = true;
+
+        async Task WaitForRetryAsync()
+        {
+            if (retryImmediately)
+            {
+                retryImmediately = false;
+                return;
+            }
+
+            await WaitForTransitionRetryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Binding? current;
+            Binding? desired;
+            lock (_stateGate)
+            {
+                current = _currentBinding;
+                desired = _requestedBinding;
+            }
+
+            if (current is not null && !ReferenceEquals(current, desired))
+            {
+                _effectReceipts.AbandonAddressScopedTarget(current.Target.Lease);
+                if (!await RunTransitionStepAsync(
+                            token => CleanupBindingAsync(current, $"owned {objectKind} target replacement", token),
+                            cancellationToken)
+                        .ConfigureAwait(false))
+                {
+                    await WaitForRetryAsync().ConfigureAwait(false);
+                    continue;
+                }
+
+                // Cleanup for this object finished. Clear the binding even if
+                // cancellation arrived just after the final synchronous restore.
+                lock (_stateGate)
+                {
+                    _currentBinding = null;
+                }
+
                 continue;
             }
 
-            if (!CanApply() || _getPlayerAddress() == nint.Zero)
+            BindingResolutionRequest? resolution;
+            lock (_stateGate)
+            {
+                resolution = _requestedResolution;
+            }
+
+            if (resolution is { } request)
+            {
+                if (!await ResolveCurrentBindingAsync(request).ConfigureAwait(false))
+                {
+                    lock (_stateGate)
+                    {
+                        if (!ReferenceEquals(_requestedResolution, request))
+                        {
+                            continue;
+                        }
+                    }
+
+                    await WaitForRetryAsync().ConfigureAwait(false);
+                }
+
+                continue;
+            }
+
+            if (current is null && desired is not null)
+            {
+                if (!cleanupQuiescenceGate.TryEnter(out var admission))
+                {
+                    await WaitForRetryAsync().ConfigureAwait(false);
+                    continue;
+                }
+
+                using (admission)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    lock (_stateGate)
+                    {
+                        if (!CanPublishBindingUnsafe(desired))
+                        {
+                            continue;
+                        }
+
+                        _currentBinding = desired;
+                    }
+
+                    _reconcileState.SelectKnown();
+                }
+
+                continue;
+            }
+
+            if (current is not null)
+            {
+                var work = _reconcileState.Capture();
+                if (work.HasWork)
+                {
+                    if (!await RunTransitionStepAsync(token => ReconcileBindingAsync(current, work, token),
+                                cancellationToken)
+                            .ConfigureAwait(false))
+                    {
+                        await WaitForRetryAsync().ConfigureAwait(false);
+                    }
+
+                    continue;
+                }
+            }
+
+            lock (_stateGate)
+            {
+                if (!_disposed && HasPendingTransitionWorkUnsafe())
+                {
+                    continue;
+                }
+
+                _transitionRunning = false;
+                return;
+            }
+        }
+    }
+
+    private async ValueTask<bool> RunTransitionStepAsync(Func<CancellationToken, ValueTask<bool>> operation,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (!cleanupQuiescenceGate.TryEnter(out var admission))
             {
                 return false;
             }
 
-            var currentAddress = GetRenderedAddressOrZero();
-            if (currentAddress == nint.Zero)
+            using (admission)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return await operation(cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            Logger.LogWarning(exception,
+                "Owned target transition failed unexpectedly for {objectKind} on {handler}; the exact work remains pending",
+                objectKind, pairIdentity);
+            return false;
+        }
+    }
+
+    private async Task WaitForTransitionRetryAsync(CancellationToken cancellationToken)
+    {
+        _ = await _transitionWake.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken).ConfigureAwait(false);
+        while (_transitionWake.Wait(0)) { }
+    }
+
+    private bool ShouldRetirePreviousBinding(OwnedObjectSlotChangedMessage message)
+    {
+        if (message.PreviousAddress == nint.Zero)
+        {
+            return false;
+        }
+
+        lock (_stateGate)
+        {
+            return Matches(_requestedBinding) || Matches(_currentBinding);
+        }
+
+        bool Matches(Binding? binding)
+        {
+            return binding is not null &&
+                   IsSamePhysicalTarget(binding, message.PreviousAddress, message.PreviousObjectIndex,
+                       message.PreviousOwnerEntityId, message.PreviousLifetime);
+        }
+    }
+
+    internal async Task<bool> CleanupCurrentBindingAsync(string reason, CancellationToken cancellationToken)
+    {
+        Binding? binding;
+        lock (_stateGate)
+        {
+            _requestedResolution = null;
+            _requestedBinding = null;
+            binding = _currentBinding;
+        }
+
+        if (binding is null)
+        {
+            return true;
+        }
+
+        var completed = await CleanupBindingAsync(binding, reason, cancellationToken).ConfigureAwait(false);
+        if (!completed)
+        {
+            return false;
+        }
+
+        lock (_stateGate)
+        {
+            if (ReferenceEquals(_currentBinding, binding))
+            {
+                _currentBinding = null;
+            }
+
+            if (_transitionRunning && _transitionWake.CurrentCount == 0)
+            {
+                _transitionWake.Release();
+            }
+        }
+
+        return true;
+    }
+
+    internal Task RetireAsync(string reason, bool restoreExternalState, CancellationToken cancellationToken)
+    {
+        lock (_stateGate)
+        {
+            if (_retirementTask is not null)
+            {
+                return _retirementTask;
+            }
+
+            _disposed = true;
+            _requestedResolution = null;
+            _requestedBinding = null;
+            return _retirementTask = Task.Run(() => RetireCoreAsync(reason, restoreExternalState, cancellationToken));
+        }
+    }
+
+    private async Task RetireCoreAsync(string reason, bool restoreExternalState, CancellationToken cancellationToken)
+    {
+        _transitionLifetimeSource.Cancel();
+        try
+        {
+            await _transitionTask.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (_transitionLifetimeSource.IsCancellationRequested)
+        {
+        }
+
+        try
+        {
+            if (restoreExternalState)
+            {
+                var binding = CurrentBinding;
+                if (binding is not null)
+                {
+                    _ = await CleanupBindingAsync(binding, reason, cancellationToken, true).ConfigureAwait(false);
+                }
+            }
+        }
+        finally
+        {
+            lock (_stateGate)
+            {
+                _currentBinding = null;
+                _requestedBinding = null;
+            }
+
+            _effectReceipts.Clear();
+            _transitionLifetimeSource.Dispose();
+            _transitionWake.Dispose();
+        }
+    }
+
+    private async ValueTask<bool> CleanupBindingAsync(Binding binding, string reason, CancellationToken cancellationToken,
+        bool retryUntilCanceled = false)
+    {
+        var cleanupTarget = binding.Target;
+        var context = new PairCleanupContext(Guid.NewGuid(), reason, PairCleanupMode.RevertAndRetainStructuralSources,
+            cleanupTarget, this, _effectReceipts, PairCleanupScope.Target, penumbraSession);
+        var run = cleanupRunner.CreateRun(context);
+        var report = retryUntilCanceled
+            ? await cleanupRunner.RunUntilCompleteAsync(run, cancellationToken).ConfigureAwait(false)
+            : await cleanupRunner.RunWithRetriesAsync(run, cancellationToken).ConfigureAwait(false);
+        return !report.RequiresRetry;
+    }
+
+    private async ValueTask<bool> ReconcileBindingAsync(Binding binding, PairOwnedObjectReconcileWork work,
+        CancellationToken cancellationToken)
+    {
+        if (!IsStillRequested(binding))
+        {
+            return true;
+        }
+
+        if (!await WaitUntilReadyAsync(binding, cancellationToken).ConfigureAwait(false))
+        {
+            return false;
+        }
+
+        if (!IsStillRequested(binding))
+        {
+            return true;
+        }
+
+        PairIntegrationApplyReport? report;
+        bool softReapplySucceeded;
+        bool hardRedrawSucceeded;
+        if (work.SelectedTypes != PairChangeType.None)
+        {
+            var context = CreateApplyContext(binding, work, cancellationToken);
+            (report, softReapplySucceeded, hardRedrawSucceeded) = await dalamudUtil
+                .RunOnFrameworkAsync(() => ExecuteFrameworkApply(context, work.HardRedrawRequested))
+                .ConfigureAwait(false);
+        }
+        else
+        {
+            hardRedrawSucceeded = await dalamudUtil
+                .RunOnFrameworkAsync(() => ExecuteHardRedrawOnFrameworkThread(binding, cancellationToken))
+                .ConfigureAwait(false);
+            report = null;
+            softReapplySucceeded = true;
+        }
+
+        var settledTypes = report?.GetSettledTypes(softReapplySucceeded, hardRedrawSucceeded) ?? PairChangeType.None;
+
+        _reconcileState.Complete(work, settledTypes, hardRedrawSucceeded);
+
+        var incompleteTypes = work.SelectedTypes & ~settledTypes;
+        var completed = incompleteTypes == PairChangeType.None && softReapplySucceeded && hardRedrawSucceeded;
+        if (!completed)
+        {
+            var reasons = report is null
+                ? "none"
+                : string.Join("; ",
+                    report.Steps.Where(static step => !step.Result.AllowsCharacterCommit)
+                        .Select(static step => $"{step.Types}: {step.Result.Reason ?? "unspecified failure"}"));
+            Logger.LogDebug(
+                "Owned {objectKind} reconcile remains pending for {handler}: types={types}, softReapply={softReapply}, hardRedraw={hardRedraw}, reasons={reasons}",
+                objectKind, pairIdentity, incompleteTypes, softReapplySucceeded, hardRedrawSucceeded, reasons);
+        }
+
+        return completed;
+    }
+
+    private PairApplyTargetContext CreateApplyContext(Binding binding, PairOwnedObjectReconcileWork work,
+        CancellationToken cancellationToken)
+    {
+        var targetDisplayName = string.IsNullOrWhiteSpace(binding.TargetDisplayName)
+            ? ResolveTargetDisplayName(binding)
+            : binding.TargetDisplayName;
+
+        var desired = characterSyncAlgebra.ApplyPatch(CharacterSyncAlgebra.Empty, work.Desired).Snapshot;
+        return new PairApplyTargetContext(Guid.NewGuid(), desired, work.SelectedTypes, binding.Target,
+            cancellationToken, this, _effectReceipts, targetDisplayName, penumbraSession);
+    }
+
+    private ( PairIntegrationApplyReport Report, bool SoftReapplySucceeded, bool HardRedrawSucceeded ) ExecuteFrameworkApply(
+        PairApplyTargetContext context, bool hardRedrawRequested)
+    {
+        dalamudUtil.EnsureIsOnFramework();
+        var report = applyRunner.ExecuteAllOnFrameworkThread(context);
+        var wantsSoftReapply = report.Steps.Any(static step =>
+            step.Result.RedrawIntent == IntegrationRedrawIntent.SoftReapply);
+        var wantsHardRedraw = hardRedrawRequested ||
+                              report.Steps.Any(static step =>
+                                  step.Result.RedrawIntent == IntegrationRedrawIntent.HardRedraw);
+
+        var softReapplySucceeded = ExecuteRequestedTargetAction(context, wantsSoftReapply,
+            _ => ipcManager.Glamourer.TryReapplyByObjectIndexOnFrameworkThread(Logger, context.Target.ObjectIndex,
+                context.ApplicationId));
+        var hardRedrawSucceeded = ExecuteRequestedTargetAction(context, wantsHardRedraw,
+            target => TryRequestImmediatePenumbraRedraw(target.ObjectIndex, context.ApplicationId));
+
+        return (report, softReapplySucceeded, hardRedrawSucceeded);
+    }
+
+    private static bool ExecuteRequestedTargetAction(PairApplyTargetContext context, bool requested,
+        Func<PairTarget, bool> action)
+    {
+        return !requested || (context.ExecuteOnValidatedTarget(action, out var succeeded) && succeeded);
+    }
+
+    private bool ExecuteHardRedrawOnFrameworkThread(Binding binding, CancellationToken cancellationToken)
+    {
+        return ExecuteApplyTargetOnFrameworkThread(binding.Target,
+                   candidate => TryRequestImmediatePenumbraRedraw(candidate.ObjectIndex, Guid.NewGuid()), cancellationToken,
+                   out var succeeded) &&
+               succeeded;
+    }
+
+    private bool TryRequestImmediatePenumbraRedraw(int objectIndex, Guid applicationId)
+    {
+        Logger.LogDebug("[{applicationId}] Calling on IPC: PenumbraRedrawDirectOwnedBind {objectKind} for {handler}",
+            applicationId, objectKind, pairIdentity);
+        return ipcManager.Penumbra.TryRequestImmediateRedraw((ushort)objectIndex, RedrawType.Redraw);
+    }
+
+    private async Task<bool> WaitUntilReadyAsync(Binding binding, CancellationToken cancellationToken)
+    {
+        var timeoutAt = Environment.TickCount64 + OwnedObjectReadyTimeoutMs;
+        var lastDrawCondition = NativeObjectDrawCondition.ObjectZero;
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!IsStillRequested(binding))
+            {
+                return true;
+            }
+
+            if (!ParentState.AdmitsOwnedObjectApply)
             {
                 return false;
             }
 
-            var (success, runtimeState) = await _actorObjectService.TryGetObjectRuntimeStateAsync(currentAddress).ConfigureAwait(false);
-            if (success)
+            if (dalamudUtil.ShouldBlockPairApplyDuringLoadScreen)
             {
-                RefreshRenderedBinding(runtimeState.Address, runtimeState.ObjectIndex);
-                lastDrawCondition = runtimeState.DrawCondition;
+                timeoutAt = Environment.TickCount64 + OwnedObjectReadyTimeoutMs;
+                await Task.Delay(OwnedObjectApplyPollInterval, cancellationToken).ConfigureAwait(false);
+                continue;
+            }
 
-                if (runtimeState.IsReady)
+            var runtime = await actorObjectService.TryGetObjectRuntimeStateAsync(binding.Address).ConfigureAwait(false);
+            if (RuntimeStateMatches(binding, runtime))
+            {
+                lastDrawCondition = runtime.State.DrawCondition;
+                if (runtime.State.IsReady)
                 {
                     return true;
                 }
@@ -851,284 +913,250 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
             if (Environment.TickCount64 >= timeoutAt)
             {
                 Logger.LogDebug(
-                    "[{applicationId}] Owned object apply timed out waiting for ready state on {handler} drawCondition={drawCondition}",
-                    applicationId,
-                    _getLogIdentifier(),
-                    lastDrawCondition);
+                    "Owned object apply timed out waiting for {objectKind} on {handler}; drawCondition={drawCondition}",
+                    objectKind, pairIdentity, lastDrawCondition);
                 return false;
             }
 
-            await Task.Delay(OwnedObjectApplyPollInterval, token).ConfigureAwait(false);
+            await Task.Delay(OwnedObjectApplyPollInterval, cancellationToken).ConfigureAwait(false);
         }
-
-        return false;
     }
 
-    private async Task ApplyVisualStateAsync(
-        Guid applicationId,
-        PairOwnedObjectStateSnapshot state,
-        PairApplyObjectChanges visualChanges,
-        CancellationToken token)
+    private bool ExecuteApplyTargetOnFrameworkThread(PairTarget target, Func<PairTarget, bool> action,
+        CancellationToken cancellationToken, out bool actionSucceeded)
     {
-        var renderedAddress = GetRenderedAddressOrZero();
-        if (visualChanges.Has(PlayerChanges.Glamourer))
+        actionSucceeded = false;
+        cancellationToken.ThrowIfCancellationRequested();
+        dalamudUtil.EnsureIsOnFramework();
+        var binding = GetAdmittedApplyBinding(target);
+        if (binding is null || !CanApplyToLiveBinding(binding))
         {
-            token.ThrowIfCancellationRequested();
-            var (hasObjectIndex, objectIndex) = await TryGetRenderedObjectIndexAsync().ConfigureAwait(false);
-            if (!hasObjectIndex)
+            return false;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        actionSucceeded = action(target);
+        return true;
+    }
+
+    private Task<bool> RunCleanupTargetAsync(PairTarget target, Action<PairTarget>? action,
+        CancellationToken cancellationToken)
+    {
+        // Check cancellation in the framework callback before validating the target.
+        // Once validated, finish the synchronous effect and receipt update together.
+        return dalamudUtil.RunOnFrameworkAsync(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!ValidateCleanupTargetOnFrameworkThread(target))
             {
-                Logger.LogDebug(
-                    "[{applicationId}] Owned object glamourer apply skipped for {objectKind} on {handler}: object index unavailable",
-                    applicationId,
-                    _objectKind,
-                    _getLogIdentifier());
-                return;
-            }
-
-            var glamourerData = state.Glamourer.State == PairOwnedObjectLaneState.Present
-                ? state.Glamourer.Value
-                : null;
-            await PairVisualApplyHelper
-                .ApplyOwnedGlamourerOrRevertAsync(Logger, _ipcManager, objectIndex, glamourerData, applicationId, token)
-                .ConfigureAwait(false);
-        }
-
-        if (visualChanges.Has(PlayerChanges.Customize))
-        {
-            token.ThrowIfCancellationRequested();
-            var customizeData = state.CustomizePlus.State == PairOwnedObjectLaneState.Present
-                ? state.CustomizePlus.Value
-                : null;
-            await ApplyCustomizeOrRevertAsync(renderedAddress, customizeData, token).ConfigureAwait(false);
-        }
-    }
-
-    private Task RequestOwnedGlamourerReapplyAsync(Guid applicationId, ushort objectIndex, CancellationToken token)
-        => _ipcManager.Glamourer.ReapplyByObjectIndexAsync(Logger, objectIndex, applicationId, token);
-
-    private Task RequestOwnedPenumbraRedrawAsync(Guid applicationId, ushort objectIndex, CancellationToken token)
-        => _dalamudUtil.RunOnFrameworkThread(() =>
-        {
-            Logger.LogDebug(
-                "[{applicationId}] Calling on IPC: PenumbraRedrawDirectOwnedBind {objectKind} for {handler}",
-                applicationId,
-                _objectKind,
-                _getLogIdentifier());
-            _ipcManager.Penumbra.RequestImmediateRedraw(objectIndex, RedrawType.Redraw);
-        }, token);
-
-    private async Task ApplyCustomizeOrRevertAsync(nint address, string? customizeData, CancellationToken token)
-    {
-        Guid? customizeId;
-        lock (_stateLock)
-        {
-            customizeId = _customizeId;
-        }
-
-        var nextCustomizeId = await PairVisualApplyHelper
-            .ApplyCustomizeOrRevertAsync(_ipcManager, address, customizeData, customizeId, token)
-            .ConfigureAwait(false);
-        token.ThrowIfCancellationRequested();
-        lock (_stateLock)
-        {
-            _customizeId = nextCustomizeId;
-        }
-    }
-
-    private nint GetRenderedAddressOrZero()
-    {
-        lock (_stateLock)
-        {
-            return _renderedAddress;
-        }
-    }
-
-    private bool CanApply()
-        => _isVisible() && !_isPaused() && _canApplyNow();
-
-    private List<Task> RestartOperations()
-    {
-        CancellationTokenSource previous;
-        List<Task> pending = [];
-        lock (_applyLock)
-        {
-            previous = _operationCts;
-            _operationCts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
-            _applyRequested = false;
-            _bindRequested = false;
-            _resolveCurrentAddressRequested = false;
-            _glamourerReapplyRequested = false;
-            _penumbraRedrawRequested = false;
-            if (_applyRunnerTask is { IsCompleted: false })
-            {
-                pending.Add(_applyRunnerTask);
-            }
-
-            if (_bindRunnerTask is { IsCompleted: false })
-            {
-                pending.Add(_bindRunnerTask);
-            }
-
-            if (_bindingTransitionTask is { IsCompleted: false })
-            {
-                pending.Add(_bindingTransitionTask);
-            }
-        }
-
-        previous.CancelDispose();
-        return pending;
-    }
-
-    private PairOwnedObjectLaneMutation CreateFullMutation(CharacterData data)
-    {
-        return new PairOwnedObjectLaneMutation(
-            ReplaceAll: true,
-            HasGlamourerUpdate: true,
-            Glamourer: CreateStringLaneFromFull(data.GlamourerData.TryGetValue(_objectKind, out var glamourerData), glamourerData),
-            HasCustomizePlusUpdate: true,
-            CustomizePlus: CreateStringLaneFromFull(data.CustomizePlusData.TryGetValue(_objectKind, out var customizePlusData), customizePlusData));
-    }
-
-    private PairOwnedObjectLaneMutation CreateDeltaMutation(PairInboundDeltaState deltaState)
-    {
-        var hasGlamourerUpdate = deltaState.TryGetObjectValue(PairChangeType.Glamourer, _objectKind, out var glamourerData);
-        var hasCustomizePlusUpdate = deltaState.TryGetObjectValue(PairChangeType.CustomizePlus, _objectKind, out var customizePlusData);
-
-        return new PairOwnedObjectLaneMutation(
-            ReplaceAll: false,
-            HasGlamourerUpdate: hasGlamourerUpdate,
-            Glamourer: CreateStringLaneSnapshot(glamourerData),
-            HasCustomizePlusUpdate: hasCustomizePlusUpdate,
-            CustomizePlus: CreateStringLaneSnapshot(customizePlusData));
-    }
-
-    private PairApplyObjectChanges ApplyMutationUnsafe(PairOwnedObjectLaneMutation mutation)
-    {
-        var changedVisuals = PairApplyObjectChanges.None;
-        if (mutation.ReplaceAll || mutation.HasGlamourerUpdate)
-        {
-            if (ApplyStringLaneUnsafe(
-                mutation.Glamourer,
-                ref _glamourerState,
-                ref _glamourerData))
-            {
-                changedVisuals |= PairApplyObjectChanges.Glamourer;
-            }
-        }
-
-        if (mutation.ReplaceAll || mutation.HasCustomizePlusUpdate)
-        {
-            if (ApplyStringLaneUnsafe(
-                mutation.CustomizePlus,
-                ref _customizePlusState,
-                ref _customizePlusData))
-            {
-                changedVisuals |= PairApplyObjectChanges.Customize;
-            }
-        }
-
-        return changedVisuals;
-    }
-
-    private bool HasAlterationsUnsafe()
-        => HasVisualStateUnsafe();
-
-    private bool HasVisualStateUnsafe()
-        => _glamourerState != PairOwnedObjectLaneState.Unset
-            || _customizePlusState != PairOwnedObjectLaneState.Unset;
-
-    private bool HasGlamourerDataUnsafe()
-        => _glamourerState == PairOwnedObjectLaneState.Present;
-
-    private (bool HasAlterations, bool NeedsGlamourerReapply) GetReapplyState()
-    {
-        lock (_stateLock)
-        {
-            return (HasAlterationsUnsafe(), HasGlamourerDataUnsafe());
-        }
-    }
-
-    private bool TryCreateUnrenderRevertRequest(nint address, ushort objectIndex, out PairOwnedObjectUnrenderRevertRequest request)
-    {
-        lock (_stateLock)
-        {
-            if (_renderedAddress != address || (objectIndex != 0 && _renderedObjectIndex != objectIndex))
-            {
-                request = default;
                 return false;
             }
 
-            request = new PairOwnedObjectUnrenderRevertRequest(
-                Guid.NewGuid(),
-                _objectKind,
-                _customizeId,
-                HasGlamourerDataUnsafe(),
-                _lastKnownName);
-            _renderedAddress = nint.Zero;
-            _renderedObjectIndex = 0;
+            action?.Invoke(target);
             return true;
-        }
+        });
     }
 
-    private PairOwnedObjectStateSnapshot CreateStateSnapshotUnsafe()
+    private bool ValidateCleanupTargetOnFrameworkThread(PairTarget target)
     {
-        return new PairOwnedObjectStateSnapshot(
-            _objectKind,
-            new PairOwnedObjectStringLaneSnapshot(_glamourerState, _glamourerData),
-            new PairOwnedObjectStringLaneSnapshot(_customizePlusState, _customizePlusData));
+        dalamudUtil.EnsureIsOnFramework();
+        var current = CurrentBinding;
+        return current is not null &&
+               MatchesTargetIncarnation(current, target) &&
+               ValidateLiveDescriptor(current, ParentState);
     }
 
-    private static PairApplyObjectChanges BuildVisualChanges(PairOwnedObjectStateSnapshot state)
+    bool IPairTargetEffectAdmission.IsHandlerLifetimeCurrent(PairHandlerRealizationLease candidateLease)
     {
-        var visualChanges = PairApplyObjectChanges.None;
-        if (state.Glamourer.State != PairOwnedObjectLaneState.Unset)
+        lock (_stateGate)
         {
-            visualChanges |= PairApplyObjectChanges.Glamourer;
+            return !_disposed && candidateLease == handlerLease;
         }
+    }
 
-        if (state.CustomizePlus.State != PairOwnedObjectLaneState.Unset)
+    bool IPairTargetEffectAdmission.ExecuteApplyTargetOnFrameworkThread(PairTarget target, Func<PairTarget, bool> action,
+        CancellationToken cancellationToken, out bool actionSucceeded)
+    {
+        return ExecuteApplyTargetOnFrameworkThread(target, action, cancellationToken, out actionSucceeded);
+    }
+
+    ValueTask<bool> IPairTargetEffectAdmission.ExecuteCleanupTargetAsync(PairTarget target, Action<PairTarget>? action,
+        CancellationToken cancellationToken)
+    {
+        return new ValueTask<bool>(RunCleanupTargetAsync(target, action, cancellationToken));
+    }
+
+    ValueTask<PairCleanupStepResult> IPairTargetEffectAdmission.RunCleanupRedrawBarrierAsync(PairCleanupContext context,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return ValueTask.FromResult(PairCleanupStepResult.Completed());
+    }
+
+    private bool CanApplyToLiveBinding(Binding binding)
+    {
+        var parent = ParentState;
+        return parent.AdmitsOwnedObjectApply && ValidateLiveDescriptor(binding, parent);
+    }
+
+    private bool ValidateLiveDescriptor(Binding binding, PairOwnedObjectParentState parent)
+    {
+        var playerAddress = parent.PlayerAddress;
+        return playerAddress != nint.Zero &&
+               parent.MatchesOwnerEntity(binding.OwnerEntityId) &&
+               dalamudUtil.TryGetHashedCIDFromAddress(playerAddress, out var currentIdentity) &&
+               string.Equals(currentIdentity, pairIdentity, StringComparison.OrdinalIgnoreCase) &&
+               actorObjectService.TryResolveDescriptorByAddressOnFrameworkThread(binding.Address, out var descriptor) &&
+               DescriptorMatches(descriptor, binding);
+    }
+
+    private bool IsStillRequested(Binding binding)
+    {
+        lock (_stateGate)
         {
-            visualChanges |= PairApplyObjectChanges.Customize;
+            return ReferenceEquals(_requestedBinding, binding);
+        }
+    }
+
+    private bool IsCurrentPairOwner(PairOwnedObjectParentState parent, uint ownerEntityId, string? ownerIdent)
+    {
+        return parent.MatchesOwnerEntity(ownerEntityId) &&
+               (string.IsNullOrWhiteSpace(ownerIdent) ||
+                string.Equals(ownerIdent, pairIdentity, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private bool CanBindObservation(OwnedObjectSlotChangedMessage message)
+    {
+        var parent = ParentState;
+        return IsValidObservation(message.CurrentAddress, message.CurrentObjectIndex, message.CurrentOwnerEntityId) &&
+               parent.CanObserveTarget &&
+               IsCurrentPairOwner(parent, message.CurrentOwnerEntityId, message.CurrentOwnerIdent);
+    }
+
+    private bool CanBindResolvedDescriptor(ActorObjectService.ActorDescriptor descriptor)
+    {
+        var parent = ParentState;
+        return IsValidObservation(descriptor.Address, descriptor.ObjectIndex, descriptor.OwnerEntityId) &&
+               descriptor.OwnedKind == objectKind &&
+               IsCurrentPairOwner(parent, descriptor.OwnerEntityId, null);
+    }
+
+    private string? ResolveTargetDisplayName(Binding binding)
+    {
+        return ResolveTargetDisplayName(binding.Address, binding.ObjectIndex, binding.OwnerEntityId,
+            binding.TrackerLifetime);
+    }
+
+    private string? ResolveTargetDisplayName(nint address, int objectIndex, uint ownerEntityId,
+        ActorLifetimeHandle? trackerLifetime)
+    {
+        if (actorObjectService is null ||
+            !actorObjectService.TryResolveDescriptorByAddress(address, out var descriptor) ||
+            !DescriptorMatches(descriptor, address, objectIndex, ownerEntityId, trackerLifetime))
+        {
+            return null;
         }
 
-        return visualChanges;
+        return string.IsNullOrWhiteSpace(descriptor.Name) ? null : descriptor.Name;
     }
 
-    private static PairOwnedObjectStringLaneSnapshot CreateStringLaneFromFull(bool hasValue, string? value)
+    private bool DescriptorMatches(ActorObjectService.ActorDescriptor descriptor, Binding binding)
     {
-        return hasValue
-            ? CreateStringLaneSnapshot(value)
-            : new PairOwnedObjectStringLaneSnapshot(PairOwnedObjectLaneState.Cleared, string.Empty);
+        return DescriptorMatches(descriptor, binding.Address, binding.ObjectIndex, binding.OwnerEntityId,
+            binding.TrackerLifetime);
     }
 
-    private static PairOwnedObjectStringLaneSnapshot CreateStringLaneSnapshot(string? value)
+    private bool DescriptorMatches(ActorObjectService.ActorDescriptor descriptor, nint address, int objectIndex,
+        uint ownerEntityId, ActorLifetimeHandle? trackerLifetime = null)
     {
-        return string.IsNullOrEmpty(value)
-            ? new PairOwnedObjectStringLaneSnapshot(PairOwnedObjectLaneState.Cleared, string.Empty)
-            : new PairOwnedObjectStringLaneSnapshot(PairOwnedObjectLaneState.Present, value);
+        return descriptor.Address == address &&
+               descriptor.ObjectIndex == objectIndex &&
+               descriptor.OwnedKind == objectKind &&
+               descriptor.OwnerEntityId == ownerEntityId &&
+               SameTrackerLifetime(trackerLifetime, descriptor.Lifetime);
     }
 
-    private static bool ApplyStringLaneUnsafe(
-        PairOwnedObjectStringLaneSnapshot update,
-        ref PairOwnedObjectLaneState currentState,
-        ref string currentValue)
+    private static bool IsValidObservation(nint address, ushort objectIndex, uint ownerEntityId)
     {
-        var nextValue = update.State == PairOwnedObjectLaneState.Present
-            ? update.Value
-            : string.Empty;
-        var changed = currentState != update.State || !string.Equals(currentValue, nextValue, StringComparison.Ordinal);
-        currentState = update.State;
-        currentValue = nextValue;
-        return changed;
+        return address != nint.Zero && objectIndex != 0 && ActorEntityIdUtils.IsValid(ownerEntityId);
+    }
+
+    private Binding CreateBindingUnsafe(nint address, ushort objectIndex, uint ownerEntityId, string? displayName,
+        ActorLifetimeHandle? trackerLifetime)
+    {
+        return new Binding(ownerEntityId, displayName, trackerLifetime,
+            new PairTarget(objectKind, address, objectIndex, pairIdentity,
+                new PairTargetIncarnationLease(handlerLease.SessionId, objectKind, ++_nextTargetIncarnation)));
+    }
+
+    private PairOwnedObjectParentState ParentState
+    {
+        get
+        {
+            lock (_stateGate)
+            {
+                return _parentState;
+            }
+        }
+    }
+
+    private Binding? GetAdmittedApplyBinding(PairTarget target)
+    {
+        lock (_stateGate)
+        {
+            var binding = _currentBinding;
+            return binding is not null && ReferenceEquals(_requestedBinding, binding) && binding.Target == target
+                ? binding
+                : null;
+        }
+    }
+
+    private bool CanPublishBindingUnsafe(Binding binding)
+    {
+        return !_disposed && ReferenceEquals(_requestedBinding, binding);
+    }
+
+    private bool HasPendingTransitionWorkUnsafe()
+    {
+        return !ReferenceEquals(_currentBinding, _requestedBinding) ||
+               _requestedResolution is not null ||
+               (_currentBinding is not null && _reconcileState.Capture().HasWork);
+    }
+
+    private static bool RuntimeStateMatches(Binding binding,
+        (bool Success, ActorObjectService.ObjectRuntimeState State) runtime)
+    {
+        return runtime.Success &&
+               runtime.State.Address == binding.Address &&
+               runtime.State.ObjectIndex == binding.ObjectIndex;
+    }
+
+    private static bool MatchesTargetIncarnation(Binding binding, PairTarget target)
+    {
+        return binding.Target.Lease == target.Lease &&
+               target.Address == binding.Address &&
+               target.ObjectIndex == binding.ObjectIndex;
+    }
+
+    private static bool IsSamePhysicalTarget(Binding binding, nint address, ushort objectIndex, uint ownerEntityId,
+        ActorLifetimeHandle? trackerLifetime)
+    {
+        return binding.Address == address &&
+               binding.ObjectIndex == objectIndex &&
+               binding.OwnerEntityId == ownerEntityId &&
+               SameTrackerLifetime(binding.TrackerLifetime, trackerLifetime);
+    }
+
+    private static bool SameTrackerLifetime(ActorLifetimeHandle? left, ActorLifetimeHandle? right)
+    {
+        return (left is null && right is null) || ReferenceEquals(left, right);
     }
 
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
-            _disposeCts.Cancel();
-            _operationCts.CancelDispose();
-            _disposeCts.Dispose();
+            _ = RetireAsync($"owned {objectKind} handler disposal", false, CancellationToken.None);
         }
 
         base.Dispose(disposing);

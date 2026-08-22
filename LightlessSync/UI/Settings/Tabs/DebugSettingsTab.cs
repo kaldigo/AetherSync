@@ -1240,52 +1240,42 @@ public sealed class DebugSettingsTab
 
     private void DrawPairApplyMetrics(PairApplyMetricsInfo metrics)
     {
-        ImGui.TextUnformatted("Apply Lane Metrics");
-        if (metrics.Lanes.Count == 0)
+        ImGui.TextUnformatted("Apply Metrics");
+        if (!metrics.HasData)
         {
             ImGui.TextDisabled("No apply metrics available.");
             return;
         }
 
-        foreach (var lane in metrics.Lanes)
+        if (ImGui.BeginTable("##pairDebugMetricsTable", 2, ImGuiTableFlags.SizingStretchProp))
         {
-            if (!ImGui.TreeNode($"{lane.Lane} Lane##pairDebugMetrics{lane.Lane}"))
+            DrawPairPropertyRow("Dispatch Count", metrics.DispatchCount.ToString(CultureInfo.InvariantCulture));
+            DrawPairPropertyRow("Drop Count", metrics.DropCount.ToString(CultureInfo.InvariantCulture));
+            DrawPairPropertyRow("Cancel Count", metrics.CancelCount.ToString(CultureInfo.InvariantCulture));
+            if (!string.IsNullOrEmpty(metrics.LastDropReason))
             {
-                continue;
+                DrawPairPropertyRow("Last Drop Reason", metrics.LastDropReason);
             }
 
-            if (ImGui.BeginTable($"##pairDebugMetrics{lane.Lane}Table", 2, ImGuiTableFlags.SizingStretchProp))
+            if (!string.IsNullOrEmpty(metrics.LastCancelReason))
             {
-                DrawPairPropertyRow("Dispatch Count", lane.DispatchCount.ToString(CultureInfo.InvariantCulture));
-                DrawPairPropertyRow("Drop Count", lane.DropCount.ToString(CultureInfo.InvariantCulture));
-                DrawPairPropertyRow("Cancel Count", lane.CancelCount.ToString(CultureInfo.InvariantCulture));
-                if (!string.IsNullOrEmpty(lane.LastDropReason))
-                {
-                    DrawPairPropertyRow("Last Drop Reason", lane.LastDropReason);
-                }
-
-                if (!string.IsNullOrEmpty(lane.LastCancelReason))
-                {
-                    DrawPairPropertyRow("Last Cancel Reason", lane.LastCancelReason);
-                }
-
-                ImGui.EndTable();
+                DrawPairPropertyRow("Last Cancel Reason", metrics.LastCancelReason);
             }
 
-            if (lane.StageDurations.Count > 0)
-            {
-                ImGui.TextUnformatted("Stage Totals");
-                foreach (var stage in lane.StageDurations)
-                {
-                    ImGui.BulletText($"{stage.Stage}: {stage.TotalDurationMs.ToString(CultureInfo.InvariantCulture)} ms");
-                }
-            }
-            else
-            {
-                ImGui.TextDisabled("No stage timings recorded.");
-            }
+            ImGui.EndTable();
+        }
 
-            ImGui.TreePop();
+        if (metrics.StageDurations.Count > 0)
+        {
+            ImGui.TextUnformatted("Stage Totals");
+            foreach (var stage in metrics.StageDurations)
+            {
+                ImGui.BulletText($"{stage.Stage}: {stage.TotalDurationMs.ToString(CultureInfo.InvariantCulture)} ms");
+            }
+        }
+        else
+        {
+            ImGui.TextDisabled("No stage timings recorded.");
         }
     }
 

@@ -197,6 +197,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
 
     private bool _wasOpen = false;
 
+    private readonly RuntimeScopeWorkTracker _workTracker = new();
     private readonly SettingsContext _settingsContext;
     private readonly GeneralSettingsTab _generalTab;
     private readonly NotificationsSettingsTab _notificationsTab;
@@ -232,9 +233,9 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         LightFinderSyncshellService lightFinderSyncshellService,
         NameplateService nameplateService,
         ActorObjectService actorObjectService,
-        ILocalCharacterDataSnapshotProvider localCharacterDataSnapshotProvider,
-        XivDataAnalyzer xivDataAnalyzer,
-        OAuth2StatusPanel oauthStatusPanel) : base(logger, mediator, "Lightless Settings",
+        ILocalCharacterDataSnapshotProvider localCharacterDataSnapshotProvider, XivDataAnalyzer xivDataAnalyzer,
+        OAuth2StatusPanel oauthStatusPanel, ShutdownParticipants shutdownParticipants) : base(logger, mediator,
+        "Lightless Settings",
         performanceCollector)
     {
         _configService = configService;
@@ -287,9 +288,9 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
 
         _generalTab = new GeneralSettingsTab(_settingsContext);
         _notificationsTab = new NotificationsSettingsTab(_settingsContext);
-        _storageTab = new StorageSettingsTab(_settingsContext);
+        _storageTab = new StorageSettingsTab(_settingsContext, _workTracker);
         _transfersTab = new TransfersSettingsTab(_settingsContext);
-        _diagnosticsTab = new DiagnosticsSettingsTab(_settingsContext);
+        _diagnosticsTab = new DiagnosticsSettingsTab(_settingsContext, _workTracker);
         _debugTab = new DebugSettingsTab(_settingsContext);
         _performanceTab = new PerformanceSettingsTab(_settingsContext);
         _serviceTab = new ServiceSettingsTab(_settingsContext, oauthStatusPanel);
@@ -344,13 +345,13 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
 
             _currentDownloads.TryRemove(msg.DownloadKey, out _);
         });
+        shutdownParticipants.Register(_workTracker.ShutdownAsync);
     }
 
     public override void OnOpen()
     {
         _uiShared.ResetOAuthTasksState();
         _transfersTab.OnOpen();
-        _diagnosticsTab.OnOpen();
     }
 
     public override void OnClose()
@@ -884,6 +885,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
             new("Honorific", _ipcManager.Honorific.APIAvailable, BuildPluginTooltip("Honorific", _ipcManager.Honorific.APIAvailable, _ipcManager.Honorific.State.ToString())),
             new("Moodles", _ipcManager.Moodles.APIAvailable, BuildPluginTooltip("Moodles", _ipcManager.Moodles.APIAvailable, _ipcManager.Moodles.State.ToString())),
             new("PetNicknames", _ipcManager.PetNames.APIAvailable, BuildPluginTooltip("PetNicknames", _ipcManager.PetNames.APIAvailable, _ipcManager.PetNames.State.ToString())),
+            new("Pulsar", _ipcManager.Pulsar.APIAvailable, BuildPluginTooltip("Pulsar", _ipcManager.Pulsar.APIAvailable, _ipcManager.Pulsar.State.ToString())),
             new("Brio", _ipcManager.Brio.APIAvailable, BuildPluginTooltip("Brio", _ipcManager.Brio.APIAvailable, _ipcManager.Brio.State.ToString())),
         ];
 
@@ -1161,14 +1163,26 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing)
+        if (!disposing)
         {
+            base.Dispose(disposing);
+            return;
+        }
+
+        try
+        {
+            _workTracker.Dispose();
+        }
+        finally
+        {
+            _storageTab.Dispose();
+            _diagnosticsTab.Dispose();
             _sidebarDotBackdropRenderer.Dispose();
             _infoColumnDotBackdropRenderer.Dispose();
             _settingsMainDotBackdropRenderer.Dispose();
             _optimizationSettingsPanel.Dispose();
+            base.Dispose(disposing);
         }
-        base.Dispose(disposing);
     }
 
     private void UiSharedService_GposeEnd()

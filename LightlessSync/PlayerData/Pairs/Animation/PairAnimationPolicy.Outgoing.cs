@@ -6,7 +6,7 @@ using LightlessSync.PlayerData.Factories;
 using LightlessSync.Services.Animation;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
-using PlayerCharacterDataFragment = LightlessSync.PlayerData.Data.CharacterDataFragmentPlayer;
+using LightlessSync.PlayerData.Data;
 
 namespace LightlessSync.PlayerData.Pairs;
 
@@ -39,8 +39,7 @@ internal sealed partial class PairAnimationPolicy
     }
 
     private async Task VerifyOutgoingPlayerAnimationBonesCoreAsync(
-        IReadOnlyList<SkeletonDefinition>? playerSkeletons,
-        PlayerCharacterDataFragment fragment,
+        IReadOnlyList<SkeletonDefinition>? playerSkeletons, HashSet<FileReplacement> replacements,
         CancellationToken ct)
     {
         var logger = _logger ?? throw new InvalidOperationException("Outgoing animation policy not configured");
@@ -54,7 +53,7 @@ internal sealed partial class PairAnimationPolicy
         if (mode == AnimationValidationMode.Off)
             return;
 
-        var papGroups = fragment.FileReplacements
+        var papGroups = replacements
             .Where(f => !f.IsFileSwap
                         && !string.IsNullOrEmpty(f.Hash)
                         && f.GamePaths is { Count: > 0 }
@@ -64,7 +63,7 @@ internal sealed partial class PairAnimationPolicy
 
         void RemovePapMappingsForHash(string papHash)
         {
-            var removedGamePaths = fragment.FileReplacements
+            var removedGamePaths = replacements
                 .Where(fr => !fr.IsFileSwap
                              && string.Equals(fr.Hash, papHash, StringComparison.OrdinalIgnoreCase)
                              && fr.GamePaths.Any(p => p.EndsWith(".pap", StringComparison.OrdinalIgnoreCase)))
@@ -72,7 +71,7 @@ internal sealed partial class PairAnimationPolicy
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
-            fragment.FileReplacements.RemoveWhere(fr =>
+            replacements.RemoveWhere(fr =>
                 !fr.IsFileSwap
                 && string.Equals(fr.Hash, papHash, StringComparison.OrdinalIgnoreCase)
                 && fr.GamePaths.Any(p => p.EndsWith(".pap", StringComparison.OrdinalIgnoreCase)));

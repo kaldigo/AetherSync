@@ -1,4 +1,4 @@
-using LightlessSync.API.Data;
+using LightlessSync.PlayerData.Integrations;
 
 namespace LightlessSync.Utils;
 
@@ -9,7 +9,7 @@ internal static class PairRedrawPathRules
     private static readonly string[] FullRedrawExtensions = [".mdl", ".scd"];
     private static readonly string[] TextureOrMaterialExtensions = [".tex", ".mtrl"];
 
-    public static bool HasFullRedrawPath(IEnumerable<FileReplacementData> replacements)
+    public static bool HasFullRedrawPath(IEnumerable<NormalizedFileReplacement> replacements)
     {
         foreach (var replacement in replacements)
         {
@@ -22,7 +22,7 @@ internal static class PairRedrawPathRules
         return false;
     }
 
-    public static bool HasTextureOrMaterialOnlyPath(IEnumerable<FileReplacementData> replacements)
+    public static bool HasTextureOrMaterialOnlyPath(IEnumerable<NormalizedFileReplacement> replacements)
     {
         var hasTextureOrMaterialPath = false;
         foreach (var replacement in replacements)

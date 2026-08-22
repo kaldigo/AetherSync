@@ -10,16 +10,9 @@ using System.Text;
 
 namespace LightlessSync.PlayerData.Pairs;
 
-public readonly record struct PairPerformanceMetrics(
-    long TriangleCount,
-    long ApproximateVramBytes,
-    long ApproximateEffectiveVramBytes,
-    long ApproximateEffectiveTris);
-
-/// <summary> caches runtime pair totals and persisted per hash metrics </summary>
+/// <summary> caches persisted per-asset performance metrics </summary>
 public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscriber
 {
-    private sealed record PairCacheEntry(string DataHash, string PolicyKey, long Generation, PairPerformanceMetrics Metrics);
     private sealed record TextureCacheEntry(string EffectiveStamp, long OriginalBytes, long EffectiveBytes, long UpdatedUtcTicks);
     private sealed record ModelCacheEntry(string EffectiveStamp, long OriginalTriangles, long EffectiveTriangles, long UpdatedUtcTicks);
 
@@ -29,7 +22,6 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
     private const int FlushIntervalMs = 2000;
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
-    private readonly ConcurrentDictionary<string, PairCacheEntry> _pairCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, TextureCacheEntry> _textureCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, ModelCacheEntry> _modelCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ILogger<PairPerformanceMetricsCache> _logger;
@@ -65,58 +57,6 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
         Mediator.Subscribe<FileCacheInitializedMessage>(this, _ => QueueReconcileWithFileCache());
         _flushTimer.Change(FlushIntervalMs, FlushIntervalMs);
         _loadTask = Task.Run(LoadFromDiskAndReconcileAsync);
-    }
-
-    public bool TryGetMetrics(string ident, string dataHash, out PairPerformanceMetrics metrics)
-        => TryGetMetrics(ident, dataHash, string.Empty, out metrics);
-
-    public bool TryGetMetrics(string ident, string dataHash, string policyKey, out PairPerformanceMetrics metrics)
-    {
-        metrics = default;
-        if (string.IsNullOrEmpty(ident) || string.IsNullOrEmpty(dataHash))
-        {
-            return false;
-        }
-
-        if (!_pairCache.TryGetValue(ident, out var entry))
-        {
-            return false;
-        }
-
-        if (!string.Equals(entry.DataHash, dataHash, StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        if (!string.Equals(entry.PolicyKey, policyKey ?? string.Empty, StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        if (entry.Generation != Volatile.Read(ref _generation))
-        {
-            return false;
-        }
-
-        metrics = entry.Metrics;
-        return true;
-    }
-
-    public void StoreMetrics(string ident, string dataHash, PairPerformanceMetrics metrics)
-        => StoreMetrics(ident, dataHash, string.Empty, metrics);
-
-    public void StoreMetrics(string ident, string dataHash, string policyKey, PairPerformanceMetrics metrics)
-    {
-        if (string.IsNullOrEmpty(ident) || string.IsNullOrEmpty(dataHash))
-        {
-            return;
-        }
-
-        _pairCache[ident] = new PairCacheEntry(
-            dataHash,
-            policyKey ?? string.Empty,
-            Volatile.Read(ref _generation),
-            metrics);
     }
 
     public bool TryGetTextureMetrics(string hash, string effectiveStamp, out long originalBytes, out long effectiveBytes)
@@ -239,21 +179,6 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
     public void InvalidateModelMetrics(IEnumerable<string> hashes)
     {
         InvalidateHashes(hashes, invalidateTexture: false, invalidateModel: true);
-    }
-
-    public void Clear(string ident)
-    {
-        if (string.IsNullOrEmpty(ident))
-        {
-            return;
-        }
-
-        _pairCache.TryRemove(ident, out _);
-    }
-
-    public void ClearAll()
-    {
-        _pairCache.Clear();
     }
 
     private void InvalidateHashes(IEnumerable<string> hashes, bool invalidateTexture, bool invalidateModel)

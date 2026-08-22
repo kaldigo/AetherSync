@@ -16,15 +16,13 @@ namespace LightlessSync.PlayerData.Sound;
 internal sealed class SoundActivityMonitor : DisposableMediatorSubscriberBase
 {
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(500); // 2 Hz
+    private static readonly TimeSpan PlaybackConfirmationWindow = TimeSpan.FromMilliseconds(1500);
     private static readonly TimeSpan RecentWindow = TimeSpan.FromSeconds(30);
 
     private readonly IFramework _framework;
     private readonly Lock _trackingLock = new();
-
-    // Per-pair dictionary of known paths and their observation state.
-    // Outer keys are registered PairHandlers (added by Register, removed by Unregister).
-    // Inner dict is path-keyed PathState, populated lazily on first load event.
-    private readonly Dictionary<PairHandler, Dictionary<string, PathState>> _trackedPairs = [];
+    private readonly SoundActivityState<PairHandler> _activity = new(RecentWindow, PlaybackConfirmationWindow);
+    private readonly Action<PairHandler, string> _logStoppedSound;
     private DateTime _lastPollUtc = DateTime.MinValue;
 
     public SoundActivityMonitor(
@@ -34,16 +32,17 @@ internal sealed class SoundActivityMonitor : DisposableMediatorSubscriberBase
         : base(logger, mediator)
     {
         _framework = framework;
+        _logStoppedSound = LogStoppedSound;
         Mediator.Subscribe<PenumbraResourceLoadMessage>(this, OnPenumbraResourceLoad);
         _framework.Update += OnFrameworkUpdate;
     }
 
-    // Called by PairHandler's constructor
+    // Called by PairHandler.Initialize
     public void Register(PairHandler handler)
     {
         lock (_trackingLock)
         {
-            _trackedPairs.TryAdd(handler, new Dictionary<string, PathState>(StringComparer.Ordinal));
+            _activity.Register(handler);
         }
     }
 
@@ -53,7 +52,7 @@ internal sealed class SoundActivityMonitor : DisposableMediatorSubscriberBase
         bool removed;
         lock (_trackingLock)
         {
-            removed = _trackedPairs.Remove(handler);
+            removed = _activity.Unregister(handler);
         }
         if (removed) Mediator.Publish(new SoundActivityChangedMessage());
     }
@@ -63,12 +62,7 @@ internal sealed class SoundActivityMonitor : DisposableMediatorSubscriberBase
         bool changed;
         lock (_trackingLock)
         {
-            if (!_trackedPairs.TryGetValue(handler, out var paths))
-            {
-                return;
-            }
-            changed = paths.Count > 0;
-            paths.Clear();
+            changed = _activity.Clear(handler);
         }
         if (changed) Mediator.Publish(new SoundActivityChangedMessage());
     }
@@ -77,40 +71,7 @@ internal sealed class SoundActivityMonitor : DisposableMediatorSubscriberBase
     {
         lock (_trackingLock)
         {
-            if (!_trackedPairs.TryGetValue(handler, out var paths)) return null;
-            if (paths.Count == 0) return null;
-
-            var now = DateTime.UtcNow;
-            string? bestPath = null;
-            PathState? bestState = null;
-
-            foreach (var (path, state) in paths)
-            {
-                if (state.ObservedLoadCount == 0
-                    || (!state.CurrentlyPlaying && now - state.LastObservedAtUtc > RecentWindow))
-                {
-                    continue;
-                }
-
-                if (bestState is null
-                    || state.CurrentlyPlaying && !bestState.CurrentlyPlaying
-                    || state.CurrentlyPlaying == bestState.CurrentlyPlaying && state.LastObservedAtUtc > bestState.LastObservedAtUtc)
-                {
-                    bestPath = path;
-                    bestState = state;
-                }
-            }
-
-            if (bestState is null || bestPath is null) return null;
-
-            return new PairSoundActivityInfo(
-                SourceObjectKind: bestState.LastSourceObjectKind,
-                GamePath: bestState.LastGamePath,
-                FilePath: bestPath,
-                FirstObservedAtUtc: bestState.FirstObservedAtUtc,
-                LastObservedAtUtc: bestState.LastObservedAtUtc,
-                ObservedLoadCount: bestState.ObservedLoadCount,
-                IsCurrentlyPlaying: bestState.CurrentlyPlaying);
+            return _activity.GetActivityFor(handler, DateTime.UtcNow);
         }
     }
 
@@ -121,32 +82,25 @@ internal sealed class SoundActivityMonitor : DisposableMediatorSubscriberBase
         if (!gamePath.EndsWith(".scd", StringComparison.Ordinal)) return;
         var filePath = NormalizeSoundPath(message.FilePath);
 
-        bool publishRefresh;
+        var observedAtUtc = DateTime.UtcNow;
+        int observedLoadCount;
         lock (_trackingLock)
         {
             var (targetHandler, kind) = ResolveHandlerForGameObject(message.GameObject);
             if (targetHandler is null) return;
-            if (!_trackedPairs.TryGetValue(targetHandler, out var paths)) return;
-
-            if (!paths.TryGetValue(filePath, out var state))
+            if (!_activity.ObserveLoad(targetHandler, kind, gamePath, filePath, observedAtUtc, out observedLoadCount))
             {
-                state = new PathState { FirstObservedAtUtc = DateTime.UtcNow };
-                paths[filePath] = state;
+                return;
             }
-            state.LastObservedAtUtc = DateTime.UtcNow;
-            state.ObservedLoadCount++;
-            state.LastSourceObjectKind = kind;
-            state.LastGamePath = gamePath;
-            Logger.LogTrace(
-                "SoundActivityMonitor: attributed .scd load {path} kind={kind} count={count}",
-                filePath, kind, state.ObservedLoadCount);
-            publishRefresh = true;
+
+            Logger.LogTrace("SoundActivityMonitor: attributed .scd load {path} kind={kind} count={count}", filePath, kind,
+                observedLoadCount);
         }
 
-        if (publishRefresh) Mediator.Publish(new SoundActivityChangedMessage());
+        Mediator.Publish(new SoundActivityChangedMessage());
     }
 
-    // Every PollInterval, build a set of all playing sound filenames
+    // Every PollInterval, build a set of sound filenames with an audibly playing native instance.
     private void OnFrameworkUpdate(IFramework _)
     {
         var now = DateTime.UtcNow;
@@ -189,11 +143,7 @@ internal sealed class SoundActivityMonitor : DisposableMediatorSubscriberBase
                 if (handle != null)
                 {
                     var name = handle->ResourceHandle.FileName.ToString();
-                    if (!string.IsNullOrEmpty(name)
-                        && name.EndsWith(".scd", StringComparison.OrdinalIgnoreCase))
-                    {
-                        set.Add(NormalizeSoundPath(name));
-                    }
+                    SoundPlaybackPathSet.AddIfPlaying(set, name, node->IsPlaying());
                 }
             }
             catch (Exception ex)
@@ -228,51 +178,25 @@ internal sealed class SoundActivityMonitor : DisposableMediatorSubscriberBase
 
     private void ApplySnapshot(HashSet<string> currentlyPlaying)
     {
-        var anyChanged = false;
-        var now = DateTime.UtcNow;
+        bool anyChanged;
         lock (_trackingLock)
         {
-            foreach (var pairPaths in _trackedPairs.Values)
-            {
-                foreach (var (path, state) in pairPaths)
-                {
-                    // Only paths we've seen a load event for are eligible to be marked
-                    // as playing, even if the file is in the active list because some
-                    // *other* pair's play put it there.
-                    if (state.ObservedLoadCount == 0) continue;
-
-                    var nowPlaying = currentlyPlaying.Contains(path);
-                    var wasPlaying = state.CurrentlyPlaying;
-
-                    if (nowPlaying)
-                    {
-                        state.LastObservedAtUtc = now;
-                    }
-
-                    if (nowPlaying != wasPlaying)
-                    {
-                        state.CurrentlyPlaying = nowPlaying;
-                        if (!nowPlaying)
-                        {
-                            state.LastObservedAtUtc = now;
-                        }
-                        Logger.LogTrace(
-                            "SoundActivityMonitor: {path} transition {before} -> {after}",
-                            path, wasPlaying, nowPlaying);
-                        anyChanged = true;
-                    }
-                }
-            }
+            anyChanged = _activity.ApplyPlaybackSnapshot(currentlyPlaying, DateTime.UtcNow, _logStoppedSound);
         }
         if (anyChanged) Mediator.Publish(new SoundActivityChangedMessage());
+    }
+
+    private void LogStoppedSound(PairHandler handler, string path)
+    {
+        Logger.LogTrace("SoundActivityMonitor: {path} for {handler} transition True -> False", path, handler);
     }
 
     private (PairHandler? handler, ObjectKind kind) ResolveHandlerForGameObject(IntPtr address)
     {
         Debug.Assert(_trackingLock.IsHeldByCurrentThread,
             "ResolveHandlerForGameObject requires _trackingLock to be held");
-        
-        foreach (var handler in _trackedPairs.Keys)
+
+        foreach (var handler in _activity.RegisteredKeys)
         {
             if (handler.TryResolveSoundSource(address, out var kind))
                 return (handler, kind);
@@ -293,16 +217,6 @@ internal sealed class SoundActivityMonitor : DisposableMediatorSubscriberBase
             return string.Empty;
         }
 
-        return path.Replace("\\", "/", StringComparison.Ordinal).ToLowerInvariant();
-    }
-
-    private sealed class PathState
-    {
-        public DateTime FirstObservedAtUtc;
-        public DateTime LastObservedAtUtc;
-        public int ObservedLoadCount;
-        public bool CurrentlyPlaying;
-        public ObjectKind LastSourceObjectKind;
-        public string LastGamePath = string.Empty;
+        return SoundPlaybackPathSet.Normalize(path);
     }
 }

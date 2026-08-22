@@ -1,8 +1,8 @@
 using LightlessSync.API.Data;
 using LightlessSync.FileCache;
 using LightlessSync.Utils;
-using System.Collections.Concurrent;
 using ObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
+using System.Collections.Concurrent;
 
 namespace LightlessSync.PlayerData.Pairs;
 
@@ -17,17 +17,30 @@ internal enum PairAssetResolutionStatus
 
 internal sealed class PairAssetResolutionPassCache
 {
+    public ConcurrentDictionary<string, FileCacheEntity> PrimaryFileCacheByHash { get; } =
+        new(StringComparer.OrdinalIgnoreCase);
     public ConcurrentDictionary<string, IReadOnlyList<FileCacheEntity>> AllFileCachesByHash { get; } = new(StringComparer.OrdinalIgnoreCase);
     public ConcurrentDictionary<string, PairAssetHashResolutionState> HashResolutionStates { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public ConcurrentDictionary<string, Lock> HashLocks { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public Lock GetHashLock(string hash)
+    {
+        return HashLocks.GetOrAdd(hash, static _ => new Lock());
+    }
+
     public PairAssetHashResolutionState GetHashResolutionState(string hash)
         => HashResolutionStates.GetOrAdd(hash, static _ => new PairAssetHashResolutionState());
 
-    public void InvalidateFileEntries(string hash)
-        => AllFileCachesByHash.TryRemove(hash, out _);
+    public void UpdatePrimaryFileCache(string hash, FileCacheEntity fileCache)
+    {
+        PrimaryFileCacheByHash[hash] = fileCache;
+        AllFileCachesByHash.TryRemove(hash, out _);
+    }
 
     public void InvalidateHash(string hash)
     {
-        InvalidateFileEntries(hash);
+        PrimaryFileCacheByHash.TryRemove(hash, out _);
+        AllFileCachesByHash.TryRemove(hash, out _);
         HashResolutionStates.TryRemove(hash, out _);
     }
 }
@@ -40,21 +53,15 @@ internal sealed class PairAssetResolutionGroupCounters
 
 internal sealed class PairAssetHashResolutionState
 {
-    private readonly Dictionary<string, string?> _actualCachePathsByExtension = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _actualCachePathsByExtension = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _forcedOriginalPathsByGamePath = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, bool> _pathExistence = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<(string Preference, string SourcePath), string?> _preferredResolvedPathsByKey = new();
+    private readonly Dictionary<string, string> _preferredResolvedPathsByKey = new(StringComparer.OrdinalIgnoreCase);
 
-    public PairAssetHashResolutionState()
-    {
-        PathExistsCallback = PathExists;
-    }
-
-    public Func<string, bool> PathExistsCallback { get; }
+    public string SourcePath { get; private set; } = string.Empty;
 
     public void BeginResolutionPass()
     {
-        _actualCachePathsByExtension.Clear();
         _pathExistence.Clear();
         _preferredResolvedPathsByKey.Clear();
     }
@@ -76,65 +83,54 @@ internal sealed class PairAssetHashResolutionState
         return exists;
     }
 
-    public bool TryGetActualCacheResolution(string extension, out string? path)
+    public bool TryGetLiveSourcePath(out string path)
     {
-        if (!_actualCachePathsByExtension.TryGetValue(extension, out var cached))
+        if (PathExists(SourcePath))
         {
-            path = null;
-            return false;
-        }
-
-        if (cached is null)
-        {
-            path = null;
+            path = SourcePath;
             return true;
         }
 
-        if (PathExists(cached))
+        SourcePath = string.Empty;
+        path = string.Empty;
+        return false;
+    }
+
+    public void UpdateSourcePath(string path)
+    {
+        SourcePath = path ?? string.Empty;
+    }
+
+    public string GetOrAddActualCachePath(string extension, Func<string> pathFactory)
+    {
+        if (_actualCachePathsByExtension.TryGetValue(extension, out var cached))
+        {
+            return cached;
+        }
+
+        var path = pathFactory();
+        _actualCachePathsByExtension[extension] = path;
+        return path;
+    }
+
+    public bool TryGetLivePreferredResolvedPath(string key, out string path)
+    {
+        if (_preferredResolvedPathsByKey.TryGetValue(key, out var cached) && PathExists(cached))
         {
             path = cached;
             return true;
         }
 
-        _actualCachePathsByExtension.Remove(extension);
-        path = null;
+        _preferredResolvedPathsByKey.Remove(key);
+        path = string.Empty;
         return false;
     }
 
-    public void TrackActualCacheResolution(string extension, string? path)
-        => _actualCachePathsByExtension[extension] = path;
-
-    public bool TryGetPreferredResolution(string key, string sourcePath, out string? path)
+    public void TrackPreferredResolvedPath(string key, string path)
     {
-        var cacheKey = (key, sourcePath);
-        if (!_preferredResolvedPathsByKey.TryGetValue(cacheKey, out var cached))
+        if (!string.IsNullOrWhiteSpace(key) && !string.IsNullOrWhiteSpace(path))
         {
-            path = null;
-            return false;
-        }
-
-        if (cached is null)
-        {
-            path = null;
-            return true;
-        }
-
-        if (PathExists(cached))
-        {
-            path = cached;
-            return true;
-        }
-
-        _preferredResolvedPathsByKey.Remove(cacheKey);
-        path = null;
-        return false;
-    }
-
-    public void TrackPreferredResolution(string key, string sourcePath, string? path)
-    {
-        if (!string.IsNullOrWhiteSpace(key) && !string.IsNullOrWhiteSpace(sourcePath))
-        {
-            _preferredResolvedPathsByKey[(key, sourcePath)] = path;
+            _preferredResolvedPathsByKey[key] = path;
         }
     }
 
@@ -183,12 +179,6 @@ internal sealed class PairAssetResolutionWorkItem
         ResolvedPath = status == PairAssetResolutionStatus.Resolved && !string.IsNullOrWhiteSpace(fileSwapPath)
             ? fileSwapPath
             : string.Empty;
-        MissingReplacement = new FileReplacementData
-        {
-            FileSwapPath = fileSwapPath,
-            GamePaths = [gamePath],
-            Hash = hash,
-        };
     }
 
     public int Sequence { get; }
@@ -200,7 +190,6 @@ internal sealed class PairAssetResolutionWorkItem
     public bool IsModelPath { get; }
     public string Hash { get; }
     public string FileSwapPath { get; }
-    public FileReplacementData MissingReplacement { get; }
     public PairAssetResolutionStatus Status { get; set; }
     public string ResolvedPath { get; set; }
     public bool IsFileSwap => !string.IsNullOrWhiteSpace(FileSwapPath);
@@ -215,15 +204,17 @@ internal sealed class PairAssetResolutionSession
     private int _hashlessMissingOrInvalidCount;
     private int _hashlessForbiddenCount;
 
-    public PairAssetResolutionSession(
-        Guid applicationBase,
-        List<PairAssetResolutionWorkItem> workItems)
+    public PairAssetResolutionSession(Guid applicationBase, List<PairAssetResolutionWorkItem> workItems,
+        IReadOnlySet<string> originalTextureHashes, IReadOnlySet<string> originalModelHashes)
     {
         ApplicationBase = applicationBase;
-        WorkItems = workItems;
+        OriginalTextureHashes = originalTextureHashes;
+        OriginalModelHashes = originalModelHashes;
 
         Dictionary<string, List<PairAssetResolutionWorkItem>> workItemsByHash = new(StringComparer.OrdinalIgnoreCase);
         List<PairAssetResolutionWorkItem> hashlessWorkItems = [];
+        Dictionary<string, List<string>> downloadRepresentativePathsByHash = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, HashSet<string>> seenPathsByHash = new(StringComparer.OrdinalIgnoreCase);
         foreach (var workItem in workItems)
         {
             if (workItem.IsFileSwap)
@@ -242,26 +233,28 @@ internal sealed class PairAssetResolutionSession
                 groupedItems = [];
                 workItemsByHash[workItem.Hash] = groupedItems;
                 _groupCounters[workItem.Hash] = new PairAssetResolutionGroupCounters();
+                seenPathsByHash[workItem.Hash] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                downloadRepresentativePathsByHash[workItem.Hash] = [];
             }
 
             groupedItems.Add(workItem);
+
+            var seenPaths = seenPathsByHash[workItem.Hash];
+            if (seenPaths.Add(workItem.GamePath))
+            {
+                downloadRepresentativePathsByHash[workItem.Hash].Add(workItem.GamePath);
+            }
         }
 
         WorkItemsByHash = workItemsByHash;
         HashlessWorkItems = hashlessWorkItems;
         Dictionary<string, FileReplacementData> downloadRepresentativesByHash = new(StringComparer.OrdinalIgnoreCase);
-        foreach (var (hash, groupedItems) in workItemsByHash)
+        foreach (var (hash, gamePaths) in downloadRepresentativePathsByHash)
         {
-            var gamePaths = new string[groupedItems.Count];
-            for (var index = 0; index < groupedItems.Count; index++)
-            {
-                gamePaths[index] = groupedItems[index].GamePath;
-            }
-
             downloadRepresentativesByHash[hash] = new FileReplacementData
             {
                 FileSwapPath = string.Empty,
-                GamePaths = gamePaths,
+                GamePaths = [.. gamePaths],
                 Hash = hash,
             };
         }
@@ -280,10 +273,18 @@ internal sealed class PairAssetResolutionSession
 
     public Guid ApplicationBase { get; }
     public PairAssetResolutionPassCache PassCache { get; } = new();
-    public List<PairAssetResolutionWorkItem> WorkItems { get; }
     public Dictionary<string, FileReplacementData> DownloadRepresentativesByHash { get; }
     public Dictionary<string, List<PairAssetResolutionWorkItem>> WorkItemsByHash { get; }
     public List<PairAssetResolutionWorkItem> HashlessWorkItems { get; }
+    public IReadOnlySet<string> OriginalTextureHashes { get; }
+    public IReadOnlySet<string> OriginalModelHashes { get; }
+
+    public bool ShouldUseOriginalAsset(PairAssetResolutionWorkItem workItem)
+    {
+        return workItem.IsTexturePath
+            ? OriginalTextureHashes.Contains(workItem.Hash)
+            : workItem.IsModelPath && OriginalModelHashes.Contains(workItem.Hash);
+    }
 
     public void SetWorkItemState(PairAssetResolutionWorkItem workItem, PairAssetResolutionStatus status, string resolvedPath)
     {
@@ -311,8 +312,30 @@ internal sealed class PairAssetResolutionSession
         }
     }
 
-    public IReadOnlyDictionary<(string GamePath, string? Hash), string> ResolvedModdedPaths
-        => _resolvedModdedPaths;
+    public Dictionary<(string GamePath, string? Hash), string> CreateResolvedModdedPathSnapshot()
+    {
+        return new Dictionary<(string GamePath, string? Hash), string>(_resolvedModdedPaths);
+    }
+
+    public void RefreshHashes(IReadOnlyCollection<string> hashes)
+    {
+        foreach (var hash in hashes)
+        {
+            if (string.IsNullOrWhiteSpace(hash) || !WorkItemsByHash.TryGetValue(hash, out var workItems))
+            {
+                continue;
+            }
+
+            PassCache.InvalidateHash(hash);
+            foreach (var workItem in workItems)
+            {
+                if (!workItem.IsFileSwap)
+                {
+                    SetWorkItemState(workItem, PairAssetResolutionStatus.Missing, string.Empty);
+                }
+            }
+        }
+    }
 
     public int GetMissingCriticalModCount()
     {

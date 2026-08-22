@@ -1106,42 +1106,63 @@ public class ServerConfigurationManager
             && string.Equals(existingUri, normalizedUri, StringComparison.OrdinalIgnoreCase));
     }
 
-    // Returns null on any failure (bad token/URI, non-2xx, transport error).
-    //
-    // On 401 specifically, invalidates the OAuth session.
-    public async Task<Dictionary<string, string>?> GetOAuthUidsAsync(ServerStorage server)
+    public async Task<Dictionary<string, string>?> GetOAuthUidsAsync(ServerStorage server,
+        CancellationToken cancellationToken = default)
+    {
+        var result = await GetOAuthUidLookupAsync(server, cancellationToken).ConfigureAwait(false);
+        return result.Outcome == OAuthUidLookupOutcome.Available ? result.Uids : null;
+    }
+
+    internal async Task<OAuthUidLookupResult> GetOAuthUidLookupAsync(ServerStorage server,
+        CancellationToken cancellationToken = default)
     {
         try
         {
             if (!ServerConfigurationMaintenance.TryReadOAuthToken(server.OAuthToken, out _)
                 || !ServerConfigurationMaintenance.TryGetHttpBaseUri(server.ServerUri, out var baseUri))
-                return null;
+            {
+                return OAuthUidLookupResult.TemporarilyUnavailable(new AuthFailure(AuthFailureKind.Transient, null,
+                    "OAuth UID lookup is not configured"));
+            }
 
             var oauthCheckUri = LightlessAuth.GetUIDsFullPath(baseUri);
             using var request = new HttpRequestMessage(HttpMethod.Get, oauthCheckUri);
             request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", server.OAuthToken);
-            using var response = await _httpClient.SendAsync(request).ConfigureAwait(false);
+            using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
 
-            var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+            var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             var failure = AuthFailureClassifier.FromResponse(response.StatusCode, body);
-            if (failure.ShouldInvalidateOAuthSession)
-            {
-                _logger.LogWarning("Failure getting UIDs, server returned Unauthorized");
-                InvalidateOAuthSession(server);
-                return null;
-            }
             if (failure.Kind != AuthFailureKind.None)
             {
+                var failureResult = OAuthUidLookupResult.FromFailure(failure);
+                if (failureResult.Outcome == OAuthUidLookupOutcome.InvalidSession)
+                {
+                    _logger.LogWarning("Failure getting UIDs, server returned Unauthorized");
+                    InvalidateOAuthSession(server);
+                    return failureResult;
+                }
+
+                if (failureResult.Outcome == OAuthUidLookupOutcome.Rejected)
+                {
+                    _logger.LogWarning("Failure getting UIDs, server rejected the account with {status}",
+                        response.StatusCode);
+                    return failureResult;
+                }
+
                 _logger.LogWarning("Failure getting UIDs, server returned {status}", response.StatusCode);
-                return null;
+                return failureResult;
             }
 
-            return JsonSerializer.Deserialize<Dictionary<string, string>>(body) ?? [];
+            return OAuthUidLookupResult.Available(JsonSerializer.Deserialize<Dictionary<string, string>>(body) ?? []);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failure getting UIDs");
-            return null;
+            return OAuthUidLookupResult.TemporarilyUnavailable(AuthFailureClassifier.FromException(ex));
         }
     }
 

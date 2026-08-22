@@ -1,4 +1,3 @@
-using Dalamud.Plugin;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
@@ -6,22 +5,12 @@ using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Interop.Ipc.Penumbra;
 
-public abstract class PenumbraBase : IpcInteropBase
+public abstract class PenumbraBase(ILogger logger, DalamudUtilService dalamudUtil, LightlessMediator mediator)
+    : IpcInteropBase(logger)
 {
-    protected PenumbraBase(
-        ILogger logger,
-        IDalamudPluginInterface pluginInterface,
-        DalamudUtilService dalamudUtil,
-        LightlessMediator mediator) : base(logger)
-    {
-        PluginInterface = pluginInterface;
-        DalamudUtil = dalamudUtil;
-        Mediator = mediator;
-    }
+    protected DalamudUtilService DalamudUtil { get; } = dalamudUtil;
 
-    protected IDalamudPluginInterface PluginInterface { get; }
+    protected LightlessMediator Mediator { get; } = mediator;
 
-    protected DalamudUtilService DalamudUtil { get; }
-
-    protected LightlessMediator Mediator { get; }
+    protected sealed override void HandleStateChange(IpcConnectionState previous, IpcConnectionState current) { }
 }

@@ -1,0 +1,573 @@
+using LightlessSync.API.Data.Enum;
+using LightlessSync.Interop.Ipc.Framework;
+using LightlessSync.Interop.Ipc.Penumbra;
+using LightlessSync.PlayerData.Pairs;
+using LightlessSync.Services.Mediator;
+using LightlessSync.Utils;
+using Penumbra.Api.Enums;
+using System.Collections.Immutable;
+
+namespace LightlessSync.PlayerData.Integrations;
+
+internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRealization realization)
+    : CharacterFieldIntegration([ModdedPathsDefinition, ManipulationDefinition]), IStructuralSourceCleanup
+{
+    private readonly PenumbraCaptureSlot _captureSlot = new(capture);
+
+    internal static readonly FileReplacementCharacterFieldDefinition ModdedPathsDefinition = new(
+        PairChangeType.ModdedPaths, 1000);
+
+    internal static readonly PlayerStringCharacterFieldDefinition ManipulationDefinition = new(PairChangeType.Manipulation,
+        250, static data => data.ManipulationData, static (data, value) => data.ManipulationData = value);
+
+    public override string DisplayName => "Penumbra";
+
+    public override bool IsRequiredForFullCapture => true;
+
+    public override LocalCaptureSlot CaptureSlot => _captureSlot;
+
+    public async Task<IntegrationApplyResult> ApplyModStateAsync(PairApplyTargetContext context,
+        IReadOnlyDictionary<(string GamePath, string? Hash), string> moddedPaths, IPairAnimationPolicy animationPolicy,
+        string collectionName)
+    {
+        var (withoutPap, papOnly) = SplitPapMappings(moddedPaths);
+
+        if (papOnly.Count > 0)
+        {
+            await animationPolicy.StripIncompatiblePapAsync(context.DesiredSnapshot, papOnly, context.CancellationToken)
+                .ConfigureAwait(false);
+
+            foreach (var (key, value) in papOnly)
+            {
+                withoutPap[key.GamePath] = value;
+            }
+        }
+
+        return await ApplyCollectionStateAsync(context, collectionName, withoutPap, -1).ConfigureAwait(false);
+    }
+
+    public Task<IntegrationApplyResult> ApplyManipulationAsync(PairApplyTargetContext context, string collectionName)
+    {
+        return ApplyCollectionStateAsync(context, collectionName, null, null);
+    }
+
+    private async Task<IntegrationApplyResult> ApplyCollectionStateAsync(PairApplyTargetContext context,
+        string collectionName, Dictionary<string, string>? modPaths, long? diagnosticBytes)
+    {
+        if (context.PenumbraSession is not { } session)
+        {
+            return IntegrationApplyResult.Retry("Penumbra realization session ended before collection preparation");
+        }
+
+        var snapshot = await EnsureCollectionAsync(context, collectionName, session).ConfigureAwait(false);
+        if (snapshot is null)
+        {
+            return IntegrationApplyResult.Retry("Penumbra collection preparation failed");
+        }
+
+        modPaths ??= snapshot.ModPaths.ToDictionary(static entry => entry.Key, static entry => entry.Value,
+            StringComparer.Ordinal);
+        diagnosticBytes ??= snapshot.DiagnosticBytes;
+        var manipulation = context.DesiredSnapshot.GetString(PairChangeType.Manipulation, ObjectKind.Player);
+        var updateState = snapshot.IsQuiesced || !snapshot.Matches(modPaths, manipulation);
+        var assignmentCurrent = snapshot.IsAssignedTo(context.Target);
+        if (!updateState && assignmentCurrent)
+        {
+            return IntegrationApplyResult.Applied();
+        }
+
+        var state = new PenumbraTemporaryCollectionState(snapshot.CollectionId, context.Target.ObjectIndex,
+            !assignmentCurrent, modPaths, manipulation, updateState);
+        var acknowledgedPaths = updateState ? modPaths.ToImmutableDictionary(StringComparer.Ordinal) : null;
+        var runtimeResult = default(PenumbraRuntimeResult<PenumbraTemporaryCollectionApplyResult>);
+        var targetExecution = default(PairTargetEffectExecution);
+        await realization.RunFrameworkTransactionAsync(() =>
+            {
+                targetExecution = context.ExecuteOnValidatedTarget(target =>
+                {
+                    runtimeResult = realization.ReconcileOnFrameworkThread(
+                        snapshot.Handle, context.ApplicationId, state);
+                    return runtimeResult.Completed &&
+                           RecordTargetMutation(session, snapshot, target, state, acknowledgedPaths,
+                               diagnosticBytes.Value,
+                               runtimeResult.Value);
+                });
+            })
+            .ConfigureAwait(false);
+        if (!targetExecution.TargetAdmitted)
+        {
+            return IntegrationApplyResult.Retry("Penumbra target incarnation changed during apply");
+        }
+
+        if (runtimeResult.Status == PenumbraRuntimeOperationStatus.SessionEnded)
+        {
+            InvalidateCollection(session, snapshot.Handle);
+            return IntegrationApplyResult.Retry("Penumbra runtime session ended during apply");
+        }
+
+        var acknowledged = targetExecution.ActionSucceeded;
+        var failure = !runtimeResult.Completed ? "Penumbra became unavailable during apply" :
+            !runtimeResult.Value.StateAcknowledged ? "Penumbra rejected the temporary collection state" :
+            !runtimeResult.Value.AssignmentAcknowledged ? "Penumbra rejected the temporary collection assignment" :
+            !acknowledged ? "Penumbra acknowledgement could not be recorded" : null;
+        return failure is null ? IntegrationApplyResult.Applied() : IntegrationApplyResult.Retry(failure);
+    }
+
+    public void ActivateRuntimeSession(PairPenumbraSession session, PenumbraRuntimeSession runtimeSession)
+    {
+        if (!session.TryActivateRuntimeSession(runtimeSession, out var invalidatedCollection))
+        {
+            return;
+        }
+
+        UnregisterInvalidatedCollection(invalidatedCollection);
+    }
+
+    public bool InvalidateRuntimeSession(PairPenumbraSession session, PenumbraRuntimeSession runtimeSession)
+    {
+        return UnregisterInvalidatedCollection(session.InvalidateRuntimeSession(runtimeSession));
+    }
+
+    public Guid? CloseSessionAndRelinquishCollection(PairPenumbraSession session)
+    {
+        var collectionId = session.CloseAndTakeCollectionForCleanup();
+        if (collectionId is not { } relinquished)
+        {
+            return null;
+        }
+
+        realization.RelinquishJanitor(relinquished);
+        return relinquished;
+    }
+
+    public async ValueTask<PairStructuralQuiesceResult> QuiesceAsync(PairCleanupContext context,
+        CancellationToken cancellationToken)
+    {
+        if (context.PenumbraSession is not { Current: { } cleanup } session)
+        {
+            return PairStructuralQuiesceResult.NoOp();
+        }
+
+        var assignedToCleanupTarget = context.Target is { } cleanupTarget && cleanup.IsAssignedTo(cleanupTarget);
+        if (!realization.IsCollectionCurrent(cleanup.Handle))
+        {
+            InvalidateCollection(session, cleanup.Handle);
+            return PairStructuralQuiesceResult.NoOp();
+        }
+
+        if (cleanup.IsQuiesced)
+        {
+            var assignedToCurrentTarget = assignedToCleanupTarget &&
+                                          await context.RevalidateTargetAsync(cancellationToken).ConfigureAwait(false);
+            if (session.CommitQuiesced(cleanup, context.ApplicationId) is null)
+            {
+                return PairStructuralQuiesceResult.Retry(
+                    "Penumbra collection changed before quiesce ownership could be claimed");
+            }
+
+            return PairStructuralQuiesceResult.NoOp(true, assignedToCurrentTarget);
+        }
+
+        var emptyState = new PenumbraTemporaryCollectionState(cleanup.CollectionId, cleanup.Assignment?.ObjectIndex ?? 0,
+            false, new Dictionary<string, string>(StringComparer.Ordinal), string.Empty, true);
+
+        PenumbraRuntimeResult<PenumbraTemporaryCollectionApplyResult> runtimeResult = default;
+        var committed = false;
+
+        void Reconcile()
+        {
+            runtimeResult = realization.ReconcileOnFrameworkThread(cleanup.Handle, context.ApplicationId, emptyState);
+            committed = runtimeResult is { Completed: true, Value.Succeeded: true } &&
+                        session.CommitQuiesced(cleanup, context.ApplicationId) is not null;
+        }
+
+        if (assignedToCleanupTarget)
+        {
+            var executed = await context.ExecuteOnValidatedTargetAsync(_ => Reconcile(), cancellationToken)
+                .ConfigureAwait(false);
+            if (!executed)
+            {
+                return PairStructuralQuiesceResult.Retry("Penumbra cleanup target is no longer current");
+            }
+        }
+        else
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await realization.RunFrameworkTransactionAsync(Reconcile).ConfigureAwait(false);
+        }
+
+        if (runtimeResult.Status == PenumbraRuntimeOperationStatus.SessionEnded)
+        {
+            InvalidateCollection(session, cleanup.Handle);
+            return PairStructuralQuiesceResult.NoOp();
+        }
+
+        if (!runtimeResult.Completed)
+        {
+            return PairStructuralQuiesceResult.Retry("Penumbra became unavailable while quiescing the collection");
+        }
+
+        if (!runtimeResult.Value.Succeeded)
+        {
+            return PairStructuralQuiesceResult.Retry("Penumbra rejected the empty collection state");
+        }
+
+        return committed
+            ? PairStructuralQuiesceResult.Completed(assignedToCleanupTarget)
+            : PairStructuralQuiesceResult.Retry("Penumbra collection changed before quiesce could be recorded");
+    }
+
+    public async ValueTask<PairCleanupStepResult> FinalizeReleaseAsync(PairCleanupContext context,
+        CancellationToken cancellationToken)
+    {
+        if (context.PenumbraSession is not { Current: { } cleanup } session)
+        {
+            return PairCleanupStepResult.NoOp();
+        }
+
+        if (!cleanup.IsQuiesced)
+        {
+            return PairCleanupStepResult.Retry("Penumbra collection was not quiesced before release");
+        }
+
+        if (cleanup.CleanupId != context.ApplicationId)
+        {
+            return PairCleanupStepResult.Retry("Penumbra collection is owned by another cleanup lifecycle");
+        }
+
+        if (!realization.IsCollectionCurrent(cleanup.Handle))
+        {
+            InvalidateCollection(session, cleanup.Handle);
+            return PairCleanupStepResult.NoOp();
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        var runtimeResult = await realization.ReleaseAsync(cleanup.Handle, context.ApplicationId).ConfigureAwait(false);
+        if (runtimeResult.Status == PenumbraRuntimeOperationStatus.SessionEnded)
+        {
+            InvalidateCollection(session, cleanup.Handle);
+            return PairCleanupStepResult.NoOp();
+        }
+
+        if (!runtimeResult.Completed)
+        {
+            return PairCleanupStepResult.Retry("Penumbra is unavailable while releasing the collection");
+        }
+
+        var result = runtimeResult.Value;
+        if (result is not (PenumbraApiEc.Success or PenumbraApiEc.CollectionMissing))
+        {
+            return PairCleanupStepResult.Retry(result.HasValue
+                ? $"Penumbra rejected collection release: {result.Value}"
+                : "Penumbra is unavailable while releasing the collection");
+        }
+
+        if (session.CommitReleased(cleanup, context.ApplicationId) is not { } release)
+        {
+            return PairCleanupStepResult.Retry("Penumbra collection changed before release could be recorded");
+        }
+
+        realization.UnregisterJanitor(release);
+        return result == PenumbraApiEc.Success ? PairCleanupStepResult.Completed() : PairCleanupStepResult.NoOp();
+    }
+
+    public override void Subscribe(LocalChangeSubscriptionContext context)
+    {
+        context.On<PenumbraModSettingChangedMessage>(message =>
+        {
+            if (PenumbraModSettingRules.RequiresOutboundStateRefresh(message.Change))
+            {
+                _captureSlot.InvalidateAllTracked();
+            }
+        });
+        context.On<LocalModdedPathRefreshRequestedMessage>(_ => _captureSlot.InvalidateAllTracked());
+        context.On<TransientResourceChangedMessage>(message => _captureSlot.InvalidateTransientAddress(message.Address));
+        context.On<CreateCacheForObjectMessage>(message =>
+            _captureSlot.RequestFullCapture(ObjectKindSet.From(message.ObjectToCreateFor.ObjectKind)));
+        context.On<ClearCacheForObjectMessage>(message =>
+        {
+            if (message.ObjectToCreateFor.ObjectKind != ObjectKind.Pet)
+            {
+                _captureSlot.RequestFullCapture(ObjectKindSet.From(message.ObjectToCreateFor.ObjectKind));
+            }
+        });
+        context.On<ClassJobChangedMessage>(message =>
+        {
+            if (message.GameObjectHandler.ObjectKind == ObjectKind.Player)
+            {
+                _captureSlot.RequestFullCapture(ObjectKindSet.From(ObjectKind.Player).Add(ObjectKind.Pet));
+            }
+        });
+    }
+
+    private async Task<PairPenumbraSessionSnapshot?> EnsureCollectionAsync(PairApplyTargetContext context,
+        string collectionName, PairPenumbraSession session)
+    {
+        if (!context.IsHandlerLifetimeCurrent())
+        {
+            return null;
+        }
+
+        if (session.Current is { } current)
+        {
+            if (realization.IsCollectionCurrent(current.Handle))
+            {
+                return current;
+            }
+
+            InvalidateCollection(session, current.Handle);
+        }
+
+        context.CancellationToken.ThrowIfCancellationRequested();
+        PenumbraRuntimeResult<PenumbraTemporaryCollectionHandle> creation;
+        try
+        {
+            creation = await realization.CreateTemporaryCollectionAsync(collectionName).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+
+        if (!creation.Completed || creation.Value.CollectionId == Guid.Empty)
+        {
+            return null;
+        }
+
+        var handle = creation.Value;
+        var collectionId = handle.CollectionId;
+        realization.RegisterJanitor(collectionId);
+        if (!session.TryAdoptJanitorOwnedCollection(handle))
+        {
+            await ReleaseUnadoptedCollectionAsync(handle, context.ApplicationId).ConfigureAwait(false);
+            return null;
+        }
+
+        if (!realization.IsCollectionCurrent(handle))
+        {
+            InvalidateCollection(session, handle);
+            return null;
+        }
+
+        return session.Current;
+    }
+
+    private static bool RecordTargetMutation(PairPenumbraSession session, PairPenumbraSessionSnapshot snapshot,
+        PairTarget target, PenumbraTemporaryCollectionState state,
+        ImmutableDictionary<string, string>? acknowledgedPaths, long diagnosticBytes,
+        PenumbraTemporaryCollectionApplyResult ipcResult)
+    {
+        PairTarget? assignment = state.AssignCollection && ipcResult.AssignmentAcknowledged ? target : null;
+        var recorded = state.UpdateState && ipcResult.StateAcknowledged
+            ? session.TryAcknowledgeState(snapshot, acknowledgedPaths!, state.ManipulationData, diagnosticBytes,
+                assignment)
+            : assignment is null || session.TryConfirmAssignment(snapshot, target);
+        return recorded && ipcResult.Succeeded;
+    }
+
+    private bool UnregisterInvalidatedCollection(Guid? collectionId)
+    {
+        if (collectionId is not { } release)
+        {
+            return false;
+        }
+
+        realization.UnregisterJanitor(release);
+        return true;
+    }
+
+    private bool InvalidateCollection(PairPenumbraSession session, PenumbraTemporaryCollectionHandle handle)
+    {
+        return UnregisterInvalidatedCollection(session.InvalidateCollection(handle));
+    }
+
+    private async Task ReleaseUnadoptedCollectionAsync(PenumbraTemporaryCollectionHandle handle, Guid applicationId)
+    {
+        var collectionId = handle.CollectionId;
+        try
+        {
+            var runtimeResult = await realization.ReleaseAsync(handle, applicationId).ConfigureAwait(false);
+            if (runtimeResult.Status == PenumbraRuntimeOperationStatus.SessionEnded ||
+                runtimeResult is { Completed: true, Value: PenumbraApiEc.Success or PenumbraApiEc.CollectionMissing })
+            {
+                realization.UnregisterJanitor(collectionId);
+                return;
+            }
+        }
+        catch { /* the janitor will take care of it */ }
+
+        realization.RelinquishJanitor(collectionId);
+    }
+
+    private static ( Dictionary<string, string> Other, Dictionary<(string GamePath, string? Hash), string> Pap )
+        SplitPapMappings(IReadOnlyDictionary<(string GamePath, string? Hash), string> source)
+    {
+        Dictionary<string, string> withoutPap = new(source.Count, StringComparer.Ordinal);
+        Dictionary<(string GamePath, string? Hash), string> papOnly = new(source.Count);
+        foreach (var (key, value) in source)
+        {
+            if (AssetPathClassifier.IsPapPath(key.GamePath) || AssetPathClassifier.IsSklbPath(key.GamePath))
+            {
+                papOnly[key] = value;
+            }
+            else
+            {
+                withoutPap[key.GamePath] = value;
+            }
+        }
+
+        return (withoutPap, papOnly);
+    }
+
+    private sealed class PenumbraCaptureSlot(IPenumbraCapture capture)
+        : LocalCaptureSlot(ModdedPathsDefinition.DebounceMilliseconds)
+    {
+        private HashSet<nint> _activeTransientAddresses = new(8);
+        private HashSet<nint> _pendingTransientAddresses = new(8);
+        private ObjectKindSet _activeRequestedFullCaptureKinds;
+        private ObjectKindSet _pendingRequestedFullCaptureKinds;
+        private bool _activeCapturesAllTracked;
+        private bool _pendingCapturesAllTracked;
+
+        public void InvalidateAllTracked()
+        {
+            lock (Gate)
+            {
+                _pendingCapturesAllTracked = true;
+                MarkPendingUnderLock(DateTimeOffset.UtcNow);
+            }
+
+            NotifyPending();
+        }
+
+        public void InvalidateTransientAddress(nint address)
+        {
+            lock (Gate)
+            {
+                _pendingTransientAddresses.Add(address);
+                MarkPendingUnderLock(DateTimeOffset.UtcNow);
+            }
+
+            NotifyPending();
+        }
+
+        public void RequestFullCapture(ObjectKindSet objectKinds)
+        {
+            lock (Gate)
+            {
+                _pendingRequestedFullCaptureKinds = _pendingRequestedFullCaptureKinds.Union(objectKinds);
+                MarkPendingUnderLock(DateTimeOffset.UtcNow);
+            }
+
+            NotifyPending();
+        }
+
+        protected override void MovePendingToActiveUnderLock()
+        {
+            (_activeTransientAddresses, _pendingTransientAddresses) =
+                (_pendingTransientAddresses, _activeTransientAddresses);
+            _pendingTransientAddresses.Clear();
+            _activeRequestedFullCaptureKinds = _pendingRequestedFullCaptureKinds;
+            _pendingRequestedFullCaptureKinds = ObjectKindSet.Empty;
+            _activeCapturesAllTracked = _pendingCapturesAllTracked;
+            _pendingCapturesAllTracked = false;
+        }
+
+        protected override void MergeActiveIntoPendingUnderLock()
+        {
+            _pendingTransientAddresses.UnionWith(_activeTransientAddresses);
+            _pendingRequestedFullCaptureKinds =
+                _pendingRequestedFullCaptureKinds.Union(_activeRequestedFullCaptureKinds);
+            _pendingCapturesAllTracked |= _activeCapturesAllTracked;
+        }
+
+        protected override void ClearActiveUnderLock()
+        {
+            _activeTransientAddresses.Clear();
+            _activeRequestedFullCaptureKinds = ObjectKindSet.Empty;
+            _activeCapturesAllTracked = false;
+        }
+
+        protected override ValueTask<LocalCaptureResult> CaptureActiveCoreAsync(LocalCaptureContext context,
+            CancellationToken cancellationToken)
+        {
+            return CaptureAsync(_activeTransientAddresses, ObjectKindSet.Empty, _activeRequestedFullCaptureKinds,
+                _activeCapturesAllTracked, context, cancellationToken);
+        }
+
+        public override ValueTask<LocalCaptureResult> CaptureFullAsync(ObjectKindSet capturableObjectKinds,
+            LocalCaptureContext context, CancellationToken cancellationToken)
+        {
+            return CaptureAsync(null, capturableObjectKinds, ObjectKindSet.Empty, false, context, cancellationToken);
+        }
+
+        private async ValueTask<LocalCaptureResult> CaptureAsync(IReadOnlySet<nint>? transientAddresses,
+            ObjectKindSet fullCaptureKinds, ObjectKindSet requestedFullCaptureKinds, bool captureAllTracked,
+            LocalCaptureContext context, CancellationToken cancellationToken)
+        {
+            if (transientAddresses is not null)
+            {
+                foreach (var address in transientAddresses)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (context.TryResolveAddress(address, out var objectKind) &&
+                        !context.MatchesTrackedPhysicalState(objectKind))
+                    {
+                        requestedFullCaptureKinds = requestedFullCaptureKinds.Add(objectKind);
+                    }
+                }
+            }
+
+            var selectedKinds = fullCaptureKinds;
+            if (captureAllTracked)
+            {
+                foreach (var objectKind in ModdedPathsDefinition.ObjectKinds)
+                {
+                    if (context.HasTarget(objectKind))
+                    {
+                        selectedKinds = selectedKinds.Add(objectKind);
+                    }
+                }
+            }
+
+            var includeManipulation = captureAllTracked || fullCaptureKinds.Contains(ObjectKind.Player);
+            if (selectedKinds.IsEmpty && !includeManipulation)
+            {
+                return requestedFullCaptureKinds.IsEmpty
+                    ? LocalCaptureResult.Empty
+                    : new LocalCaptureResult(CharacterSyncPatch.Empty,
+                        fullCaptureRequiredKinds: requestedFullCaptureKinds);
+            }
+
+            var captured = await capture.CaptureAsync(context.TrackedObjects, selectedKinds,
+                    !fullCaptureKinds.IsEmpty
+                        ? PenumbraCapturePurpose.FullCapture
+                        : PenumbraCapturePurpose.IncrementalCapture, includeManipulation, cancellationToken)
+                .ConfigureAwait(false);
+
+            Dictionary<CharacterFieldKey, CharacterFieldValue> values = [];
+            Dictionary<ObjectKind, LocalModCaptureSidecar> sidecars = [];
+            foreach (var objectKind in selectedKinds)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!captured.Objects.TryGetValue(objectKind, out var capturedObject))
+                {
+                    continue;
+                }
+
+                values[new CharacterFieldKey(PairChangeType.ModdedPaths, objectKind)] = CharacterFieldValue.From(
+                    capturedObject.BuildCanonicalFileReplacements());
+                sidecars[objectKind] = capturedObject;
+            }
+
+            if (includeManipulation)
+            {
+                values[new CharacterFieldKey(PairChangeType.Manipulation, ObjectKind.Player)] =
+                    CharacterFieldValue.From(captured.ManipulationData);
+            }
+
+            return new LocalCaptureResult(values.Count == 0 ? CharacterSyncPatch.Empty : new CharacterSyncPatch(values),
+                sidecars, requestedFullCaptureKinds);
+        }
+    }
+}
