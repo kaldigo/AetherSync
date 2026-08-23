@@ -5,8 +5,7 @@ namespace LightlessSync.FileCache;
 
 internal readonly struct FileInventoryPolicy
 {
-    public static readonly ImmutableArray<string> AllowedFileExtensions =
-        [".mdl", ".tex", ".mtrl", ".tmb", ".pap", ".avfx", ".atex", ".sklb", ".eid", ".phyb", ".pbd", ".scd", ".skp", ".shpk", ".kdb"];
+    public static ImmutableArray<string> AllowedFileExtensions => FileReplacementFormatPolicy.AllowedExtensions;
 
     private readonly InventorySource _source;
     private readonly bool _blockCharacterLegacyShpk;

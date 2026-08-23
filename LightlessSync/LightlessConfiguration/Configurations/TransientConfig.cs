@@ -1,11 +1,13 @@
 ﻿using LightlessSync.API.Data.Enum;
 
+using LightlessSync.Utils;
+
 namespace LightlessSync.LightlessConfiguration.Configurations;
 
 public class TransientConfig : ILightlessConfiguration
 {
     public Dictionary<string, TransientPlayerConfig> TransientConfigs { get; set; } = [];
-    public int Version { get; set; } = 3;
+    public int Version { get; set; } = 4;
 
     public readonly record struct MinionOrMountIdentity(byte ObjectKind, uint DataId)
     {
@@ -279,6 +281,20 @@ public class TransientConfig : ILightlessConfiguration
             }
         }
 
+        public bool RemovePetSnapshotResources(out int removedEntries)
+        {
+            lock (_cacheLock)
+            {
+                removedEntries = 0;
+                foreach (List<string> petCache in JobSpecificPetCache.Values)
+                {
+                    removedEntries += petCache.RemoveAll(IsPetSnapshotResourcePath);
+                }
+
+                return removedEntries > 0;
+            }
+        }
+
         private static List<string> NormalizeList(List<string> entries, ref bool changed, ref int removedEntries)
         {
             if (entries.Count == 0)
@@ -357,6 +373,16 @@ public class TransientConfig : ILightlessConfiguration
                 && normalized.Contains("/animation/", StringComparison.Ordinal)
                 && normalized.Contains("/bt_common/emote/", StringComparison.Ordinal)
                 && normalized.EndsWith(".pap", StringComparison.Ordinal);
+        }
+
+        public static bool IsPetSnapshotResourcePath(string? path)
+        {
+            if (string.IsNullOrEmpty(path))
+            {
+                return false;
+            }
+
+            return AssetPathClassifier.IsSklbPath(NormalizePath(path));
         }
     }
 }

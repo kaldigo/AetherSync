@@ -70,7 +70,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private readonly PairPenumbraSession _penumbraSession;
     private readonly PairChangeType _allPlayerFieldTypes;
     private readonly Lock _pauseTransitionGate = new();
-    private readonly Lock _persistentPetModLock = new();
     private readonly Lock _realizationTargetGate = new();
     private readonly Lock _desiredPublicationGate = new();
     private readonly PairCleanupQuiescenceGate _cleanupQuiescenceGate = new();
@@ -78,9 +77,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private readonly SemaphoreSlim _integrationLifecycleGate = new(1, 1);
     private readonly SemaphoreSlim _visibleReplacementGate = new(1, 1);
     private readonly CancellationTokenSource _disposeCancellationTokenSource = new();
-
-    private readonly Dictionary<string, NormalizedFileReplacement> _persistentPetFileReplacements =
-        new(StringComparer.OrdinalIgnoreCase);
 
     private nint _currentTrackedAddress;
     private long _visibleReplacementSequence;
@@ -496,55 +492,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private void NotifyPerformanceMetricsChanged()
     {
         Mediator.Publish(new PairPerformanceMetricsChangedMessage());
-    }
-
-    private CharacterSyncSnapshot PrepareApplySnapshot(CharacterSyncSnapshot source)
-    {
-        var currentPetReplacements = source.GetFiles(PairChangeType.ModdedPaths, ObjectKind.Pet);
-
-        ImmutableArray<NormalizedFileReplacement> mergedPetReplacements;
-        lock (_persistentPetModLock)
-        {
-            foreach (var replacement in currentPetReplacements.Where(static replacement =>
-                         replacement.FileSwapPath.Length == 0))
-            {
-                foreach (var gamePath in replacement.GamePaths)
-                {
-                    _persistentPetFileReplacements[gamePath] =
-                        new NormalizedFileReplacement(replacement.Hash, string.Empty, [gamePath]);
-                }
-            }
-
-            if (_persistentPetFileReplacements.Count == 0)
-            {
-                return source;
-            }
-
-            var merged = currentPetReplacements.ToList();
-            var currentCoveredPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var replacement in currentPetReplacements)
-            {
-                foreach (var gamePath in replacement.GamePaths)
-                {
-                    currentCoveredPaths.Add(gamePath);
-                }
-            }
-
-            foreach (var (gamePath, replacement) in _persistentPetFileReplacements.OrderBy(static kvp => kvp.Key,
-                         StringComparer.OrdinalIgnoreCase))
-            {
-                if (!currentCoveredPaths.Contains(gamePath))
-                {
-                    merged.Add(replacement);
-                }
-            }
-
-            mergedPetReplacements = NormalizedFileReplacement.Merge(merged);
-        }
-
-        var builder = new CharacterSyncBuilder(source);
-        builder.SetFiles(PairChangeType.ModdedPaths, ObjectKind.Pet, mergedPetReplacements);
-        return builder.Build();
     }
 
     private CharacterSyncSnapshot ProjectBlockedPapForDiff(CharacterSyncSnapshot snapshot)
@@ -1348,11 +1295,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     {
         _pairRedrawManager.Reset();
         _ownedObjectSyncCoordinator.Reset();
-        lock (_persistentPetModLock)
-        {
-            _persistentPetFileReplacements.Clear();
-        }
-
         _playerReconciler.ResetDiagnostics();
     }
 

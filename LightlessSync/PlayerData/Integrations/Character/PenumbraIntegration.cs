@@ -281,7 +281,7 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
             }
         });
         context.On<LocalModdedPathRefreshRequestedMessage>(_ => _captureSlot.InvalidateAllTracked());
-        context.On<TransientResourceChangedMessage>(message => _captureSlot.InvalidateTransientAddress(message.Address));
+        context.On<TransientResourceChangedMessage>(message => _captureSlot.InvalidateTransient(message.ObjectKind));
         context.On<CreateCacheForObjectMessage>(message =>
             _captureSlot.RequestFullCapture(ObjectKindSet.From(message.ObjectToCreateFor.ObjectKind)));
         context.On<ClearCacheForObjectMessage>(message =>
@@ -422,8 +422,8 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
     private sealed class PenumbraCaptureSlot(IPenumbraCapture capture)
         : LocalCaptureSlot(ModdedPathsDefinition.DebounceMilliseconds)
     {
-        private HashSet<nint> _activeTransientAddresses = new(8);
-        private HashSet<nint> _pendingTransientAddresses = new(8);
+        private ObjectKindSet _activeTransientKinds;
+        private ObjectKindSet _pendingTransientKinds;
         private ObjectKindSet _activeRequestedFullCaptureKinds;
         private ObjectKindSet _pendingRequestedFullCaptureKinds;
         private bool _activeCapturesAllTracked;
@@ -440,11 +440,11 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
             NotifyPending();
         }
 
-        public void InvalidateTransientAddress(nint address)
+        public void InvalidateTransient(ObjectKind objectKind)
         {
             lock (Gate)
             {
-                _pendingTransientAddresses.Add(address);
+                _pendingTransientKinds = _pendingTransientKinds.Add(objectKind);
                 MarkPendingUnderLock(DateTimeOffset.UtcNow);
             }
 
@@ -464,9 +464,8 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
 
         protected override void MovePendingToActiveUnderLock()
         {
-            (_activeTransientAddresses, _pendingTransientAddresses) =
-                (_pendingTransientAddresses, _activeTransientAddresses);
-            _pendingTransientAddresses.Clear();
+            _activeTransientKinds = _pendingTransientKinds;
+            _pendingTransientKinds = ObjectKindSet.Empty;
             _activeRequestedFullCaptureKinds = _pendingRequestedFullCaptureKinds;
             _pendingRequestedFullCaptureKinds = ObjectKindSet.Empty;
             _activeCapturesAllTracked = _pendingCapturesAllTracked;
@@ -475,7 +474,7 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
 
         protected override void MergeActiveIntoPendingUnderLock()
         {
-            _pendingTransientAddresses.UnionWith(_activeTransientAddresses);
+            _pendingTransientKinds = _pendingTransientKinds.Union(_activeTransientKinds);
             _pendingRequestedFullCaptureKinds =
                 _pendingRequestedFullCaptureKinds.Union(_activeRequestedFullCaptureKinds);
             _pendingCapturesAllTracked |= _activeCapturesAllTracked;
@@ -483,7 +482,7 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
 
         protected override void ClearActiveUnderLock()
         {
-            _activeTransientAddresses.Clear();
+            _activeTransientKinds = ObjectKindSet.Empty;
             _activeRequestedFullCaptureKinds = ObjectKindSet.Empty;
             _activeCapturesAllTracked = false;
         }
@@ -491,34 +490,40 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
         protected override ValueTask<LocalCaptureResult> CaptureActiveCoreAsync(LocalCaptureContext context,
             CancellationToken cancellationToken)
         {
-            return CaptureAsync(_activeTransientAddresses, ObjectKindSet.Empty, _activeRequestedFullCaptureKinds,
+            return CaptureAsync(_activeTransientKinds, ObjectKindSet.Empty, _activeRequestedFullCaptureKinds,
                 _activeCapturesAllTracked, context, cancellationToken);
         }
 
         public override ValueTask<LocalCaptureResult> CaptureFullAsync(ObjectKindSet capturableObjectKinds,
             LocalCaptureContext context, CancellationToken cancellationToken)
         {
-            return CaptureAsync(null, capturableObjectKinds, ObjectKindSet.Empty, false, context, cancellationToken);
+            return CaptureAsync(ObjectKindSet.Empty, capturableObjectKinds, ObjectKindSet.Empty, false, context,
+                cancellationToken);
         }
 
-        private async ValueTask<LocalCaptureResult> CaptureAsync(IReadOnlySet<nint>? transientAddresses,
+        private async ValueTask<LocalCaptureResult> CaptureAsync(ObjectKindSet transientKinds,
             ObjectKindSet fullCaptureKinds, ObjectKindSet requestedFullCaptureKinds, bool captureAllTracked,
             LocalCaptureContext context, CancellationToken cancellationToken)
         {
-            if (transientAddresses is not null)
+            var selectedKinds = fullCaptureKinds;
+            foreach (var objectKind in transientKinds)
             {
-                foreach (var address in transientAddresses)
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!context.HasTarget(objectKind))
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    if (context.TryResolveAddress(address, out var objectKind) &&
-                        !context.MatchesTrackedPhysicalState(objectKind))
-                    {
-                        requestedFullCaptureKinds = requestedFullCaptureKinds.Add(objectKind);
-                    }
+                    continue;
+                }
+
+                if (context.MatchesTrackedPhysicalState(objectKind))
+                {
+                    selectedKinds = selectedKinds.Add(objectKind);
+                }
+                else
+                {
+                    requestedFullCaptureKinds = requestedFullCaptureKinds.Add(objectKind);
                 }
             }
 
-            var selectedKinds = fullCaptureKinds;
             if (captureAllTracked)
             {
                 foreach (var objectKind in ModdedPathsDefinition.ObjectKinds)

@@ -2,6 +2,7 @@ using LightlessSync.API.Data.Enum;
 using LightlessSync.FileCache;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.LightlessConfiguration;
+using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.PlayerData.Data;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.PlayerData.Pairs;
@@ -137,8 +138,7 @@ internal sealed class PenumbraCapture(
         return resolvedPaths.Select(static entry => new FileReplacement([.. entry.Value], entry.Key))
             .Where(static replacement => replacement.HasFileReplacement &&
                                          replacement.GamePaths.All(static gamePath =>
-                                             FileInventoryPolicy.AllowedFileExtensions.Any(extension =>
-                                                 gamePath.EndsWith(extension, StringComparison.OrdinalIgnoreCase))))
+                                             FileReplacementFormatPolicy.IsSupportedPath(gamePath)))
             .ToHashSet(FileReplacementComparer.Instance);
     }
 
@@ -151,7 +151,7 @@ internal sealed class PenumbraCapture(
 
         if (objectKind == ObjectKind.Pet)
         {
-            foreach (var gamePath in staticReplacements.SelectMany(static replacement => replacement.GamePaths))
+            foreach (var gamePath in KeepPetSnapshotReplacements(staticReplacements))
             {
                 if (transientResources.AddTransientResource(objectKind, gamePath))
                 {
@@ -159,8 +159,6 @@ internal sealed class PenumbraCapture(
                 }
             }
 
-            logger.LogTrace("Clearing {count} static replacements for Pet", staticReplacements.Count);
-            staticReplacements.Clear();
         }
 
         token.ThrowIfCancellationRequested();
@@ -188,6 +186,37 @@ internal sealed class PenumbraCapture(
         }
 
         return resolved;
+    }
+
+    internal static HashSet<string> KeepPetSnapshotReplacements(HashSet<FileReplacement> staticReplacements)
+    {
+        HashSet<string> transientPaths = new(StringComparer.Ordinal);
+        HashSet<FileReplacement> snapshotReplacements = new(FileReplacementComparer.Instance);
+
+        foreach (var replacement in staticReplacements)
+        {
+            List<string> snapshotPaths = [];
+            foreach (var gamePath in replacement.GamePaths)
+            {
+                if (TransientConfig.TransientPlayerConfig.IsPetSnapshotResourcePath(gamePath))
+                {
+                    snapshotPaths.Add(gamePath);
+                }
+                else
+                {
+                    transientPaths.Add(gamePath);
+                }
+            }
+
+            if (snapshotPaths.Count != 0)
+            {
+                snapshotReplacements.Add(new FileReplacement([.. snapshotPaths], replacement.ResolvedPath));
+            }
+        }
+
+        staticReplacements.Clear();
+        staticReplacements.UnionWith(snapshotReplacements);
+        return transientPaths;
     }
 
     private async Task<IReadOnlyDictionary<string, string[]>> ResolvePathsAsync(HashSet<string> forwardResolve)
@@ -220,7 +249,7 @@ internal sealed class PenumbraCapture(
 
         var hashesByPath = fileCache.GetFileHashesByPaths([
             .. toCompute.Select(static replacement => replacement.ResolvedPath)
-        ]);
+        ], token);
         foreach (var replacement in toCompute)
         {
             token.ThrowIfCancellationRequested();

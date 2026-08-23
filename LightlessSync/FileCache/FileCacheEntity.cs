@@ -146,6 +146,37 @@ public class FileCacheEntity
     internal void MarkContentHashVerified()
         => Volatile.Write(ref _contentHashVerified, 1);
 
+    internal bool TryAdoptGeneration(FileGenerationSnapshot snapshot)
+    {
+        if (ContentHashVerified
+            || Generation != null
+            || snapshot.Identity is not { IsValid: true } generation
+            || !MatchesMetadata(snapshot))
+        {
+            return false;
+        }
+
+        Generation = generation;
+        MarkContentHashVerified();
+        return true;
+    }
+
+    internal bool TryVerifyLegacyMetadata(FileGenerationSnapshot snapshot)
+    {
+        if (ContentHashVerified || Generation != null || !MatchesMetadata(snapshot))
+        {
+            return false;
+        }
+
+        MarkContentHashVerified();
+        return true;
+    }
+
     internal void ResetContentHashVerification()
         => Volatile.Write(ref _contentHashVerified, 0);
+
+    private bool MatchesMetadata(FileGenerationSnapshot snapshot)
+        => Size is { } size
+            && snapshot.Length == size
+            && snapshot.LastModifiedTicks == LastModifiedTicks;
 }

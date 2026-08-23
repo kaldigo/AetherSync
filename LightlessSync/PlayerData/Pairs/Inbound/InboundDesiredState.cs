@@ -1,5 +1,6 @@
 using LightlessSync.API.Data.Enum;
 using LightlessSync.PlayerData.Integrations;
+using LightlessSync.Utils;
 namespace LightlessSync.PlayerData.Pairs
 {
     /// <summary>
@@ -35,12 +36,17 @@ namespace LightlessSync.PlayerData.Pairs
     /// <summary>Applies full updates and patches to <see cref="InboundDesiredState"/>.</summary>
     internal sealed class InboundDesiredStateReducer(CharacterSyncAlgebra syncAlgebra)
     {
+        private static readonly CharacterFieldKey PetModdedPaths =
+            new(PairChangeType.ModdedPaths, ObjectKind.Pet);
+
         public InboundDesiredTransition Replace(InboundDesiredState state, CharacterSyncSnapshot baseline)
         {
+            var authoritativePetState = state.PendingBeforeBaseline.Contains(PetModdedPaths);
             var snapshot = state.PendingBeforeBaseline.IsEmpty
                 ? baseline
                 : syncAlgebra.ApplyPatch(baseline, state.PendingBeforeBaseline).Snapshot;
             var authority = syncAlgebra.CreatePatch(snapshot, syncAlgebra.Fields);
+            authority = MergePersistentPetFiles(state.Authority, authority, authoritativePetState);
             var disposition = !state.HasBaseline || !state.Authority.SemanticallyEquals(authority)
                 ? InboundDesiredMutationDisposition.Changed
                 : InboundDesiredMutationDisposition.NoChange;
@@ -84,6 +90,47 @@ namespace LightlessSync.PlayerData.Pairs
         public InboundDesiredState Clear()
         {
             return InboundDesiredState.Initial();
+        }
+
+        private static CharacterSyncPatch MergePersistentPetFiles(
+            CharacterSyncPatch previous,
+            CharacterSyncPatch current,
+            bool authoritative)
+        {
+            previous.TryGetFiles(PairChangeType.ModdedPaths, ObjectKind.Pet, out var previousFiles);
+            current.TryGetFiles(PairChangeType.ModdedPaths, ObjectKind.Pet, out var currentFiles);
+
+            Dictionary<string, NormalizedFileReplacement> retained = new(StringComparer.OrdinalIgnoreCase);
+            if (!authoritative)
+            {
+                AddPhysicalFiles(retained, previousFiles, skipSnapshotPaths: true);
+            }
+
+            AddPhysicalFiles(retained, currentFiles, skipSnapshotPaths: false);
+            var merged = NormalizedFileReplacement.Merge(
+                currentFiles.Where(static replacement => replacement.FileSwapPath.Length != 0)
+                    .Concat(retained.Values));
+            return current.Overlay(new CharacterSyncPatch([
+                new KeyValuePair<CharacterFieldKey, CharacterFieldValue>(PetModdedPaths,
+                    CharacterFieldValue.From(merged)),
+            ]));
+        }
+
+        private static void AddPhysicalFiles(
+            Dictionary<string, NormalizedFileReplacement> target,
+            IEnumerable<NormalizedFileReplacement> replacements,
+            bool skipSnapshotPaths)
+        {
+            foreach (var replacement in replacements.Where(static replacement => replacement.FileSwapPath.Length == 0))
+            {
+                foreach (var gamePath in replacement.GamePaths)
+                {
+                    if (!skipSnapshotPaths || !AssetPathClassifier.IsSklbPath(gamePath))
+                    {
+                        target[gamePath] = new NormalizedFileReplacement(replacement.Hash, string.Empty, [gamePath]);
+                    }
+                }
+            }
         }
     }
 }

@@ -9,7 +9,8 @@ namespace LightlessSync.FileCache;
 /// <summary> computes and validates hashes for cached file content </summary>
 public sealed class FileCacheHashService
 {
-    internal static int MaximumRawFileHashConcurrency { get; } = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
+    internal static int MaximumIdentityCheckConcurrency { get; } = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
+    internal static int MaximumRawFileHashConcurrency { get; } = 1;
     private static readonly SemaphoreSlim _rawFileHashSlots = new(MaximumRawFileHashConcurrency);
 
     public readonly record struct HashValidationResult(bool IsValid, string ComputedHash, Exception? Error);
@@ -27,9 +28,15 @@ public sealed class FileCacheHashService
     internal static bool TryComputeStableRawFileHash(
         string filePath,
         Crypto.HashAlgo algorithm,
-        out RawFileHashSnapshot snapshot)
+        out RawFileHashSnapshot snapshot,
+        CancellationToken cancellationToken = default)
     {
-        if (TryComputeStableFile(filePath, stream => Crypto.ComputeStreamHash(stream, algorithm), out var hash, out var file))
+        if (TryComputeStableFile(
+                filePath,
+                stream => Crypto.ComputeStreamHash(stream, algorithm, cancellationToken),
+                out var hash,
+                out var file,
+                cancellationToken))
         {
             snapshot = new(hash, file.LastModifiedTicks, file.Length, GetValidGeneration(file));
             return true;
@@ -43,9 +50,10 @@ public sealed class FileCacheHashService
         string filePath,
         string expectedHash,
         out RawFileHashSnapshot snapshot,
-        out bool matches)
+        out bool matches,
+        CancellationToken cancellationToken = default)
     {
-        if (!TryComputeStableRawFileHash(filePath, Crypto.DetectAlgo(expectedHash), out snapshot))
+        if (!TryComputeStableRawFileHash(filePath, Crypto.DetectAlgo(expectedHash), out snapshot, cancellationToken))
         {
             matches = false;
             return false;
@@ -58,9 +66,10 @@ public sealed class FileCacheHashService
     internal static bool TryComputeStableRawFileHash(
         string filePath,
         Func<string, string> computeHash,
-        out RawFileHashSnapshot snapshot)
+        out RawFileHashSnapshot snapshot,
+        CancellationToken cancellationToken = default)
     {
-        if (TryComputeStablePathFile(filePath, computeHash, out var hash, out var stamp))
+        if (TryComputeStablePathFile(filePath, computeHash, out var hash, out var stamp, cancellationToken))
         {
             snapshot = new(hash, stamp.LastModifiedTicks, stamp.Length);
             return true;
@@ -70,9 +79,17 @@ public sealed class FileCacheHashService
         return false;
     }
 
-    internal static bool TryComputeStableRawFileHashes(string filePath, out RawFileHashesSnapshot snapshot)
+    internal static bool TryComputeStableRawFileHashes(
+        string filePath,
+        out RawFileHashesSnapshot snapshot,
+        CancellationToken cancellationToken = default)
     {
-        if (TryComputeStableFile(filePath, Crypto.ComputeStreamHashes, out var hashes, out var file))
+        if (TryComputeStableFile(
+                filePath,
+                stream => Crypto.ComputeStreamHashes(stream, cancellationToken),
+                out var hashes,
+                out var file,
+                cancellationToken))
         {
             snapshot = new(hashes, file.LastModifiedTicks, file.Length, GetValidGeneration(file));
             return true;
@@ -85,13 +102,36 @@ public sealed class FileCacheHashService
     internal static bool TryReadFileGeneration(string filePath, out FileGenerationSnapshot snapshot)
         => FileGenerationIdentityReader.TryRead(filePath, out snapshot);
 
+    internal static bool TryReadFileMetadata(string filePath, out FileGenerationSnapshot snapshot)
+    {
+        try
+        {
+            var file = new FileInfo(filePath);
+            file.Refresh();
+            if (!file.Exists)
+            {
+                snapshot = default;
+                return false;
+            }
+
+            snapshot = new(null, file.LastWriteTimeUtc.Ticks, file.Length);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            snapshot = default;
+            return false;
+        }
+    }
+
     private static bool TryComputeStableFile<T>(
         string filePath,
         Func<Stream, T> compute,
         out T result,
-        out FileGenerationSnapshot snapshot)
+        out FileGenerationSnapshot snapshot,
+        CancellationToken cancellationToken)
     {
-        _rawFileHashSlots.Wait();
+        _rawFileHashSlots.Wait(cancellationToken);
         try
         {
             using var profile = LightlessProfiler.Measure(ProfileZone.FileCacheContentHashing);
@@ -99,6 +139,7 @@ public sealed class FileCacheHashService
 
             for (var attempt = 0; attempt < attempts; attempt++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var beforeStamp = ReadFileStamp(filePath);
                 using var stream = OpenFileForHashing(filePath);
                 var hasGeneration = FileGenerationIdentityReader.TryRead(stream.SafeFileHandle, out var beforeGeneration);
@@ -140,9 +181,10 @@ public sealed class FileCacheHashService
         string filePath,
         Func<string, T> compute,
         out T result,
-        out (long LastModifiedTicks, long Length) stamp)
+        out (long LastModifiedTicks, long Length) stamp,
+        CancellationToken cancellationToken)
     {
-        _rawFileHashSlots.Wait();
+        _rawFileHashSlots.Wait(cancellationToken);
         try
         {
             using var profile = LightlessProfiler.Measure(ProfileZone.FileCacheContentHashing);
@@ -150,6 +192,7 @@ public sealed class FileCacheHashService
 
             for (var attempt = 0; attempt < attempts; attempt++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var before = ReadFileStamp(filePath);
                 result = compute(filePath);
                 var after = ReadFileStamp(filePath);

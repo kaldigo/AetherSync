@@ -118,7 +118,7 @@ public record PetNamesMessage(string PetNicknamesData) : MessageBase;
 public record PulsarChangedMessage(PulsarPlayerData? PlayerData) : MessageBase;
 public record TrackedModResourceObservedMessage(ObjectKind ObjectKind, string GamePath, string FilePath, bool IsTransientManaged) : MessageBase;
 public record TrackedModStateChangedMessage(ObjectKind ObjectKind) : MessageBase;
-public record TransientResourceChangedMessage(IntPtr Address) : MessageBase;
+public record TransientResourceChangedMessage(ObjectKind ObjectKind) : MessageBase;
 public record HaltScanMessage(string Source) : SameThreadMessage;
 public record NotificationMessage
     (string Title, string Message, NotificationType Type, TimeSpan? TimeShownOnScreen = null,

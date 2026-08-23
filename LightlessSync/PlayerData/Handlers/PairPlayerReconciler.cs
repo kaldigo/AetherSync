@@ -447,7 +447,7 @@ internal sealed partial class PairHandler
                 }
 
                 var applicationBase = Guid.NewGuid();
-                var realizationSnapshot = _host.PrepareApplySnapshot(_desired.Snapshot);
+                var realizationSnapshot = _desired.Snapshot;
                 var acknowledged = _appliedState.CaptureAcknowledged();
                 var acknowledgedSnapshot = _host.ProjectBlockedPapForDiff(acknowledged.Snapshot);
                 var acknowledgedPatch = _host._characterSyncAlgebra.CreatePatch(acknowledgedSnapshot,
