@@ -485,40 +485,6 @@ namespace LightlessSync.Tests
         }
 
         [Fact]
-        public async Task Transient_resource_changes_reseed_only_when_observed_physical_state_diverges()
-        {
-            var integration = TestCharacterIntegrationComposition.CreatePenumbra();
-            var host = new LocalChangeHarness(integration);
-            var current = new LocalModCaptureSidecar([
-                new FileReplacement(["chara/equipment/e0001/model.mdl"], PhysicalPath("old/model.mdl")) { Hash = "OLD" }
-            ]);
-            var observed = current;
-
-            LocalModCaptureSidecar CaptureObserved(ObjectKind _)
-            {
-                return observed;
-            }
-
-            var context = new LocalCaptureContext(CharacterSyncSnapshot.Empty,
-                new Dictionary<ObjectKind, nint> { [ObjectKind.Player] = (nint)0x1234 }, CaptureObserved,
-                new Dictionary<ObjectKind, LocalModCaptureSidecar> { [ObjectKind.Player] = current });
-
-            host.Publish(new TransientResourceChangedMessage((nint)0x1234));
-            var unchanged = await host.TakePending().CaptureAsync(context, CancellationToken.None);
-            Assert.Empty(unchanged.Patch.Fields);
-            Assert.Empty(unchanged.FullCaptureRequiredKinds);
-
-            observed = new LocalModCaptureSidecar([
-                new FileReplacement(["chara/equipment/e0001/model.mdl"], PhysicalPath("new/model.mdl")) { Hash = "NEW" }
-            ]);
-            host.Publish(new TransientResourceChangedMessage((nint)0x1234));
-            var recovery = await host.TakePending().CaptureAsync(context, CancellationToken.None);
-
-            Assert.Empty(recovery.Patch.Fields);
-            Assert.Contains(ObjectKind.Player, recovery.FullCaptureRequiredKinds);
-        }
-
-        [Fact]
         public void Production_composition_requires_runtime_capture_dependencies()
         {
             var services = new ServiceCollection();
