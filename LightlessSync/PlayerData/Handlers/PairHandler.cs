@@ -1616,6 +1616,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
     private async Task PauseInternalAsync(PairCleanupQuiescenceGate.ClosureLease pauseLease)
     {
+        var pauseOperationToken = default(CancellationToken);
         try
         {
             Logger.LogTrace("Pausing handler {handler}", GetLogIdentifier());
@@ -1629,12 +1630,16 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             CancelPauseOperation();
             _pauseCancellationTokenSource = CreateOperationCancellation();
             var revertToken = _pauseCancellationTokenSource.Token;
+            pauseOperationToken = revertToken;
             Interlocked.Exchange(ref _pauseRevertInProgress, 1);
+            PairCleanupReport? cleanupReport = null;
             try
             {
-                await _ownedObjectSyncCoordinator.CleanupCurrentBindingsAsync("pause", revertToken).ConfigureAwait(false);
-                var report = await RevertToRestoredAsync(applicationId, "pause", revertToken).ConfigureAwait(false);
-                _wasRevertedOnPause = report?.AnyEffectCompleted == true;
+                cleanupReport = await RunPauseCleanupAsync(
+                        token => _ownedObjectSyncCoordinator.CleanupCurrentBindingsAsync("pause", token),
+                        token => RevertToRestoredAsync(applicationId, "pause", token), revertToken)
+                    .ConfigureAwait(false);
+                _wasRevertedOnPause = cleanupReport?.AnyEffectCompleted == true;
             }
             finally
             {
@@ -1648,11 +1653,13 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             if (IsPaused())
             {
                 SetVisibility(false, hasRenderedHandler ? "pause" : "pause without rendered handler");
-                RetirePlayerRealizationTarget();
+                if (cleanupReport is { RequiresRetry: false })
+                {
+                    RetirePlayerRealizationTarget();
+                }
             }
         }
-        catch (OperationCanceledException ex) when (IsExpectedOperationCancellation(_pauseCancellationTokenSource?.Token ??
-                                                        default))
+        catch (OperationCanceledException ex) when (IsExpectedOperationCancellation(pauseOperationToken))
         {
             Logger.LogTrace(ex, "Pause canceled for handler {handler}", GetLogIdentifier());
         }
@@ -1660,6 +1667,17 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         {
             Logger.LogWarning(ex, "Failed to pause handler {handler}", GetLogIdentifier());
         }
+    }
+
+    internal static async Task<PairCleanupReport?> RunPauseCleanupAsync(
+        Func<CancellationToken, Task> cleanupOwnedObjects,
+        Func<CancellationToken, Task<PairCleanupReport?>> cleanupPlayer,
+        CancellationToken cancellationToken)
+    {
+        await cleanupOwnedObjects(cancellationToken).ConfigureAwait(false);
+        var report = await cleanupPlayer(cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        return report;
     }
 
     private Task ResumeInternalAsync(PairCleanupQuiescenceGate.ClosureLease? pauseLease)

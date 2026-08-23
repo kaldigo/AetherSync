@@ -1,3 +1,4 @@
+using LightlessSync.PlayerData.Integrations;
 using LightlessSync.PlayerData.Pairs;
 
 namespace LightlessSync.Tests
@@ -73,6 +74,28 @@ namespace LightlessSync.Tests
             Assert.False(drain.IsCompleted);
             pauseTransition.TrySetResult();
             await drain.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        [Fact]
+        public async Task Canceled_pause_cleanup_cannot_continue_into_target_retirement()
+        {
+            using var cancellation = new CancellationTokenSource();
+            var targetRetired = false;
+
+            async Task PauseThenRetireAsync()
+            {
+                await PairHandler.RunPauseCleanupAsync(
+                    _ => Task.CompletedTask,
+                    _ =>
+                    {
+                        cancellation.Cancel();
+                        return Task.FromResult<PairCleanupReport?>(null);
+                    }, cancellation.Token);
+                targetRetired = true;
+            }
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(PauseThenRetireAsync);
+            Assert.False(targetRetired);
         }
     }
 }
