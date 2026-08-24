@@ -1,4 +1,5 @@
 using Dalamud.Game.Text;
+using LightlessSync.API.Data.Enum;
 using LightlessSync.UtilsEnum.Enum;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.UI;
@@ -78,6 +79,8 @@ public class LightlessConfig : ILightlessConfiguration
     public DateTime CommunityBoardLastSeenUtc { get; set; } = DateTime.MinValue;
     public bool ShowCommunityBoardBadge { get; set; } = true;
     public bool ShowCommunityBoardPreview { get; set; } = true;
+    public List<World> CommunityBoardWorldFilters { get; set; } = [];
+    public CommunityBoardNsfwFilter CommunityBoardNsfwFilter { get; set; } = CommunityBoardNsfwFilter.All;
     public bool ShowRecentSoundActivityInPairList { get; set; } = true;
     public GlobalModFilter GlobalModFilter { get; set; } = GlobalModFilter.None;
     public bool ShowOnlineNotifications { get; set; } = false;

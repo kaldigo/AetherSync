@@ -4,6 +4,7 @@ using Dalamud.Interface.Utility;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto.CommunityBoard;
 using LightlessSync.LightlessConfiguration;
+using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.Services;
 using LightlessSync.Services.CommunityBoard;
 using LightlessSync.Services.Images;
@@ -28,18 +29,12 @@ public partial class CommunityBoardUi : WindowMediatorSubscriberBase
     private readonly AnimatedHeader _animatedHeader = new();
 
     private readonly HashSet<World> _worldFilters = new();
+    private readonly HashSet<World> _effectiveWorldFilters = new();
     private string _searchQuery = string.Empty;
-    private NsfwFilter _nsfwFilter = NsfwFilter.All;
+    private CommunityBoardNsfwFilter _nsfwFilter = CommunityBoardNsfwFilter.All;
     private bool _refreshRequestedOnOpen;
     private bool _isManualRefreshing;
     private bool _adminView;
-
-    private enum NsfwFilter
-    {
-        All,
-        SfwOnly,
-        NsfwOnly,
-    }
 
     public CommunityBoardUi(
         ILogger<CommunityBoardUi> logger,
@@ -62,6 +57,10 @@ public partial class CommunityBoardUi : WindowMediatorSubscriberBase
         _imageAssets = imageAssets;
         _dalamudUtilService = dalamudUtilService;
 
+        _worldFilters.UnionWith(_configService.Current.CommunityBoardWorldFilters);
+        _nsfwFilter = _configService.Current.CommunityBoardNsfwFilter;
+        RecomputeEffectiveWorldFilters();
+
         _animatedHeader.Height = 120f;
         _animatedHeader.EnableBottomGradient = true;
         _animatedHeader.GradientHeight = 150f;
@@ -74,7 +73,7 @@ public partial class CommunityBoardUi : WindowMediatorSubscriberBase
 
         Mediator.Subscribe<OpenCommunityBoardMessage>(this, _ => Toggle());
         Mediator.Subscribe<DisconnectedMessage>(this, _ => IsOpen = false);
-        Mediator.Subscribe<CommunityBoardUpdatedMessage>(this, _ => { /* triggers redraw via mediator subscribe cycle */ });
+        Mediator.Subscribe<CommunityBoardUpdatedMessage>(this, _ => RecomputeEffectiveWorldFilters());
     }
 
     public override void OnOpen()
@@ -151,15 +150,63 @@ public partial class CommunityBoardUi : WindowMediatorSubscriberBase
                 continue;
             if (visibleScope != null && !visibleScope.Contains(p.ServerId))
                 continue;
-            if (_worldFilters.Count > 0 && !_worldFilters.Contains(p.ServerId))
+            if (_effectiveWorldFilters.Count > 0 && !_effectiveWorldFilters.Contains(p.ServerId))
                 continue;
-            if (_nsfwFilter == NsfwFilter.SfwOnly && p.IsNSFW) continue;
-            if (_nsfwFilter == NsfwFilter.NsfwOnly && !p.IsNSFW) continue;
+            if (_nsfwFilter == CommunityBoardNsfwFilter.SfwOnly && p.IsNSFW) continue;
+            if (_nsfwFilter == CommunityBoardNsfwFilter.NsfwOnly && !p.IsNSFW) continue;
             if (trimmedSearch.Length > 0
                 && (p.Title?.IndexOf(trimmedSearch, StringComparison.OrdinalIgnoreCase) ?? -1) < 0)
                 continue;
             yield return p;
         }
+    }
+
+    private void RecomputeEffectiveWorldFilters()
+    {
+        _effectiveWorldFilters.Clear();
+        if (_worldFilters.Count == 0)
+            return;
+
+        IReadOnlySet<World> visible = _manager.VisibleWorlds;
+        if (visible.Count == 0 || (_adminView && _apiController.IsModeratorOrAdmin))
+        {
+            _effectiveWorldFilters.UnionWith(_worldFilters);
+            return;
+        }
+
+        foreach (World world in _worldFilters)
+        {
+            if (visible.Contains(world))
+                _effectiveWorldFilters.Add(world);
+        }
+    }
+
+    private void PersistFilters()
+    {
+        var config = _configService.Current;
+        config.CommunityBoardWorldFilters = _worldFilters.ToList();
+        config.CommunityBoardNsfwFilter = _nsfwFilter;
+        _configService.Save();
+    }
+
+    private void OnWorldFiltersChanged()
+    {
+        RecomputeEffectiveWorldFilters();
+        PersistFilters();
+    }
+
+    private bool HasActiveFilters
+        => _worldFilters.Count > 0
+           || _nsfwFilter != CommunityBoardNsfwFilter.All
+           || _searchQuery.Trim().Length > 0;
+
+    private void ResetFilters()
+    {
+        _worldFilters.Clear();
+        _effectiveWorldFilters.Clear();
+        _searchQuery = string.Empty;
+        _nsfwFilter = CommunityBoardNsfwFilter.All;
+        PersistFilters();
     }
 
     private IDalamudTextureWrap? GetTexture(PostingDto posting)
