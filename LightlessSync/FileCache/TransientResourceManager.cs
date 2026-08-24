@@ -1064,7 +1064,21 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
 
         // ^ all of the code above is just to sanitize the data
 
-        var transientTracking = FileReplacementFormatPolicy.GetTransientTracking(gamePath);
+        var transientTracking = FileReplacementFormatPolicy.GetTransientTracking(objectKind, gamePath);
+        if (objectKind == ObjectKind.Pet
+            && transientTracking == FileReplacementFormatPolicy.TransientTracking.StaticCaptureOnly
+            && TransientConfig.TransientPlayerConfig.IsPetSnapshotResourcePath(replacedGamePath))
+        {
+            if (!IsCurrentPetSnapshotObservation(objectKind, replacedGamePath, gameObjectAddress,
+                    _actorObjectService.LocalPetAddress))
+            {
+                return;
+            }
+
+            Mediator.Publish(new TransientResourceChangedMessage(ObjectKind.Pet));
+            return;
+        }
+
         var isManagedTransientType = transientTracking == FileReplacementFormatPolicy.TransientTracking.Managed;
         var isRecordingObservedType = IsTransientRecording
             && transientTracking == FileReplacementFormatPolicy.TransientTracking.RecordingOnly;
@@ -1242,6 +1256,15 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         {
             return Volatile.Read(ref _recordedTransientsSnapshot);
         }
+    }
+
+    internal static bool IsCurrentPetSnapshotObservation(ObjectKind objectKind, string gamePath,
+        nint observedAddress, nint currentPetAddress)
+    {
+        return objectKind == ObjectKind.Pet
+               && observedAddress != nint.Zero
+               && observedAddress == currentPetAddress
+               && TransientConfig.TransientPlayerConfig.IsPetSnapshotResourcePath(gamePath);
     }
 
     public ValueProgress<TimeSpan> RecordTimeRemaining { get; } = new();

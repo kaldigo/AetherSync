@@ -16,6 +16,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
 {
     internal readonly record struct ObjectIdentity(
         nint Address,
+        nint DrawObjectAddress,
         ulong GameObjectId,
         uint EntityId,
         ushort ObjectIndex,
@@ -143,7 +144,8 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
     internal ObjectIdentity CaptureIdentity()
     {
         _dalamudUtil.EnsureIsOnFramework();
-        return new ObjectIdentity(Address, GameObjectId, EntityId, ObjectIndex, Volatile.Read(ref _generation));
+        return new ObjectIdentity(Address, DrawObjectAddress, GameObjectId, EntityId, ObjectIndex,
+            Volatile.Read(ref _generation));
     }
 
     internal bool MatchesIdentity(ObjectIdentity identity)

@@ -1,3 +1,4 @@
+using LightlessSync.API.Data.Enum;
 using System.Collections.Immutable;
 
 namespace LightlessSync.FileCache;
@@ -40,6 +41,14 @@ internal static class FileReplacementFormatPolicy
         return ContainsExtension(extension)
             ? TransientTracking.Managed
             : TransientTracking.Unsupported;
+    }
+
+    public static TransientTracking GetTransientTracking(ObjectKind objectKind, string path)
+    {
+        ReadOnlySpan<char> extension = Path.GetExtension(path.AsSpan());
+        return objectKind == ObjectKind.Pet && extension.Equals(".sklb", StringComparison.OrdinalIgnoreCase)
+            ? TransientTracking.StaticCaptureOnly
+            : GetTransientTracking(path);
     }
 
     private static bool ContainsExtension(ReadOnlySpan<char> extension)
