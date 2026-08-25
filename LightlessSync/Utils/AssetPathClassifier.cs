@@ -3,7 +3,7 @@ namespace LightlessSync.Utils;
 public static class AssetPathClassifier
 {
     public static bool IsSoundPath(string path)
-        => path.EndsWith("scd", StringComparison.OrdinalIgnoreCase);
+        => path.EndsWith(".scd", StringComparison.OrdinalIgnoreCase);
 
     public static bool IsAnimationPath(string path)
         => path.EndsWith("tmb", StringComparison.OrdinalIgnoreCase)

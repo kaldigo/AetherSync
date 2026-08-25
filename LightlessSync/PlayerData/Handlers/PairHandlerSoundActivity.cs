@@ -6,14 +6,14 @@ namespace LightlessSync.PlayerData.Pairs;
 internal sealed partial class PairHandler
 {
     internal PairSoundActivityInfo? GetRecentSoundActivity()
-        => _soundActivityMonitor.GetActivityFor(this);
+        => IsSoundSyncEnabled() ? _soundActivityMonitor.GetActivityFor(this) : null;
 
     internal void ClearRecentSoundActivity()
         => _soundActivityMonitor.ClearFor(this);
 
     internal bool TryResolveSoundSource(nint address, out ObjectKind sourceObjectKind)
     {
-        if (address == nint.Zero)
+        if (!IsSoundSyncEnabled() || address == nint.Zero)
         {
             sourceObjectKind = ObjectKind.Player;
             return false;
@@ -58,5 +58,8 @@ internal sealed partial class PairHandler
         sourceObjectKind = ObjectKind.Player;
         return false;
     }
+
+    private bool IsSoundSyncEnabled()
+        => _inboundFilterPolicy.IsSoundSyncEnabled(GetCombinedPermissions());
 
 }

@@ -1430,6 +1430,11 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
     public void ApplyLastReceivedData(bool forced = false)
     {
+        if (!IsSoundSyncEnabled())
+        {
+            ClearRecentSoundActivity();
+        }
+
         lock (_desiredPublicationGate)
         {
             if (!TryCreateEffectiveDesired(out var desired))

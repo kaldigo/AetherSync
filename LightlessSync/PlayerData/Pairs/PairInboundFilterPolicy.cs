@@ -5,6 +5,7 @@ using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Integrations;
 using LightlessSync.Services.ActorTracking;
+using LightlessSync.Utils;
 using DalamudObjectKind = Dalamud.Game.ClientState.Objects.Enums.ObjectKind;
 using LightlessObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
 
@@ -43,7 +44,7 @@ internal sealed class PairInboundFilterPolicy(
     public CharacterSyncPatch Project(CharacterSyncPatch patch, UserPermissions pairPermissions, uint ownerEntityId)
     {
         var globalFilters = configService.Current.GlobalModFilter;
-        var projected = IsSoundEnabled(pairPermissions, globalFilters)
+        var projected = IsSoundSyncEnabled(pairPermissions, globalFilters)
             ? patch
             : CharacterSyncAlgebra.ClearPatchFields(patch, [PairChangeType.Pulsar]);
         projected = CharacterSyncAlgebra.RemovePatchObjectKinds(projected,
@@ -60,7 +61,12 @@ internal sealed class PairInboundFilterPolicy(
             });
     }
 
-    private static bool IsSoundEnabled(UserPermissions permissions, GlobalModFilter globalFilters)
+    internal bool IsSoundSyncEnabled(UserPermissions permissions)
+    {
+        return IsSoundSyncEnabled(permissions, configService.Current.GlobalModFilter);
+    }
+
+    private static bool IsSoundSyncEnabled(UserPermissions permissions, GlobalModFilter globalFilters)
     {
         return !permissions.IsDisableSounds() && !globalFilters.HasFlag(GlobalModFilter.Sound);
     }
@@ -144,7 +150,7 @@ internal sealed class PairInboundFilterPolicy(
 
     private static bool ShouldFilterPath(string path, FileFilter filters)
     {
-        return (filters.HasFlag(FileFilter.Sound) && path.EndsWith(".scd", StringComparison.OrdinalIgnoreCase)) ||
+        return (filters.HasFlag(FileFilter.Sound) && AssetPathClassifier.IsSoundPath(path)) ||
                (filters.HasFlag(FileFilter.Animations) &&
                 (path.EndsWith(".tmb", StringComparison.OrdinalIgnoreCase) ||
                  path.EndsWith(".pap", StringComparison.OrdinalIgnoreCase))) ||

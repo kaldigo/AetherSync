@@ -1,5 +1,6 @@
 using LightlessSync.API.Data.Enum;
 using LightlessSync.PlayerData.Pairs;
+using LightlessSync.Utils;
 
 namespace LightlessSync.PlayerData.Sound
 {
@@ -176,7 +177,7 @@ namespace LightlessSync.PlayerData.Sound
         {
             if (!isPlaying ||
                 string.IsNullOrWhiteSpace(filePath) ||
-                !filePath.EndsWith(".scd", StringComparison.OrdinalIgnoreCase))
+                !AssetPathClassifier.IsSoundPath(filePath))
             {
                 return false;
             }

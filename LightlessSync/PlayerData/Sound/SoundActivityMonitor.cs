@@ -2,6 +2,7 @@ using Dalamud.Plugin.Services;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 
@@ -79,7 +80,7 @@ internal sealed class SoundActivityMonitor : DisposableMediatorSubscriberBase
     private void OnPenumbraResourceLoad(PenumbraResourceLoadMessage message)
     {
         var gamePath = NormalizeSoundPath(message.GamePath);
-        if (!gamePath.EndsWith(".scd", StringComparison.Ordinal)) return;
+        if (!AssetPathClassifier.IsSoundPath(gamePath)) return;
         var filePath = NormalizeSoundPath(message.FilePath);
 
         var observedAtUtc = DateTime.UtcNow;
