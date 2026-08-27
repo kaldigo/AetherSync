@@ -41,6 +41,10 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
     private int _multiInvites;
     private string _newPassword;
     private bool _pwChangeSuccess;
+    private Task<bool>? _passwordChangeTask;
+    private Task<List<string>>? _inviteCreationTask;
+    private bool _copyInviteOnCompletion;
+    private string? _inviteCreationError;
     private Task<int>? _pruneTestTask;
     private Task<int>? _pruneTask;
     private int _pruneDays = 14;
@@ -67,6 +71,8 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
     private bool _pruneSettingsLoaded;
     private bool _autoPruneEnabled;
     private int _autoPruneDays = 14;
+    private Task? _pruneSettingsSaveTask;
+    private string? _pruneSettingsSaveError;
 
     // Group user management fields
     private Task<List<GroupUserDto>>? _groupUsersTask;
@@ -362,6 +368,7 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
             var ownerTab = ImRaii.TabItem("Owner Settings");
             if (ownerTab)
             {
+                CompletePasswordChange();
                 bool isChatDisabled = perm.IsDisableChat();
                 ImGui.AlignTextToFramePadding();
                 ImGui.TextUnformatted("Syncshell Chat");
@@ -412,17 +419,22 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
                 var buttonSize = _uiSharedService.GetIconTextButtonSize(FontAwesomeIcon.Passport, applyLabel);
                 var textSize = ImGui.CalcTextSize("Password").X;
                 var spacing = ImGui.GetStyle().ItemSpacing.X;
+                var passwordChangePending = _passwordChangeTask is not null;
 
                 ImGui.SameLine();
                 ImGui.SetNextItemWidth(availableWidth - buttonSize - textSize - spacing * 2);
-                ImGui.InputTextWithHint("##changepw", "Type new password (min 10 chars), or leave blank to remove", ref _newPassword, 50);
+                using (ImRaii.Disabled(passwordChangePending))
+                {
+                    ImGui.InputTextWithHint("##changepw", "Type new password (min 10 chars), or leave blank to remove", ref _newPassword, 50);
+                }
                 ImGui.SameLine();
-                using (ImRaii.Disabled(!canApply))
+                using (ImRaii.Disabled(!canApply || passwordChangePending))
                 {
                     if (_uiSharedService.IconTextButton(FontAwesomeIcon.Passport, applyLabel))
                     {
-                        _pwChangeSuccess = _apiController.GroupChangePassword(new GroupPasswordDto(GroupFullInfo.Group, _newPassword)).Result;
-                        _newPassword = string.Empty;
+                        _pwChangeSuccess = true;
+                        _passwordChangeTask = _apiController.GroupChangePassword(
+                            new GroupPasswordDto(GroupFullInfo.Group, _newPassword));
                     }
                 }
                 UiSharedService.AttachToolTip(
@@ -452,6 +464,7 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
     {
         ImGuiHelpers.ScaledDummy(2f);
         UiSharedService.TextWrapped("Automatic prune (server-side scheduled cleanup of inactive users).");
+        CompletePruneSettingsSave();
 
         _pruneSettingsTask ??= _apiController.GroupGetPruneSettings(new GroupDto(GroupFullInfo.Group));
 
@@ -479,38 +492,49 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
             _pruneSettingsLoaded = true;
         }
 
-        bool enabled = _autoPruneEnabled;
-        if (ImGui.Checkbox("Enable automatic pruning", ref enabled))
+        using (ImRaii.Disabled(_pruneSettingsSaveTask is not null))
         {
-            _autoPruneEnabled = enabled;
-            SavePruneSettings();
-        }
-        UiSharedService.AttachToolTip("When enabled, inactive non-pinned, non-moderator users will be pruned automatically on the server.");
-
-
-        if (!_autoPruneEnabled)
-        {
-            ImGui.BeginDisabled();
-        }
-        ImGui.SameLine();
-        ImGui.SetNextItemWidth(150);
-        _uiSharedService.DrawCombo(
-            "Day(s) of inactivity (gets checked hourly)",
-            [0, 1, 3, 7, 14, 30, 90],
-            (count) => count == 0 ? "2 hours(s)" : count + " day(s)",
-            selected =>
+            bool enabled = _autoPruneEnabled;
+            if (ImGui.Checkbox("Enable automatic pruning", ref enabled))
             {
-                _autoPruneDays = selected;
+                _autoPruneEnabled = enabled;
                 SavePruneSettings();
-            },
-            _autoPruneDays);
+            }
+            UiSharedService.AttachToolTip("When enabled, inactive non-pinned, non-moderator users will be pruned automatically on the server.");
+
+            if (!_autoPruneEnabled)
+            {
+                ImGui.BeginDisabled();
+            }
+            ImGui.SameLine();
+            ImGui.SetNextItemWidth(150);
+            _uiSharedService.DrawCombo(
+                "Day(s) of inactivity (gets checked hourly)",
+                [0, 1, 3, 7, 14, 30, 90],
+                (count) => count == 0 ? "2 hours(s)" : count + " day(s)",
+                selected =>
+                {
+                    _autoPruneDays = selected;
+                    SavePruneSettings();
+                },
+                _autoPruneDays);
+
+            if (!_autoPruneEnabled)
+            {
+                ImGui.EndDisabled();
+            }
+        }
 
         if (!_autoPruneEnabled)
         {
-            ImGui.EndDisabled();
             UiSharedService.ColorTextWrapped(
                 "Automatic prune is currently disabled. Enable it and choose an inactivity threshold to let the server clean up inactive users automatically.",
                 ImGuiColors.DalamudGrey);
+        }
+
+        if (!string.IsNullOrWhiteSpace(_pruneSettingsSaveError))
+        {
+            UiSharedService.ColorTextWrapped(_pruneSettingsSaveError, UIColors.Get("DimRed"));
         }
     }
 
@@ -698,28 +722,33 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         UiSharedService.ColoredSeparator(UIColors.Get("DimRed"), 1.0f);
         ImGuiHelpers.ScaledDummy(2f);
 
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Unlink, "Check for Inactive Users"))
+        var pruneOperationRunning = _pruneTestTask is { IsCompleted: false }
+            || _pruneTask is { IsCompleted: false };
+        using (ImRaii.Disabled(pruneOperationRunning))
         {
-            _pruneTestTask = _apiController.GroupPrune(new(GroupFullInfo.Group), _pruneDays, execute: false);
-            _pruneTask = null;
-        }
-        UiSharedService.AttachToolTip($"This will start the prune process for this Syncshell of inactive Lightless users that have not logged in in the past {_pruneDays} day(s)."
-            + Environment.NewLine + "You will be able to review the amount of inactive users before executing the prune."
-            + UiSharedService.TooltipSeparator + "Note: this check excludes pinned users and moderators of this Syncshell.");
-
-        ImGui.SameLine();
-        ImGui.SetNextItemWidth(150);
-        _uiSharedService.DrawCombo(
-            "Day(s) of inactivity",
-            [0, 1, 3, 7, 14, 30, 90],
-            (count) => count == 0 ? "2 hours(s)" : count + " day(s)",
-            (selected) =>
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Unlink, "Check for Inactive Users"))
             {
-                _pruneDays = selected;
-                _pruneTestTask = null;
+                _pruneTestTask = _apiController.GroupPrune(new(GroupFullInfo.Group), _pruneDays, execute: false);
                 _pruneTask = null;
-            },
-            _pruneDays);
+            }
+            UiSharedService.AttachToolTip($"This will start the prune process for this Syncshell of inactive Lightless users that have not logged in in the past {_pruneDays} day(s)."
+                + Environment.NewLine + "You will be able to review the amount of inactive users before executing the prune."
+                + UiSharedService.TooltipSeparator + "Note: this check excludes pinned users and moderators of this Syncshell.");
+
+            ImGui.SameLine();
+            ImGui.SetNextItemWidth(150);
+            _uiSharedService.DrawCombo(
+                "Day(s) of inactivity",
+                [0, 1, 3, 7, 14, 30, 90],
+                (count) => count == 0 ? "2 hours(s)" : count + " day(s)",
+                (selected) =>
+                {
+                    _pruneDays = selected;
+                    _pruneTestTask = null;
+                    _pruneTask = null;
+                },
+                _pruneDays);
+        }
 
         if (_pruneTestTask != null)
         {
@@ -727,11 +756,16 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
             {
                 UiSharedService.ColorTextWrapped("Calculating inactive users...", ImGuiColors.DalamudYellow);
             }
+            else if (!_pruneTestTask.IsCompletedSuccessfully)
+            {
+                UiSharedService.ColorTextWrapped("Failed to calculate inactive users.", UIColors.Get("DimRed"));
+            }
             else
             {
+                var pruneCount = _pruneTestTask.Result;
                 ImGui.AlignTextToFramePadding();
-                UiSharedService.TextWrapped($"Found {_pruneTestTask.Result} user(s) that have not logged into Lightless in the past {_pruneDays} day(s).");
-                if (_pruneTestTask.Result > 0)
+                UiSharedService.TextWrapped($"Found {pruneCount} user(s) that have not logged into Lightless in the past {_pruneDays} day(s).");
+                if (pruneCount > 0)
                 {
                     using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
                     {
@@ -741,7 +775,7 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
                             _pruneTestTask = null;
                         }
                     }
-                    UiSharedService.AttachToolTip($"Pruning will remove {_pruneTestTask?.Result ?? 0} inactive user(s)."
+                    UiSharedService.AttachToolTip($"Pruning will remove {pruneCount} inactive user(s)."
                         + UiSharedService.TooltipSeparator + "Hold CTRL to enable this button");
                 }
             }
@@ -752,6 +786,10 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
             if (!_pruneTask.IsCompleted)
             {
                 UiSharedService.ColorTextWrapped("Pruning Syncshell...", ImGuiColors.DalamudYellow);
+            }
+            else if (!_pruneTask.IsCompletedSuccessfully)
+            {
+                UiSharedService.ColorTextWrapped("Failed to prune inactive users.", UIColors.Get("DimRed"));
             }
             else
             {
@@ -1110,6 +1148,7 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         var inviteTab = ImRaii.TabItem("Invites");
         if (inviteTab)
         {
+            CompleteInviteCreation();
             bool isInvitesDisabled = perm.IsDisableInvites();
 
             if (_uiSharedService.IconTextButton(isInvitesDisabled ? FontAwesomeIcon.Unlock : FontAwesomeIcon.Lock,
@@ -1122,19 +1161,27 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
             ImGuiHelpers.ScaledDummy(2f);
 
             UiSharedService.TextWrapped("One-time invites work as single-use passwords. Use those if you do not want to distribute your Syncshell password.");
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Envelope, "Single one-time invite"))
+            using (ImRaii.Disabled(_inviteCreationTask is not null))
             {
-                ImGui.SetClipboardText(_apiController.GroupCreateTempInvite(new(GroupFullInfo.Group), 1).Result.FirstOrDefault() ?? string.Empty);
+                if (_uiSharedService.IconTextButton(FontAwesomeIcon.Envelope, "Single one-time invite"))
+                {
+                    StartInviteCreation(1, copyToClipboard: true);
+                }
             }
             UiSharedService.AttachToolTip("Creates a single-use password for joining the syncshell which is valid for 24h and copies it to the clipboard.");
             ImGui.InputInt("##amountofinvites", ref _multiInvites);
             ImGui.SameLine();
-            using (ImRaii.Disabled(_multiInvites <= 1 || _multiInvites > 100))
+            using (ImRaii.Disabled(_multiInvites <= 1 || _multiInvites > 100 || _inviteCreationTask is not null))
             {
                 if (_uiSharedService.IconTextButton(FontAwesomeIcon.Envelope, "Generate " + _multiInvites + " one-time invites"))
                 {
-                    _oneTimeInvites.AddRange(_apiController.GroupCreateTempInvite(new(GroupFullInfo.Group), _multiInvites).Result);
+                    StartInviteCreation(_multiInvites, copyToClipboard: false);
                 }
+            }
+
+            if (!string.IsNullOrWhiteSpace(_inviteCreationError))
+            {
+                UiSharedService.ColorTextWrapped(_inviteCreationError, UIColors.Get("DimRed"));
             }
 
             if (_oneTimeInvites.Any())
@@ -1664,16 +1711,83 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         }
 
         var dto = new GroupPruneSettingsDto(Group: GroupFullInfo.Group, AutoPruneEnabled: _autoPruneEnabled, AutoPruneDays: _autoPruneDays);
+        _pruneSettingsSaveError = null;
+        _pruneSettingsSaveTask = _apiController.GroupSetPruneSettings(dto);
+    }
 
-        try
+    private void CompletePasswordChange()
+    {
+        if (_passwordChangeTask is not { IsCompleted: true } task)
         {
-            _apiController.GroupSetPruneSettings(dto).GetAwaiter().GetResult();
+            return;
         }
-        catch (Exception ex)
+
+        _passwordChangeTask = null;
+        if (!task.IsCompletedSuccessfully)
         {
-            _logger.LogError(ex, "Failed to save auto prune settings for group {GID}", GroupFullInfo.Group.GID);
-            UiSharedService.ColorTextWrapped("Failed to save auto-prune settings.", ImGuiColors.DalamudRed);
+            _pwChangeSuccess = false;
+            _logger.LogError(task.Exception?.GetBaseException(),
+                "Failed to update password for group {GID}", GroupFullInfo.Group.GID);
+            return;
         }
+
+        _pwChangeSuccess = task.Result;
+        if (_pwChangeSuccess)
+        {
+            _newPassword = string.Empty;
+        }
+    }
+
+    private void StartInviteCreation(int amount, bool copyToClipboard)
+    {
+        _inviteCreationError = null;
+        _copyInviteOnCompletion = copyToClipboard;
+        _inviteCreationTask = _apiController.GroupCreateTempInvite(new(GroupFullInfo.Group), amount);
+    }
+
+    private void CompleteInviteCreation()
+    {
+        if (_inviteCreationTask is not { IsCompleted: true } task)
+        {
+            return;
+        }
+
+        _inviteCreationTask = null;
+        if (!task.IsCompletedSuccessfully)
+        {
+            _inviteCreationError = "Failed to create one-time invites.";
+            _logger.LogError(task.Exception?.GetBaseException(),
+                "Failed to create one-time invites for group {GID}", GroupFullInfo.Group.GID);
+            return;
+        }
+
+        var invites = task.Result ?? [];
+        if (_copyInviteOnCompletion)
+        {
+            ImGui.SetClipboardText(invites.FirstOrDefault() ?? string.Empty);
+            return;
+        }
+
+        _oneTimeInvites.AddRange(invites);
+    }
+
+    private void CompletePruneSettingsSave()
+    {
+        if (_pruneSettingsSaveTask is not { IsCompleted: true } task)
+        {
+            return;
+        }
+
+        _pruneSettingsSaveTask = null;
+        if (task.IsCompletedSuccessfully)
+        {
+            _pruneSettingsSaveError = null;
+            return;
+        }
+
+        _pruneSettingsSaveError = "Failed to save auto-prune settings.";
+        _logger.LogError(task.Exception?.GetBaseException(),
+            "Failed to save auto prune settings for group {GID}", GroupFullInfo.Group.GID);
     }
 
     private static string StripAliasSuffix(string reason)

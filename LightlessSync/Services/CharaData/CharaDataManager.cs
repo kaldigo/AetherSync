@@ -85,6 +85,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
         });
         lightlessMediator.Subscribe<DisconnectedMessage>(this, (msg) =>
         {
+            _connectCts.Cancel();
             _ownCharaData.Clear();
             _metaInfoCache.Clear();
             _sharedWithYouData.Clear();
@@ -281,23 +282,45 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
     {
         UiBlockingComputation = DataCreationTask = Task.Run(async () =>
         {
-            var result = await _apiController.CharaDataCreate().ConfigureAwait(false);
-            _ = Task.Run(async () =>
+            try
             {
-                _charaDataCreateCts = _charaDataCreateCts.CancelRecreate();
-                using var ct = CancellationTokenSource.CreateLinkedTokenSource(_charaDataCreateCts.Token, cancelToken);
-                await Task.Delay(TimeSpan.FromSeconds(10), ct.Token).ConfigureAwait(false);
-                DataCreationTask = null;
-            });
+                var result = await _apiController.CharaDataCreate().ConfigureAwait(false);
+                if (result == null)
+                    return ("Failed to create character data, see log for more information", false);
 
+                await AddOrUpdateDto(result).ConfigureAwait(false);
 
-            if (result == null)
+                return ("Created Character Data", true);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning(ex, "Failed to create character data");
                 return ("Failed to create character data, see log for more information", false);
-
-            await AddOrUpdateDto(result).ConfigureAwait(false);
-
-            return ("Created Character Data", true);
+            }
+            finally
+            {
+                _ = ClearDataCreationTaskAfterDelayAsync(cancelToken);
+            }
         });
+    }
+
+    private async Task ClearDataCreationTaskAfterDelayAsync(CancellationToken cancellationToken)
+    {
+        _charaDataCreateCts = _charaDataCreateCts.CancelRecreate();
+        using var delayCancellation = CancellationTokenSource.CreateLinkedTokenSource(
+            _charaDataCreateCts.Token,
+            cancellationToken);
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(10), delayCancellation.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (delayCancellation.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            DataCreationTask = null;
+        }
     }
 
     public async Task DeleteCharaData(CharaDataFullExtendedDto dto)
@@ -335,6 +358,11 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
                 }
                 return ("Ok", true);
             }
+            catch (Exception ex)
+            {
+                Logger.LogWarning(ex, "Failed to download character data metadata for {ImportCode}", importCode);
+                return ("Failed to download character data metadata, see log for more information", false);
+            }
             finally
             {
                 if (!store)
@@ -345,87 +373,110 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
 
     public async Task GetAllData(CancellationToken cancelToken)
     {
-        foreach (var data in _ownCharaData)
+        _getAllDataCts = _getAllDataCts.CancelRecreate();
+        var refreshToken = _getAllDataCts.Token;
+        using var operationCts = CancellationTokenSource.CreateLinkedTokenSource(cancelToken, refreshToken);
+        var operationToken = operationCts.Token;
+        var requestTask = Task.Run(async () =>
         {
-            _metaInfoCache.Remove(data.Key, out _);
-        }
-        _ownCharaData.Clear();
-        UiBlockingComputation = GetAllDataTask = Task.Run(async () =>
-        {
-            _getAllDataCts = _getAllDataCts.CancelRecreate();
             var result = await _apiController.CharaDataGetOwn().ConfigureAwait(false);
-
-            Initialized = true;
+            operationToken.ThrowIfCancellationRequested();
 
             if (result.Any())
             {
-                DataGetTimeoutTask = Task.Run(async () =>
-                {
-                    using var ct = CancellationTokenSource.CreateLinkedTokenSource(_getAllDataCts.Token, cancelToken);
-#if !DEBUG
-                    await Task.Delay(TimeSpan.FromMinutes(1), ct.Token).ConfigureAwait(false);
-#else
-                    await Task.Delay(TimeSpan.FromSeconds(5), ct.Token).ConfigureAwait(false);
-#endif
-                });
+                DataGetTimeoutTask = CreateRefreshTimeoutTask(refreshToken, cancelToken);
             }
 
             return result.OrderBy(u => u.CreatedDate).Select(k => new CharaDataFullExtendedDto(k)).ToList();
         });
+        UiBlockingComputation = GetAllDataTask = requestTask;
 
-        var result = await GetAllDataTask.ConfigureAwait(false);
-        foreach (var item in result)
+        try
         {
-            await AddOrUpdateDto(item).ConfigureAwait(false);
-        }
+            var result = await requestTask.ConfigureAwait(false);
+            List<(CharaDataFullExtendedDto Data, CharaDataMetaInfoExtendedDto MetaInfo)> stagedData = new(result.Count);
+            foreach (var item in result)
+            {
+                operationToken.ThrowIfCancellationRequested();
+                var metaInfo = await CreateMetaInfo(item).ConfigureAwait(false);
+                operationToken.ThrowIfCancellationRequested();
+                stagedData.Add((item, metaInfo));
+            }
 
-        foreach (var id in _updateDtos.Keys.Where(r => !result.Exists(res => string.Equals(res.Id, r, StringComparison.Ordinal))).ToList())
-        {
-            _updateDtos.Remove(id);
+            await _dalamudUtilService.RunOnFrameworkThread(
+                () => CommitOwnDataRefresh(stagedData), operationToken).ConfigureAwait(false);
         }
-        GetAllDataTask = null;
+        catch (OperationCanceledException) when (cancelToken.IsCancellationRequested || refreshToken.IsCancellationRequested)
+        {
+            Logger.LogDebug("Cancelled character data refresh");
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed to refresh character data");
+        }
+        finally
+        {
+            if (ReferenceEquals(GetAllDataTask, requestTask))
+            {
+                GetAllDataTask = null;
+            }
+        }
     }
 
     public async Task GetAllSharedData(CancellationToken token)
     {
         Logger.LogDebug("Getting Shared with You Data");
 
-        UiBlockingComputation = GetSharedWithYouTask = _apiController.CharaDataGetShared();
-        _sharedWithYouData.Clear();
+        _getSharedDataCts = _getSharedDataCts.CancelRecreate();
+        var refreshToken = _getSharedDataCts.Token;
+        using var operationCts = CancellationTokenSource.CreateLinkedTokenSource(token, refreshToken);
+        var operationToken = operationCts.Token;
+        var requestTask = _apiController.CharaDataGetShared();
+        UiBlockingComputation = GetSharedWithYouTask = requestTask;
+        GetSharedWithYouTimeoutTask = CreateRefreshTimeoutTask(refreshToken, token);
 
-        GetSharedWithYouTimeoutTask = Task.Run(async () =>
+        try
         {
-            _getSharedDataCts = _getSharedDataCts.CancelRecreate();
-            using var ct = CancellationTokenSource.CreateLinkedTokenSource(_getSharedDataCts.Token, token);
-#if !DEBUG
-            await Task.Delay(TimeSpan.FromMinutes(1), ct.Token).ConfigureAwait(false);
-#else
-            await Task.Delay(TimeSpan.FromSeconds(5), ct.Token).ConfigureAwait(false);
-#endif
-            GetSharedWithYouTimeoutTask = null;
-            Logger.LogDebug("Finished Shared with You Data Timeout");
-        });
+            var result = await requestTask.ConfigureAwait(false);
+            operationToken.ThrowIfCancellationRequested();
 
-        var result = await GetSharedWithYouTask.ConfigureAwait(false);
-        var snapshot = _pairUiService.GetSnapshot();
-        foreach (var grouping in result.GroupBy(r => r.Uploader))
-        {
-            snapshot.PairsByUid.TryGetValue(grouping.Key.UID, out var pair);
-            if (pair?.IsPaused ?? false) continue;
-            List<CharaDataMetaInfoExtendedDto> newList = new();
-            foreach (var item in grouping)
+            var snapshot = _pairUiService.GetSnapshot();
+            Dictionary<UserData, List<CharaDataMetaInfoExtendedDto>> stagedData = [];
+            foreach (var grouping in result.GroupBy(r => r.Uploader))
             {
-                var extended = await CharaDataMetaInfoExtendedDto.Create(item, _dalamudUtilService).ConfigureAwait(false);
-                newList.Add(extended);
-                CacheData(extended);
+                operationToken.ThrowIfCancellationRequested();
+                snapshot.PairsByUid.TryGetValue(grouping.Key.UID, out var pair);
+                if (pair?.IsPaused ?? false) continue;
+                List<CharaDataMetaInfoExtendedDto> newList = new();
+                foreach (var item in grouping)
+                {
+                    var extended = await CharaDataMetaInfoExtendedDto.Create(item, _dalamudUtilService).ConfigureAwait(false);
+                    operationToken.ThrowIfCancellationRequested();
+                    newList.Add(extended);
+                }
+                stagedData[grouping.Key] = newList;
             }
-            _sharedWithYouData[grouping.Key] = newList;
+
+            await _dalamudUtilService.RunOnFrameworkThread(
+                () => CommitSharedDataRefresh(stagedData), operationToken).ConfigureAwait(false);
+
+            Logger.LogDebug("Finished getting Shared with You Data");
         }
-
-        DistributeMetaInfo();
-
-        Logger.LogDebug("Finished getting Shared with You Data");
-        GetSharedWithYouTask = null;
+        catch (OperationCanceledException) when (token.IsCancellationRequested || refreshToken.IsCancellationRequested)
+        {
+            Logger.LogDebug("Cancelled shared character data refresh");
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed to refresh shared character data");
+        }
+        finally
+        {
+            if (ReferenceEquals(GetSharedWithYouTask, requestTask))
+            {
+                GetSharedWithYouTask = null;
+            }
+        }
     }
 
     public CharaDataExtendedUpdateDto? GetUpdateDto(string id)
@@ -571,6 +622,15 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
 
     private async Task<CharaDataMetaInfoExtendedDto> CacheData(CharaDataFullExtendedDto ownCharaData)
     {
+        var extended = await CreateMetaInfo(ownCharaData).ConfigureAwait(false);
+        _metaInfoCache[extended.FullId] = extended;
+        DistributeMetaInfo();
+
+        return extended;
+    }
+
+    private Task<CharaDataMetaInfoExtendedDto> CreateMetaInfo(CharaDataFullExtendedDto ownCharaData)
+    {
         var metaInfo = new CharaDataMetaInfoDto(ownCharaData.Id, ownCharaData.Uploader)
         {
             Description = ownCharaData.Description,
@@ -579,11 +639,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
             PoseData = ownCharaData.PoseData,
         };
 
-        var extended = await CharaDataMetaInfoExtendedDto.Create(metaInfo, _dalamudUtilService, isOwnData: true).ConfigureAwait(false);
-        _metaInfoCache[extended.FullId] = extended;
-        DistributeMetaInfo();
-
-        return extended;
+        return CharaDataMetaInfoExtendedDto.Create(metaInfo, _dalamudUtilService, isOwnData: true);
     }
 
     private async Task<CharaDataMetaInfoExtendedDto> CacheData(CharaDataMetaInfoDto metaInfo, bool isOwnData = false)
@@ -595,9 +651,62 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
         return extended;
     }
 
-    private void CacheData(CharaDataMetaInfoExtendedDto charaData)
+    private void CommitOwnDataRefresh(
+        IReadOnlyList<(CharaDataFullExtendedDto Data, CharaDataMetaInfoExtendedDto MetaInfo)> stagedData)
     {
-        _metaInfoCache[charaData.FullId] = charaData;
+        foreach (var data in _ownCharaData.Values)
+        {
+            _metaInfoCache.Remove(data.FullId, out _);
+        }
+
+        _ownCharaData.Clear();
+        _updateDtos.Clear();
+        foreach (var item in stagedData)
+        {
+            _ownCharaData[item.Data.Id] = item.Data;
+            _updateDtos[item.Data.Id] = new(new(item.Data.Id), item.Data);
+            _metaInfoCache[item.MetaInfo.FullId] = item.MetaInfo;
+        }
+
+        Initialized = true;
+        DistributeMetaInfo();
+    }
+
+    private void CommitSharedDataRefresh(
+        IReadOnlyDictionary<UserData, List<CharaDataMetaInfoExtendedDto>> stagedData)
+    {
+        foreach (var data in _sharedWithYouData.Values.SelectMany(static entries => entries))
+        {
+            _metaInfoCache.Remove(data.FullId, out _);
+        }
+
+        _sharedWithYouData.Clear();
+        foreach (var group in stagedData)
+        {
+            _sharedWithYouData[group.Key] = group.Value;
+            foreach (var data in group.Value)
+            {
+                _metaInfoCache[data.FullId] = data;
+            }
+        }
+
+        DistributeMetaInfo();
+    }
+
+    private static async Task CreateRefreshTimeoutTask(CancellationToken refreshToken, CancellationToken callerToken)
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(refreshToken, callerToken);
+        try
+        {
+#if !DEBUG
+            await Task.Delay(TimeSpan.FromMinutes(1), timeoutCts.Token).ConfigureAwait(false);
+#else
+            await Task.Delay(TimeSpan.FromSeconds(5), timeoutCts.Token).ConfigureAwait(false);
+#endif
+        }
+        catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
+        {
+        }
     }
 
     private readonly Lock _distributionLock = new();

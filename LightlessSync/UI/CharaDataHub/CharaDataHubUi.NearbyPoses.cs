@@ -225,17 +225,26 @@ internal partial class CharaDataHubUi
     /// </summary>
     private void DrawUpdateSharedDataButton()
     {
-        using (ImRaii.Disabled(_charaDataManager.GetAllDataTask != null
+        using (ImRaii.Disabled(_charaDataManager.GetSharedWithYouTask != null
             || (_charaDataManager.GetSharedWithYouTimeoutTask != null && !_charaDataManager.GetSharedWithYouTimeoutTask.IsCompleted)))
         {
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.ArrowCircleDown, "Update Data Shared With You"))
             {
-                _ = _charaDataManager.GetAllSharedData(_disposalCts.Token).ContinueWith(u => UpdateFilteredItems());
+                _ = RefreshSharedDataAsync();
             }
         }
         if (_charaDataManager.GetSharedWithYouTimeoutTask != null && !_charaDataManager.GetSharedWithYouTimeoutTask.IsCompleted)
         {
             UiSharedService.AttachToolTip("You can only refresh all character data from server every minute. Please wait.");
+        }
+    }
+
+    private async Task RefreshSharedDataAsync()
+    {
+        await _charaDataManager.GetAllSharedData(_disposalCts.Token).ConfigureAwait(false);
+        if (!_disposalCts.IsCancellationRequested)
+        {
+            await _dalamudUtilService.RunOnFrameworkThread(UpdateFilteredItems, _disposalCts.Token).ConfigureAwait(false);
         }
     }
 }

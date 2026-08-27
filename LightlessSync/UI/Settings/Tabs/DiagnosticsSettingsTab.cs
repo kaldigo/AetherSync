@@ -470,8 +470,9 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
             return;
         }
 
-        var available = _diagnosticsReportTask == null || _diagnosticsReportTask.IsCompleted;
-        using (ImRaii.Disabled(!available))
+        var canRefreshServers = (_diagDownloadServersTask == null || _diagDownloadServersTask.IsCompleted)
+                                && (_diagSpeedTestTask == null || _diagSpeedTestTask.IsCompleted);
+        using (ImRaii.Disabled(!canRefreshServers))
         {
             SetCardContentStart(contentStartX);
             if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Sync, "Update Download Server List"))
