@@ -100,6 +100,13 @@ public sealed partial class TextureCompressionService
         using var compressionInput = PrepareCompressionInput(source, ref telemetry);
         var preparedSource = compressionInput.Input;
         var sourceMeta = preparedSource.Meta;
+        if (targetFormat.IsCompressed()
+            && !TextureCompressionCapabilities.SupportsBlockCompressedDimensions(sourceMeta.Width, sourceMeta.Height))
+        {
+            throw new InvalidOperationException(
+                $"Cannot create a block compressed texture from {sourceMeta.Width}x{sourceMeta.Height}; top level dimensions must be multiples of 4.");
+        }
+
         TextureProcessingTelemetry.SetDimensions(
             ref telemetry,
             sourceMeta.Width,

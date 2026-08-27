@@ -74,6 +74,12 @@ public sealed partial class TextureDownscaleService
             headerInfo = TryReadTexHeader(sourcePath, out var header)
                 ? header
                 : (TexHeaderInfo?)null;
+            if (headerInfo is { IsSupported2D: false })
+            {
+                _logger.LogTrace("Skipping texture optimization for {Hash}; texture layout is not supported.", hash);
+                return;
+            }
+
             await using var memoryLease = await _memoryLimiter
                 .AcquireAsync(EstimateTextureWorkingSetBytes(sourcePath, headerInfo), cancellationToken)
                 .ConfigureAwait(false);

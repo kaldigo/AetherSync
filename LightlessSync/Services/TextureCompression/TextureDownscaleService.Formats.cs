@@ -83,25 +83,42 @@ public sealed partial class TextureDownscaleService
         return Math.Clamp(configured, BlockMultiple, MaxSupportedTargetDimension);
     }
 
-    private readonly struct TexHeaderInfo
+    internal readonly struct TexHeaderInfo
     {
-        public TexHeaderInfo(ushort width, ushort height, ushort depth, ushort mipLevels, TexFile.TextureFormat format)
+        public TexHeaderInfo(
+            TexFile.Attribute type,
+            ushort width,
+            ushort height,
+            ushort depth,
+            byte mipLevels,
+            byte arraySize,
+            TexFile.TextureFormat format)
         {
+            Type = type;
             Width = width;
             Height = height;
             Depth = depth;
             MipLevels = mipLevels;
+            ArraySize = arraySize;
             Format = format;
         }
 
+        public TexFile.Attribute Type { get; }
         public ushort Width { get; }
         public ushort Height { get; }
         public ushort Depth { get; }
-        public ushort MipLevels { get; }
+        public byte MipLevels { get; }
+        public byte ArraySize { get; }
         public TexFile.TextureFormat Format { get; }
+
+        public bool IsSupported2D
+            => TexFileHelper.IsSupported2DLayout(Type, Depth, ArraySize)
+                && Width > 0
+                && Height > 0
+                && MipLevels is > 0 and <= TexFileHelper.MaxSupportedMipLevels;
     }
 
-    private static bool TryReadTexHeader(string path, out TexHeaderInfo header)
+    internal static bool TryReadTexHeader(string path, out TexHeaderInfo header)
     {
         header = default;
 
@@ -115,13 +132,15 @@ public sealed partial class TextureDownscaleService
                 return false;
             }
 
+            var type = (TexFile.Attribute)BinaryPrimitives.ReadUInt32LittleEndian(buffer[..4]);
             var formatValue = BinaryPrimitives.ReadInt32LittleEndian(buffer[4..8]);
             var format = (TexFile.TextureFormat)formatValue;
             var width = BinaryPrimitives.ReadUInt16LittleEndian(buffer[8..10]);
             var height = BinaryPrimitives.ReadUInt16LittleEndian(buffer[10..12]);
             var depth = BinaryPrimitives.ReadUInt16LittleEndian(buffer[12..14]);
-            var mipLevels = BinaryPrimitives.ReadUInt16LittleEndian(buffer[14..16]);
-            header = new TexHeaderInfo(width, height, depth, mipLevels, format);
+            var mipLevels = (byte)(buffer[14] & 0x7F);
+            var arraySize = buffer[15];
+            header = new TexHeaderInfo(type, width, height, depth, mipLevels, arraySize, format);
             return true;
         }
         catch

@@ -273,6 +273,12 @@ public sealed partial class TextureDownscaleService
             return;
         }
 
+        if (!info.Value.IsSupported2D)
+        {
+            _logger.LogTrace("Skipping auto-compress for texture {Hash}; texture layout is not supported.", hash);
+            return;
+        }
+
         if (IsBlockCompressedFormat(info.Value.Format))
         {
             _logger.LogTrace("Skipping auto-compress for texture {Hash}; already block-compressed.", hash);
@@ -282,6 +288,16 @@ public sealed partial class TextureDownscaleService
         if (!IsAutoCompressSourceFormat(info.Value.Format))
         {
             _logger.LogTrace("Skipping auto-compress for texture {Hash}; unsupported format {Format}.", hash, info.Value.Format);
+            return;
+        }
+
+        if (!TextureCompressionCapabilities.SupportsBlockCompressedDimensions(info.Value.Width, info.Value.Height))
+        {
+            _logger.LogDebug(
+                "Skipping auto-compress for texture {Hash}; {Width}x{Height} is not compatible with block compression.",
+                hash,
+                info.Value.Width,
+                info.Value.Height);
             return;
         }
 

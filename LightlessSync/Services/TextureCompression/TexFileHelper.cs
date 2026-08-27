@@ -8,7 +8,7 @@ namespace LightlessSync.Services.TextureCompression;
 internal static class TexFileHelper
 {
     private const int HeaderSize = 80;
-    private const int MaxMipLevels = 13;
+    internal const int MaxSupportedMipLevels = 13;
 
     internal readonly struct TexLayout
     {
@@ -56,9 +56,8 @@ internal static class TexFileHelper
             return TryReadLayout(stream, out var layout)
                 && layout.Header.Format == TexFile.TextureFormat.BC7
                 && layout.Meta.Dimension == TexDimension.Tex2D
-                && layout.Meta.Width > 0
-                && layout.Meta.Height > 0
-                && layout.MipCount > 0;
+                && TextureCompressionCapabilities.SupportsBlockCompressedDimensions(layout.Meta.Width, layout.Meta.Height)
+                && HasCompleteMipChain(stream.Length, layout);
         }
         catch
         {
@@ -74,12 +73,27 @@ internal static class TexFileHelper
             return TryReadLayout(stream, out var layout)
                 && layout.Meta.Width > 0
                 && layout.Meta.Height > 0
-                && layout.MipCount > 0;
+                && (!layout.Meta.Format.IsCompressed()
+                    || TextureCompressionCapabilities.SupportsBlockCompressedDimensions(layout.Meta.Width, layout.Meta.Height))
+                && HasCompleteMipChain(stream.Length, layout);
         }
         catch
         {
             return false;
         }
+    }
+
+    private static bool HasCompleteMipChain(long totalLength, in TexLayout layout)
+    {
+        var declaredMipCount = layout.Header.MipCount;
+        if (declaredMipCount is <= 0 or > MaxSupportedMipLevels
+            || layout.MipCount != declaredMipCount)
+        {
+            return false;
+        }
+
+        var lastMip = layout.MipCount - 1;
+        return (long)layout.MipOffsets[lastMip] + layout.MipSizes[lastMip] == totalLength;
     }
 
     public static bool TryLoadMipChain(string path, int firstMip, out ScratchImage? scratch)
@@ -220,9 +234,15 @@ internal static class TexFileHelper
             using var reader = new BinaryReader(stream, System.Text.Encoding.UTF8, leaveOpen: true);
             stream.Position = 0;
             var header = ReadHeader(reader);
+            if (header.MipCount is <= 0 or > MaxSupportedMipLevels
+                || !IsSupported2DLayout(header.Type, header.Depth, header.ArraySize))
+            {
+                return false;
+            }
+
             var meta = CreateMeta(header);
-            var mipOffsets = new uint[MaxMipLevels];
-            var mipSizes = new int[MaxMipLevels];
+            var mipOffsets = new uint[MaxSupportedMipLevels];
+            var mipSizes = new int[MaxSupportedMipLevels];
             var mipCount = ComputeMipLayout(stream.Length, header, meta, mipOffsets, mipSizes);
             if (mipCount <= 0)
             {
@@ -289,13 +309,13 @@ internal static class TexFileHelper
         var width = Math.Max(meta.Width, 1);
         var height = Math.Max(meta.Height, 1);
         var isCompressed = meta.Format.IsCompressed();
-        var minSide = isCompressed ? 4 : 1;
         var bitsPerPixel = meta.Format.BitsPerPixel();
+        var bytesPerBlock = isCompressed ? bitsPerPixel * 16 / 8 : 0;
 
         var expectedOffset = HeaderSize;
         var remaining = totalLength - HeaderSize;
 
-        for (var level = 0; level < MaxMipLevels; level++)
+        for (var level = 0; level < MaxSupportedMipLevels; level++)
         {
             var declaredOffset = header.OffsetToSurface[level];
             if (declaredOffset == 0)
@@ -308,9 +328,9 @@ internal static class TexFileHelper
                 return level;
             }
 
-            var mipWidth = isCompressed ? Math.Max(width, minSide) : width;
-            var mipHeight = isCompressed ? Math.Max(height, minSide) : height;
-            var mipSize = (int)((long)mipWidth * mipHeight * bitsPerPixel / 8);
+            var mipSize = isCompressed
+                ? checked(Math.Max(1, (width + 3) / 4) * Math.Max(1, (height + 3) / 4) * bytesPerBlock)
+                : checked(width * height * bitsPerPixel / 8);
             if (mipSize > remaining)
             {
                 return level;
@@ -322,17 +342,22 @@ internal static class TexFileHelper
             expectedOffset += mipSize;
             remaining -= mipSize;
 
-            if (width <= minSide && height <= minSide)
+            if (width == 1 && height == 1)
             {
                 return level + 1;
             }
 
-            width = Math.Max(width / 2, minSide);
-            height = Math.Max(height / 2, minSide);
+            width = Math.Max(width / 2, 1);
+            height = Math.Max(height / 2, 1);
         }
 
-        return MaxMipLevels;
+        return MaxSupportedMipLevels;
     }
+
+    internal static bool IsSupported2DLayout(TexFile.Attribute type, int depth, int arraySize)
+        => (type & TexFile.Attribute.TextureTypeMask) == TexFile.Attribute.TextureType2D
+            && depth <= 1
+            && arraySize == 0;
 
     private static bool CanLoadMipChainPartially(in TexMeta meta, int firstMip)
         => firstMip > 0
@@ -384,7 +409,7 @@ internal static class TexFileHelper
             Width = (ushort)meta.Width,
             Height = (ushort)meta.Height,
             Depth = (ushort)Math.Max(meta.Depth, 1),
-            MipCount = (byte)Math.Min(meta.MipLevels, MaxMipLevels),
+            MipCount = (byte)Math.Min(meta.MipLevels, MaxSupportedMipLevels),
             Format = meta.Format.ToTex(),
             Type = meta.Dimension switch
             {
@@ -426,7 +451,7 @@ internal static class TexFileHelper
         {
             foreach (var mip in image.Images)
             {
-                if (index >= MaxMipLevels)
+                if (index >= MaxSupportedMipLevels)
                 {
                     break;
                 }
@@ -436,7 +461,7 @@ internal static class TexFileHelper
             }
         }
 
-        while (index < MaxMipLevels)
+        while (index < MaxSupportedMipLevels)
         {
             header.OffsetToSurface[index++] = 0;
         }
@@ -463,7 +488,7 @@ internal static class TexFileHelper
         writer.Write(header.LodOffset[0]);
         writer.Write(header.LodOffset[1]);
         writer.Write(header.LodOffset[2]);
-        for (var i = 0; i < MaxMipLevels; i++)
+        for (var i = 0; i < MaxSupportedMipLevels; i++)
         {
             writer.Write(header.OffsetToSurface[i]);
         }
