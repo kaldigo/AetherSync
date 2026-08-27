@@ -413,14 +413,12 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
 
         DrawLightlessTooltip(() =>
         {
-            if (wrapEms > 0)
-                ImGui.PushTextWrapPos(ImGui.GetFontSize() * wrapEms);
-
             using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, alpha))
-                ImGui.TextUnformatted(text);
-
-            if (wrapEms > 0)
-                ImGui.PopTextWrapPos();
+                RenderTooltipText(
+                    text,
+                    wrapEms,
+                    useColoredSeparator: true,
+                    separatorColor: UIColors.Get("LightlessPurple"));
         });
     }
 
