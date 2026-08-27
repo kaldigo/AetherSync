@@ -269,11 +269,13 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             return GetDownloadStateVersion() != observedVersion;
         }
 
-        var delayTask = Task.Delay(timeout, ct);
-        var completed = await Task.WhenAny(changedTask, delayTask).WaitAsync(ct).ConfigureAwait(false);
-        if (completed == changedTask)
+        try
         {
+            await changedTask.WaitAsync(timeout, ct).ConfigureAwait(false);
             return true;
+        }
+        catch (TimeoutException)
+        {
         }
 
         return GetDownloadStateVersion() != observedVersion;

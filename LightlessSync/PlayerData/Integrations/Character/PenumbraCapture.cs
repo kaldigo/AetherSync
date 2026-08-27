@@ -126,7 +126,7 @@ internal sealed class PenumbraCapture(
         replacements.RemoveWhere(static replacement => !replacement.HasFileReplacement);
 
         token.ThrowIfCancellationRequested();
-        PopulateHashes(replacements, token);
+        await Task.Run(() => PopulateHashes(replacements, token), token).ConfigureAwait(false);
         await EnsureCaptureIdentityCurrentAsync(handler, captureIdentity, token).ConfigureAwait(false);
         transientResources.EnsureCaptureCurrent(handler.ObjectKind, captureStamp);
 

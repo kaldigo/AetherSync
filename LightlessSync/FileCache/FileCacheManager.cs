@@ -178,6 +178,24 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
         }
     }
 
+    private sealed class FileScanPause : IDisposable
+    {
+        private readonly string _source;
+        private FileCacheManager? _owner;
+
+        public FileScanPause(FileCacheManager owner, string source)
+        {
+            _owner = owner;
+            _source = source;
+        }
+
+        public void Dispose()
+        {
+            var owner = Interlocked.Exchange(ref _owner, null);
+            owner?._lightlessMediator.Publish(new ResumeScanMessage(_source));
+        }
+    }
+
     [Flags]
     private enum FileCachePathResolveMode
     {
@@ -1048,7 +1066,7 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
 
     public async Task<List<ValidationFailure>> ValidateLocalIntegrity(IProgress<(int completed, int total, FileCacheEntity current)> progress, CancellationToken cancellationToken)
     {
-        _lightlessMediator.Publish(new HaltScanMessage(nameof(ValidateLocalIntegrity)));
+        using var scanPause = PauseFileScanning(nameof(ValidateLocalIntegrity));
         _logger.LogInformation("Validating local storage");
 
         var cacheEntries = _fileCacheIndex.GetEntriesSnapshot()
@@ -1132,9 +1150,9 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
                     failures.Add(new ValidationFailure(fileCache, ValidationFailure.Reason.HashMismatch));
                 }
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
-                _logger.LogError("Validation got cancelled for {file}", fileCache.ResolvedFilepath);
+                throw;
             }
             catch (Exception ex)
             {
@@ -1165,7 +1183,6 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
             }
         }
 
-        _lightlessMediator.Publish(new ResumeScanMessage(nameof(ValidateLocalIntegrity)));
         _logger.LogInformation("Validation complete. Found {count} invalid entries.", failures.Count);
 
         return [.. failures];
@@ -1382,7 +1399,7 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
 
         if (cached.ExpiresAtUtcTicks <= DateTime.UtcNow.Ticks)
         {
-            validatedEntries.TryRemove(hash, out _);
+            validatedEntries.TryRemove(new KeyValuePair<string, ValidatedLookupCacheEntry>(hash, cached));
             return false;
         }
 
@@ -1395,7 +1412,7 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
             || !string.Equals(cachedEntry.Hash, hash, StringComparison.OrdinalIgnoreCase)
             || !IsEligiblePreferredEntry(cachedEntry, cacheOnly))
         {
-            validatedEntries.TryRemove(hash, out _);
+            validatedEntries.TryRemove(new KeyValuePair<string, ValidatedLookupCacheEntry>(hash, cached));
             return false;
         }
 
@@ -1421,14 +1438,14 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
         if (preferredEntry == null
             || !IsEligiblePreferredEntry(preferredEntry, cacheOnly))
         {
-            preferredEntries.TryRemove(hash, out _);
+            preferredEntries.TryRemove(new KeyValuePair<string, string>(hash, preferredPath));
             return false;
         }
 
         var validated = GetValidatedFileCache(preferredEntry);
         if (validated == null || !IsEligiblePreferredEntry(validated, cacheOnly))
         {
-            preferredEntries.TryRemove(hash, out _);
+            preferredEntries.TryRemove(new KeyValuePair<string, string>(hash, preferredPath));
             return false;
         }
 
@@ -2597,6 +2614,7 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
 
     public async Task<ClearLocalCacheResult> ClearLocalCacheStorageAsync(CancellationToken cancellationToken = default)
     {
+        using var scanPause = PauseFileScanning(nameof(ClearLocalCacheStorageAsync));
         var removedEntries = 0;
         var deletedFiles = 0;
         var deletedDirectories = 0;
@@ -2700,6 +2718,12 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
         }
 
         return new ClearLocalCacheResult(removedEntries, deletedFiles, deletedDirectories);
+    }
+
+    private FileScanPause PauseFileScanning(string source)
+    {
+        _lightlessMediator.Publish(new HaltScanMessage(source));
+        return new FileScanPause(this, source);
     }
 
     private void BackupUnsupportedCache(string suffix)
@@ -3002,11 +3026,7 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
 
         if (!TryUseMutableManagedCandidate(hintedPath, normalizedExtension, allowPenumbraMutations, out resolvedPath))
         {
-            hintsByKey.TryRemove(hintKey, out _);
-            if (hintsByKey.IsEmpty)
-            {
-                _preferredMutableManagedPathsByHash.TryRemove(hash, out _);
-            }
+            hintsByKey.TryRemove(new KeyValuePair<string, string>(hintKey, hintedPath));
 
             return false;
         }

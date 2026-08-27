@@ -1,4 +1,5 @@
 using LightlessSync.PlayerData.Pairs;
+using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
 
@@ -32,6 +33,7 @@ public sealed class PairUiService : DisposableMediatorSubscriberBase
             return _snapshot;
         }
 
+        using var refreshProfile = LightlessProfiler.Measure(ProfileZone.PairUiSnapshotRefresh);
         lock (_snapshotLock)
         {
             snapshotVersion = Volatile.Read(ref _snapshotVersion);
@@ -40,6 +42,7 @@ public sealed class PairUiService : DisposableMediatorSubscriberBase
                 return _snapshot;
             }
 
+            using var buildProfile = LightlessProfiler.Measure(ProfileZone.PairUiSnapshotBuild);
             _snapshot = _pairManager.GetCollectionView();
             _builtSnapshotVersion = snapshotVersion;
             return _snapshot;

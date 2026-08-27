@@ -55,11 +55,15 @@ internal sealed class ProcessedAssetPathTracker
             return false;
         }
 
-        if (!_paths.TryGetValue(hash, out var trackedPath)
-            || !TryNormalizeManagedPath(trackedPath, out var normalized)
+        if (!_paths.TryGetValue(hash, out var trackedPath))
+        {
+            return false;
+        }
+
+        if (!TryNormalizeManagedPath(trackedPath, out var normalized)
             || !(pathExists ?? DefaultPathExists)(normalized))
         {
-            _paths.TryRemove(hash, out _);
+            _paths.TryRemove(new KeyValuePair<string, string>(hash, trackedPath));
             return false;
         }
 
@@ -86,9 +90,17 @@ internal sealed class ProcessedAssetPathTracker
             return originalPath;
         }
 
-        if (!string.IsNullOrWhiteSpace(hash))
+        if (string.IsNullOrWhiteSpace(hash))
         {
-            _paths[hash] = normalizedDiscovered;
+            return normalizedDiscovered;
+        }
+
+        while (!_paths.TryAdd(hash, normalizedDiscovered))
+        {
+            if (TryGetLiveTrackedPath(hash, out var concurrentPath, pathExists))
+            {
+                return concurrentPath;
+            }
         }
 
         return normalizedDiscovered;

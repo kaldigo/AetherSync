@@ -138,11 +138,11 @@ public sealed class OAuth2StateService : DisposableMediatorSubscriberBase
 
     public void Unlink(ServerStorage server)
     {
-        server.OAuthToken = null;
         _capability.OnUnlink(server);
         _signIn.OnUnlink(server);
         _token.OnUnlink(server);
         _uid.OnUnlink(server);
+        server.OAuthToken = null;
         _serverConfigurationManager.Save();
         StateChanged?.Invoke(server);
     }

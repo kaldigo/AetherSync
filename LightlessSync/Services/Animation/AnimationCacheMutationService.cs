@@ -124,7 +124,7 @@ internal sealed class AnimationCacheMutationService
         }
     }
 
-    public void Clear()
+    public bool Clear()
     {
         lock (_ioLock)
         {
@@ -132,10 +132,12 @@ internal sealed class AnimationCacheMutationService
             {
                 if (File.Exists(_mutationLogPath))
                     File.Delete(_mutationLogPath);
+                return true;
             }
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "Failed to clear animation cache mutation log {Path}", _mutationLogPath);
+                return false;
             }
         }
     }

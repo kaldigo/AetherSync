@@ -284,7 +284,15 @@ public sealed partial class CacheMonitor
 
         var watcherName = isPenumbra ? "Penumbra" : "Lightless";
         var requestReconciliation = false;
-        Logger.LogWarning(eventArgs.GetException(), "{Watcher} file watcher lost filesystem events; rebuilding its state", watcherName);
+        if (isLightless && IsScanHaltedBy(nameof(FileCacheManager.ClearLocalCacheStorageAsync)))
+        {
+            Logger.LogDebug("Lightless file watcher overflowed during the planned storage clear; rebuilding its state afterward");
+        }
+        else
+        {
+            Logger.LogWarning(eventArgs.GetException(), "{Watcher} file watcher lost filesystem events; rebuilding its state", watcherName);
+        }
+
         try
         {
             lock (_monitoringLock)

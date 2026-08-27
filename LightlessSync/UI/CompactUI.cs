@@ -536,6 +536,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
 
     private void RefreshPairList(PairCollectionView snapshot)
     {
+        using var profile = LightlessProfiler.Measure(ProfileZone.MainUiPairListBuild);
         try
         {
             _pairList = BuildPairList(snapshot);

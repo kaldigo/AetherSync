@@ -21,7 +21,7 @@ public sealed class LightlessMediator(
     private readonly Channel<(MessageBase Message, IMediatorExecutionGuard? Guard)> _messageChannel =
         Channel.CreateUnbounded<(MessageBase, IMediatorExecutionGuard?)>(
             new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
-    private readonly ConcurrentDictionary<Type, HashSet<SubscriberAction>> _subscriberDict = [];
+    private readonly Dictionary<Type, HashSet<SubscriberAction>> _subscriberDict = [];
     private readonly ConcurrentDictionary<Type, SubscriberAction[]> _subscriberCache = [];
     private readonly TaskCompletionSource _processQueueStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -31,17 +31,29 @@ public sealed class LightlessMediator(
 
     public void PrintSubscriberInfo()
     {
-        foreach (var subscriber in _subscriberDict.SelectMany(c => c.Value.Select(v => v.Subscriber))
-                     .DistinctBy(p => p)
-                     .OrderBy(p => p.GetType().FullName, StringComparer.Ordinal)
-                     .ToList())
+        List<(IMediatorSubscriber Subscriber, string MessageType)> subscriptions = [];
+        lock (_addRemoveLock)
         {
+            foreach (var (messageType, subscribers) in _subscriberDict)
+            {
+                foreach (var action in subscribers)
+                {
+                    subscriptions.Add((action.Subscriber, messageType.Name));
+                }
+            }
+        }
+
+        foreach (var subscription in subscriptions
+                     .GroupBy(entry => entry.Subscriber)
+                     .OrderBy(group => group.Key.GetType().FullName, StringComparer.Ordinal))
+        {
+            var subscriber = subscription.Key;
             logger.LogInformation("Subscriber {type}: {sub}", subscriber.GetType().Name, subscriber.ToString());
             StringBuilder sb = new();
             sb.Append("=> ");
-            foreach (var item in _subscriberDict.Where(item => item.Value.Any(v => v.Subscriber == subscriber)).ToList())
+            foreach (var (_, messageType) in subscription.OrderBy(entry => entry.MessageType, StringComparer.Ordinal))
             {
-                sb.Append(item.Key.Name).Append(", ");
+                sb.Append(messageType).Append(", ");
             }
 
             if (!string.Equals(sb.ToString(), "=> ", StringComparison.Ordinal))
@@ -125,9 +137,13 @@ public sealed class LightlessMediator(
     {
         lock (_addRemoveLock)
         {
-            _subscriberDict.TryAdd(typeof(T), []);
+            if (!_subscriberDict.TryGetValue(typeof(T), out var subscribers))
+            {
+                subscribers = [];
+                _subscriberDict.Add(typeof(T), subscribers);
+            }
 
-            if (!_subscriberDict[typeof(T)].Add(new(subscriber, action)))
+            if (!subscribers.Add(new(subscriber, action)))
             {
                 throw new InvalidOperationException("Already subscribed");
             }
@@ -140,9 +156,9 @@ public sealed class LightlessMediator(
     {
         lock (_addRemoveLock)
         {
-            if (_subscriberDict.ContainsKey(typeof(T)))
+            if (_subscriberDict.TryGetValue(typeof(T), out var subscribers)
+                && subscribers.RemoveWhere(action => action.Subscriber == subscriber) > 0)
             {
-                _subscriberDict[typeof(T)].RemoveWhere(p => p.Subscriber == subscriber);
                 _subscriberCache.TryRemove(typeof(T), out _);
             }
         }
@@ -153,12 +169,11 @@ public sealed class LightlessMediator(
         lock (_addRemoveLock)
         {
             logger.LogDebug("unsubscribed from {num}", _subscriberDict.Count);
-            foreach (Type kvp in _subscriberDict.Select(k => k.Key))
+            foreach (var (messageType, subscribers) in _subscriberDict)
             {
-                int unSubbed = _subscriberDict[kvp]?.RemoveWhere(p => p.Subscriber == subscriber) ?? 0;
-                if (unSubbed > 0)
+                if (subscribers.RemoveWhere(action => action.Subscriber == subscriber) > 0)
                 {
-                    _subscriberCache.TryRemove(kvp, out _);
+                    _subscriberCache.TryRemove(messageType, out _);
                 }
             }
         }
@@ -168,15 +183,17 @@ public sealed class LightlessMediator(
     {
         using var profile = LightlessProfiler.Measure(ProfileZone.MediatorDispatch);
         var msgType = message.GetType();
-        if (!_subscriberDict.TryGetValue(msgType, out var subscribers) || subscribers.Count == 0)
-            return;
-
         if (!_subscriberCache.TryGetValue(msgType, out var cached))
         {
             lock (_addRemoveLock)
             {
                 if (!_subscriberCache.TryGetValue(msgType, out cached))
                 {
+                    if (!_subscriberDict.TryGetValue(msgType, out var subscribers) || subscribers.Count == 0)
+                    {
+                        return;
+                    }
+
                     var list = new List<SubscriberAction>(subscribers.Count);
                     foreach (var sub in subscribers)
                     {

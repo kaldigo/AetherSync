@@ -755,8 +755,12 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                                     + "To download a code the code requires correct access permissions to be set by the owner. If getting info from the code fails, contact the owner to make sure they set their Access Permissions for the code correctly.");
 
                     ImGuiHelpers.ScaledDummy(5);
-                    ImGui.InputTextWithHint("##importCode", "Enter Data Code", ref _importCode, 100);
-                    using (ImRaii.Disabled(string.IsNullOrEmpty(_importCode)))
+                    var metadataDownloadPending = _charaDataManager.DownloadMetaInfoTask is { IsCompleted: false };
+                    using (ImRaii.Disabled(metadataDownloadPending))
+                    {
+                        ImGui.InputTextWithHint("##importCode", "Enter Data Code", ref _importCode, 100);
+                    }
+                    using (ImRaii.Disabled(string.IsNullOrEmpty(_importCode) || metadataDownloadPending))
                     {
                         if (_uiSharedService.IconTextButton(FontAwesomeIcon.ArrowCircleDown, "Get Info from Code"))
                         {
