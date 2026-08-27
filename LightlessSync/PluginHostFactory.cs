@@ -452,6 +452,8 @@ internal static class PluginHostFactory
         services.AddScoped<WindowMediatorSubscriberBase, StorageValidationUi>();
         services.AddScoped<ZoneChatUi>();
         services.AddScoped<WindowMediatorSubscriberBase>(sp => sp.GetRequiredService<ZoneChatUi>());
+        services.AddScoped<LightFinderPopoutUi>();
+        services.AddScoped<WindowMediatorSubscriberBase>(sp => sp.GetRequiredService<LightFinderPopoutUi>());
 
         services.AddScoped<WindowMediatorSubscriberBase, EditProfileUi>(sp => new EditProfileUi(
             sp.GetRequiredService<ILogger<EditProfileUi>>(),

@@ -1,4 +1,4 @@
-using Dalamud.Bindings.ImGui;
+﻿using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.Utility;
 using System;
@@ -22,7 +22,8 @@ internal readonly record struct SettingsCardStyle
     public float NestedContentInsetX { get; init; } = 22f;
     public float CardGap { get; init; } = 7f;
     public float SectionGap { get; init; } = 7f;
-    public float AccentInsetY { get; init; } = 12f;
+    public float AccentInsetY { get; init; } = 0f;
+    public float AccentOffsetX { get; init; } = 2f;
     public float AccentWidth { get; init; } = 3f;
     public float Rounding { get; init; } = 7f;
     public float BorderSize { get; init; } = 1f;
@@ -70,12 +71,27 @@ internal static class SettingsCard
             min.X + (style.ContentInsetX * scale),
             min.Y + (style.TopPadding * scale) + ((titleRowHeight - titleTextSize.Y) * 0.5f));
         var railInset = MathF.Min(style.AccentInsetY * scale, MathF.Max(0f, (max.Y - min.Y) * 0.25f));
-        var railMin = new Vector2(min.X + (2f * scale), min.Y + railInset);
-        var railMax = new Vector2(railMin.X + (style.AccentWidth * scale), max.Y - railInset);
+        var railWidth = style.AccentWidth * scale;
+        var railX = min.X + (style.AccentOffsetX * scale);
 
         drawList.AddRectFilled(min, max, ImGui.GetColorU32(themedBodyColor), rounding);
         drawList.AddRect(min, max, ImGui.GetColorU32(borderColor), rounding, ImDrawFlags.None, style.BorderSize * scale);
-        drawList.AddRectFilled(railMin, railMax, ImGui.GetColorU32(railColor), style.AccentWidth * scale);
+
+        if (railInset <= 0f)
+        {
+            drawList.PushClipRect(new Vector2(railX, min.Y), new Vector2(railX + railWidth, max.Y), true);
+            drawList.AddRectFilled(min, max, ImGui.GetColorU32(railColor), rounding);
+            drawList.PopClipRect();
+        }
+        else
+        {
+            drawList.AddRectFilled(
+                new Vector2(railX, min.Y + railInset),
+                new Vector2(railX + railWidth, max.Y - railInset),
+                ImGui.GetColorU32(railColor),
+                railWidth);
+        }
+
         drawList.AddText(titlePos, ImGui.GetColorU32(titleColor), title);
     }
 

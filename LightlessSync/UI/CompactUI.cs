@@ -107,6 +107,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
     private readonly UiSharedService _uiSharedService;
     private readonly ZoneChatUi _zoneChatUi;
     private readonly LightFinderPanel _lightFinderPanel;
+    private readonly LightFinderPopoutUi _lightFinderPopoutUi;
     private readonly OAuth2StatusPanel _oauthPanel;
 
     #endregion
@@ -196,6 +197,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         ChatConfigService chatConfigService,
         ZoneChatUi zoneChatUi,
         LightFinderPanel lightFinderPanel,
+        LightFinderPopoutUi lightFinderPopoutUi,
         LightFinderPlayerService lightFinderPlayerService,
         LightFinderSyncshellService lightFinderSyncshellService,
         LightFinderPlayerRowRenderer lightFinderPlayerRowRenderer,
@@ -232,6 +234,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         _dalamudUtilService = dalamudUtilService;
         _zoneChatUi = zoneChatUi;
         _lightFinderPanel = lightFinderPanel;
+        _lightFinderPopoutUi = lightFinderPopoutUi;
         _lightFinderPlayerService = lightFinderPlayerService;
         _lightFinderSyncshellService = lightFinderSyncshellService;
         _lightFinderPlayerRowRenderer = lightFinderPlayerRowRenderer;
@@ -253,6 +256,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             IsCompactChatOpen,
             ToggleCompactLightfinder,
             IsCompactLightfinderOpen,
+            IsLightfinderPoppedOut,
             GetCompactSidebarPosition);
         Mediator.Subscribe<PairFocusCharacterMessage>(this, msg => RegisterFocusCharacter(msg.Pair));
 
@@ -294,6 +298,12 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         });
         Mediator.Subscribe<OpenCompactLightfinderPanelMessage>(this, _ =>
         {
+            if (_configService.Current.LightfinderPoppedOut)
+            {
+                OpenLightfinderPopout();
+                return;
+            }
+
             IsOpen = true;
             _mainSection = CompactMainSection.Lightfinder;
             _zoneChatUi.IsOpen = false;
@@ -390,6 +400,11 @@ public partial class CompactUi : WindowMediatorSubscriberBase
                     {
                         _mainSection = CompactMainSection.Pairs;
                     }
+                }
+
+                if (IsLightfinderPoppedOut() && _mainSection == CompactMainSection.Lightfinder)
+                {
+                    _mainSection = CompactMainSection.Pairs;
                 }
 
                 Vector2 sidebarRailWindowPos;
@@ -1258,10 +1273,34 @@ public partial class CompactUi : WindowMediatorSubscriberBase
     }
 
     private bool IsCompactLightfinderOpen()
-        => _mainSection == CompactMainSection.Lightfinder;
+        => _mainSection == CompactMainSection.Lightfinder
+        || (IsLightfinderPoppedOut() && _lightFinderPopoutUi.IsOpen);
+
+    private bool IsLightfinderPoppedOut()
+        => _configService.Current.LightfinderPoppedOut;
 
     private void ToggleCompactLightfinder()
     {
+        if (UiSharedService.ShiftPressed())
+        {
+            ToggleLightfinderPopoutMode();
+            return;
+        }
+
+        if (IsLightfinderPoppedOut())
+        {
+            if (_lightFinderPopoutUi.IsOpen)
+            {
+                _lightFinderPopoutUi.IsOpen = false;
+            }
+            else
+            {
+                OpenLightfinderPopout();
+            }
+
+            return;
+        }
+
         _mainSection = _mainSection == CompactMainSection.Lightfinder
             ? CompactMainSection.Pairs
             : CompactMainSection.Lightfinder;
@@ -1270,6 +1309,38 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             _zoneChatUi.IsOpen = false;
             _lightFinderPanel.Open();
         }
+    }
+
+    private void ToggleLightfinderPopoutMode()
+    {
+        bool poppedOut = !_configService.Current.LightfinderPoppedOut;
+        _configService.Current.LightfinderPoppedOut = poppedOut;
+        _configService.Save();
+
+        if (poppedOut)
+        {
+            if (_mainSection == CompactMainSection.Lightfinder)
+            {
+                _mainSection = CompactMainSection.Pairs;
+            }
+
+            OpenLightfinderPopout();
+            return;
+        }
+
+        _lightFinderPopoutUi.IsOpen = false;
+        IsOpen = true;
+        _mainSection = CompactMainSection.Lightfinder;
+        _zoneChatUi.IsOpen = false;
+        _lightFinderPanel.Open();
+    }
+
+    private void OpenLightfinderPopout()
+    {
+        _lightFinderPopoutUi.IsOpen = true;
+        _lightFinderPopoutUi.Collapsed = false;
+        _lightFinderPopoutUi.CollapsedCondition = ImGuiCond.Appearing;
+        _lightFinderPanel.Open();
     }
 
     private OptimizationSummaryCard.DownloadSummary GetDownloadSummary()

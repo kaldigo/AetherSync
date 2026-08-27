@@ -39,6 +39,7 @@ public sealed class TopTabMenu : IDisposable
     private readonly Func<bool>                     _isCompactChatOpen;
     private readonly Action                         _toggleCompactLightfinder;
     private readonly Func<bool>                     _isCompactLightfinderOpen;
+    private readonly Func<bool>                     _isLightfinderPoppedOut;
     private readonly Func<CompactUiSidebarPosition> _getCompactSidebarPosition;
 
     private readonly HashSet<string> _pendingPairRequestActions = new(StringComparer.Ordinal);
@@ -74,6 +75,7 @@ public sealed class TopTabMenu : IDisposable
         Func<bool> isCompactChatOpen,
         Action toggleCompactLightfinder,
         Func<bool> isCompactLightfinderOpen,
+        Func<bool> isLightfinderPoppedOut,
         Func<CompactUiSidebarPosition> getCompactSidebarPosition)
     {
         _lightlessMediator          = lightlessMediator;
@@ -92,6 +94,7 @@ public sealed class TopTabMenu : IDisposable
         _isCompactChatOpen          = isCompactChatOpen;
         _toggleCompactLightfinder   = toggleCompactLightfinder;
         _isCompactLightfinderOpen   = isCompactLightfinderOpen;
+        _isLightfinderPoppedOut     = isLightfinderPoppedOut;
         _getCompactSidebarPosition  = getCompactSidebarPosition;
     }
 
@@ -289,7 +292,9 @@ public sealed class TopTabMenu : IDisposable
                 drawList.AddText(textPos, ImGui.GetColorU32(new Vector4(1, 1, 1, 1)), badgeText);
             }
             var tooltipText = nearbyCount > 0 ? $"Lightfinder ({nearbyCount} nearby)" : "Open Lightfinder";
-            _uiSharedService.AttachLightlessToolTip(tooltipText, "lightfinder_menu_item");
+            _uiSharedService.AttachLightlessToolTip(
+                tooltipText + UiSharedService.TooltipSeparator + GetLightfinderPopoutHint(),
+                "lightfinder_menu_item");
 
             ImGui.SameLine();
             float boardAttention = _communityBoardPromotion.GetAttentionIntensity();
@@ -392,6 +397,11 @@ public sealed class TopTabMenu : IDisposable
         }
     }
 
+    private string GetLightfinderPopoutHint()
+        => _isLightfinderPoppedOut()
+            ? "Shift-Click to dock it back into the main window."
+            : "Shift-Click to pop it out into its own window.";
+
     private void DrawSidebarInternal()
     {
         var requestCount = _pairRequestService.GetActiveRequestCount();
@@ -423,12 +433,13 @@ public sealed class TopTabMenu : IDisposable
         DrawSidebarSeparator();
 
         bool lightfinderOpen = _isCompactLightfinderOpen();
+        var lightfinderTooltip = lightfinderOpen
+            ? "Close Lightfinder"
+            : nearbyCount > 0 ? $"Lightfinder ({nearbyCount} nearby)" : "Open Lightfinder";
         if (DrawSidebarButton(
             "lightfinder",
             FontAwesomeIcon.Compass,
-            lightfinderOpen
-                ? "Close Lightfinder"
-                : nearbyCount > 0 ? $"Lightfinder ({nearbyCount} nearby)" : "Open Lightfinder",
+            lightfinderTooltip + UiSharedService.TooltipSeparator + GetLightfinderPopoutHint(),
             lightfinderOpen && TabSelection == SelectedTab.None,
             nearbyCount))
         {

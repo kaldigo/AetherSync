@@ -167,6 +167,7 @@ public class LightlessConfig : ILightlessConfiguration
     public bool BroadcastEnabled { get; set; } = false;
     public bool LightfinderAutoEnableOnConnect { get; set; } = false;
     public bool LightfinderAutoRefresh { get; set; } = true;
+    public bool LightfinderPoppedOut { get; set; } = false;
     public bool EnableAutomaticEstateBroadcasting { get; set; } = false;
     public bool NotifyOnAutomaticEstateBroadcastStart { get; set; } = true;
     public bool NotifyOnAutomaticEstateBroadcastStop { get; set; } = true;
