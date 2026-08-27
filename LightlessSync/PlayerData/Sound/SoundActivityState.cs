@@ -107,8 +107,15 @@ namespace LightlessSync.PlayerData.Sound
             var anyChanged = false;
             foreach (var (key, paths) in _tracked)
             {
+                List<string>? expiredPaths = null;
                 foreach (var (path, state) in paths)
                 {
+                    if (state.Phase == PlaybackPhase.Recent && observedAtUtc > state.RecentUntilUtc)
+                    {
+                        (expiredPaths ??= []).Add(path);
+                        continue;
+                    }
+
                     if (state.Phase == PlaybackPhase.Pending)
                     {
                         if (currentlyPlaying.Contains(path))
@@ -136,6 +143,16 @@ namespace LightlessSync.PlayerData.Sound
                     onStopped?.Invoke(key, path);
                     anyChanged = true;
                 }
+
+                if (expiredPaths is null)
+                    continue;
+
+                foreach (var path in expiredPaths)
+                {
+                    paths.Remove(path);
+                }
+
+                anyChanged = true;
             }
 
             return anyChanged;

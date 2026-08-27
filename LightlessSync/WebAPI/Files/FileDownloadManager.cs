@@ -43,7 +43,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
     private readonly FileDownloadDeduplicator _downloadDeduplicator;
     private readonly AssetReadinessService _assetReadinessService;
     private readonly ConcurrentDictionary<string, CachedDownloadMetadata> _downloadMetadataCache = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, TaskCompletionSource<DownloadFileDto?>> _downloadMetadataInFlight = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DownloadMetadataOperation> _downloadMetadataInFlight = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly ConcurrentDictionary<string, DownloadSession> _activeSessions = new(StringComparer.Ordinal);
     private readonly KeyedSerialTaskQueue<string, DownloadRequest> _downloadQueue;
@@ -76,9 +76,14 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
     private long _metadataFetchedRequests;
     private long _ownerTransferReuseHits;
     private long _lastAssignedCacheAccessTicks;
+    private long _downloadMetadataGeneration;
 
-    private sealed record CachedDownloadMetadata(DownloadFileDto Dto, long ExpiresAtTicks);
-    private readonly record struct DownloadMetadataClaim(bool IsOwner, Task<DownloadFileDto?> Completion);
+    private sealed record CachedDownloadMetadata(DownloadFileDto Dto, long ExpiresAtTicks, long Generation);
+    private sealed record DownloadMetadataOperation(long Generation, TaskCompletionSource<DownloadFileDto?> Completion);
+    private readonly record struct DownloadMetadataClaim(
+        bool IsOwner,
+        Task<DownloadFileDto?> Completion,
+        DownloadMetadataOperation? Operation);
     private readonly record struct DirectDownloadResumeState(long Offset, bool IsComplete)
     {
         public static DirectDownloadResumeState Restart => default;
@@ -161,10 +166,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             _downloadDecodeLimiter.ResetMetrics();
             _sessionStats.Reset();
             _downloadDeduplicator.CompleteAll(false);
-            foreach (var entry in _downloadMetadataInFlight.Snapshot())
-            {
-                CompleteDownloadMetadata(entry.Key, null);
-            }
+            ResetDownloadMetadata();
         });
     }
 
@@ -323,13 +325,43 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
     private static DownloadFileTransfer CreateTransferFromDto(DownloadFileDto dto)
         => new(CloneDownloadMetadataDto(dto));
 
-    private static DownloadMetadataClaim CreateMetadataClaim(
-        ConcurrentDictionary<string, TaskCompletionSource<DownloadFileDto?>> inFlight,
-        string hash)
+    private DownloadMetadataClaim CreateMetadataClaim(string hash)
     {
-        var tcs = new TaskCompletionSource<DownloadFileDto?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var existing = inFlight.GetOrAdd(hash, tcs);
-        return new DownloadMetadataClaim(ReferenceEquals(existing, tcs), existing.Task);
+        var generation = Volatile.Read(ref _downloadMetadataGeneration);
+        while (true)
+        {
+            var completion = new TaskCompletionSource<DownloadFileDto?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var created = new DownloadMetadataOperation(generation, completion);
+            var operation = _downloadMetadataInFlight.GetOrAdd(hash, created);
+
+            if (generation != Volatile.Read(ref _downloadMetadataGeneration))
+            {
+                if (ReferenceEquals(operation, created) &&
+                    _downloadMetadataInFlight.TryRemove(
+                        new KeyValuePair<string, DownloadMetadataOperation>(hash, created)))
+                {
+                    completion.TrySetResult(null);
+                }
+
+                return new DownloadMetadataClaim(false, Task.FromResult<DownloadFileDto?>(null), null);
+            }
+
+            if (operation.Generation != generation)
+            {
+                if (_downloadMetadataInFlight.TryRemove(
+                        new KeyValuePair<string, DownloadMetadataOperation>(hash, operation)))
+                {
+                    operation.Completion.TrySetResult(null);
+                }
+
+                continue;
+            }
+
+            return new DownloadMetadataClaim(
+                ReferenceEquals(operation, created),
+                operation.Completion.Task,
+                operation);
+        }
     }
 
     private string BuildDownloadMetadataCacheKey(string hash, bool requestDerivedMetadata)
@@ -338,44 +370,78 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
     private bool TryGetCachedDownloadMetadata(string cacheKey, out DownloadFileDto dto)
     {
         dto = null!;
+        var generation = Volatile.Read(ref _downloadMetadataGeneration);
         if (!_downloadMetadataCache.TryGetValue(cacheKey, out var cached))
         {
             return false;
         }
 
         var nowTicks = DateTime.UtcNow.Ticks;
-        if (cached.ExpiresAtTicks <= nowTicks)
+        if (cached.Generation != generation || cached.ExpiresAtTicks <= nowTicks)
         {
             _downloadMetadataCache.TryRemove(new KeyValuePair<string, CachedDownloadMetadata>(cacheKey, cached));
             return false;
         }
 
         dto = CloneDownloadMetadataDto(cached.Dto);
-        return true;
+        if (generation == Volatile.Read(ref _downloadMetadataGeneration))
+        {
+            return true;
+        }
+
+        dto = null!;
+        return false;
     }
 
-    private void CacheDownloadMetadata(string cacheKey, DownloadFileDto dto)
+    private void CacheDownloadMetadata(string cacheKey, DownloadFileDto dto, long generation)
     {
-        if (string.IsNullOrWhiteSpace(cacheKey))
+        if (string.IsNullOrWhiteSpace(cacheKey) || generation != Volatile.Read(ref _downloadMetadataGeneration))
         {
             return;
         }
 
         _downloadMetadataCache[cacheKey] = new CachedDownloadMetadata(
             CloneDownloadMetadataDto(dto),
-            DateTime.UtcNow.Add(_downloadMetadataCacheLifetime).Ticks);
+            DateTime.UtcNow.Add(_downloadMetadataCacheLifetime).Ticks,
+            generation);
     }
 
-    private void CompleteDownloadMetadata(string cacheKey, DownloadFileDto? dto)
+    private void CompleteDownloadMetadata(string cacheKey, DownloadMetadataClaim claim, DownloadFileDto? dto)
     {
-        if (string.IsNullOrWhiteSpace(cacheKey))
+        if (string.IsNullOrWhiteSpace(cacheKey) || !claim.IsOwner || claim.Operation is not { } operation)
         {
             return;
         }
 
-        if (_downloadMetadataInFlight.TryRemove(cacheKey, out var completion))
+        if (_downloadMetadataInFlight.TryRemove(
+                new KeyValuePair<string, DownloadMetadataOperation>(cacheKey, operation)))
         {
-            completion.TrySetResult(dto is null ? null : CloneDownloadMetadataDto(dto));
+            operation.Completion.TrySetResult(dto is null ? null : CloneDownloadMetadataDto(dto));
+        }
+    }
+
+    private void ResetDownloadMetadata()
+    {
+        var generation = Interlocked.Increment(ref _downloadMetadataGeneration);
+        foreach (var entry in _downloadMetadataCache.Snapshot())
+        {
+            if (entry.Value.Generation < generation)
+            {
+                _downloadMetadataCache.TryRemove(entry);
+            }
+        }
+
+        foreach (var entry in _downloadMetadataInFlight.Snapshot())
+        {
+            if (entry.Value.Generation >= generation)
+            {
+                continue;
+            }
+
+            if (_downloadMetadataInFlight.TryRemove(entry))
+            {
+                entry.Value.Completion.TrySetResult(null);
+            }
         }
     }
 
@@ -812,7 +878,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             => Handler is null ? AssetProcessingPriority.Background : AssetProcessingPriority.Foreground;
         public int OwnerIndexTracked;
         public ConcurrentDictionary<string, FileDownloadStatus> Status { get; } = new(StringComparer.Ordinal);
-        public ConcurrentDictionary<string, byte> OwnedDownloads { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public ConcurrentDictionary<string, DownloadClaim> OwnedDownloads { get; } = new(StringComparer.OrdinalIgnoreCase);
         public ConcurrentDictionary<string, string> OwnedDownloadExtensions { get; } = new(StringComparer.OrdinalIgnoreCase);
     }
 
@@ -1130,14 +1196,14 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
     private void CompleteOwnedDownload(DownloadSession session, string hash, bool success)
     {
-        if (session.OwnedDownloads.TryRemove(hash, out _))
+        if (session.OwnedDownloads.TryRemove(hash, out var claim))
         {
             if (session.OwnedDownloadExtensions.TryRemove(hash, out var extension))
             {
                 _assetReadinessService.MarkReady(hash, extension, success);
             }
 
-            _downloadDeduplicator.Complete(hash, success);
+            _downloadDeduplicator.Complete(hash, claim, success);
             SignalDownloadStateChanged();
         }
     }
@@ -2349,8 +2415,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         }
 
         Dictionary<string, DownloadFileTransfer> transfers = new(missingHashes.Count, StringComparer.OrdinalIgnoreCase);
-        List<string> ownedHashes = new(missingHashes.Count);
-        List<string> ownedDerivedHashes = new(missingHashes.Count);
+        List<(string Hash, DownloadMetadataClaim Claim)> ownedHashes = new(missingHashes.Count);
+        List<(string Hash, DownloadMetadataClaim Claim)> ownedDerivedHashes = new(missingHashes.Count);
         List<(string Hash, Task<DownloadFileDto?> Completion)> joinedRequests = [];
         var addedForbidden = false;
         var cacheHits = 0;
@@ -2375,16 +2441,16 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 continue;
             }
 
-            var claim = CreateMetadataClaim(_downloadMetadataInFlight, metadataCacheKey);
+            var claim = CreateMetadataClaim(metadataCacheKey);
             if (claim.IsOwner)
             {
                 if (requestDerivedMetadata)
                 {
-                    ownedDerivedHashes.Add(hash);
+                    ownedDerivedHashes.Add((hash, claim));
                 }
                 else
                 {
-                    ownedHashes.Add(hash);
+                    ownedHashes.Add((hash, claim));
                 }
                 continue;
             }
@@ -2458,7 +2524,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
     }
 
     private async Task<(int FetchedCount, bool AddedForbidden)> FetchOwnedDownloadMetadataAsync(
-        List<string> ownedHashes,
+        List<(string Hash, DownloadMetadataClaim Claim)> ownedHashes,
         bool requestDerivedMetadata,
         Dictionary<string, DownloadFileTransfer> transfers,
         CancellationToken ct)
@@ -2467,7 +2533,10 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         var addedForbidden = false;
         try
         {
-            var fetchedDtos = await FilesGetSizes([.. ownedHashes], ct, requestDerivedMetadata: requestDerivedMetadata)
+            var fetchedDtos = await FilesGetSizes(
+                    ownedHashes.Select(static owned => owned.Hash).ToList(),
+                    ct,
+                    requestDerivedMetadata: requestDerivedMetadata)
                 .ConfigureAwait(false);
             List<string>? zeroSizeHashes = null;
             foreach (var dto in fetchedDtos)
@@ -2492,16 +2561,16 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         }
         finally
         {
-            foreach (var hash in ownedHashes)
+            foreach (var (hash, claim) in ownedHashes)
             {
                 var cacheKey = BuildDownloadMetadataCacheKey(hash, requestDerivedMetadata);
                 fetchedDtosByHash.TryGetValue(hash, out var dto);
-                if (dto is not null)
+                if (dto is not null && claim.Operation is { } operation)
                 {
-                    CacheDownloadMetadata(cacheKey, dto);
+                    CacheDownloadMetadata(cacheKey, dto, operation.Generation);
                 }
 
-                CompleteDownloadMetadata(cacheKey, dto);
+                CompleteDownloadMetadata(cacheKey, claim, dto);
             }
         }
 
@@ -2633,7 +2702,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 var claim = GetClaim(download.Hash);
                 if (claim.IsOwner)
                 {
-                    session.OwnedDownloads.TryAdd(download.Hash, 0);
+                    session.OwnedDownloads.TryAdd(download.Hash, claim);
                     if (replacementLookup.TryGetValue(download.Hash, out var replacement)
                         && !string.IsNullOrWhiteSpace(replacement.Extension)
                         && session.OwnedDownloadExtensions.TryAdd(download.Hash, replacement.Extension))
