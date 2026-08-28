@@ -30,6 +30,8 @@ internal readonly record struct InfoCalloutStyle
     public float Rounding { get; init; } = 5f;
     public float BorderSize { get; init; } = 1f;
     public float AccentWidth { get; init; } = 2f;
+    public float AccentFadeLength { get; init; } = 30f;
+    public float AccentFadeFraction { get; init; } = 0.4f;
     public float AccentInsetY { get; init; } = 0f;
     public float AccentOffsetX { get; init; } = 1f;
     public float SectionGap { get; init; } = 7f;
@@ -83,22 +85,18 @@ internal static class InfoCallout
         var railInset = MathF.Min(style.AccentInsetY * scale, MathF.Max(0f, (itemMax.Y - itemMin.Y) * 0.25f));
         var railWidth = style.AccentWidth * scale;
         var railX = itemMin.X + (style.AccentOffsetX * scale);
-        var railColor = ImGui.GetColorU32(accentColor with { W = style.AccentAlpha });
+        var railColor = accentColor with { W = style.AccentAlpha };
+        var railTop = itemMin.Y + railInset;
+        var railBottom = itemMax.Y - railInset;
 
-        if (railInset <= 0f)
-        {
-            drawList.PushClipRect(new Vector2(railX, itemMin.Y), new Vector2(railX + railWidth, itemMax.Y), true);
-            drawList.AddRectFilled(itemMin, itemMax, railColor, rounding);
-            drawList.PopClipRect();
-        }
-        else
-        {
-            drawList.AddRectFilled(
-                new Vector2(railX, itemMin.Y + railInset),
-                new Vector2(railX + railWidth, itemMax.Y - railInset),
-                railColor,
-                railWidth);
-        }
+        AccentRail.Draw(
+            drawList,
+            railX,
+            railWidth,
+            railTop,
+            railBottom,
+            railColor,
+            AccentRail.ResolveFadeLength(style.AccentFadeLength, style.AccentFadeFraction, railBottom - railTop, scale));
 
         var textPosition = itemMin + padding;
         ImGui.SetCursorScreenPos(textPosition);

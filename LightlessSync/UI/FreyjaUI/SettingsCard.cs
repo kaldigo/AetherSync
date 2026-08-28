@@ -25,6 +25,8 @@ internal readonly record struct SettingsCardStyle
     public float AccentInsetY { get; init; } = 0f;
     public float AccentOffsetX { get; init; } = 2f;
     public float AccentWidth { get; init; } = 3f;
+    public float AccentFadeLength { get; init; } = 90f;
+    public float AccentFadeFraction { get; init; } = 0.4f;
     public float Rounding { get; init; } = 7f;
     public float BorderSize { get; init; } = 1f;
     public float BorderAlpha { get; init; } = 0.42f;
@@ -77,20 +79,16 @@ internal static class SettingsCard
         drawList.AddRectFilled(min, max, ImGui.GetColorU32(themedBodyColor), rounding);
         drawList.AddRect(min, max, ImGui.GetColorU32(borderColor), rounding, ImDrawFlags.None, style.BorderSize * scale);
 
-        if (railInset <= 0f)
-        {
-            drawList.PushClipRect(new Vector2(railX, min.Y), new Vector2(railX + railWidth, max.Y), true);
-            drawList.AddRectFilled(min, max, ImGui.GetColorU32(railColor), rounding);
-            drawList.PopClipRect();
-        }
-        else
-        {
-            drawList.AddRectFilled(
-                new Vector2(railX, min.Y + railInset),
-                new Vector2(railX + railWidth, max.Y - railInset),
-                ImGui.GetColorU32(railColor),
-                railWidth);
-        }
+        var railTop = min.Y + railInset;
+        var railBottom = max.Y - railInset;
+        AccentRail.Draw(
+            drawList,
+            railX,
+            railWidth,
+            railTop,
+            railBottom,
+            railColor,
+            AccentRail.ResolveFadeLength(style.AccentFadeLength, style.AccentFadeFraction, railBottom - railTop, scale));
 
         drawList.AddText(titlePos, ImGui.GetColorU32(titleColor), title);
     }
