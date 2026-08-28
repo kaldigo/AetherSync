@@ -1963,21 +1963,21 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         }
 
         Logger.LogWarning("Could not parse OAuth token, deleting");
-        selectedServer.OAuthToken = null;
-        _serverConfigurationManager.Save();
+        _serverConfigurationManager.TryInvalidateOAuthSession(selectedServer, oauthToken);
         tokenExpiry = DateTime.MinValue;
         return false;
     }
 
     private void RefreshOAuthUids(ServerStorage selectedServer)
     {
-        if (string.IsNullOrEmpty(selectedServer.OAuthToken))
+        var oauthToken = selectedServer.OAuthToken;
+        if (string.IsNullOrEmpty(oauthToken))
             return;
 
         _oauthUidRefresh = new(
             selectedServer.ServerUri,
-            selectedServer.OAuthToken,
-            _serverConfigurationManager.GetOAuthUidsAsync(selectedServer));
+            oauthToken,
+            _serverConfigurationManager.GetOAuthUidsForTokenAsync(selectedServer, oauthToken));
     }
 
     private void DrawOAuthUidRefreshStatus(ServerStorage selectedServer, string linkedAccountLabel, float? contentStartX)
@@ -2035,7 +2035,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         if (_oauthUidRefresh == null
             || string.IsNullOrEmpty(selectedServer.OAuthToken)
             || !string.Equals(_oauthUidRefresh.ServerUri, selectedServer.ServerUri, StringComparison.OrdinalIgnoreCase)
-            || !string.Equals(_oauthUidRefresh.OAuthToken, selectedServer.OAuthToken, StringComparison.Ordinal))
+            || !ReferenceEquals(_oauthUidRefresh.OAuthToken, selectedServer.OAuthToken))
             return null;
 
         return _oauthUidRefresh;

@@ -86,10 +86,11 @@ public partial class ApiController
         CheckConnection();
         return await _lightlessHub!.InvokeAsync<bool>(nameof(GroupJoinFinalize), passwordedGroup).ConfigureAwait(false);
     }
+
     public async Task<GroupJoinInfoDto> GroupJoinHashed(GroupJoinHashedDto dto)
     {
         CheckConnection();
-        return await _lightlessHub!.InvokeAsync<GroupJoinInfoDto>("GroupJoinHashed", dto).ConfigureAwait(false);
+        return await _lightlessHub!.InvokeAsync<GroupJoinInfoDto>(nameof(GroupJoinHashed), dto).ConfigureAwait(false);
     }
 
     public async Task GroupLeave(GroupDto group)

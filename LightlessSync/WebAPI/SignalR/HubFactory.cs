@@ -1,7 +1,8 @@
 using LightlessSync.API.Dto.User;
 using LightlessSync.API.SignalR;
+using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.Mediator;
-using LightlessSync.Services.ServerConfiguration;
+using LightlessSync.Utils;
 using LightlessSync.WebAPI.SignalR.Utils;
 using MessagePack;
 using MessagePack.Resolvers;
@@ -19,18 +20,18 @@ namespace LightlessSync.WebAPI.SignalR;
 public sealed class HubFactory(
     ILogger<HubFactory> logger,
     LightlessMediator mediator,
-    ServerConfigurationManager serverConfigurationManager,
     TokenProvider tokenProvider,
     ILoggerProvider pluginLog)
 {
+    private static readonly TimeSpan ShutdownTimeout = TimeSpan.FromSeconds(5);
     private static readonly ClientCapabilitiesDto ClientCapabilities = new(
         ClientVersion: Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "unknown",
         DeltaUpdates: true,
         TemporarySync: true);
 
-    public (HubConnection Hub, string ServiceUri) Create()
+    public (HubConnection Hub, string ServiceUri) Create(ServerStorage server, JwtIdentifier identifier)
     {
-        var transportType = serverConfigurationManager.GetTransport() switch
+        var transportType = server.HttpTransportType switch
         {
             HttpTransportType.None => HttpTransportType.WebSockets | HttpTransportType.ServerSentEvents | HttpTransportType.LongPolling,
             HttpTransportType.WebSockets => HttpTransportType.WebSockets | HttpTransportType.ServerSentEvents | HttpTransportType.LongPolling,
@@ -39,7 +40,7 @@ public sealed class HubFactory(
             _ => HttpTransportType.WebSockets | HttpTransportType.ServerSentEvents | HttpTransportType.LongPolling,
         };
 
-        var serviceUri = serverConfigurationManager.CurrentApiUrl.Trim().TrimEnd('/');
+        var serviceUri = server.ServerUri.Trim().TrimEnd('/');
         logger.LogDebug("Building new HubConnection for {ServiceUri} using transport {Transport}", serviceUri, transportType);
         var msgpackOptions = MessagePackSerializerOptions.Standard
             .WithCompression(MessagePackCompression.Lz4Block)
@@ -48,7 +49,8 @@ public sealed class HubFactory(
         var hub = new HubConnectionBuilder()
             .WithUrl(serviceUri + ILightlessHub.Path, options =>
             {
-                options.AccessTokenProvider = () => tokenProvider.GetOrUpdateToken(CancellationToken.None);
+                options.AccessTokenProvider = async () =>
+                    await tokenProvider.GetOrUpdateToken(identifier, CancellationToken.None).ConfigureAwait(false);
                 options.Transports = transportType;
                 options.Headers.Add(ClientCapabilitiesDto.ClientCapabilitiesHeader, ClientCapabilities.ToHeaderValue());
             })
@@ -67,14 +69,36 @@ public sealed class HubFactory(
     public async Task DisposeAsync(HubConnection hub)
     {
         logger.LogDebug("Disposing HubConnection");
+        using var shutdownCts = new CancellationTokenSource(ShutdownTimeout);
         try
         {
-            await hub.StopAsync().ConfigureAwait(false);
+            await hub.StopAsync(shutdownCts.Token)
+                .WaitAndObserveAsync(shutdownCts.Token)
+                .ConfigureAwait(false);
         }
-        finally
+        catch (OperationCanceledException) when (shutdownCts.IsCancellationRequested)
         {
-            await hub.DisposeAsync().ConfigureAwait(false);
+            logger.LogWarning("HubConnection stop exceeded the {timeoutSeconds} second shutdown timeout", ShutdownTimeout.TotalSeconds);
         }
-        logger.LogDebug("HubConnection disposed");
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "HubConnection stop failed during cleanup");
+        }
+
+        try
+        {
+            await hub.DisposeAsync().AsTask()
+                .WaitAndObserveAsync(shutdownCts.Token)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (shutdownCts.IsCancellationRequested)
+        {
+            logger.LogWarning("HubConnection disposal exceeded the shutdown timeout");
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "HubConnection disposal failed during cleanup");
+        }
+        logger.LogDebug("HubConnection cleanup finished");
     }
 }

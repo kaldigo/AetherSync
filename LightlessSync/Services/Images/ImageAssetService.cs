@@ -1,6 +1,7 @@
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Plugin.Services;
 using LightlessSync.Services.ServerConfiguration;
+using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.SignalR;
 using Microsoft.Extensions.Logging;
 
@@ -33,12 +34,13 @@ public sealed class ImageAssetService : IDisposable
         IFramework framework,
         HttpClient httpClient,
         TokenProvider tokenProvider,
-        ServerConfigurationManager serverManager)
+        ServerConfigurationManager serverManager,
+        ApiController apiController)
     {
         _logger = logger;
         _textureProvider = textureProvider;
         _framework = framework;
-        _loader = new ImageAssetLoader(httpClient, tokenProvider, serverManager);
+        _loader = new ImageAssetLoader(httpClient, tokenProvider, serverManager, apiController);
         _disposeToken = _disposeCts.Token;
     }
 
@@ -80,10 +82,10 @@ public sealed class ImageAssetService : IDisposable
         limits.Validate();
 
         Uri uri;
-        bool authenticate;
+        ApiConnectionSession? session;
         try
         {
-            (uri, authenticate) = _loader.ResolveUri(imageUrl);
+            (uri, session) = _loader.ResolveUri(imageUrl);
         }
         catch (Exception ex) when (ex is UriFormatException or InvalidOperationException or ArgumentException)
         {
@@ -92,7 +94,7 @@ public sealed class ImageAssetService : IDisposable
         }
 
         string assetKey = $"remote:{scope}:{ImageAssetLoader.Hash(ImageAssetLoader.GetCacheIdentity(uri, revision))}";
-        RegisterSource(assetKey, ImageAssetSource.Remote(uri, authenticate, fallback, limits), replace: true);
+        RegisterSource(assetKey, ImageAssetSource.Remote(uri, session, fallback, limits), replace: true);
         return new ImageAsset(assetKey);
     }
 

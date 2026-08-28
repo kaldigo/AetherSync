@@ -1,4 +1,5 @@
 ﻿using System.Text.Json;
+
 namespace LightlessSync.Utils;
 
 public static class VariousExtensions
@@ -52,4 +53,26 @@ public static class VariousExtensions
     {
         return JsonSerializer.Deserialize<T>(JsonSerializer.Serialize(obj))!;
     }
+
+    internal static async Task WaitAndObserveAsync(this Task task, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            _ = ObserveCompletionAsync(task);
+            throw;
+        }
+    }
+
+    internal static async Task<T> WaitAndObserveAsync<T>(this Task<T> task, CancellationToken cancellationToken)
+    {
+        await ((Task)task).WaitAndObserveAsync(cancellationToken).ConfigureAwait(false);
+        return await task.ConfigureAwait(false);
+    }
+
+    private static async Task ObserveCompletionAsync(Task task)
+        => await task.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
 }

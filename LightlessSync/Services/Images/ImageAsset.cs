@@ -1,4 +1,5 @@
 using LightlessSync.API.Dto.Profile;
+using LightlessSync.WebAPI.SignalR;
 
 namespace LightlessSync.Services.Images;
 
@@ -36,22 +37,22 @@ public readonly record struct ImageAssetLimits(int MaxBytes, int MaxWidth, int M
 
 internal sealed record ImageAssetSource(
     Uri? Uri,
-    bool Authenticate,
+    ApiConnectionSession? Session,
     ImageAsset Fallback,
     ImageAssetLimits Limits,
     Func<byte[]>? LoadBytes,
     bool IsPinned)
 {
     public static ImageAssetSource Embedded(Func<byte[]> loadBytes)
-        => new(null, false, ImageAsset.Empty, ImageAssetLimits.Default, loadBytes, true);
+        => new(null, null, ImageAsset.Empty, ImageAssetLimits.Default, loadBytes, true);
 
     public static ImageAssetSource InMemory(Func<byte[]> loadBytes, ImageAssetLimits limits)
-        => new(null, false, ImageAsset.Empty, limits, loadBytes, false);
+        => new(null, null, ImageAsset.Empty, limits, loadBytes, false);
 
     public static ImageAssetSource Remote(
         Uri uri,
-        bool authenticate,
+        ApiConnectionSession? session,
         ImageAsset fallback,
         ImageAssetLimits limits)
-        => new(uri, authenticate, fallback, limits, null, false);
+        => new(uri, session, fallback, limits, null, false);
 }

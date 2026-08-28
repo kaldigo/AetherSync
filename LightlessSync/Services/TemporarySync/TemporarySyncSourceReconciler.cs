@@ -124,6 +124,15 @@ internal sealed class TemporarySyncSourceReconciler(
         _rateLimitUntil = retryAt;
     }
 
+    public void MarkUnsupportedForSession()
+    {
+        _capability = null;
+        _candidateClaims = null;
+        _retryAt = null;
+        _rateLimitUntil = null;
+        _currentKnown = true;
+    }
+
     private void UpdateCandidate()
     {
         if (_capability is null)

@@ -157,22 +157,9 @@ public class LightlessProfileManager : MediatorSubscriberBase
 
         });
 
-        Mediator.Subscribe<DisconnectedMessage>(this, (_) =>
-        {
-            Logger.LogTrace("Received Disconnect, Clearing Profiles");
-            ClearUserProfiles();
-            ClearLightfinderProfiles();
-            ClearGroupProfiles();
-        }
-        );
-
-        Mediator.Subscribe<ConnectedMessage>(this, (_) =>
-        {
-            Logger.LogTrace("Received Connect, Clearing Profiles");
-            ClearUserProfiles();
-            ClearLightfinderProfiles();
-            ClearGroupProfiles();
-        });
+        Mediator.Subscribe<ActiveServerChangedMessage>(this, _ => ClearServiceScopedProfiles());
+        Mediator.Subscribe<DisconnectedMessage>(this, _ => ClearServiceScopedProfiles());
+        Mediator.Subscribe<ConnectedMessage>(this, _ => ClearServiceScopedProfiles());
     }
 
     /// <summary>
@@ -598,6 +585,14 @@ public class LightlessProfileManager : MediatorSubscriberBase
             if (_userProfiles.TryRemove(data, out LightlessUserProfileData? profile))
                 RemoveUserImages(profile);
         }
+    }
+
+    private void ClearServiceScopedProfiles()
+    {
+        Logger.LogTrace("Clearing service scoped profiles");
+        ClearUserProfiles();
+        ClearLightfinderProfiles();
+        ClearGroupProfiles();
     }
 
     private void ClearUserProfiles()

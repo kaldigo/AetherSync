@@ -169,7 +169,7 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
         }
     }
 
-    private JwtIdentifier? GetIdentifier()
+    internal JwtIdentifier? GetIdentifier(ServerStorage server)
     {
         JwtIdentifier jwtIdentifier;
         try
@@ -178,16 +178,15 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
 
             if (string.IsNullOrEmpty(playerIdentifier))
             {
-                _logger.LogTrace("GetIdentifier: PlayerIdentifier was null, using cached identifier: {hasIdentifier}", _lastJwtIdentifier is not null);
-                return _lastJwtIdentifier;
+                var cachedIdentifier = _lastJwtIdentifier;
+                var canUseCached = cachedIdentifier is not null && IsIdentifierCurrentForServer(cachedIdentifier, server);
+                _logger.LogTrace("GetIdentifier: PlayerIdentifier was null, using cached identifier: {hasIdentifier}", canUseCached);
+                return canUseCached ? cachedIdentifier : null;
             }
 
-            var serverIndex = _serverManager.CurrentServerIndex;
-            var server = _serverManager.GetServerByIndex(serverIndex)
-                ?? throw new InvalidOperationException("Current server is unavailable");
             if (server.UseOAuth2)
             {
-                var (OAuthToken, UID) = _serverManager.GetOAuth2(out _, serverIndex)
+                var (OAuthToken, UID) = _serverManager.GetOAuth2(server, out _, out _)
                     ?? throw new InvalidOperationException("Requested OAuth2 but received null");
 
                 jwtIdentifier = new(server.ServerUri,
@@ -196,7 +195,7 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
             }
             else
             {
-                var secretKey = _serverManager.GetSecretKey(out _, serverIndex)
+                var secretKey = _serverManager.GetSecretKey(server, out _)
                     ?? throw new InvalidOperationException("Requested SecretKey but received null");
 
                 jwtIdentifier = new(server.ServerUri,
@@ -218,34 +217,30 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
         return jwtIdentifier;
     }
 
-    public Task<string?> GetToken()
+    internal static bool IsIdentifierCurrentForServer(JwtIdentifier identifier, ServerStorage server)
     {
-        JwtIdentifier? jwtIdentifier = GetIdentifier();
-        if (jwtIdentifier == null) return Task.FromResult<string?>(null);
+        if (!string.Equals(identifier.ApiUrl, server.ServerUri, StringComparison.OrdinalIgnoreCase)
+            || identifier.UseOAuth2 != server.UseOAuth2)
+            return false;
 
-        if (_tokenCache.TryGetValue(jwtIdentifier, out var token))
-        {
-            return Task.FromResult<string?>(token);
-        }
+        if (identifier.UseOAuth2)
+            return server.IsCurrentOAuthToken(identifier.SecretKeyOrOAuth);
 
-        return Task.FromException<string?>(new InvalidOperationException("No token present"));
+        return true;
     }
 
-    public async Task<string?> GetOrUpdateToken(CancellationToken ct)
+    internal async Task<string> GetOrUpdateToken(JwtIdentifier identifier, CancellationToken ct)
     {
         await _tokenUpdateLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            JwtIdentifier? jwtIdentifier = GetIdentifier();
-            if (jwtIdentifier == null) return null;
-
             string? renewalToken = null;
-            if (_tokenCache.TryGetValue(jwtIdentifier, out var token))
+            if (_tokenCache.TryGetValue(identifier, out var token))
             {
                 if (!ServerConfigurationMaintenance.TryReadOAuthToken(token, out var jwt))
                 {
                     _logger.LogWarning("GetOrUpdate: Cached token is unreadable, requesting a new token");
-                    _tokenCache.TryRemove(new KeyValuePair<JwtIdentifier, string>(jwtIdentifier, token));
+                    _tokenCache.TryRemove(new KeyValuePair<JwtIdentifier, string>(identifier, token));
                 }
                 else
                 {
@@ -258,7 +253,7 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
                     if (action == CachedAccessTokenAction.RequestNew)
                     {
                         _logger.LogDebug("GetOrUpdate: Cached token expired, requesting a new token");
-                        _tokenCache.TryRemove(new KeyValuePair<JwtIdentifier, string>(jwtIdentifier, token));
+                        _tokenCache.TryRemove(new KeyValuePair<JwtIdentifier, string>(identifier, token));
                     }
                     else
                     {
@@ -277,8 +272,8 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
             _logger.LogTrace("GetOrUpdate: Getting new token");
             try
             {
-                var updatedToken = await GetNewToken(jwtIdentifier, renewalToken, ct).ConfigureAwait(false);
-                _tokenCache[jwtIdentifier] = updatedToken;
+                var updatedToken = await GetNewToken(identifier, renewalToken, ct).ConfigureAwait(false);
+                _tokenCache[identifier] = updatedToken;
                 return updatedToken;
             }
             catch (LightlessAuthFailureException ex) when (renewalToken is not null &&
@@ -287,9 +282,9 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
             {
                 _logger.LogInformation(
                     "Access-token renewal was rejected; requesting a new token with the login credential");
-                _tokenCache.TryRemove(new KeyValuePair<JwtIdentifier, string>(jwtIdentifier, renewalToken));
-                var updatedToken = await GetNewToken(jwtIdentifier, renewalToken: null, ct).ConfigureAwait(false);
-                _tokenCache[jwtIdentifier] = updatedToken;
+                _tokenCache.TryRemove(new KeyValuePair<JwtIdentifier, string>(identifier, renewalToken));
+                var updatedToken = await GetNewToken(identifier, renewalToken: null, ct).ConfigureAwait(false);
+                _tokenCache[identifier] = updatedToken;
                 return updatedToken;
             }
         }
@@ -321,9 +316,8 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
 
         if (!ServerConfigurationMaintenance.TryReadOAuthToken(oauthToken, out var jwt))
         {
-            if (string.Equals(currentServer.OAuthToken, oauthToken, StringComparison.Ordinal))
+            if (currentServer.TryReplaceOAuthToken(oauthToken, replacementToken: null))
             {
-                currentServer.OAuthToken = null;
                 _serverManager.Save();
             }
             return false;
@@ -358,7 +352,7 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
             using var result = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
             var body = await result.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
 
-            if (!IsCurrentOAuthToken(currentServer, oauthToken))
+            if (!currentServer.IsCurrentOAuthToken(oauthToken))
             {
                 return HasReadableOAuthToken(currentServer);
             }
@@ -391,18 +385,22 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
                 return CanContinueWithCurrent(failure);
             }
 
-            if (!IsCurrentOAuthToken(currentServer, oauthToken))
+            if (!currentServer.IsCurrentOAuthToken(oauthToken))
             {
                 return HasReadableOAuthToken(currentServer);
             }
 
-            currentServer.OAuthToken = body;
+            if (!currentServer.TryReplaceOAuthToken(oauthToken, body))
+            {
+                return HasReadableOAuthToken(currentServer);
+            }
+
             _serverManager.Save();
             return true;
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            if (!IsCurrentOAuthToken(currentServer, oauthToken))
+            if (!currentServer.IsCurrentOAuthToken(oauthToken))
             {
                 return HasReadableOAuthToken(currentServer);
             }
@@ -417,7 +415,7 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
         }
         catch (HttpRequestException ex)
         {
-            if (!IsCurrentOAuthToken(currentServer, oauthToken))
+            if (!currentServer.IsCurrentOAuthToken(oauthToken))
             {
                 return HasReadableOAuthToken(currentServer);
             }
@@ -435,18 +433,15 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
 
     private bool KeepNewerOAuthTokenOrInvalidate(ServerStorage server, string expectedToken)
     {
-        if (!IsCurrentOAuthToken(server, expectedToken))
+        if (!_serverManager.TryInvalidateOAuthSession(server, expectedToken))
         {
             return HasReadableOAuthToken(server);
         }
 
-        _serverManager.InvalidateOAuthSession(server);
         return false;
     }
 
     private static bool HasReadableOAuthToken(ServerStorage server)
         => ServerConfigurationMaintenance.TryReadOAuthToken(server.OAuthToken, out _);
 
-    private static bool IsCurrentOAuthToken(ServerStorage server, string expectedToken)
-        => string.Equals(server.OAuthToken, expectedToken, StringComparison.Ordinal);
 }

@@ -1,5 +1,6 @@
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto.CommunityBoard;
+using LightlessSync.WebAPI.SignalR;
 using Microsoft.AspNetCore.SignalR.Client;
 
 namespace LightlessSync.WebAPI;
@@ -11,6 +12,15 @@ public partial class ApiController
         CheckConnection();
         return await _lightlessHub!.InvokeAsync<List<PostingDto>>(nameof(CommunityBoardGetPostings), callerWorld).ConfigureAwait(false);
     }
+
+    internal Task<List<PostingDto>> CommunityBoardGetPostings(
+        ApiConnectionSession session,
+        World callerWorld,
+        CancellationToken cancellationToken)
+        => session.InvokeAsync<List<PostingDto>>(
+            nameof(CommunityBoardGetPostings),
+            [callerWorld],
+            cancellationToken);
 
     public async Task<PostingDto?> CommunityBoardCreatePosting(PostingCreateRequest request)
     {

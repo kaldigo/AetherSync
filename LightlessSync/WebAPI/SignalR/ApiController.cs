@@ -14,6 +14,7 @@ using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
+using LightlessSync.Utils;
 using LightlessSync.UtilsEnum.Enum;
 using LightlessSync.WebAPI.SignalR;
 using LightlessSync.WebAPI.SignalR.Utils;
@@ -84,11 +85,20 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         private ConnectionInboundCallbackScope? _callbacks;
         private bool _attached = true;
 
-        public TransportHandle(ApiController owner, HubConnection hub, string serviceUri)
+        public TransportHandle(
+            ApiController owner,
+            HubConnection hub,
+            string serviceUri,
+            ServerStorage server,
+            JwtIdentifier identifier,
+            string accessToken)
         {
             _owner = owner;
             Hub = hub;
             ServiceUri = serviceUri;
+            Server = server;
+            Identifier = identifier;
+            AccessToken = accessToken;
             _closed = OnClosed;
             _reconnecting = OnReconnecting;
             _reconnected = OnReconnected;
@@ -99,6 +109,9 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
         public HubConnection Hub { get; }
         public string ServiceUri { get; }
+        public ServerStorage Server { get; }
+        public JwtIdentifier Identifier { get; }
+        public string AccessToken { get; }
 
         public ConnectionInboundCallbackScope? Callbacks => _callbacks;
 
@@ -180,7 +193,6 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     private ConnectionDto? _connectionDto;
     private bool _doNotNotifyOnNextInfo = false;
     private CancellationTokenSource? _healthCheckTokenSource = new();
-    private string? _lastUsedToken;
     private volatile TransportHandle? _transport;
     private HubConnection? _lightlessHub => _transport?.Hub;
     private ServerState _serverState;
@@ -265,6 +277,17 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         {
             lock (_connectionLock)
                 return _connectionSession;
+        }
+    }
+
+    internal bool IsCurrentConnectionSession(ApiConnectionSession session)
+    {
+        lock (_connectionLock)
+        {
+            return ReferenceEquals(session, _connectionSession)
+                && ReferenceEquals(session.Server, _serverManager.CurrentServer)
+                && !session.Lifetime.IsCancellationRequested
+                && TokenProvider.IsIdentifierCurrentForServer(session.Identifier, session.Server);
         }
     }
 
@@ -397,15 +420,21 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
     public async Task<bool> CheckClientHealth()
     {
-        var hub = _lightlessHub;
-        if (hub is null || !IsConnected)
-        {
-            return false;
-        }
+        ApiConnectionSession? session = ConnectionSession;
+        return session is not null
+            && await CheckClientHealthAsync(session, CancellationToken.None).ConfigureAwait(false);
+    }
 
+    private async Task<bool> CheckClientHealthAsync(
+        ApiConnectionSession session,
+        CancellationToken cancellationToken)
+    {
         try
         {
-            return await hub.InvokeAsync<bool>(nameof(CheckClientHealth)).ConfigureAwait(false);
+            return await session.InvokeAsync<bool>(
+                nameof(CheckClientHealth),
+                [],
+                cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -416,37 +445,72 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
     public async Task RefreshChatChannelsAsync()
     {
-        if (_lightlessHub is null || !IsConnected)
+        ApiConnectionSession? session = ConnectionSession;
+        if (session is null)
             return;
 
-        await Task.WhenAll(GetZoneChatChannelsAsync(), GetGroupChatChannelsAsync()).ConfigureAwait(false);
+        await Task.WhenAll(
+            GetZoneChatChannelsAsync(session, CancellationToken.None),
+            GetGroupChatChannelsAsync(session, CancellationToken.None)).ConfigureAwait(false);
     }
 
     public async Task<IReadOnlyList<ZoneChatChannelInfoDto>> GetZoneChatChannelsAsync()
     {
-        if (_lightlessHub is null || !IsConnected)
+        ApiConnectionSession? session = ConnectionSession;
+        if (session is null)
             return _zoneChatChannels;
 
-        var channels = await _lightlessHub.InvokeAsync<IReadOnlyList<ZoneChatChannelInfoDto>>("GetZoneChatChannels").ConfigureAwait(false);
-        _zoneChatChannels = channels;
-        return channels;
+        return await GetZoneChatChannelsAsync(session, CancellationToken.None).ConfigureAwait(false);
     }
 
     public async Task<IReadOnlyList<GroupChatChannelInfoDto>> GetGroupChatChannelsAsync()
     {
-        if (_lightlessHub is null || !IsConnected)
+        ApiConnectionSession? session = ConnectionSession;
+        if (session is null)
             return _groupChatChannels;
 
-        var channels = await _lightlessHub.InvokeAsync<IReadOnlyList<GroupChatChannelInfoDto>>("GetGroupChatChannels").ConfigureAwait(false);
-        _groupChatChannels = channels;
+        return await GetGroupChatChannelsAsync(session, CancellationToken.None).ConfigureAwait(false);
+    }
+
+    internal async Task<IReadOnlyList<ZoneChatChannelInfoDto>> GetZoneChatChannelsAsync(
+        ApiConnectionSession session,
+        CancellationToken cancellationToken)
+    {
+        var channels = await session.InvokeAsync<IReadOnlyList<ZoneChatChannelInfoDto>>(
+            nameof(ILightlessHub.GetZoneChatChannels),
+            [],
+            cancellationToken).ConfigureAwait(false);
+        lock (_connectionLock)
+        {
+            if (ReferenceEquals(_connectionSession, session))
+                _zoneChatChannels = channels;
+        }
+
+        return channels;
+    }
+
+    internal async Task<IReadOnlyList<GroupChatChannelInfoDto>> GetGroupChatChannelsAsync(
+        ApiConnectionSession session,
+        CancellationToken cancellationToken)
+    {
+        var channels = await session.InvokeAsync<IReadOnlyList<GroupChatChannelInfoDto>>(
+            nameof(ILightlessHub.GetGroupChatChannels),
+            [],
+            cancellationToken).ConfigureAwait(false);
+        lock (_connectionLock)
+        {
+            if (ReferenceEquals(_connectionSession, session))
+                _groupChatChannels = channels;
+        }
+
         return channels;
     }
 
     Task<IReadOnlyList<ZoneChatChannelInfoDto>> ILightlessHub.GetZoneChatChannels()
-        => _lightlessHub!.InvokeAsync<IReadOnlyList<ZoneChatChannelInfoDto>>("GetZoneChatChannels");
+        => GetZoneChatChannelsAsync();
 
     Task<IReadOnlyList<GroupChatChannelInfoDto>> ILightlessHub.GetGroupChatChannels()
-        => _lightlessHub!.InvokeAsync<IReadOnlyList<GroupChatChannelInfoDto>>("GetGroupChatChannels");
+        => GetGroupChatChannelsAsync();
 
     public Task CreateConnectionsAsync()
         => RunConnectionOperationAsync(CreateConnectionsCoreAsync);
@@ -498,12 +562,12 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         var acquiredSemaphore = false;
         try
         {
-            // Even a superseded operation must dispose the transport it already claimed.
-            await _connectionLifecycleSem.WaitAsync().ConfigureAwait(false);
-            acquiredSemaphore = true;
+            // dispose a claimed transport first so its pending calls cannot block the lifecycle lock
             if (transportToDispose is not null)
                 await DisposeTransportAsync(transportToDispose, retiredReason).ConfigureAwait(false);
 
+            await _connectionLifecycleSem.WaitAsync(operationCts.Token).ConfigureAwait(false);
+            acquiredSemaphore = true;
             operationCts.Token.ThrowIfCancellationRequested();
             await operation(operationCts.Token).ConfigureAwait(false);
         }
@@ -543,7 +607,8 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
         Logger.LogDebug("CreateConnections called");
 
-        if (_serverManager.CurrentServer?.FullPause ?? true)
+        var server = _serverManager.CurrentServer;
+        if (server.FullPause)
         {
             Logger.LogInformation("Not recreating Connection, paused");
             _connectionDto = null;
@@ -552,9 +617,9 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         }
 
         (string OAuthToken, string UID)? oauth2 = null;
-        if (!_serverManager.CurrentServer.UseOAuth2)
+        if (!server.UseOAuth2)
         {
-            var secretKey = _serverManager.GetSecretKey(out bool multi);
+            var secretKey = _serverManager.GetSecretKey(server, out bool multi);
             if (multi)
             {
                 Logger.LogWarning("Multiple secret keys for current character");
@@ -575,7 +640,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         }
         else
         {
-            oauth2 = _serverManager.GetOAuth2(out var multi, out var misconfigReason);
+            oauth2 = _serverManager.GetOAuth2(server, out var multi, out var misconfigReason);
             if (multi)
             {
                 Logger.LogWarning("Multiple secret keys for current character");
@@ -607,9 +672,9 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         Logger.LogInformation("Recreating Connection");
         Mediator.Publish(new EventMessage(new Services.Events.Event(nameof(ApiController),
             Services.Events.EventSeverity.Informational,
-            $"Starting Connection to {_serverManager.CurrentServer.ServerName}")));
+            $"Starting Connection to {server.ServerName}")));
 
-        var oauthPreflightComplete = !_serverManager.CurrentServer.UseOAuth2;
+        var oauthPreflightComplete = !server.UseOAuth2;
         while (ServerState is not ServerState.Connected && !token.IsCancellationRequested)
         {
             while (!await _dalamudUtil.GetIsPlayerPresentAsync().ConfigureAwait(false) && !token.IsCancellationRequested)
@@ -628,6 +693,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             var attemptToken = attemptDeadline.Token;
             var attemptPhase = "OAuth preflight";
             var attemptStartedWithPendingOAuthPreflight = !oauthPreflightComplete;
+            var attemptOAuthToken = server.OAuthToken;
 
             try
             {
@@ -635,7 +701,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                 {
                     attemptPhase = "OAuth login-token renewal";
                     if (!await _tokenProvider.TryUpdateOAuth2LoginTokenAsync(
-                                _serverManager.CurrentServer, cancellationToken: attemptToken)
+                                server, cancellationToken: attemptToken)
                             .ConfigureAwait(false))
                     {
                         Logger.LogWarning("OAuth2 login token could not be updated");
@@ -648,8 +714,22 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                     }
 
                     attemptPhase = "OAuth UID lookup";
-                    var uidLookup = await _serverManager.GetOAuthUidLookupAsync(_serverManager.CurrentServer, attemptToken)
+                    attemptOAuthToken = server.OAuthToken;
+                    oauth2 = _serverManager.GetOAuth2(server, out _, out _);
+                    if (!oauth2.HasValue)
+                    {
+                        await StopConnectionCoreAsync(ServerState.OAuthUidNotAssigned).ConfigureAwait(false);
+                        return;
+                    }
+
+                    var uidLookup = await _serverManager.GetOAuthUidLookupForTokenAsync(
+                            server,
+                            attemptOAuthToken,
+                            attemptToken)
                         .ConfigureAwait(false);
+                    if (!server.IsCurrentOAuthToken(attemptOAuthToken))
+                        continue;
+
                     if (uidLookup.Outcome == OAuthUidLookupOutcome.InvalidSession)
                     {
                         Logger.LogWarning("OAuth2 UID lookup rejected the login session");
@@ -692,11 +772,14 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
                 attemptPhase = "access-token acquisition";
                 Logger.LogTrace("Connection attempt entering {phase}", attemptPhase);
-                _lastUsedToken = await _tokenProvider.GetOrUpdateToken(attemptToken).ConfigureAwait(false);
+                var identifier = _tokenProvider.GetIdentifier(server)
+                    ?? throw new InvalidOperationException("Connection authentication is unavailable");
+                attemptOAuthToken = identifier.UseOAuth2 ? identifier.SecretKeyOrOAuth : null;
+                var accessToken = await _tokenProvider.GetOrUpdateToken(identifier, attemptToken).ConfigureAwait(false);
 
                 attemptPhase = "SignalR transport start";
-                var (hub, serviceUri) = _hubFactory.Create();
-                var transport = new TransportHandle(this, hub, serviceUri);
+                var (hub, serviceUri) = _hubFactory.Create(server, identifier);
+                var transport = new TransportHandle(this, hub, serviceUri, server, identifier, accessToken);
                 if (!TryOwnTransport(attemptToken, transport))
                 {
                     transport.DetachHandlers();
@@ -706,10 +789,13 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
                 BeginInboundBootstrap(transport);
 
-                await hub.StartAsync(attemptToken).ConfigureAwait(false);
+                await hub.StartAsync(attemptToken)
+                    .WaitAndObserveAsync(attemptToken)
+                    .ConfigureAwait(false);
 
                 attemptPhase = "connection bootstrap";
                 var connectionDto = await hub.InvokeCoreAsync<ConnectionDto>(nameof(GetConnectionDto), [], attemptToken)
+                    .WaitAndObserveAsync(attemptToken)
                     .ConfigureAwait(false);
                 attemptToken.ThrowIfCancellationRequested();
 
@@ -790,7 +876,8 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             {
                 if (attemptStartedWithPendingOAuthPreflight &&
                     !oauthPreflightComplete &&
-                    ServerConfigurationMaintenance.TryReadOAuthToken(_serverManager.CurrentServer.OAuthToken,
+                    server.IsCurrentOAuthToken(attemptOAuthToken) &&
+                    ServerConfigurationMaintenance.TryReadOAuthToken(attemptOAuthToken,
                         out var currentLoginToken) &&
                     (currentLoginToken.ValidTo == DateTime.MinValue || currentLoginToken.ValidTo > DateTime.UtcNow))
                 {
@@ -801,14 +888,18 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                 Logger.LogWarning(ex, "Connection attempt timed out during {phase}", attemptPhase);
                 RecordFailure(null,
                     $"Connection attempt timed out during {attemptPhase} after {ConnectionAttemptTimeout.TotalSeconds:0} seconds");
-                ServerState = ServerState.Reconnecting;
+                await StopConnectionCoreAsync(
+                    ServerState.Reconnecting,
+                    ConnectionDisconnectReason.ConnectionUnavailable).ConfigureAwait(false);
                 await Task.Delay(TimeSpan.FromSeconds(Random.Shared.Next(5, 20)), token).ConfigureAwait(false);
             }
             catch (OperationCanceledException ex)
             {
                 Logger.LogWarning(ex, "Connection operation was canceled during {phase}", attemptPhase);
                 RecordFailure(null, $"Connection operation was canceled during {attemptPhase}");
-                ServerState = ServerState.Reconnecting;
+                await StopConnectionCoreAsync(
+                    ServerState.Reconnecting,
+                    ConnectionDisconnectReason.ConnectionUnavailable).ConfigureAwait(false);
                 await Task.Delay(TimeSpan.FromSeconds(Random.Shared.Next(5, 20)), token).ConfigureAwait(false);
             }
             catch (LightlessAuthFailureException ex)
@@ -825,9 +916,9 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
                 if (action == ConnectionFailureAction.StopUnauthorized)
                 {
-                    if (_serverManager.CurrentServer.UseOAuth2)
+                    if (server.UseOAuth2)
                     {
-                        _serverManager.InvalidateOAuthSession(_serverManager.CurrentServer);
+                        _serverManager.TryInvalidateOAuthSession(server, attemptOAuthToken);
                     }
 
                     await StopConnectionCoreAsync(ServerState.Unauthorized).ConfigureAwait(false);
@@ -853,9 +944,9 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                 }
                 if (failure.ShouldInvalidateOAuthSession)
                 {
-                    if (_serverManager.CurrentServer.UseOAuth2)
+                    if (server.UseOAuth2)
                     {
-                        _serverManager.InvalidateOAuthSession(_serverManager.CurrentServer);
+                        _serverManager.TryInvalidateOAuthSession(server, attemptOAuthToken);
                     }
                     await StopConnectionCoreAsync(ServerState.Unauthorized).ConfigureAwait(false);
                     return;
@@ -1008,13 +1099,17 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         _connectionLifecycleSem.Dispose();
     }
 
-    private async Task ClientHealthCheckAsync(CancellationToken ct)
+    private async Task ClientHealthCheckAsync(
+        TransportHandle transport,
+        ApiConnectionSession session,
+        CancellationToken ct)
     {
         try
         {
             while (!ct.IsCancellationRequested)
             {
-                if (_lightlessHub is null)
+                if (!ReferenceEquals(transport, _transport)
+                    || !ReferenceEquals(session, ConnectionSession))
                 {
                     break;
                 }
@@ -1022,11 +1117,17 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                 await Task.Delay(TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
                 Logger.LogDebug("Checking Client Health State");
 
-                bool requireReconnect = await RefreshTokenAsync(ct).ConfigureAwait(false);
+                bool requireReconnect = await RefreshTokenAsync(transport, ct).ConfigureAwait(false);
 
                 if (requireReconnect) break;
 
-                _ = await CheckClientHealth().ConfigureAwait(false);
+                if (!ReferenceEquals(transport, _transport)
+                    || !ReferenceEquals(session, ConnectionSession))
+                {
+                    break;
+                }
+
+                _ = await CheckClientHealthAsync(session, ct).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -1218,7 +1319,8 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         HubConnection hub,
         CancellationToken cancellationToken)
     {
-        await _pairManager.WaitForPendingRuntimeCleanupAsync(cancellationToken).ConfigureAwait(false);
+        await _pairManager.WaitForPendingRuntimeCleanupAsync(cancellationToken)
+            .ConfigureAwait(false);
         _pairManager.BeginBootstrapOnlineBuffering();
         try
         {
@@ -1230,7 +1332,9 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             var onlinePairsTask = hub.InvokeCoreAsync<List<OnlineUserIdentDto>>(
                 nameof(UserGetOnlinePairs), [censusData], cancellationToken);
 
-            await Task.WhenAll(groupsTask, pairedClientsTask, onlinePairsTask).ConfigureAwait(false);
+            await Task.WhenAll(groupsTask, pairedClientsTask, onlinePairsTask)
+                .WaitAndObserveAsync(cancellationToken)
+                .ConfigureAwait(false);
 
             var groups = await groupsTask.ConfigureAwait(false);
             var pairedClients = await pairedClientsTask.ConfigureAwait(false);
@@ -1329,9 +1433,11 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             RecordFailure(failure.Status, "Reconnect rejected: Unauthorized");
             Mediator.Publish(new DisconnectedMessage());
             ServerState = ServerState.Unauthorized;
-            if (_serverManager.CurrentServer.UseOAuth2)
+            if (transport.Identifier.UseOAuth2)
             {
-                _serverManager.InvalidateOAuthSession(_serverManager.CurrentServer);
+                _serverManager.TryInvalidateOAuthSession(
+                    transport.Server,
+                    transport.Identifier.SecretKeyOrOAuth);
             }
             return;
         }
@@ -1378,6 +1484,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         try
         {
             var connectionDto = await hub.InvokeCoreAsync<ConnectionDto>(nameof(GetConnectionDto), [], attemptToken)
+                .WaitAndObserveAsync(attemptToken)
                 .ConfigureAwait(false);
             attemptToken.ThrowIfCancellationRequested();
 
@@ -1427,17 +1534,17 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         ServerState = ServerState.Reconnecting;
         Logger.LogWarning(arg, "Connection closed... Reconnecting");
         Mediator.Publish(new EventMessage(new Services.Events.Event(nameof(ApiController), Services.Events.EventSeverity.Warning,
-            $"Connection interrupted, reconnecting to {_serverManager.CurrentServer.ServerName}")));
+            $"Connection interrupted, reconnecting to {transport.Server.ServerName}")));
 
     }
 
-    private async Task<bool> RefreshTokenAsync(CancellationToken ct)
+    private async Task<bool> RefreshTokenAsync(TransportHandle transport, CancellationToken ct)
     {
         bool requireReconnect = false;
         try
         {
-            var token = await _tokenProvider.GetOrUpdateToken(ct).ConfigureAwait(false);
-            if (!string.Equals(token, _lastUsedToken, StringComparison.Ordinal))
+            var token = await _tokenProvider.GetOrUpdateToken(transport.Identifier, ct).ConfigureAwait(false);
+            if (!string.Equals(token, transport.AccessToken, StringComparison.Ordinal))
             {
                 Logger.LogDebug("Reconnecting due to updated token");
 
@@ -1464,9 +1571,11 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             else if (action == TokenRefreshFailureAction.StopUnauthorized)
             {
                 AuthFailureMessage = (ex as LightlessAuthFailureException)?.Reason ?? string.Empty;
-                if (_serverManager.CurrentServer.UseOAuth2)
+                if (transport.Identifier.UseOAuth2)
                 {
-                    _serverManager.InvalidateOAuthSession(_serverManager.CurrentServer);
+                    _serverManager.TryInvalidateOAuthSession(
+                        transport.Server,
+                        transport.Identifier.SecretKeyOrOAuth);
                 }
 
                 await StopConnectionAsync(ServerState.Unauthorized).ConfigureAwait(false);
@@ -1516,7 +1625,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         await _hubFactory.DisposeAsync(transport.Hub).ConfigureAwait(false);
 
         Mediator.Publish(new EventMessage(new Services.Events.Event(nameof(ApiController), Services.Events.EventSeverity.Informational,
-            $"Stopping existing connection to {_serverManager.CurrentServer.ServerName}")));
+            $"Stopping existing connection to {transport.Server.ServerName}")));
 
         if (_healthCheckTokenSource != null)
         {
@@ -1536,7 +1645,8 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     {
         lock (_connectionLock)
         {
-            if (cancellationToken.IsCancellationRequested)
+            if (cancellationToken.IsCancellationRequested
+                || !ReferenceEquals(transport.Server, _serverManager.CurrentServer))
                 return false;
 
             _transport = transport;
@@ -1554,6 +1664,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         {
             if (cancellationToken.IsCancellationRequested
                 || !ReferenceEquals(transport, _transport)
+                || !ReferenceEquals(transport.Server, _serverManager.CurrentServer)
                 || transport.Hub.State != HubConnectionState.Connected
                 || !ServiceUrisEqual(transport.ServiceUri, _serverManager.CurrentApiUrl))
             {
@@ -1563,7 +1674,9 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             session = new ApiConnectionSession(
                 transport.Hub,
                 transport.ServiceUri,
-                connectionDto);
+                connectionDto,
+                transport.Server,
+                transport.Identifier);
             _connectionSession = session;
             _connectionDto = connectionDto;
             ServerState = ServerState.Connected;
@@ -1838,6 +1951,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     private void ActivateInboundCallbacks(TransportHandle transport)
     {
         ConnectionInboundCallbackScope? scope;
+        ApiConnectionSession? session;
         lock (_connectionLock)
         {
             if (!ReferenceEquals(transport, _transport))
@@ -1846,9 +1960,10 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             }
 
             scope = transport.Callbacks;
+            session = _connectionSession;
         }
 
-        if (scope is null)
+        if (scope is null || session is null)
         {
             return;
         }
@@ -1859,7 +1974,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         _healthCheckTokenSource?.Cancel();
         _healthCheckTokenSource?.Dispose();
         _healthCheckTokenSource = new CancellationTokenSource();
-        _ = ClientHealthCheckAsync(_healthCheckTokenSource.Token);
+        _ = ClientHealthCheckAsync(transport, session, _healthCheckTokenSource.Token);
     }
 
     private void ExecuteInboundCallback(ConnectionInboundCallbackScope? scope, Action action)

@@ -15,42 +15,25 @@ internal sealed class ProfileMediaClient
     private const string RoutePrefix = "profile-media";
     private const int MaxFramePayloadBytes = 64 * 1024;
     private const int MaxErrorResponseBytes = 16 * 1024;
+    private const string ServiceChangedMessage = "The active Lightless service changed. Please try again.";
 
     private readonly HttpClient _httpClient;
-    private readonly Func<CancellationToken, Task<string?>> _getToken;
-    private readonly Func<bool> _isConnected;
-    private readonly Func<ProfileMediaCapabilitiesDto?> _getCapabilities;
-    private readonly Func<Uri> _getBaseUri;
+    private readonly TokenProvider _tokenProvider;
+    private readonly ApiController _apiController;
 
     public ProfileMediaClient(
         HttpClient httpClient,
         TokenProvider tokenProvider,
-        ServerConfigurationManager serverManager,
         ApiController apiController)
-        : this(
-            httpClient,
-            tokenProvider.GetOrUpdateToken,
-            () => apiController.IsConnected,
-            () => apiController.ServerCapabilities.ProfileMedia,
-            () => ResolveBaseUri(serverManager.CurrentApiUrl))
-    {
-    }
-
-    internal ProfileMediaClient(
-        HttpClient httpClient,
-        Func<CancellationToken, Task<string?>> getToken,
-        Func<bool> isConnected,
-        Func<ProfileMediaCapabilitiesDto?> getCapabilities,
-        Func<Uri> getBaseUri)
     {
         _httpClient = httpClient;
-        _getToken = getToken;
-        _isConnected = isConnected;
-        _getCapabilities = getCapabilities;
-        _getBaseUri = getBaseUri;
+        _tokenProvider = tokenProvider;
+        _apiController = apiController;
     }
 
-    public string? UnavailableReason => GetUnavailableReason(_isConnected(), _getCapabilities());
+    public string? UnavailableReason => GetUnavailableReason(
+        _apiController.IsConnected,
+        _apiController.ServerCapabilities.ProfileMedia);
 
     public Task UploadUserImageAsync(
         ProfileImageKind kind,
@@ -107,19 +90,26 @@ internal sealed class ProfileMediaClient
         CancellationToken cancellationToken)
     {
         RequireCapabilities();
+        ProfileMediaRequestContext context = CreateRequestContext(
+            $"{RoutePrefix}/user/frames/{GetFrameSlot(kind)}");
+        using CancellationTokenSource requestCts = CreateRequestCancellation(context, cancellationToken);
+        CancellationToken requestToken = requestCts.Token;
         using HttpRequestMessage request = new(
             HttpMethod.Get,
-            BuildUri($"{RoutePrefix}/user/frames/{GetFrameSlot(kind)}"));
-        using HttpResponseMessage response = await SendAsync(request, cancellationToken).ConfigureAwait(false);
+            context.Uri);
+        using HttpResponseMessage response = await SendAsync(request, context, requestToken).ConfigureAwait(false);
         if (response.StatusCode == System.Net.HttpStatusCode.NoContent)
             return null;
 
         await using Stream stream = await response.Content
-            .ReadAsStreamAsync(cancellationToken)
+            .ReadAsStreamAsync(requestToken)
             .ConfigureAwait(false);
         byte[] payload = await ImageAssetLoader
-            .ReadBoundedAsync(stream, MaxFramePayloadBytes, cancellationToken)
+            .ReadBoundedAsync(stream, MaxFramePayloadBytes, requestToken)
             .ConfigureAwait(false);
+        if (!IsCurrent(context))
+            throw new ProfileMediaRequestException(ServiceChangedMessage);
+
         try
         {
             return JsonSerializer.Deserialize<ProfileFrameDto>(payload, JsonSerializerOptions.Web)
@@ -193,8 +183,8 @@ internal sealed class ProfileMediaClient
 
     private ProfileMediaCapabilitiesDto RequireCapabilities()
     {
-        ProfileMediaCapabilitiesDto? capabilities = _getCapabilities();
-        string? unavailableReason = GetUnavailableReason(_isConnected(), capabilities);
+        ProfileMediaCapabilitiesDto? capabilities = _apiController.ServerCapabilities.ProfileMedia;
+        string? unavailableReason = GetUnavailableReason(_apiController.IsConnected, capabilities);
         if (unavailableReason is not null)
             throw new ProfileMediaRequestException(unavailableReason);
 
@@ -209,14 +199,16 @@ internal sealed class ProfileMediaClient
         CancellationToken cancellationToken)
     {
         RequireCapabilities();
-        using HttpRequestMessage request = new(method, BuildUri(path))
+        ProfileMediaRequestContext context = CreateRequestContext(path);
+        using CancellationTokenSource requestCts = CreateRequestCancellation(context, cancellationToken);
+        using HttpRequestMessage request = new(method, context.Uri)
         {
             Content = content,
         };
         if (contentType is not null)
             request.Content!.Headers.ContentType = new MediaTypeHeaderValue(contentType);
 
-        using HttpResponseMessage response = await SendAsync(request, cancellationToken).ConfigureAwait(false);
+        using HttpResponseMessage response = await SendAsync(request, context, requestCts.Token).ConfigureAwait(false);
     }
 
     private async Task SendBytesWithoutResponseAsync(
@@ -232,22 +224,37 @@ internal sealed class ProfileMediaClient
 
     private async Task<HttpResponseMessage> SendAsync(
         HttpRequestMessage request,
+        ProfileMediaRequestContext context,
         CancellationToken cancellationToken)
     {
-        string? token = await _getToken(cancellationToken).ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(token))
-            throw new ProfileMediaRequestException("Lightless authentication is unavailable.");
+        if (!IsCurrent(context))
+            throw new ProfileMediaRequestException(ServiceChangedMessage);
+
+        var token = await _tokenProvider
+            .GetOrUpdateToken(context.Session.Identifier, cancellationToken)
+            .ConfigureAwait(false);
+        if (!IsCurrent(context))
+            throw new ProfileMediaRequestException(ServiceChangedMessage);
 
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         HttpResponseMessage response = await _httpClient
             .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
             .ConfigureAwait(false);
+        if (!IsCurrent(context))
+        {
+            response.Dispose();
+            throw new ProfileMediaRequestException(ServiceChangedMessage);
+        }
+
         if (response.IsSuccessStatusCode)
             return response;
 
         using (response)
         {
             string? serverMessage = await TryReadErrorAsync(response, cancellationToken).ConfigureAwait(false);
+            if (!IsCurrent(context))
+                throw new ProfileMediaRequestException(ServiceChangedMessage);
+
             string message = serverMessage ?? GetStatusError(response);
             throw new ProfileMediaRequestException(message);
         }
@@ -299,8 +306,27 @@ internal sealed class ProfileMediaClient
             _ => $"Profile media request failed ({(int)response.StatusCode} {response.ReasonPhrase ?? response.StatusCode.ToString()}).",
         };
 
-    private Uri BuildUri(string path)
-        => new(_getBaseUri(), path);
+    private ProfileMediaRequestContext CreateRequestContext(string path)
+    {
+        ApiConnectionSession? session = _apiController.ConnectionSession;
+        if (session is null)
+            throw new ProfileMediaRequestException("Lightless is not connected.");
+
+        var context = new ProfileMediaRequestContext(
+            new Uri(ResolveBaseUri(session.Identifier.ApiUrl), path),
+            session);
+        return IsCurrent(context)
+            ? context
+            : throw new ProfileMediaRequestException(ServiceChangedMessage);
+    }
+
+    private bool IsCurrent(ProfileMediaRequestContext context)
+        => _apiController.IsCurrentConnectionSession(context.Session);
+
+    private static CancellationTokenSource CreateRequestCancellation(
+        ProfileMediaRequestContext context,
+        CancellationToken cancellationToken)
+        => CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, context.Session.Lifetime);
 
     private static Uri ResolveBaseUri(string serverUri)
     {
@@ -335,4 +361,8 @@ internal sealed class ProfileMediaClient
 
         return Uri.EscapeDataString(group.GID);
     }
+
+    private readonly record struct ProfileMediaRequestContext(
+        Uri Uri,
+        ApiConnectionSession Session);
 }
