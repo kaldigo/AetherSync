@@ -482,7 +482,7 @@ public partial class CompactUi
             true,
             group.Group.GroupUserPermissions.IsPaused(),
             true,
-            false,
+            true,
             CompactSortButtonKind.None,
             FormatFolderCount(onlineCount),
             FormatFolderCountTooltip(onlineCount, group.AllEntries.Count),
@@ -675,7 +675,7 @@ public partial class CompactUi
 
         var labelStart = ImGui.GetCursorPosX();
         var rightSide = DrawCompactFolderRight(row, ref suppressRowClick);
-        return DrawCompactFolderLabel(row, labelStart, rightSide);
+        return DrawCompactFolderLabel(row, labelStart, rightSide, ref suppressRowClick);
     }
 
     private void DrawCompactFolderLeft(CompactFolderRow row, ref bool suppressRowClick)
@@ -1087,20 +1087,27 @@ public partial class CompactUi
         return entries.Count > 0;
     }
 
-    private bool DrawCompactFolderLabel(CompactFolderRow row, float labelStart, float rightSide)
+    private bool DrawCompactFolderLabel(
+        CompactFolderRow row,
+        float labelStart,
+        float rightSide,
+        ref bool suppressRowClick)
     {
         Vector4? folderColor = row.FolderColor is { } packed ? ImGui.ColorConvertU32ToFloat4(packed) : null;
 
         if (row.Kind is CompactFolderKind.SyncshellGroup && row.Group is not null)
         {
-            return _idDisplayHandler.DrawGroupText(
+            var rightClickHandled = _idDisplayHandler.DrawGroupText(
                 row.Group,
                 row.LabelUsesMonoFont,
                 row.Label,
                 labelStart,
                 MathF.Max(rightSide - labelStart, 0f),
+                out var labelOwnsInput,
                 folderColor,
                 allowInput: IsCompactPairListInputEnabled);
+            suppressRowClick |= labelOwnsInput;
+            return rightClickHandled;
         }
 
         ImGui.SameLine(labelStart);
