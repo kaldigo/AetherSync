@@ -236,7 +236,7 @@ public partial class ApiController
         {
             lock (_connectionLock)
             {
-                if (!ReferenceEquals(session, _connectionSession))
+                if (!ReferenceEquals(session, ConnectionSession))
                     return;
             }
 

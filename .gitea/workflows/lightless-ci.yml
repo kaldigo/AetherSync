@@ -73,6 +73,7 @@ jobs:
           --configuration Release
           --no-restore
           -p:Platform=x64
+          -p:SkipLightlessSyncTests=false
           -m:3
 
       - name: Publish plugin

@@ -6,7 +6,6 @@ using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.Mediator;
 using LightlessSync.WebAPI.Files.Models;
 using LightlessSync.WebAPI.SignalR;
-using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Diagnostics;
@@ -55,10 +54,10 @@ internal sealed record FileTransferServerList(
     FileTransferConnection Connection,
     IReadOnlyList<string> Servers);
 
-public class FileTransferOrchestrator : DisposableMediatorSubscriberBase, IHostedService
+public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
 {
     private readonly ConcurrentDictionary<Guid, TaskCompletionSource> _downloadReady = new();
-    private readonly Lazy<ApiController> _apiController;
+    private readonly ApiConnectionSessionSource _connectionSessionSource;
     private readonly HttpClient _httpClient;
     private readonly LightlessConfigService _lightlessConfig;
     private readonly List<FileTransfer> _forbiddenTransfers = [];
@@ -77,18 +76,19 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase, IHoste
         LightlessConfigService lightlessConfig,
         LightlessMediator mediator,
         TokenProvider tokenProvider,
-        Lazy<ApiController> apiController,
+        ApiConnectionSessionSource connectionSessionSource,
         HttpClient httpClient) : base(logger, mediator)
     {
         _lightlessConfig = lightlessConfig;
         _tokenProvider = tokenProvider;
-        _apiController = apiController;
+        _connectionSessionSource = connectionSessionSource;
         _httpClient = httpClient;
 
         Logger.LogInformation("QUIC/h3 supported by runtime: {supported}", System.Net.Quic.QuicConnection.IsSupported);
 
         _downloadScheduler = new DownloadTransferScheduler(ConfiguredParallelDownloads);
 
+        _connectionSessionSource.Subscribe(SetConnectionSession);
         Mediator.Subscribe<DownloadReadyMessage>(this, msg => GetDownloadReadySignal(msg.RequestId).TrySetResult());
     }
 
@@ -501,24 +501,6 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase, IHoste
         }
     }
 
-    public Task StartAsync(CancellationToken cancellationToken)
-    {
-        _apiController.Value.SubscribeConnectionSession(SetConnectionSession);
-        return Task.CompletedTask;
-    }
-
-    public Task StopAsync(CancellationToken cancellationToken)
-    {
-        UnsubscribeConnectionSession();
-        return Task.CompletedTask;
-    }
-
-    private void UnsubscribeConnectionSession()
-    {
-        if (_apiController.IsValueCreated)
-            _apiController.Value.UnsubscribeConnectionSession(SetConnectionSession);
-    }
-
     private void SetConnectionSession(ApiConnectionSession? session)
     {
         FileTransferConnection? connection = null;
@@ -536,7 +518,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase, IHoste
 
     private bool IsCurrentConnection(FileTransferConnection connection)
         => ReferenceEquals(connection, Volatile.Read(ref _connection))
-            && _apiController.Value.IsCurrentConnectionSession(connection.Session);
+            && _connectionSessionSource.IsCurrent(connection.Session);
 
     private void RecordNegotiatedProtocol(HttpRequestMessage request, HttpResponseMessage response)
     {
@@ -583,7 +565,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase, IHoste
     {
         if (disposing)
         {
-            UnsubscribeConnectionSession();
+            _connectionSessionSource.Unsubscribe(SetConnectionSession);
             _downloadScheduler.Dispose();
         }
 

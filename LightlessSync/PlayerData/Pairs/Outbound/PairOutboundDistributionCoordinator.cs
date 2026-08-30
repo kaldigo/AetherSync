@@ -19,12 +19,6 @@ internal interface IPairOutboundRecipientSource
     void CollectVisibleOutboundRecipients(Dictionary<string, PairOutboundRecipientState> destination);
 }
 
-internal interface IApiConnectionSessionSource
-{
-    void Subscribe(Action<ApiConnectionSession?> subscriber);
-    void Unsubscribe(Action<ApiConnectionSession?> subscriber);
-}
-
 /// <summary>
 /// Coordinates sending the desired character snapshot to all visible pairs. We track the set
 /// of eligible recipients and which snapshots have been successfully sent to each recipient.

@@ -3,6 +3,7 @@ using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto;
 using LightlessSync.API.Dto.User;
 using LightlessSync.LightlessConfiguration;
+using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Integrations;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
@@ -478,9 +479,16 @@ namespace LightlessSync.Tests
 
             public static ApiConnectionSession CreateSession(string name)
             {
-                var hub = new HubConnectionBuilder().WithUrl($"http://localhost/{name}").Build();
-                return new ApiConnectionSession(hub, $"http://localhost/{name}",
-                    new ConnectionDto(new UserData("self", "Self")));
+                var serviceUri = $"http://localhost/{name}";
+                var hub = new HubConnectionBuilder().WithUrl(serviceUri).Build();
+                var server = new ServerStorage { ServerUri = serviceUri };
+                var identifier = new JwtIdentifier(serviceUri, "character", string.Empty, "secret", UseOAuth2: false);
+                return new ApiConnectionSession(
+                    hub,
+                    serviceUri,
+                    new ConnectionDto(new UserData("self", "Self")),
+                    server,
+                    identifier);
             }
         }
 

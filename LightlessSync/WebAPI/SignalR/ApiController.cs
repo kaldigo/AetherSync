@@ -27,7 +27,7 @@ using System.Threading.Channels;
 namespace LightlessSync.WebAPI;
 
 #pragma warning disable MA0040
-public sealed partial class ApiController : DisposableMediatorSubscriberBase, ILightlessHub, IApiConnectionSessionSource
+public sealed partial class ApiController : DisposableMediatorSubscriberBase, ILightlessHub
 {
     private enum InboundRouteKind
     {
@@ -167,6 +167,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     private readonly PairManager _pairManager;
     private readonly PairPauseService _pauseService;
     private readonly ServerConfigurationManager _serverManager;
+    private readonly ApiConnectionSessionSource _connectionSessionSource;
     private readonly TokenProvider _tokenProvider;
     private readonly LightlessConfigService _lightlessConfigService;
     private readonly Channel<InboundDispatchItem> _inboundDispatchChannel = Channel.CreateUnbounded<InboundDispatchItem>(new UnboundedChannelOptions()
@@ -187,7 +188,6 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     private readonly Task[] _inboundWorkerTasks;
     private readonly ManualResetEventSlim _inboundDispatchEnabled = new(initialState: true);
     private CancellationTokenSource? _activeConnectionOperationCts;
-    private ApiConnectionSession? _connectionSession;
     private ConnectionDto? _connectionDto;
     private bool _doNotNotifyOnNextInfo = false;
     private CancellationTokenSource? _healthCheckTokenSource = new();
@@ -206,7 +206,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
     public ApiController(ILogger<ApiController> logger, HubFactory hubFactory, DalamudUtilService dalamudUtil,
         PairManager pairManager, PairPauseService pauseService, ServerConfigurationManager serverManager, LightlessMediator mediator,
-        TokenProvider tokenProvider, LightlessConfigService lightlessConfigService,
+        ApiConnectionSessionSource connectionSessionSource, TokenProvider tokenProvider, LightlessConfigService lightlessConfigService,
         NotificationService lightlessNotificationService) : base(logger, mediator)
     {
         _hubFactory = hubFactory;
@@ -214,6 +214,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         _pairManager = pairManager;
         _pauseService = pauseService;
         _serverManager = serverManager;
+        _connectionSessionSource = connectionSessionSource;
         _tokenProvider = tokenProvider;
         _lightlessConfigService = lightlessConfigService;
         _inboundShards = [.. _pairInboundShards, .. _groupInboundShards];
@@ -269,35 +270,10 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     /// OperationCanceledException, if the underlying connection is replaced
     /// or disconnected.
     /// </summary>
-    internal ApiConnectionSession? ConnectionSession
-    {
-        get
-        {
-            lock (_connectionLock)
-                return _connectionSession;
-        }
-    }
+    internal ApiConnectionSession? ConnectionSession => _connectionSessionSource.Current;
 
     internal bool IsCurrentConnectionSession(ApiConnectionSession session)
-    {
-        lock (_connectionLock)
-        {
-            return ReferenceEquals(session, _connectionSession)
-                && ReferenceEquals(session.Server, _serverManager.CurrentServer)
-                && !session.Lifetime.IsCancellationRequested
-                && TokenProvider.IsIdentifierCurrentForServer(session.Identifier, session.Server);
-        }
-    }
-
-    void IApiConnectionSessionSource.Subscribe(Action<ApiConnectionSession?> subscriber)
-    {
-        SubscribeConnectionSession(subscriber);
-    }
-
-    void IApiConnectionSessionSource.Unsubscribe(Action<ApiConnectionSession?> subscriber)
-    {
-        UnsubscribeConnectionSession(subscriber);
-    }
+        => _connectionSessionSource.IsCurrent(session);
 
     public bool IsCurrentVersion => (Assembly.GetExecutingAssembly().GetName().Version ?? new Version(0, 0, 0, 0)) >= (_connectionDto?.CurrentClientVersion ?? new Version(0, 0, 0, 0));
 
@@ -388,8 +364,6 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     public string UID => _connectionDto?.User.UID ?? string.Empty;
 
     public event Action? OnConnected;
-    private readonly List<Action<ApiConnectionSession?>> _connectionSessionSubscribers = [];
-
     /// <summary>
     /// Subscribe to the current and new ApiConnectionSession. subscriber will be *immediately invoked*
     /// with either the current session (if one is ready) or null if not. subscriber will also be invoked
@@ -402,19 +376,10 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     /// and have HandleSession get invoked *as part of that statement*.
     /// </summary>
     internal void SubscribeConnectionSession(Action<ApiConnectionSession?> subscriber)
-    {
-        lock (_connectionLock)
-        {
-            _connectionSessionSubscribers.Add(subscriber);
-            subscriber(_connectionSession);
-        }
-    }
+        => _connectionSessionSource.Subscribe(subscriber);
 
     internal void UnsubscribeConnectionSession(Action<ApiConnectionSession?> subscriber)
-    {
-        lock (_connectionLock)
-            _connectionSessionSubscribers.Remove(subscriber);
-    }
+        => _connectionSessionSource.Unsubscribe(subscriber);
 
     public async Task<bool> CheckClientHealth()
     {
@@ -480,7 +445,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             cancellationToken).ConfigureAwait(false);
         lock (_connectionLock)
         {
-            if (ReferenceEquals(_connectionSession, session))
+            if (ReferenceEquals(ConnectionSession, session))
                 _zoneChatChannels = channels;
         }
 
@@ -497,7 +462,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             cancellationToken).ConfigureAwait(false);
         lock (_connectionLock)
         {
-            if (ReferenceEquals(_connectionSession, session))
+            if (ReferenceEquals(ConnectionSession, session))
                 _groupChatChannels = channels;
         }
 
@@ -542,11 +507,10 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
                 operationCts = new CancellationTokenSource();
                 _activeConnectionOperationCts = operationCts;
-                endedSession = _connectionSession;
+                endedSession = ConnectionSession;
                 endedSession?.End();
-                _connectionSession = null;
                 if (endedSession is not null)
-                    PublishConnectionSessionLocked(session: null);
+                    _connectionSessionSource.SetCurrent(session: null);
             }
 
             if (endedSession is not null && retiredReason != ConnectionDisconnectReason.PluginUnload)
@@ -1661,10 +1625,9 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                 connectionDto,
                 transport.Server,
                 transport.Identifier);
-            _connectionSession = session;
             _connectionDto = connectionDto;
             ServerState = ServerState.Connected;
-            PublishConnectionSessionLocked(session);
+            _connectionSessionSource.SetCurrent(session);
         }
 
         return true;
@@ -1682,13 +1645,12 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                     return false;
 
                 origin.RetireCallbacks();
-                endedSession = _connectionSession;
+                endedSession = ConnectionSession;
                 endedSession?.End();
-                _connectionSession = null;
                 _activeConnectionOperationCts?.Cancel();
                 _activeConnectionOperationCts = null;
                 if (endedSession is not null)
-                    PublishConnectionSessionLocked(null);
+                    _connectionSessionSource.SetCurrent(null);
             }
 
             if (endedSession is not null)
@@ -1698,23 +1660,6 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         finally
         {
             _inboundExecutionLock.ExitWriteLock();
-        }
-    }
-
-    // We use the same lock for session changes and these subscriptions, so downstream
-    // subscribers don't need to worry about event ordering shenanigans.
-    private void PublishConnectionSessionLocked(ApiConnectionSession? session)
-    {
-        foreach (var subscriber in _connectionSessionSubscribers)
-        {
-            try
-            {
-                subscriber(session);
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError(ex, "API session subscriber failed");
-            }
         }
     }
 
@@ -1944,7 +1889,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             }
 
             scope = transport.Callbacks;
-            session = _connectionSession;
+            session = ConnectionSession;
         }
 
         if (scope is null || session is null)

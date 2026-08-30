@@ -119,6 +119,7 @@ internal static class PluginHostFactory
         services.AddSingleton<FileCacheManager>();
         services.AddSingleton<CacheSizeTracker>();
         services.AddSingleton<ServerConfigurationManager>();
+        services.AddSingleton<ApiConnectionSessionSource>();
         services.AddSingleton<Services.OAuth.OAuth2TokenInspector>();
         services.AddSingleton<Services.OAuth.OAuth2CapabilityProbe>();
         services.AddSingleton<Services.OAuth.OAuth2SignInCoordinator>();
@@ -169,7 +170,7 @@ internal static class PluginHostFactory
         services.AddSingleton<PairOutboundDispatchRules>();
         services.AddSingleton<LocalCharacterDataSnapshotStore>();
         services.AddSingleton<IPairOutboundRecipientSource>(sp => sp.GetRequiredService<PairManager>());
-        services.AddSingleton<IApiConnectionSessionSource>(sp => sp.GetRequiredService<ApiController>());
+        services.AddSingleton<IApiConnectionSessionSource>(sp => sp.GetRequiredService<ApiConnectionSessionSource>());
         services.AddSingleton<ILocalCharacterDataSnapshotProvider>(sp =>
             sp.GetRequiredService<LocalCharacterDataSnapshotStore>());
         services.AddSingleton<GameObjectHandlerFactory>();
@@ -496,7 +497,6 @@ internal static class PluginHostFactory
 #endif
         // begin cache loading before synchronous hook initialization
         services.AddHostedService(sp => sp.GetRequiredService<FileCacheManager>());
-        services.AddHostedService(sp => sp.GetRequiredService<FileTransferOrchestrator>());
         services.AddHostedService(sp => sp.GetRequiredService<ConfigurationSaveService>());
         services.AddHostedService(sp => sp.GetRequiredService<ActorObjectService>());
         services.AddHostedService(sp => sp.GetRequiredService<DrawObjectTrackingService>());

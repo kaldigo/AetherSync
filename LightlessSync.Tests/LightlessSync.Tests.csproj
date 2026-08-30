@@ -9,18 +9,15 @@
         <LangVersion>latest</LangVersion>
         <IsTestProject>true</IsTestProject>
         <IsPackable>false</IsPackable>
+        <SkipLightlessSyncTests Condition="'$(SkipLightlessSyncTests)' == ''">false</SkipLightlessSyncTests>
     </PropertyGroup>
 
-
-    <PropertyGroup>
-        <!-- Default to skipping this test project during regular builds. Set SkipLightlessSyncTests=false to re-enable. -->
-        <SkipLightlessSyncTests Condition="'$(SkipLightlessSyncTests)'==''">true</SkipLightlessSyncTests>
-    </PropertyGroup>
-
-    <Target Name="SkipLightlessSyncTestsTarget" BeforeTargets="CoreCompile" Condition="'$(SkipLightlessSyncTests)'=='true'">
-        <Message Text="Skipping LightlessSync.Tests build because SkipLightlessSyncTests=true" Importance="High" />
+    <Target Name="SkipLightlessSyncTestsTarget"
+            BeforeTargets="CoreCompile"
+            Condition="'$(SkipLightlessSyncTests)' == 'true'">
+        <Message Text="Skipping LightlessSync.Tests compilation because SkipLightlessSyncTests=true" Importance="High" />
         <ItemGroup>
-            <Compile Remove="**\*.cs" />
+            <Compile Remove="**/*.cs" />
         </ItemGroup>
     </Target>
 
