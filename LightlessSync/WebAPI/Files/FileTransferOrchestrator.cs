@@ -16,11 +16,48 @@ using System.Net.Sockets;
 
 namespace LightlessSync.WebAPI.Files;
 
+internal sealed record FileTransferConnection(
+    ApiConnectionSession Session,
+    Uri FilesCdnUri,
+    FileTransferCapabilitySnapshot Capabilities)
+{
+    internal Guid Id { get; } = Guid.NewGuid();
+}
+
+internal sealed record FileTransferCapabilitySnapshot(
+    bool SupportsAscfUpload,
+    bool SupportsAscfDownload,
+    bool SupportsAscfResume,
+    bool SupportsAscfChunkUpload,
+    int AscfUploadChunkSizeBytes,
+    long MaxUploadSizeBytes,
+    bool SupportsXubc7DerivedDownload,
+    string Xubc7DerivedProfile)
+{
+    internal static FileTransferCapabilitySnapshot Empty { get; } = Create(null);
+
+    internal static FileTransferCapabilitySnapshot Create(FileTransferCapabilitiesDto? capabilities)
+        => new(
+            capabilities?.SupportsAscfUpload ?? false,
+            capabilities?.SupportsAscfDownload ?? false,
+            capabilities?.SupportsAscfResume ?? false,
+            capabilities?.SupportsAscfChunkUpload ?? false,
+            capabilities?.AscfUploadChunkSizeBytes ?? 0,
+            capabilities?.MaxUploadSizeBytes ?? 0,
+            capabilities?.SupportsXubc7DerivedDownload ?? false,
+            string.IsNullOrWhiteSpace(capabilities?.Xubc7DerivedProfile)
+                ? LightlessFiles.DerivedXubc7DefaultProfile
+                : capabilities.Xubc7DerivedProfile);
+}
+
+internal sealed record FileTransferServerList(
+    FileTransferConnection Connection,
+    IReadOnlyList<string> Servers);
+
 public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
 {
     private readonly ConcurrentDictionary<Guid, TaskCompletionSource> _downloadReady = new();
     private readonly ApiController _apiController;
-    private readonly FileTransferCapabilitiesDto _emptyFileTransfers = new();
     private readonly HttpClient _httpClient;
     private readonly LightlessConfigService _lightlessConfig;
     private readonly List<FileTransfer> _forbiddenTransfers = [];
@@ -30,7 +67,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
 
     private readonly DownloadTransferScheduler _downloadScheduler;
     private readonly ConcurrencyMetrics _downloadSlotMetrics = new();
-    private ApiConnectionSession? _session;
+    private FileTransferConnection? _connection;
 
     private int CurrentlyUsedDownloadSlots => _downloadScheduler.UsedSlots;
 
@@ -58,19 +95,17 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// <summary>
     /// Files CDN Uri from server
     /// </summary>
-    public Uri? FilesCdnUri => Volatile.Read(ref _session)?.Connection.ServerInfo.FileServerAddress;
-    public FileTransferCapabilitiesDto FileTransfers
-        => Volatile.Read(ref _session)?.Connection.ServerCapabilities?.FileTransfers ?? _emptyFileTransfers;
-    public bool SupportsAscfUpload => FileTransfers.SupportsAscfUpload;
-    public bool SupportsAscfDownload => FileTransfers.SupportsAscfDownload;
-    public bool SupportsAscfResume => FileTransfers.SupportsAscfResume;
-    public bool SupportsAscfChunkUpload => FileTransfers.SupportsAscfChunkUpload;
-    public int AscfUploadChunkSizeBytes => FileTransfers.AscfUploadChunkSizeBytes;
-    public long MaxUploadSizeBytes => FileTransfers.MaxUploadSizeBytes;
-    public bool SupportsXubc7DerivedDownload => FileTransfers.SupportsXubc7DerivedDownload;
-    public string Xubc7DerivedProfile => string.IsNullOrWhiteSpace(FileTransfers.Xubc7DerivedProfile)
-        ? LightlessFiles.DerivedXubc7DefaultProfile
-        : FileTransfers.Xubc7DerivedProfile;
+    public Uri? FilesCdnUri => Volatile.Read(ref _connection)?.FilesCdnUri;
+    private FileTransferCapabilitySnapshot CurrentCapabilities
+        => Volatile.Read(ref _connection)?.Capabilities ?? FileTransferCapabilitySnapshot.Empty;
+    public bool SupportsAscfUpload => CurrentCapabilities.SupportsAscfUpload;
+    public bool SupportsAscfDownload => CurrentCapabilities.SupportsAscfDownload;
+    public bool SupportsAscfResume => CurrentCapabilities.SupportsAscfResume;
+    public bool SupportsAscfChunkUpload => CurrentCapabilities.SupportsAscfChunkUpload;
+    public int AscfUploadChunkSizeBytes => CurrentCapabilities.AscfUploadChunkSizeBytes;
+    public long MaxUploadSizeBytes => CurrentCapabilities.MaxUploadSizeBytes;
+    public bool SupportsXubc7DerivedDownload => CurrentCapabilities.SupportsXubc7DerivedDownload;
+    public string Xubc7DerivedProfile => CurrentCapabilities.Xubc7DerivedProfile;
 
     public int ForbiddenTransferCount
     {
@@ -87,6 +122,10 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// Is the FileTransferOrchestrator initialized
     /// </summary>
     public bool IsInitialized => FilesCdnUri != null;
+
+    internal FileTransferConnection GetConnection()
+        => Volatile.Read(ref _connection)
+            ?? throw new InvalidOperationException("File transfer connection is unavailable");
 
     /// <summary>
     /// Configured parallel downloads in settings (ParallelDownloads)
@@ -286,15 +325,15 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// <param name="uri">Uri for the request</param>
     /// <param name="ct">Cancellation Token</param>
     /// <param name="httpCompletionOption">Enum of HttpCollectionOption</param>
-    /// <param name="authenticate">whether to include bearer authentication</param>
+    /// <param name="connection">connection that owns the request</param>
     /// <param name="configure">optional request configuration</param>
     /// <returns>HTTP response</returns>
-    public Task<HttpResponseMessage> SendRequestAsync(
+    internal Task<HttpResponseMessage> SendRequestAsync(
+        FileTransferConnection connection,
         HttpMethod method,
         Uri uri,
         CancellationToken? ct = null,
         HttpCompletionOption httpCompletionOption = HttpCompletionOption.ResponseContentRead,
-        bool authenticate = true,
         Action<HttpRequestMessage>? configure = null)
         => SendRequestInternalAsync(
             () =>
@@ -305,7 +344,25 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
             },
             ct,
             httpCompletionOption,
-            authenticate,
+            connection,
+            allowRetry: true);
+
+    internal Task<HttpResponseMessage> SendUnauthenticatedRequestAsync(
+        HttpMethod method,
+        Uri uri,
+        CancellationToken? ct = null,
+        HttpCompletionOption httpCompletionOption = HttpCompletionOption.ResponseContentRead,
+        Action<HttpRequestMessage>? configure = null)
+        => SendRequestInternalAsync(
+            () =>
+            {
+                var requestMessage = new HttpRequestMessage(method, uri);
+                configure?.Invoke(requestMessage);
+                return requestMessage;
+            },
+            ct,
+            httpCompletionOption,
+            connection: null,
             allowRetry: true);
 
     /// <summary>
@@ -316,14 +373,14 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// <param name="uri">Url of the direct download link</param>
     /// <param name="content">content of the request</param>
     /// <param name="ct">cancellation token</param>
-    /// <param name="authenticate">whether to include bearer authentication</param>
+    /// <param name="connection">connection that owns the request</param>
     /// <returns>HTTP response</returns>
-    public Task<HttpResponseMessage> SendJsonRequestAsync<T>(
+    internal Task<HttpResponseMessage> SendJsonRequestAsync<T>(
+        FileTransferConnection connection,
         HttpMethod method,
         Uri uri,
         T content,
-        CancellationToken ct,
-        bool authenticate = true) where T : class
+        CancellationToken ct) where T : class
         => SendRequestInternalAsync(
             () => new HttpRequestMessage(method, uri)
             {
@@ -331,20 +388,20 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
             },
             ct,
             HttpCompletionOption.ResponseContentRead,
-            authenticate,
+            connection,
             allowRetry: true);
 
-    public Task<HttpResponseMessage> SendRequestStreamAsync(
+    internal Task<HttpResponseMessage> SendRequestStreamAsync(
+        FileTransferConnection connection,
         HttpMethod method,
         Uri uri,
         HttpContent content,
-        CancellationToken ct,
-        bool authenticate = true)
+        CancellationToken ct)
         => SendRequestInternalAsync(
             () => new HttpRequestMessage(method, uri) { Content = content },
             ct,
             HttpCompletionOption.ResponseContentRead,
-            authenticate,
+            connection,
             allowRetry: false);
 
     /// <summary>
@@ -353,21 +410,19 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// <param name="requestFactory">Request factory</param>
     /// <param name="ct">Cancellation Token</param>
     /// <param name="httpCompletionOption">response completion behavior</param>
-    /// <param name="authenticate">whether to include bearer authentication</param>
+    /// <param name="connection">connection that owns the request, or null for an unauthenticated request</param>
     /// <param name="allowRetry">whether transient failures may be retried</param>
     /// <returns>HTTP response</returns>
     private async Task<HttpResponseMessage> SendRequestInternalAsync(
         Func<HttpRequestMessage> requestFactory,
         CancellationToken? ct = null,
         HttpCompletionOption httpCompletionOption = HttpCompletionOption.ResponseContentRead,
-        bool authenticate = true,
+        FileTransferConnection? connection = null,
         bool allowRetry = true)
     {
         const int maxAttempts = 2;
         var attempt = 0;
-        ApiConnectionSession? session = authenticate ? Volatile.Read(ref _session) : null;
-        if (authenticate && session is null)
-            throw new InvalidOperationException("File transfer authentication is unavailable");
+        ApiConnectionSession? session = connection?.Session;
 
         CancellationToken cancellationToken = ct ?? CancellationToken.None;
         using CancellationTokenSource? requestCts = session is null
@@ -377,7 +432,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
 
         while (true)
         {
-            if (session is not null && !_apiController.IsCurrentConnectionSession(session))
+            if (connection is not null && !IsCurrentConnection(connection))
                 throw new InvalidOperationException("The active file transfer connection changed");
 
             attempt++;
@@ -394,7 +449,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
                 string token = await _tokenProvider
                     .GetOrUpdateToken(session.Identifier, requestToken)
                     .ConfigureAwait(false);
-                if (!_apiController.IsCurrentConnectionSession(session))
+                if (!IsCurrentConnection(connection!))
                     throw new InvalidOperationException("The active file transfer connection changed");
 
                 requestMessage.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
@@ -419,7 +474,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
                 var response = await _httpClient
                     .SendAsync(requestMessage, httpCompletionOption, requestToken)
                     .ConfigureAwait(false);
-                if (session is not null && !_apiController.IsCurrentConnectionSession(session))
+                if (connection is not null && !IsCurrentConnection(connection))
                 {
                     response.Dispose();
                     throw new InvalidOperationException("The active file transfer connection changed");
@@ -448,10 +503,22 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
 
     private void SetConnectionSession(ApiConnectionSession? session)
     {
-        Volatile.Write(ref _session, session);
+        FileTransferConnection? connection = null;
+        if (session?.Connection.ServerInfo.FileServerAddress is { } fileServerAddress)
+        {
+            var capabilities = FileTransferCapabilitySnapshot.Create(
+                session.Connection.ServerCapabilities?.FileTransfers);
+            connection = new FileTransferConnection(session, fileServerAddress, capabilities);
+        }
+
+        Volatile.Write(ref _connection, connection);
         _observedHttpProtocols.Clear();
         _downloadSlotMetrics.Reset();
     }
+
+    private bool IsCurrentConnection(FileTransferConnection connection)
+        => ReferenceEquals(connection, Volatile.Read(ref _connection))
+            && _apiController.IsCurrentConnectionSession(connection.Session);
 
     private void RecordNegotiatedProtocol(HttpRequestMessage request, HttpResponseMessage response)
     {

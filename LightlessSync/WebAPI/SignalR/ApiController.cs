@@ -22,8 +22,6 @@ using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Reflection;
-using System.Security.Cryptography;
-using System.Text;
 using System.Threading.Channels;
 
 namespace LightlessSync.WebAPI;
@@ -1163,45 +1161,31 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         ServerState = ServerState.Offline;
     }
 
-    // Used for equality checking below, to only reconnect if this record changes
-    private sealed record AuthSignature(
-        int CurrentServerIndex,
-        bool UseOAuth2,
-        string CredentialFingerprint,
-        string Uid,
-        OAuthMisconfigReason MisconfigReason);
-
-    private AuthSignature? _lastSeenAuthSignature;
+    private ConnectionConfigurationSignature? _lastSeenConnectionConfiguration;
 
     private void OnLightlessConfigurationSaved()
     {
-        // Save() fires for any config change (pair permissions, server list edits, etc.).
-        // Only reconnect when auth-relevant state actually changed.
-        var signature = ComputeAuthSignature();
-        if (signature == _lastSeenAuthSignature) return;
-        _lastSeenAuthSignature = signature;
+        // config saves cover unrelated settings, so only reconnect when connection inputs change
+        var signature = ComputeConnectionConfigurationSignature();
+        if (signature == _lastSeenConnectionConfiguration) return;
+        _lastSeenConnectionConfiguration = signature;
         _ = CreateConnectionsAsync();
     }
 
-    private AuthSignature ComputeAuthSignature()
+    private ConnectionConfigurationSignature ComputeConnectionConfigurationSignature()
     {
         var server = _serverManager.CurrentServer;
         var oauth = _serverManager.GetOAuth2(out _, out var reason);
         var credential = server.UseOAuth2
             ? server.OAuthToken
             : _serverManager.GetSecretKey(out _);
-        return new AuthSignature(
-            CurrentServerIndex: _serverManager.CurrentServerIndex,
-            UseOAuth2: server.UseOAuth2,
-            CredentialFingerprint: ComputeCredentialFingerprint(credential),
-            Uid: oauth?.UID ?? string.Empty,
-            MisconfigReason: reason);
+        return ConnectionConfigurationSignature.Create(
+            _serverManager.CurrentServerIndex,
+            server,
+            credential,
+            oauth?.UID,
+            reason);
     }
-
-    private static string ComputeCredentialFingerprint(string? credential)
-        => string.IsNullOrEmpty(credential)
-            ? string.Empty
-            : Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(credential)));
 
     private void InitializeApiHooks(TransportHandle transport, ConnectionInboundCallbackScope scope)
     {

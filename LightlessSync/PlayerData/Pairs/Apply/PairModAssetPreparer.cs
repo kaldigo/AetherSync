@@ -170,7 +170,13 @@ namespace LightlessSync.PlayerData.Pairs
 
                 using (OperationTimingProfile.MeasureCurrent("download.execute"))
                 {
-                    await downloadManager.DownloadFiles(downloadHandler, pendingReplacements, transfers, cancellationToken,
+                    await downloadManager.DownloadFiles(
+                            preparation.Connection
+                            ?? throw new InvalidOperationException("Download preparation has no connection"),
+                            downloadHandler,
+                            pendingReplacements,
+                            transfers,
+                            cancellationToken,
                             true, true, ownerKey, priority)
                         .ConfigureAwait(false);
                 }

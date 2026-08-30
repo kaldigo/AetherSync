@@ -6,6 +6,7 @@ using Dalamud.Interface.Utility.Raii;
 using LightlessSync.FileCache;
 using LightlessSync.UI.FreyjaUI;
 using LightlessSync.Utils;
+using LightlessSync.WebAPI.Files;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 using System.Globalization;
@@ -33,7 +34,7 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
     private Task<List<FileCacheManager.ValidationFailure>>? _diagValidationTask;
     private (int, int, FileCacheEntity) _diagCurrentProgress;
     private bool _diagReadClearCache = false;
-    private Task<List<string>?>? _diagDownloadServersTask = null;
+    private Task<FileTransferServerList?>? _diagDownloadServersTask = null;
     private Task<List<string>?>? _diagSpeedTestTask = null;
     private CancellationTokenSource? _diagSpeedTestCts;
     private Task<string?>? _diagnosticsReportTask = null;
@@ -633,16 +634,16 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
         }
     }
 
-    private async Task<List<string>?> RunSpeedTest(List<string> servers, CancellationToken token)
+    private async Task<List<string>?> RunSpeedTest(FileTransferServerList serverList, CancellationToken token)
     {
         List<string> speedTestResults = [];
-        foreach (var server in servers)
+        foreach (var server in serverList.Servers)
         {
             HttpResponseMessage? result = null;
             Stopwatch? st = null;
             try
             {
-                result = await _ctx.FileTransferOrchestrator.SendRequestAsync(HttpMethod.Get,
+                result = await _ctx.FileTransferOrchestrator.SendRequestAsync(serverList.Connection, HttpMethod.Get,
                         new Uri(new Uri(server), "speedtest/run"), token, HttpCompletionOption.ResponseHeadersRead)
                     .ConfigureAwait(false);
                 result.EnsureSuccessStatusCode();
@@ -694,24 +695,27 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
             finally
             {
                 st?.Stop();
+                result?.Dispose();
             }
         }
 
         return speedTestResults;
     }
 
-    private async Task<List<string>?> GetDownloadServerList(CancellationToken token)
+    private async Task<FileTransferServerList?> GetDownloadServerList(CancellationToken token)
     {
         try
         {
-            var result = await _ctx.FileTransferOrchestrator.SendRequestAsync(HttpMethod.Get,
-                    new Uri(_ctx.FileTransferOrchestrator.FilesCdnUri!, "files/downloadServers"), token)
+            FileTransferConnection connection = _ctx.FileTransferOrchestrator.GetConnection();
+            using var result = await _ctx.FileTransferOrchestrator.SendRequestAsync(connection, HttpMethod.Get,
+                    new Uri(connection.FilesCdnUri, "files/downloadServers"), token)
                 .ConfigureAwait(false);
             result.EnsureSuccessStatusCode();
-            return await JsonSerializer
+            var servers = await JsonSerializer
                 .DeserializeAsync<List<string>>(await result.Content.ReadAsStreamAsync(token).ConfigureAwait(false),
                     cancellationToken: token)
                 .ConfigureAwait(false);
+            return servers is null ? null : new FileTransferServerList(connection, servers);
         }
         catch (Exception)
         {
@@ -1096,9 +1100,9 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
                 {
                     _doctorStatus = "[3/4] Fetching server list...";
                     var servers = await GetDownloadServerList(cancellationToken).ConfigureAwait(false);
-                    if (servers != null && servers.Count > 0)
+                    if (servers is { Servers.Count: > 0 })
                     {
-                        _doctorStatus = $"[3/4] Running speed test on {servers.Count} servers...";
+                        _doctorStatus = $"[3/4] Running speed test on {servers.Servers.Count} servers...";
                         using var speedTestCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                         speedTestCts.CancelAfter(TimeSpan.FromMinutes(5));
                         var speedResults = await RunSpeedTest(servers, speedTestCts.Token).ConfigureAwait(false);

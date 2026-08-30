@@ -111,18 +111,23 @@ public sealed class OAuth2UidDirectory : IDisposable
 
     // Used for the sign-in flow explicitly, where we'll auto-register characters
     // if missing, to make the UX a little nicer
-    private Task RegisterCurrentCharacterIfMissingAsync(ServerStorage server)
-    {
-        if (_states.GetValueOrDefault(server) is not UidFetchState.Loaded loaded) return Task.CompletedTask;
-        if (loaded.Uids.Count != 1) return Task.CompletedTask;
-        var auth = GetOrCreateCurrentCharacterAuth(server);
-        if (auth is null || !string.IsNullOrEmpty(auth.UID)) return Task.CompletedTask;
+    private Task RegisterCurrentCharacterIfMissingAsync(ServerStorage server, string oauthToken)
+        => _dalamudUtil.RunOnFrameworkThread(() =>
+        {
+            if (!server.IsCurrentOAuthToken(oauthToken)
+                || _states.GetValueOrDefault(server) is not UidFetchState.Loaded { Uids.Count: 1 } loaded)
+            {
+                return;
+            }
 
-        auth.UID = loaded.Uids[0];
-        _serverConfigurationManager.Save();
-        Changed?.Invoke(server);
-        return Task.CompletedTask;
-    }
+            var auth = GetOrCreateCurrentCharacterAuth(server);
+            if (auth is null || !string.IsNullOrEmpty(auth.UID))
+                return;
+
+            auth.UID = loaded.Uids[0];
+            _serverConfigurationManager.Save();
+            Changed?.Invoke(server);
+        });
 
     public Authentication? GetCurrentCharacterAuth(ServerStorage server)
     {
@@ -187,7 +192,7 @@ public sealed class OAuth2UidDirectory : IDisposable
         if (!server.IsCurrentOAuthToken(oauthToken))
             return;
 
-        await RegisterCurrentCharacterIfMissingAsync(server).ConfigureAwait(false);
+        await RegisterCurrentCharacterIfMissingAsync(server, oauthToken).ConfigureAwait(false);
     }
 
     private async Task DoRefreshAsync(ServerStorage server, string oauthToken, long generation)
@@ -214,13 +219,7 @@ public sealed class OAuth2UidDirectory : IDisposable
             if (!TrySetRefreshState(server, oauthToken, generation, new UidFetchState.Loaded(list)))
                 return;
 
-            var auth = GetCurrentCharacterAuth(server);
-
-            if (auth is not null && string.IsNullOrEmpty(auth.UID) && list.Count == 1)
-            {
-                auth.UID = list[0];
-                _serverConfigurationManager.Save();
-            }
+            await AssignSingleUidIfCurrentAsync(server, oauthToken, generation, list).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -243,6 +242,24 @@ public sealed class OAuth2UidDirectory : IDisposable
             return IsCurrentRefreshUnsafe(server, oauthToken, generation);
         }
     }
+
+    private Task AssignSingleUidIfCurrentAsync(
+        ServerStorage server,
+        string oauthToken,
+        long generation,
+        IReadOnlyList<string> uids)
+        => _dalamudUtil.RunOnFrameworkThread(() =>
+        {
+            if (uids.Count != 1 || !IsCurrentRefresh(server, oauthToken, generation))
+                return;
+
+            var auth = GetCurrentCharacterAuth(server);
+            if (auth is null || !string.IsNullOrEmpty(auth.UID))
+                return;
+
+            auth.UID = uids[0];
+            _serverConfigurationManager.Save();
+        });
 
     private bool IsCurrentRefreshUnsafe(ServerStorage server, string oauthToken, long generation)
         => _disposeState == 0
