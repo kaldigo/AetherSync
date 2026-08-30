@@ -9,7 +9,7 @@ namespace LightlessSync.Tests
     public sealed class PenumbraCleanupScenarioTests
     {
         [Fact]
-        public async Task Never_assigned_collection_is_emptied_without_assignment_target_or_barrier_then_released()
+        public async Task Never_assigned_collection_skips_state_reconciliation_and_releases_without_a_barrier()
         {
             var runtime = new PenumbraRuntimeHarness();
             var integration = runtime.CreateIntegration();
@@ -39,14 +39,8 @@ namespace LightlessSync.Tests
             Assert.Equal(0, runtime.CreateCalls);
             Assert.Equal(0, targetExecutions);
             Assert.Equal(0, barrierCalls);
-            var clear = Assert.Single(runtime.Reconciliations);
-            Assert.Equal(collection.CollectionId, clear.State.CollectionId);
-            Assert.Equal(0, clear.State.ObjectIndex);
-            Assert.False(clear.State.AssignCollection);
-            Assert.True(clear.State.UpdateState);
-            Assert.Empty(clear.State.ModPaths);
-            Assert.Empty(clear.State.ManipulationData);
-            Assert.Equal(1, runtime.FrameworkDispatchCalls);
+            Assert.Empty(runtime.Reconciliations);
+            Assert.Equal(0, runtime.FrameworkDispatchCalls);
             Assert.Equal([collection.CollectionId], runtime.ReleasedCollections);
             Assert.Equal([collection.CollectionId], runtime.UnregisteredCollections);
             Assert.False(runtime.JanitorOwns(collection.CollectionId));
@@ -169,16 +163,11 @@ namespace LightlessSync.Tests
         }
 
         [Fact]
-        public async Task Stale_assignment_clears_and_releases_without_touching_the_replacement_target_or_running_a_barrier()
+        public async Task Stale_assignment_releases_without_reconciling_or_touching_the_replacement_target()
         {
             var events = new List<string>();
             var runtime = new PenumbraRuntimeHarness
             {
-                OnReconcile = (_, _) =>
-                {
-                    events.Add("clear stale assignment");
-                    return Acknowledged;
-                },
                 OnRelease = (_, _) =>
                 {
                     events.Add("release stale collection");
@@ -216,13 +205,11 @@ namespace LightlessSync.Tests
             var report = await runner.RunAsync(run);
 
             Assert.False(report.RequiresRetry);
-            Assert.Equal(["clear stale assignment", "release stale collection", "unregister stale collection"], events);
+            Assert.Equal(["release stale collection", "unregister stale collection"], events);
             Assert.Equal(0, targetExecutions);
             Assert.Equal(0, barrierCalls);
-            var clear = Assert.Single(runtime.Reconciliations);
-            Assert.Equal(1, runtime.FrameworkDispatchCalls);
-            Assert.Equal(oldTarget.ObjectIndex, clear.State.ObjectIndex);
-            Assert.False(clear.State.AssignCollection);
+            Assert.Empty(runtime.Reconciliations);
+            Assert.Equal(0, runtime.FrameworkDispatchCalls);
             Assert.Equal(0, runtime.CreateCalls);
             Assert.Null(penumbra.Current);
         }
