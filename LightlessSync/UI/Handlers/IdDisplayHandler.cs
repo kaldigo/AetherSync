@@ -67,20 +67,22 @@ public class IdDisplayHandler
     public bool DrawGroupText(GroupFullInfoDto group, float textPosX, float editBoxWidth)
     {
         (bool textIsUid, string playerText) = GetGroupText(group);
-        return DrawGroupText(group, textIsUid, playerText, textPosX, editBoxWidth);
+        return DrawGroupText(group, textIsUid, playerText, textPosX, editBoxWidth, out _);
     }
 
-    public bool DrawGroupText(
+    internal bool DrawGroupText(
         GroupFullInfoDto group,
         bool textIsUid,
         string playerText,
         float textPosX,
         float editBoxWidth,
+        out bool ownsInput,
         Vector4? textColor = null,
         bool allowInput = true)
     {
         ImGui.SameLine(textPosX);
         bool rightClickHandled = false;
+        ownsInput = false;
         if (!string.Equals(_editEntry, group.GID, StringComparison.Ordinal))
         {
             using (ImRaii.PushFont(UiBuilder.MonoFont, textIsUid))
@@ -91,6 +93,7 @@ public class IdDisplayHandler
             }
 
             var groupHovered = allowInput && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+            ownsInput = groupHovered;
             _uiSharedService.AttachLightlessTextTooltip(GroupTextTooltipId, groupHovered, GroupTextTooltip, delaySeconds: 0.05f, wrapEms: 42f);
 
             if (allowInput && ImGui.IsItemClicked(ImGuiMouseButton.Left))
@@ -152,6 +155,7 @@ public class IdDisplayHandler
             }
 
             var saveHover = allowInput && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+            ownsInput = saveHover;
             _uiSharedService.AttachLightlessTextTooltip(GroupEditTooltipId, saveHover, "Hit ENTER to save\nRight click to cancel", delaySeconds: 0.05f, wrapEms: 42f);
         }
 

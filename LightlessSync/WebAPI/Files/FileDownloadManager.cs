@@ -269,11 +269,13 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             return GetDownloadStateVersion() != observedVersion;
         }
 
-        var delayTask = Task.Delay(timeout, ct);
-        var completed = await Task.WhenAny(changedTask, delayTask).WaitAsync(ct).ConfigureAwait(false);
-        if (completed == changedTask)
+        try
         {
+            await changedTask.WaitAsync(timeout, ct).ConfigureAwait(false);
             return true;
+        }
+        catch (TimeoutException)
+        {
         }
 
         return GetDownloadStateVersion() != observedVersion;
@@ -566,14 +568,20 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         var clearedAnything = false;
         foreach (var session in _activeSessions.SnapshotValues())
         {
-            ClearDownload(session);
+            CancelDownload(session);
             clearedAnything = true;
         }
 
-        foreach (DownloadRequest request in _downloadQueue.RemoveAllPending())
+        KeyedSerialTaskQueue<string, DownloadRequest>.RemovalResult removed = _downloadQueue.RemoveAllPending();
+        foreach (DownloadRequest request in removed.Running)
         {
-            ClearDownload(request.Session);
-            request.Completion.TrySetCanceled();
+            request.Session.Cancel();
+            clearedAnything = true;
+        }
+
+        foreach (DownloadRequest request in removed.Pending)
+        {
+            CancelPendingDownload(request);
             clearedAnything = true;
         }
 
@@ -601,20 +609,31 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             if (session.Handler is not null)
                 clearedHandlers.Add(session.Handler);
 
-            ClearDownload(session);
+            CancelDownload(session);
             clearedAnything = true;
         }
 
-        foreach (DownloadRequest request in _downloadQueue.RemovePending(
-            request => MatchesOwnerKey(request.Session.OwnerUid, ownerKey)))
+        Predicate<DownloadRequest> matchesOwner = request =>
+            MatchesOwnerKey(request.Session.OwnerUid, ownerKey);
+        KeyedSerialTaskQueue<string, DownloadRequest>.RemovalResult removed =
+            _downloadQueue.RemovePending(matchesOwner);
+        foreach (DownloadRequest request in removed.Running)
+        {
+            if (request.Session.Handler is not null)
+                clearedHandlers.Add(request.Session.Handler);
+
+            request.Session.Cancel();
+            clearedAnything = true;
+        }
+
+        foreach (DownloadRequest request in removed.Pending)
         {
             if (request.Session.Handler is not null)
             {
                 clearedHandlers.Add(request.Session.Handler);
             }
 
-            ClearDownload(request.Session);
-            request.Completion.TrySetCanceled();
+            CancelPendingDownload(request);
             clearedAnything = true;
         }
 
@@ -644,6 +663,20 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
         if (!string.IsNullOrWhiteSpace(session.SessionKey))
             _activeSessions.TryRemove(session.SessionKey, out _);
+    }
+
+    private void CancelDownload(DownloadSession session)
+    {
+        session.Cancel();
+        ClearDownload(session);
+    }
+
+    private void CancelPendingDownload(DownloadRequest request)
+    {
+        DownloadSession session = request.Session;
+        CancelDownload(session);
+        request.Completion.TrySetCanceled(session.CancellationToken);
+        session.Dispose();
     }
 
     private static bool MatchesOwnerKey(string? sessionOwnerKey, string ownerKey)
@@ -774,67 +807,79 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
     private void HandleDownloadQueueFailure(DownloadRequest request, Exception exception)
     {
         Logger.LogError(exception, "Unexpected failure while processing the download queue for {sessionKey}", request.Session.SessionKey);
-        ClearDownload(request.Session);
+        CancelDownload(request.Session);
         request.Completion.TrySetException(exception);
+        request.Session.Dispose();
     }
 
     private async Task ExecuteDownloadRequestAsync(DownloadRequest request)
     {
-        if (request.CancellationToken.IsCancellationRequested)
-        {
-            ClearDownload(request.Session);
-            request.Completion.TrySetCanceled(request.CancellationToken);
-            return;
-        }
-
-        if (IsBlacklisted(request.Session.OwnerUid))
-        {
-            Logger.LogInformation("Download blocked: owner UID is blacklisted ({uid})", request.Session.OwnerUid);
-            ClearDownload(request.Session);
-            request.Completion.TrySetResult(true);
-            return;
-        }
-
-        var session = request.Session;
-        if (!string.IsNullOrWhiteSpace(session.SessionKey))
-        {
-            _activeSessions[session.SessionKey] = session;
-        }
-
-        Mediator.Publish(new HaltScanMessage(nameof(DownloadFiles)));
+        DownloadSession session = request.Session;
         try
         {
-            using (OperationTimingProfile.MeasureCurrent("download.manager.total"))
+            using var executionCts = CancellationTokenSource.CreateLinkedTokenSource(
+                request.CancellationToken,
+                session.CancellationToken);
+            CancellationToken cancellationToken = executionCts.Token;
+            if (cancellationToken.IsCancellationRequested)
             {
-                await DownloadFilesInternal(session, request.Replacements, request.CancellationToken, request.SkipDownscale, request.SkipDecimation).ConfigureAwait(false);
+                ClearDownload(session);
+                request.Completion.TrySetCanceled(cancellationToken);
+                return;
             }
-            request.Completion.TrySetResult(true);
-        }
-        catch (OperationCanceledException) when (request.CancellationToken.IsCancellationRequested)
-        {
-            ClearDownload(session);
-            request.Completion.TrySetCanceled(request.CancellationToken);
-        }
-        catch (Exception ex)
-        {
-            ClearDownload(session);
-            request.Completion.TrySetException(ex);
-        }
-        finally
-        {
-            if (session.Handler is not null)
+
+            if (IsBlacklisted(session.OwnerUid))
             {
-                if (!string.IsNullOrWhiteSpace(session.SessionKey))
-                    Mediator.Publish(new DownloadFinishedMessage(session.SessionKey, session.Handler, Interlocked.Increment(ref _downloadFinishedEventId), session.OwnerUid));
+                Logger.LogInformation("Download blocked: owner UID is blacklisted ({uid})", session.OwnerUid);
+                ClearDownload(session);
+                request.Completion.TrySetResult(true);
+                return;
             }
 
             if (!string.IsNullOrWhiteSpace(session.SessionKey))
             {
-                _activeSessions.TryRemove(session.SessionKey, out _);
+                _activeSessions[session.SessionKey] = session;
             }
 
-            SignalDownloadStateChanged();
-            Mediator.Publish(new ResumeScanMessage(nameof(DownloadFiles)));
+            Mediator.Publish(new HaltScanMessage(nameof(DownloadFiles)));
+            try
+            {
+                using (OperationTimingProfile.MeasureCurrent("download.manager.total"))
+                {
+                    await DownloadFilesInternal(session, request.Replacements, cancellationToken, request.SkipDownscale, request.SkipDecimation).ConfigureAwait(false);
+                }
+                request.Completion.TrySetResult(true);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                ClearDownload(session);
+                request.Completion.TrySetCanceled(cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                ClearDownload(session);
+                request.Completion.TrySetException(ex);
+            }
+            finally
+            {
+                if (session.Handler is not null)
+                {
+                    if (!string.IsNullOrWhiteSpace(session.SessionKey))
+                        Mediator.Publish(new DownloadFinishedMessage(session.SessionKey, session.Handler, Interlocked.Increment(ref _downloadFinishedEventId), session.OwnerUid));
+                }
+
+                if (!string.IsNullOrWhiteSpace(session.SessionKey))
+                {
+                    _activeSessions.TryRemove(session.SessionKey, out _);
+                }
+
+                SignalDownloadStateChanged();
+                Mediator.Publish(new ResumeScanMessage(nameof(DownloadFiles)));
+            }
+        }
+        finally
+        {
+            session.Dispose();
         }
     }
 
@@ -855,8 +900,11 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         base.Dispose(disposing);
     }
 
-    private sealed class DownloadSession
+    private sealed class DownloadSession : IDisposable
     {
+        private readonly CancellationTokenSource _cancellationCts = new();
+        private int _disposeState;
+
         public DownloadSession(string? sessionKey, GameObjectHandler? handler, List<DownloadFileTransfer> downloads, string? ownerUid, DownloadPriority priority)
         {
             SessionKey = sessionKey;
@@ -876,10 +924,28 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         public DownloadPriority Priority { get; }
         public AssetProcessingPriority OptimizationPriority
             => Handler is null ? AssetProcessingPriority.Background : AssetProcessingPriority.Foreground;
+        public CancellationToken CancellationToken => _cancellationCts.Token;
         public int OwnerIndexTracked;
         public ConcurrentDictionary<string, FileDownloadStatus> Status { get; } = new(StringComparer.Ordinal);
         public ConcurrentDictionary<string, DownloadClaim> OwnedDownloads { get; } = new(StringComparer.OrdinalIgnoreCase);
         public ConcurrentDictionary<string, string> OwnedDownloadExtensions { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public void Cancel()
+        {
+            try
+            {
+                _cancellationCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposeState, 1) == 0)
+                _cancellationCts.Dispose();
+        }
     }
 
     private sealed record SlowDownloadSettings(
@@ -1242,8 +1308,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         for (var attempt = 0; attempt < maxAttempts; attempt++)
         {
             var response = routeRequest != null
-                ? await _orchestrator.SendRequestAsync(method, uri, routeRequest, ct).ConfigureAwait(false)
-                : await _orchestrator.SendRequestAsync(method, uri, hashRequest!, ct).ConfigureAwait(false);
+                ? await _orchestrator.SendJsonRequestAsync(method, uri, routeRequest, ct).ConfigureAwait(false)
+                : await _orchestrator.SendJsonRequestAsync(method, uri, hashRequest!, ct).ConfigureAwait(false);
 
             if (response.StatusCode != HttpStatusCode.TooManyRequests)
             {
@@ -1326,7 +1392,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 directDownloadUri,
                 local.ResumeOffset);
             response = await _orchestrator
-                .SendRequestAsync(HttpMethod.Get, resumeUri, ct, HttpCompletionOption.ResponseHeadersRead, withToken: false)
+                .SendRequestAsync(HttpMethod.Get, resumeUri, ct, HttpCompletionOption.ResponseHeadersRead, authenticate: false)
                 .ConfigureAwait(false);
 
             if (response.StatusCode == HttpStatusCode.NotFound)
@@ -3851,7 +3917,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         if (!_orchestrator.IsInitialized)
             throw new InvalidOperationException("FileTransferManager is not initialized");
 
-        using var response = await _orchestrator.SendRequestAsync(
+        using var response = await _orchestrator.SendJsonRequestAsync(
             HttpMethod.Post,
             AppendAvoidHostsToUri(
                 LightlessFiles.ServerFilesGetSizesFullPath(

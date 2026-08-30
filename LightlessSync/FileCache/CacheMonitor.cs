@@ -268,6 +268,9 @@ public sealed partial class CacheMonitor : DisposableMediatorSubscriberBase, IHo
     private bool HasActiveScanHalt()
         => HaltScanLocks.Any(static entry => entry.Value > 0);
 
+    private bool IsScanHaltedBy(string source)
+        => HaltScanLocks.TryGetValue(source, out var count) && count > 0;
+
     private static FileSystemWatcher CreateWatcher(string path, bool includeSubdirectories)
         => new()
         {

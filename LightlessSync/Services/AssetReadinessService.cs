@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using LightlessSync.FileCache;
 
 namespace LightlessSync.Services;
@@ -49,9 +48,11 @@ public sealed class AssetReadinessService : IAssetMutationLeaseCoordinator
         }
     }
 
-    private readonly ConcurrentDictionary<string, ReadinessState> _inFlight =
+    private readonly Lock _readinessLock = new();
+    private readonly Lock _mutationLock = new();
+    private readonly Dictionary<string, ReadinessState> _inFlight =
         new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, MutationState> _mutations =
+    private readonly Dictionary<string, MutationState> _mutations =
         new(StringComparer.OrdinalIgnoreCase);
 
     public void MarkInFlight(string hash, string extension)
@@ -61,14 +62,17 @@ public sealed class AssetReadinessService : IAssetMutationLeaseCoordinator
             return;
         }
 
-        _inFlight.AddOrUpdate(
-            key,
-            _ => new ReadinessState(),
-            (_, state) =>
+        lock (_readinessLock)
+        {
+            if (_inFlight.TryGetValue(key, out var state))
             {
-                Interlocked.Increment(ref state.RefCount);
-                return state;
-            });
+                state.RefCount++;
+            }
+            else
+            {
+                _inFlight.Add(key, new ReadinessState());
+            }
+        }
     }
 
     public void MarkReady(string hash, string extension, bool success)
@@ -78,24 +82,37 @@ public sealed class AssetReadinessService : IAssetMutationLeaseCoordinator
             return;
         }
 
-        if (!_inFlight.TryGetValue(key, out var state))
+        ReadinessState? completedState = null;
+        lock (_readinessLock)
         {
-            return;
+            if (!_inFlight.TryGetValue(key, out var state))
+            {
+                return;
+            }
+
+            state.RefCount--;
+            if (state.RefCount == 0)
+            {
+                _inFlight.Remove(key);
+                completedState = state;
+            }
         }
 
-        if (Interlocked.Decrement(ref state.RefCount) > 0)
-        {
-            return;
-        }
-
-        if (_inFlight.TryRemove(new KeyValuePair<string, ReadinessState>(key, state)))
-        {
-            state.Completion.TrySetResult(success);
-        }
+        completedState?.Completion.TrySetResult(success);
     }
 
     public bool IsInFlight(string hash, string extension)
-        => TryBuildKey(hash, extension, out var key) && _inFlight.ContainsKey(key);
+    {
+        if (!TryBuildKey(hash, extension, out var key))
+        {
+            return false;
+        }
+
+        lock (_readinessLock)
+        {
+            return _inFlight.ContainsKey(key);
+        }
+    }
 
     public Task<bool> WaitForReadyAsync(string hash, string extension, CancellationToken token)
     {
@@ -104,12 +121,17 @@ public sealed class AssetReadinessService : IAssetMutationLeaseCoordinator
             return Task.FromResult(true);
         }
 
-        if (!_inFlight.TryGetValue(key, out var state))
+        Task<bool>? completion;
+        lock (_readinessLock)
         {
-            return Task.FromResult(true);
+            completion = _inFlight.TryGetValue(key, out var state)
+                ? state.Completion.Task
+                : null;
         }
 
-        return WaitForStateAsync(state.Completion.Task, token);
+        return completion is null
+            ? Task.FromResult(true)
+            : completion.WaitAsync(token);
     }
 
     public async ValueTask<IAsyncDisposable?> AcquireMutationLeaseAsync(string hash, string extension, CancellationToken token)
@@ -119,8 +141,21 @@ public sealed class AssetReadinessService : IAssetMutationLeaseCoordinator
             return null;
         }
 
-        var state = _mutations.GetOrAdd(key, _ => new MutationState());
-        Interlocked.Increment(ref state.RefCount);
+        MutationState state;
+        lock (_mutationLock)
+        {
+            if (_mutations.TryGetValue(key, out var existing))
+            {
+                state = existing;
+            }
+            else
+            {
+                state = new MutationState();
+                _mutations.Add(key, state);
+            }
+
+            state.RefCount++;
+        }
 
         try
         {
@@ -134,9 +169,6 @@ public sealed class AssetReadinessService : IAssetMutationLeaseCoordinator
         }
     }
 
-    private static async Task<bool> WaitForStateAsync(Task<bool> completion, CancellationToken token)
-        => await completion.WaitAsync(token).ConfigureAwait(false);
-
     private void ReleaseMutationLease(string key, MutationState state)
     {
         state.Semaphore.Release();
@@ -145,12 +177,23 @@ public sealed class AssetReadinessService : IAssetMutationLeaseCoordinator
 
     private void ReleaseMutationReference(string key, MutationState state)
     {
-        if (Interlocked.Decrement(ref state.RefCount) != 0)
+        var dispose = false;
+        lock (_mutationLock)
         {
-            return;
+            state.RefCount--;
+            if (state.RefCount == 0 &&
+                _mutations.TryGetValue(key, out var current) &&
+                ReferenceEquals(current, state))
+            {
+                _mutations.Remove(key);
+                dispose = true;
+            }
         }
 
-        _mutations.TryRemove(new KeyValuePair<string, MutationState>(key, state));
+        if (dispose)
+        {
+            state.Semaphore.Dispose();
+        }
     }
 
     private static bool TryBuildKey(string hash, string extension, out string key)

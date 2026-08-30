@@ -50,24 +50,28 @@ internal sealed class KeyedSerialTaskQueue<TKey, TItem> where TKey : notnull
         }
     }
 
-    public List<TItem> RemoveAllPending()
+    public RemovalResult RemoveAllPending()
         => RemovePending(static _ => true);
 
-    public List<TItem> RemovePending(Predicate<TItem> predicate)
+    public RemovalResult RemovePending(Predicate<TItem> predicate)
     {
-        List<TItem> removed = [];
+        List<TItem> running = [];
+        List<TItem> pending = [];
         foreach (KeyValuePair<TKey, QueueState> entry in _queues)
         {
             QueueState queue = entry.Value;
             lock (queue.SyncRoot)
             {
+                if (queue.HasCurrentItem && predicate(queue.CurrentItem!))
+                    running.Add(queue.CurrentItem!);
+
                 int pendingCount = queue.Items.Count;
                 for (int i = 0; i < pendingCount; i++)
                 {
                     TItem item = queue.Items.Dequeue();
                     if (predicate(item))
                     {
-                        removed.Add(item);
+                        pending.Add(item);
                         Interlocked.Decrement(ref _workCount);
                     }
                     else
@@ -78,7 +82,7 @@ internal sealed class KeyedSerialTaskQueue<TKey, TItem> where TKey : notnull
             }
         }
 
-        return removed;
+        return new RemovalResult(running, pending);
     }
 
     private async Task ProcessAsync(TKey key, QueueState queue)
@@ -102,6 +106,7 @@ internal sealed class KeyedSerialTaskQueue<TKey, TItem> where TKey : notnull
             }
             finally
             {
+                ClearCurrent(queue);
                 Interlocked.Decrement(ref _workCount);
             }
         }
@@ -113,6 +118,8 @@ internal sealed class KeyedSerialTaskQueue<TKey, TItem> where TKey : notnull
         {
             if (queue.Items.TryDequeue(out item!))
             {
+                queue.CurrentItem = item;
+                queue.HasCurrentItem = true;
                 return true;
             }
 
@@ -123,10 +130,25 @@ internal sealed class KeyedSerialTaskQueue<TKey, TItem> where TKey : notnull
         }
     }
 
+    private static void ClearCurrent(QueueState queue)
+    {
+        lock (queue.SyncRoot)
+        {
+            queue.CurrentItem = default;
+            queue.HasCurrentItem = false;
+        }
+    }
+
     private sealed class QueueState
     {
         public Lock SyncRoot { get; } = new();
         public Queue<TItem> Items { get; } = new();
         public bool IsRunning { get; set; }
+        public bool HasCurrentItem { get; set; }
+        public TItem? CurrentItem { get; set; }
     }
+
+    public readonly record struct RemovalResult(
+        IReadOnlyList<TItem> Running,
+        IReadOnlyList<TItem> Pending);
 }

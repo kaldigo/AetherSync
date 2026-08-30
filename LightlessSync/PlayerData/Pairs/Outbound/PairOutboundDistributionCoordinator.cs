@@ -312,9 +312,15 @@ internal sealed class PairOutboundDistributionCoordinator : IDisposable
             return;
         }
 
-        var input = _commands.Reader.WaitToReadAsync(cancellationToken).AsTask();
-        var timer = Task.Delay(delay, cancellationToken);
-        await Task.WhenAny(input, timer).ConfigureAwait(false);
+        using var retryCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        retryCancellation.CancelAfter(delay);
+        try
+        {
+            await _commands.Reader.WaitToReadAsync(retryCancellation.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+        }
     }
 
     private async Task<bool> TryAdvanceConvergenceAsync(CancellationToken cancellationToken)

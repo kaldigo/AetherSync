@@ -525,16 +525,30 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
 
     private async Task RefreshChatChannelDefinitionsAsync()
     {
-        if (!_chatEnabled)
+        ApiConnectionSession? session = _apiController.ConnectionSession;
+        if (!_chatEnabled || session is null)
             return;
 
         try
         {
-            var zones = await _apiController.GetZoneChatChannelsAsync().ConfigureAwait(false);
-            var groups = await _apiController.GetGroupChatChannelsAsync().ConfigureAwait(false);
+            Task<IReadOnlyList<ZoneChatChannelInfoDto>> zonesTask = _apiController.GetZoneChatChannelsAsync(
+                session,
+                CancellationToken.None);
+            Task<IReadOnlyList<GroupChatChannelInfoDto>> groupsTask = _apiController.GetGroupChatChannelsAsync(
+                session,
+                CancellationToken.None);
+            await Task.WhenAll(zonesTask, groupsTask).ConfigureAwait(false);
+            if (session.Lifetime.IsCancellationRequested
+                || !ReferenceEquals(session, _apiController.ConnectionSession))
+            {
+                return;
+            }
 
-            ApplyZoneDefinitions(zones);
-            ApplyGroupDefinitions(groups);
+            ApplyZoneDefinitions(zonesTask.Result);
+            ApplyGroupDefinitions(groupsTask.Result);
+        }
+        catch (OperationCanceledException) when (session.Lifetime.IsCancellationRequested)
+        {
         }
         catch (Exception ex)
         {

@@ -168,6 +168,15 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
             return PairStructuralQuiesceResult.NoOp(true, assignedToCurrentTarget);
         }
 
+        if (context.ReleasesStructuralSources && !assignedToCleanupTarget)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return session.CommitDetachedForRelease(cleanup, context.ApplicationId) is not null
+                ? PairStructuralQuiesceResult.NoOp(true)
+                : PairStructuralQuiesceResult.Retry(
+                    "Penumbra collection changed before detached release could be claimed");
+        }
+
         var emptyState = new PenumbraTemporaryCollectionState(cleanup.CollectionId, cleanup.Assignment?.ObjectIndex ?? 0,
             false, new Dictionary<string, string>(StringComparer.Ordinal), string.Empty, true);
 

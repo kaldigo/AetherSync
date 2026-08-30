@@ -1,4 +1,6 @@
 using LightlessSync.API.Dto;
+using LightlessSync.LightlessConfiguration.Models;
+using LightlessSync.Utils;
 using Microsoft.AspNetCore.SignalR.Client;
 
 namespace LightlessSync.WebAPI.SignalR;
@@ -19,27 +21,40 @@ internal sealed class ApiConnectionSession
     private readonly HubConnection _hub;
     private readonly CancellationTokenSource _lifetimeCts = new();
 
-    internal ApiConnectionSession(HubConnection hub, string serviceUri, ConnectionDto connection)
+    internal ApiConnectionSession(
+        HubConnection hub,
+        string serviceUri,
+        ConnectionDto connection,
+        ServerStorage server,
+        JwtIdentifier identifier)
     {
         _hub = hub;
         ServiceUri = serviceUri;
         Connection = connection;
+        Server = server;
+        Identifier = identifier;
     }
 
     internal string ServiceUri { get; }
     internal ConnectionDto Connection { get; }
+    internal ServerStorage Server { get; }
+    internal JwtIdentifier Identifier { get; }
     public CancellationToken Lifetime => _lifetimeCts.Token;
 
     internal async Task InvokeAsync(string methodName, object?[] args, CancellationToken cancellationToken)
     {
         using var invocationCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, Lifetime);
-        await _hub.InvokeCoreAsync(methodName, args, invocationCts.Token).ConfigureAwait(false);
+        await _hub.InvokeCoreAsync(methodName, args, invocationCts.Token)
+            .WaitAndObserveAsync(invocationCts.Token)
+            .ConfigureAwait(false);
     }
 
     internal async Task<TResult> InvokeAsync<TResult>(string methodName, object?[] args, CancellationToken cancellationToken)
     {
         using var invocationCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, Lifetime);
-        return await _hub.InvokeCoreAsync<TResult>(methodName, args, invocationCts.Token).ConfigureAwait(false);
+        return await _hub.InvokeCoreAsync<TResult>(methodName, args, invocationCts.Token)
+            .WaitAndObserveAsync(invocationCts.Token)
+            .ConfigureAwait(false);
     }
 
     internal void End() => _lifetimeCts.Cancel();

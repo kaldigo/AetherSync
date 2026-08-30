@@ -14,6 +14,7 @@ namespace LightlessSync.PlayerData.Pairs
     {
         private readonly ConcurrentDictionary<string, CacheEntry> _lookups = new(StringComparer.Ordinal);
         private readonly Func<DateTime> _getUtcNow;
+        private readonly Func<string, bool> _pathExists;
         private readonly TimeSpan _lookupTtl;
         private readonly ILogger? _logger;
         private readonly string _ownedDirectory;
@@ -22,12 +23,13 @@ namespace LightlessSync.PlayerData.Pairs
         private readonly record struct CacheEntry(string Path, DateTime CreatedUtc);
 
         public PairPapRebuildArtifactStore(string rootDirectory, string ownerScope, TimeSpan lookupTtl,
-            ILogger? logger = null, Func<DateTime>? getUtcNow = null)
+            ILogger? logger = null, Func<DateTime>? getUtcNow = null, Func<string, bool>? pathExists = null)
         {
             _ownedDirectory = Path.Combine(rootDirectory, $"{ownerScope}-{Guid.NewGuid():N}");
             _lookupTtl = lookupTtl;
             _logger = logger;
             _getUtcNow = getUtcNow ?? (static () => DateTime.UtcNow);
+            _pathExists = pathExists ?? File.Exists;
         }
 
         public bool TryGet(string cacheKey, out string rebuiltPapPath)
@@ -38,9 +40,9 @@ namespace LightlessSync.PlayerData.Pairs
                 return false;
             }
 
-            if (_getUtcNow() - cached.CreatedUtc > _lookupTtl || !File.Exists(cached.Path))
+            if (_getUtcNow() - cached.CreatedUtc > _lookupTtl || !_pathExists(cached.Path))
             {
-                _lookups.TryRemove(cacheKey, out _);
+                _lookups.TryRemove(new KeyValuePair<string, CacheEntry>(cacheKey, cached));
                 return false;
             }
 

@@ -3,6 +3,8 @@ using LightlessSync.API.Dto.User;
 using LightlessSync.Services.Mediator;
 using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.SignalR;
+using LightlessSync.WebAPI.SignalR.Utils;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using System.Threading.Channels;
@@ -310,6 +312,14 @@ internal sealed class TemporarySyncCoordinator : MediatorSubscriberBase, IHosted
         catch (OperationCanceledException) when (session.Lifetime.IsCancellationRequested)
         {
             return false;
+        }
+        catch (HubException ex) when (HubExceptionClassifier.IsMissingMethod(ex))
+        {
+            source.MarkUnsupportedForSession();
+            Logger.LogWarning(
+                "Temporary sync {Source} is disabled for this session because the server does not implement the required claim API",
+                claim.Source);
+            return true;
         }
         catch (Exception ex)
         {

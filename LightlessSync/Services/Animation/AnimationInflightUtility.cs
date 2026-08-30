@@ -109,11 +109,7 @@ internal static class AnimationInflightUtility
 
             if (inflightOperations.TryAdd(cacheKey, created))
             {
-                _ = created.Task.ContinueWith(_ =>
-                {
-                    inflightOperations.TryRemove(new KeyValuePair<string, AnimationInflightOperation<T>>(cacheKey, created));
-                    created.Dispose();
-                }, TaskScheduler.Default);
+                _ = RemoveWhenCompletedAsync(inflightOperations, cacheKey, created);
 
                 try
                 {
@@ -126,6 +122,26 @@ internal static class AnimationInflightUtility
             }
 
             operationCancellation.Dispose();
+        }
+    }
+
+    private static async Task RemoveWhenCompletedAsync<T>(
+        ConcurrentDictionary<string, AnimationInflightOperation<T>> inflightOperations,
+        string cacheKey,
+        AnimationInflightOperation<T> operation)
+    {
+        try
+        {
+            await operation.Task.ConfigureAwait(false);
+        }
+        catch
+        {
+            // callers observe the operation result independently
+        }
+        finally
+        {
+            inflightOperations.TryRemove(new KeyValuePair<string, AnimationInflightOperation<T>>(cacheKey, operation));
+            operation.Dispose();
         }
     }
 

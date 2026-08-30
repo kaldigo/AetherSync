@@ -393,7 +393,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         }
 
         FilesSendDto filesSendDto = new() { FileHashes = hashes, UIDs = uids };
-        using var response = await _orchestrator.SendRequestAsync(HttpMethod.Post,
+        using var response = await _orchestrator.SendJsonRequestAsync(HttpMethod.Post,
                 LightlessFiles.ServerFilesFilesSendFullPath(_orchestrator.FilesCdnUri!), filesSendDto, ct)
             .ConfigureAwait(false);
 

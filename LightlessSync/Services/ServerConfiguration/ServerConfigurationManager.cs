@@ -114,13 +114,21 @@ public class ServerConfigurationManager
 
     public (string OAuthToken, string UID)? GetOAuth2(out bool hasMulti, out OAuthMisconfigReason reason, int serverIdx = -1)
     {
-        ServerStorage? currentServer;
-        currentServer = serverIdx == -1 ? CurrentServer : GetServerByIndex(serverIdx);
-        if (currentServer == null)
+        var server = serverIdx == -1 ? CurrentServer : GetServerByIndex(serverIdx);
+        if (server == null)
         {
-            currentServer = new();
+            server = new();
             Save();
         }
+
+        return GetOAuth2(server, out hasMulti, out reason);
+    }
+
+    internal (string OAuthToken, string UID)? GetOAuth2(
+        ServerStorage server,
+        out bool hasMulti,
+        out OAuthMisconfigReason reason)
+    {
         hasMulti = false;
         reason = OAuthMisconfigReason.None;
 
@@ -128,7 +136,7 @@ public class ServerConfigurationManager
         var worldId = _dalamudUtil.GetHomeWorldId();
         var cid = _dalamudUtil.GetCID();
 
-        var auth = currentServer.Authentications.FindAll(f => string.Equals(f.CharacterName, charaName, StringComparison.Ordinal) && f.WorldId == worldId);
+        var auth = server.Authentications.FindAll(f => string.Equals(f.CharacterName, charaName, StringComparison.Ordinal) && f.WorldId == worldId);
         if (auth.Count >= 2)
         {
             _logger.LogTrace("GetOAuth2 accessed, returning null because multiple ({count}) identical characters.", auth.Count);
@@ -136,9 +144,10 @@ public class ServerConfigurationManager
             return null;
         }
 
-        if (string.IsNullOrEmpty(currentServer.OAuthToken))
+        var oauthToken = server.OAuthToken;
+        if (string.IsNullOrEmpty(oauthToken))
         {
-            _logger.LogTrace("GetOAuth2 accessed, returning null because no OAuth token is set on {server}", currentServer.ServerName);
+            _logger.LogTrace("GetOAuth2 accessed, returning null because no OAuth token is set on {server}", server.ServerName);
             reason = OAuthMisconfigReason.NotSignedIn;
             return null;
         }
@@ -165,37 +174,42 @@ public class ServerConfigurationManager
         }
 
         _logger.LogTrace("GetOAuth2 accessed for UID {uid}, character {chara} on {world}", auth.Single().UID, charaName, worldId);
-        return (currentServer.OAuthToken, auth.Single().UID!);
+        return (oauthToken, auth.Single().UID!);
     }
 
     public string? GetSecretKey(out bool hasMulti, int serverIdx = -1)
     {
-        ServerStorage? currentServer;
-        currentServer = serverIdx == -1 ? CurrentServer : GetServerByIndex(serverIdx);
-        if (currentServer == null)
+        var server = serverIdx == -1 ? CurrentServer : GetServerByIndex(serverIdx);
+        if (server == null)
         {
-            currentServer = new();
+            server = new();
             Save();
         }
+
+        return GetSecretKey(server, out hasMulti);
+    }
+
+    internal string? GetSecretKey(ServerStorage server, out bool hasMulti)
+    {
         hasMulti = false;
 
         var charaName = _dalamudUtil.GetPlayerName();
         var worldId = _dalamudUtil.GetHomeWorldId();
         var cid = _dalamudUtil.GetCID();
-        if (!currentServer.Authentications.Any() && currentServer.SecretKeys.Any())
+        if (!server.Authentications.Any() && server.SecretKeys.Any())
         {
-            currentServer.Authentications.Add(new Authentication()
+            server.Authentications.Add(new Authentication()
             {
                 CharacterName = charaName,
                 WorldId = worldId,
                 LastSeenCID = cid,
-                SecretKeyIdx = currentServer.SecretKeys.Last().Key,
+                SecretKeyIdx = server.SecretKeys.Last().Key,
             });
 
             Save();
         }
 
-        var auth = currentServer.Authentications.FindAll(f => string.Equals(f.CharacterName, charaName, StringComparison.Ordinal) && f.WorldId == worldId);
+        var auth = server.Authentications.FindAll(f => string.Equals(f.CharacterName, charaName, StringComparison.Ordinal) && f.WorldId == worldId);
         if (auth.Count >= 2)
         {
             _logger.LogTrace("GetSecretKey accessed, returning null because multiple ({count}) identical characters.", auth.Count);
@@ -216,7 +230,7 @@ public class ServerConfigurationManager
             Save();
         }
 
-        if (currentServer.SecretKeys.TryGetValue(auth.Single().SecretKeyIdx, out var secretKey))
+        if (server.SecretKeys.TryGetValue(auth.Single().SecretKeyIdx, out var secretKey))
         {
             _logger.LogTrace("GetSecretKey accessed, returning configured key for {chara} on {world}", charaName, worldId);
             return secretKey.Key;
@@ -1106,19 +1120,29 @@ public class ServerConfigurationManager
             && string.Equals(existingUri, normalizedUri, StringComparison.OrdinalIgnoreCase));
     }
 
-    public async Task<Dictionary<string, string>?> GetOAuthUidsAsync(ServerStorage server,
+    internal async Task<Dictionary<string, string>?> GetOAuthUidsForTokenAsync(
+        ServerStorage server,
+        string? oauthToken,
         CancellationToken cancellationToken = default)
     {
-        var result = await GetOAuthUidLookupAsync(server, cancellationToken).ConfigureAwait(false);
+        var result = await GetOAuthUidLookupForTokenAsync(server, oauthToken, cancellationToken).ConfigureAwait(false);
         return result.Outcome == OAuthUidLookupOutcome.Available ? result.Uids : null;
     }
 
-    internal async Task<OAuthUidLookupResult> GetOAuthUidLookupAsync(ServerStorage server,
+    internal async Task<OAuthUidLookupResult> GetOAuthUidLookupForTokenAsync(
+        ServerStorage server,
+        string? oauthToken,
         CancellationToken cancellationToken = default)
     {
+        OAuthUidLookupResult Superseded()
+            => OAuthUidLookupResult.TemporarilyUnavailable(new AuthFailure(
+                AuthFailureKind.Transient,
+                null,
+                "OAuth token changed during UID lookup"));
+
         try
         {
-            if (!ServerConfigurationMaintenance.TryReadOAuthToken(server.OAuthToken, out _)
+            if (!ServerConfigurationMaintenance.TryReadOAuthToken(oauthToken, out _)
                 || !ServerConfigurationMaintenance.TryGetHttpBaseUri(server.ServerUri, out var baseUri))
             {
                 return OAuthUidLookupResult.TemporarilyUnavailable(new AuthFailure(AuthFailureKind.Transient, null,
@@ -1127,10 +1151,13 @@ public class ServerConfigurationManager
 
             var oauthCheckUri = LightlessAuth.GetUIDsFullPath(baseUri);
             using var request = new HttpRequestMessage(HttpMethod.Get, oauthCheckUri);
-            request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", server.OAuthToken);
+            request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", oauthToken);
             using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
 
             var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            if (!server.IsCurrentOAuthToken(oauthToken))
+                return Superseded();
+
             var failure = AuthFailureClassifier.FromResponse(response.StatusCode, body);
             if (failure.Kind != AuthFailureKind.None)
             {
@@ -1138,7 +1165,8 @@ public class ServerConfigurationManager
                 if (failureResult.Outcome == OAuthUidLookupOutcome.InvalidSession)
                 {
                     _logger.LogWarning("Failure getting UIDs, server returned Unauthorized");
-                    InvalidateOAuthSession(server);
+                    if (!TryInvalidateOAuthSession(server, oauthToken))
+                        return Superseded();
                     return failureResult;
                 }
 
@@ -1153,7 +1181,10 @@ public class ServerConfigurationManager
                 return failureResult;
             }
 
-            return OAuthUidLookupResult.Available(JsonSerializer.Deserialize<Dictionary<string, string>>(body) ?? []);
+            var uids = JsonSerializer.Deserialize<Dictionary<string, string>>(body) ?? [];
+            return server.IsCurrentOAuthToken(oauthToken)
+                ? OAuthUidLookupResult.Available(uids)
+                : Superseded();
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -1168,9 +1199,20 @@ public class ServerConfigurationManager
 
     public void InvalidateOAuthSession(ServerStorage server)
     {
-        if (string.IsNullOrEmpty(server.OAuthToken)) return;
-        server.OAuthToken = null;
+        if (string.IsNullOrEmpty(server.ClearOAuthToken()))
+            return;
+
         Save();
+    }
+
+    internal bool TryInvalidateOAuthSession(ServerStorage server, string? expectedToken)
+    {
+        if (expectedToken is null
+            || !server.TryReplaceOAuthToken(expectedToken, replacementToken: null))
+            return false;
+
+        Save();
+        return true;
     }
 
     public Task<ProviderCapability> CheckDiscordOAuth(string serverUri)
@@ -1272,10 +1314,11 @@ public class ServerConfigurationManager
 
     private string GetOAuthTokenClaimValue(ServerStorage server, params string[] claimTypes)
     {
-        if (string.IsNullOrEmpty(server.OAuthToken)) return string.Empty;
+        var oauthToken = server.OAuthToken;
+        if (string.IsNullOrEmpty(oauthToken)) return string.Empty;
         try
         {
-            if (!ServerConfigurationMaintenance.TryReadOAuthToken(server.OAuthToken, out var token))
+            if (!ServerConfigurationMaintenance.TryReadOAuthToken(oauthToken, out var token))
                 throw new InvalidOperationException("OAuth token is unreadable");
 
             foreach (var claimType in claimTypes)
@@ -1290,8 +1333,7 @@ public class ServerConfigurationManager
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Could not read jwt, resetting it");
-            server.OAuthToken = null;
-            Save();
+            TryInvalidateOAuthSession(server, oauthToken);
             return string.Empty;
         }
     }

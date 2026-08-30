@@ -47,19 +47,10 @@ internal sealed partial class PairAnimationPolicy
     private readonly record struct IncomingPapRebuildDecision(IncomingPapRebuildDecisionKind Kind, string? CacheKey);
     private readonly record struct IncomingPapRebuildSnapshot(string Fingerprint, Dictionary<string, IncomingPapRebuildDecision> Decisions);
 
-    private sealed class PapSharedRebuildCacheEntry
-    {
-        public PapSharedRebuildCacheEntry(PapHavokRebuildResult result)
-        {
-            Result = result;
-            CreatedUtc = DateTime.UtcNow;
-            LastAccessUtc = CreatedUtc;
-        }
-
-        public PapHavokRebuildResult Result { get; }
-        public DateTime CreatedUtc { get; }
-        public DateTime LastAccessUtc { get; set; }
-    }
+    private sealed record PapSharedRebuildCacheEntry(
+        PapHavokRebuildResult Result,
+        DateTime CreatedUtc,
+        DateTime LastAccessUtc);
 
     private enum IncomingPapRebuildDecisionKind
     {
@@ -592,7 +583,7 @@ internal sealed partial class PairAnimationPolicy
 
         if ((DateTime.UtcNow - cached.CreatedUtc) > _papRebuildCacheTtl)
         {
-            _papRebuildUnchangedCache.TryRemove(cacheKey, out _);
+            _papRebuildUnchangedCache.TryRemove(new KeyValuePair<string, PapRebuildUnchangedCacheEntry>(cacheKey, cached));
             return false;
         }
 
@@ -612,18 +603,19 @@ internal sealed partial class PairAnimationPolicy
 
         if ((DateTime.UtcNow - cached.CreatedUtc) > _papRebuildSharedCacheTtl)
         {
-            _papRebuildSharedCache.TryRemove(cacheKey, out _);
+            _papRebuildSharedCache.TryRemove(new KeyValuePair<string, PapSharedRebuildCacheEntry>(cacheKey, cached));
             return false;
         }
 
-        cached.LastAccessUtc = DateTime.UtcNow;
+        _papRebuildSharedCache.TryUpdate(cacheKey, cached with { LastAccessUtc = DateTime.UtcNow }, cached);
         rebuildResult = cached.Result;
         return true;
     }
 
     private static void StoreSharedPapRebuildResult(string cacheKey, PapHavokRebuildResult rebuildResult)
     {
-        _papRebuildSharedCache[cacheKey] = new PapSharedRebuildCacheEntry(rebuildResult);
+        var now = DateTime.UtcNow;
+        _papRebuildSharedCache[cacheKey] = new PapSharedRebuildCacheEntry(rebuildResult, now, now);
         TrimSharedPapRebuildCache();
     }
 
@@ -632,14 +624,13 @@ internal sealed partial class PairAnimationPolicy
         if (_papRebuildSharedCache.Count <= MaxPapRebuildSharedCacheEntries)
             return;
 
-        var keysToRemove = _papRebuildSharedCache
+        var entriesToRemove = _papRebuildSharedCache
             .OrderBy(static pair => pair.Value.LastAccessUtc)
             .Take(Math.Max(0, _papRebuildSharedCache.Count - MaxPapRebuildSharedCacheEntries))
-            .Select(static pair => pair.Key)
             .ToList();
 
-        foreach (var key in keysToRemove)
-            _papRebuildSharedCache.TryRemove(key, out _);
+        foreach (var entry in entriesToRemove)
+            _papRebuildSharedCache.TryRemove(entry);
     }
 
     private static string BuildPapRebuildPathScope(string? logIdentifier)

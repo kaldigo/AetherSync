@@ -9,6 +9,7 @@ using LightlessSync.UI.Models;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.SignalR;
+using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -647,7 +648,7 @@ public sealed class LightFinderService : IHostedService, IMediatorSubscriber
             ApplyReconciled(desired, alreadyObserved);
             Reconciled();
         }
-        catch (HubException ex) when (MethodIsUnavailable(ex))
+        catch (HubException ex) when (HubExceptionClassifier.IsMissingMethod(ex))
         {
             _logger.LogWarning(ex, "Lightfinder unavailable on server (required method missing).");
             CommitCurrent(LightFinderBroadcastSnapshot.Unknown);
@@ -870,9 +871,6 @@ public sealed class LightFinderService : IHostedService, IMediatorSubscriber
         return null;
     }
 
-    private static bool MethodIsUnavailable(HubException exception)
-        => exception.Message.Contains("Method does not exist", StringComparison.OrdinalIgnoreCase);
-
     private void ShowBroadcastExpiredNotification()
     {
         var notification = new LightlessNotification
@@ -948,5 +946,29 @@ internal sealed class LightFinderApiClient(ApiConnectionSession session)
         => session.InvokeAsync<TimeSpan?>(
             nameof(ApiController.GetBroadcastTtl),
             [],
+            cancellationToken);
+
+    public Task<GroupJoinInfoDto> GroupJoinHashedAsync(
+        GroupJoinHashedDto dto,
+        CancellationToken cancellationToken)
+        => session.InvokeAsync<GroupJoinInfoDto>(
+            nameof(ApiController.GroupJoinHashed),
+            [dto],
+            cancellationToken);
+
+    public Task<bool> GroupJoinFinalizeAsync(
+        GroupJoinDto dto,
+        CancellationToken cancellationToken)
+        => session.InvokeAsync<bool>(
+            nameof(ApiController.GroupJoinFinalize),
+            [dto],
+            cancellationToken);
+
+    public Task<List<GroupJoinDto>> GetBroadcastedGroupsAsync(
+        List<BroadcastStatusInfoDto> broadcasts,
+        CancellationToken cancellationToken)
+        => session.InvokeAsync<List<GroupJoinDto>>(
+            nameof(ApiController.GetBroadcastedGroups),
+            [broadcasts],
             cancellationToken);
 }

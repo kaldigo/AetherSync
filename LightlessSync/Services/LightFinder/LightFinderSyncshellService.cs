@@ -12,6 +12,7 @@ using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI;
+using LightlessSync.WebAPI.SignalR;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 
@@ -39,6 +40,7 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
     private int _builtSnapshotVersion = -1;
     private int _nearbyRefreshRequested;
     private int _nearbyRefreshRunning;
+    private int _nearbyRefreshVersion;
     private int _optionsRefreshVersion;
 
     public LightFinderSyncshellService(
@@ -73,7 +75,8 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
         Mediator.Subscribe<ActorAddressUntrackedMessage>(this, _ => InvalidateSnapshot());
         Mediator.Subscribe<ActorAddressReplacedMessage>(this, _ => InvalidateSnapshot());
         Mediator.Subscribe<PairDataChangedMessage>(this, _ => InvalidateSnapshot());
-        Mediator.Subscribe<ActiveServerChangedMessage>(this, _ => ClearServiceScopedOptions());
+        Mediator.Subscribe<ActiveServerChangedMessage>(this, _ => ClearServiceScopedState());
+        Mediator.Subscribe<DisconnectedMessage>(this, _ => ClearNearbySyncshells());
         Mediator.Subscribe<ConnectedMessage>(this, _ => Open());
     }
 
@@ -141,17 +144,31 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
         }
     }
 
-    public async Task<LightFinderPendingSyncshellJoin?> PrepareJoinAsync(GroupJoinDto syncshell)
+    internal async Task<LightFinderPendingSyncshellJoin?> PrepareJoinAsync(GroupJoinDto syncshell)
     {
+        ApiConnectionSession? session = _apiController.ConnectionSession;
+        if (session is null)
+            return null;
+
         try
         {
-            GroupJoinInfoDto? info = await _apiController.GroupJoinHashed(new GroupJoinHashedDto(
-                syncshell.Group,
-                syncshell.Password,
-                syncshell.GroupUserPreferredPermissions)).ConfigureAwait(false);
-            return info?.Success == true
-                ? new LightFinderPendingSyncshellJoin(syncshell, info, _apiController.DefaultPermissions.DeepClone()!)
+            GroupJoinInfoDto info = await new LightFinderApiClient(session).GroupJoinHashedAsync(
+                new GroupJoinHashedDto(
+                    syncshell.Group,
+                    syncshell.Password,
+                    syncshell.GroupUserPreferredPermissions),
+                CancellationToken.None).ConfigureAwait(false);
+            return info.Success && !session.Lifetime.IsCancellationRequested
+                ? new LightFinderPendingSyncshellJoin(
+                    syncshell,
+                    info,
+                    session.Connection.DefaultPreferredPermissions.DeepClone()!,
+                    session)
                 : null;
+        }
+        catch (OperationCanceledException) when (session.Lifetime.IsCancellationRequested)
+        {
+            return null;
         }
         catch (Exception ex)
         {
@@ -160,7 +177,7 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
         }
     }
 
-    public async Task<bool> FinalizeJoinAsync(
+    internal async Task<bool> FinalizeJoinAsync(
         LightFinderPendingSyncshellJoin pending,
         DefaultPermissionsDto ownPermissions)
     {
@@ -171,9 +188,10 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
 
         try
         {
-            bool joined = await _apiController.GroupJoinFinalize(
-                new GroupJoinDto(pending.Dto.Group, pending.Dto.Password, permissions)).ConfigureAwait(false);
-            if (!joined)
+            bool joined = await new LightFinderApiClient(pending.Session).GroupJoinFinalizeAsync(
+                new GroupJoinDto(pending.Dto.Group, pending.Dto.Password, permissions),
+                CancellationToken.None).ConfigureAwait(false);
+            if (!joined || pending.Session.Lifetime.IsCancellationRequested)
             {
                 return false;
             }
@@ -183,6 +201,10 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
             Mediator.Publish(new UserJoinedSyncshell(gid));
             InvalidateSnapshot();
             return true;
+        }
+        catch (OperationCanceledException) when (pending.Session.Lifetime.IsCancellationRequested)
+        {
+            return false;
         }
         catch (Exception ex)
         {
@@ -312,6 +334,19 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
         Volatile.Write(ref _options, [new LightFinderSyncshellOption("None", Gid: null, Available: true)]);
     }
 
+    private void ClearServiceScopedState()
+    {
+        ClearServiceScopedOptions();
+        ClearNearbySyncshells();
+    }
+
+    private void ClearNearbySyncshells()
+    {
+        Interlocked.Increment(ref _nearbyRefreshVersion);
+        Volatile.Write(ref _nearbySyncshells, []);
+        InvalidateSnapshot();
+    }
+
     private static bool CanBroadcastSyncshell(GroupFullInfoDto syncshell, string uid)
         => string.Equals(syncshell.OwnerUID, uid, StringComparison.Ordinal)
             || syncshell.GroupUserInfo.IsModerator();
@@ -352,9 +387,17 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
 
     private async Task RefreshNearbyAsync()
     {
+        var version = Volatile.Read(ref _nearbyRefreshVersion);
+        ApiConnectionSession? session = _apiController.ConnectionSession;
+        if (session is null)
+            return;
+
         List<BroadcastStatusInfoDto> broadcasts = _scannerService.GetActiveSyncshellBroadcasts();
         if (broadcasts.Count == 0)
         {
+            if (!IsCurrentRefresh(session, version))
+                return;
+
             Volatile.Write(ref _nearbySyncshells, []);
             InvalidateSnapshot();
             return;
@@ -362,7 +405,12 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
 
         try
         {
-            List<GroupJoinDto>? groups = await _apiController.GetBroadcastedGroups(broadcasts).ConfigureAwait(false);
+            List<GroupJoinDto>? groups = await new LightFinderApiClient(session)
+                .GetBroadcastedGroupsAsync(broadcasts, CancellationToken.None)
+                .ConfigureAwait(false);
+            if (!IsCurrentRefresh(session, version))
+                return;
+
             IReadOnlyList<GroupJoinDto> distinct = groups?.DistinctBy(group => group.Group.GID).ToList() ?? [];
             Volatile.Write(ref _nearbySyncshells, distinct);
 
@@ -377,11 +425,18 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
 
             InvalidateSnapshot();
         }
+        catch (OperationCanceledException) when (session.Lifetime.IsCancellationRequested)
+        {
+        }
         catch (Exception ex)
         {
             Logger.LogError(ex, "Failed to refresh nearby Syncshells");
         }
     }
+
+    private bool IsCurrentRefresh(ApiConnectionSession session, int version)
+        => version == Volatile.Read(ref _nearbyRefreshVersion)
+            && ReferenceEquals(session, _apiController.ConnectionSession);
 
     private void RequestBroadcastRefresh()
     {
@@ -412,7 +467,8 @@ public readonly record struct LightFinderNearbySyncshell(
     bool IsOwnBroadcast,
     bool AlreadyJoined);
 
-public sealed record LightFinderPendingSyncshellJoin(
+internal sealed record LightFinderPendingSyncshellJoin(
     GroupJoinDto Dto,
     GroupJoinInfoDto Info,
-    DefaultPermissionsDto Permissions);
+    DefaultPermissionsDto Permissions,
+    ApiConnectionSession Session);

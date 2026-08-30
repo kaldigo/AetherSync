@@ -317,7 +317,7 @@ internal sealed class PairAssetResolver
                 return cached;
             }
 
-            passCache.PrimaryFileCacheByHash.TryRemove(hash, out _);
+            passCache.PrimaryFileCacheByHash.TryRemove(new KeyValuePair<string, FileCacheEntity>(hash, cached));
         }
 
         var fileCache = _fileDbManager.GetFileCacheByHash(hash);

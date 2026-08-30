@@ -150,6 +150,20 @@ internal sealed class PairPenumbraSession : IDisposable
         }
     }
 
+    /// <summary> Claims detached state for collection deletion. </summary>
+    public PairPenumbraSessionSnapshot? CommitDetachedForRelease(PairPenumbraSessionSnapshot expected, Guid cleanupId)
+    {
+        lock (_gate)
+        {
+            if (!ReferenceEquals(_current, expected))
+            {
+                return null;
+            }
+
+            return _current = expected with { CleanupId = cleanupId };
+        }
+    }
+
     public Guid? CommitReleased(PairPenumbraSessionSnapshot expected, Guid cleanupId)
     {
         lock (_gate)

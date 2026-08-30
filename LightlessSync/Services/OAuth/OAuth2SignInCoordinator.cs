@@ -9,7 +9,12 @@ namespace LightlessSync.Services.OAuth;
 // saves, and raises SignedIn.
 public sealed class OAuth2SignInCoordinator
 {
-    private sealed record SignInOperation(Task Task, CancellationTokenSource Cancellation);
+    private sealed class SignInOperation
+    {
+        public CancellationTokenSource Cancellation { get; } = new();
+        public TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task Task => Completion.Task;
+    }
 
     private readonly ILogger<OAuth2SignInCoordinator> _logger;
     private readonly ServerConfigurationManager _serverConfigurationManager;
@@ -54,22 +59,30 @@ public sealed class OAuth2SignInCoordinator
 
             _lastFailures.TryRemove(server, out _);
             _urlHandling[server] = urlHandling;
-            var cancellation = new CancellationTokenSource();
-            operation = new SignInOperation(
-                RunAsync(server, provider, urlHandling, cancellation.Token),
-                cancellation);
+            operation = new SignInOperation();
             _signIns[server] = operation;
         }
 
         Changed?.Invoke(server);
-
-        _ = operation.Task.ContinueWith(
-            _ => Complete(server, operation),
-            CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
-
+        _ = RunOperationAsync(server, provider, urlHandling, operation);
         return operation.Task;
+    }
+
+    private async Task RunOperationAsync(
+        ServerStorage server,
+        OAuth2Provider provider,
+        OAuth2UrlHandling urlHandling,
+        SignInOperation operation)
+    {
+        try
+        {
+            await RunAsync(server, provider, urlHandling, operation).ConfigureAwait(false);
+        }
+        finally
+        {
+            operation.Completion.TrySetResult();
+            Complete(server, operation);
+        }
     }
 
     private void Complete(ServerStorage server, SignInOperation operation)
@@ -97,11 +110,32 @@ public sealed class OAuth2SignInCoordinator
 
     public void OnUnlink(ServerStorage server)
     {
-        _lastFailures.TryRemove(server, out _);
+        SignInOperation? operation = null;
+        lock (_signInLock)
+        {
+            _lastFailures.TryRemove(server, out _);
+            if (_signIns.TryGetValue(server, out operation))
+            {
+                _signIns.TryRemove(new KeyValuePair<ServerStorage, SignInOperation>(server, operation));
+            }
+        }
+
+        if (operation is null)
+        {
+            return;
+        }
+
+        try { operation.Cancellation.Cancel(); } catch (ObjectDisposedException) { }
+        Changed?.Invoke(server);
     }
 
-    private async Task RunAsync(ServerStorage server, OAuth2Provider provider, OAuth2UrlHandling urlHandling, CancellationToken ct)
+    private async Task RunAsync(
+        ServerStorage server,
+        OAuth2Provider provider,
+        OAuth2UrlHandling urlHandling,
+        SignInOperation operation)
     {
+        var ct = operation.Cancellation.Token;
         try
         {
             // If we don't know if a server supports a provider, probe for it now
@@ -118,7 +152,7 @@ public sealed class OAuth2SignInCoordinator
                 var reason = providerCap?.IsUnsupported == true
                     ? $"{provider.DisplayName()} not supported by this server."
                     : "Couldn't reach the server to check sign-in support. Try again in a moment.";
-                _lastFailures[server] = new OAuth2SignInFailure(reason);
+                TrySetFailure(server, operation, new OAuth2SignInFailure(reason));
                 return;
             }
 
@@ -130,38 +164,95 @@ public sealed class OAuth2SignInCoordinator
             };
             if (token is null)
             {
-                _lastFailures[server] = new OAuth2SignInFailure("Sign-in didn't complete (timed out or denied).");
+                TrySetFailure(server, operation,
+                    new OAuth2SignInFailure("Sign-in didn't complete (timed out or denied)."));
                 return;
             }
             if (!ServerConfigurationMaintenance.TryReadOAuthToken(token, out _))
             {
-                _lastFailures[server] = new OAuth2SignInFailure("Server returned an unreadable token.");
+                TrySetFailure(server, operation, new OAuth2SignInFailure("Server returned an unreadable token."));
                 return;
             }
 
+            if (!TryCommitCredentials(server, provider, token, operation))
+            {
+                return;
+            }
+
+            _serverConfigurationManager.Save();
+
+            if (!IsCurrent(server, operation))
+            {
+                return;
+            }
+
+            await RaiseSignedInAsync(server, provider).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            TrySetFailure(server, operation, new OAuth2SignInFailure("Sign-in cancelled."));
+        }
+        catch (Exception ex)
+        {
+            if (TrySetFailure(server, operation,
+                    new OAuth2SignInFailure("Something went wrong. See /xllog for details.")))
+            {
+                _logger.LogWarning(ex, "OAuth2 sign-in failed for {server}", server.ServerName);
+            }
+        }
+    }
+
+    private bool TryCommitCredentials(
+        ServerStorage server,
+        OAuth2Provider provider,
+        string token,
+        SignInOperation operation)
+    {
+        lock (_signInLock)
+        {
+            if (!IsCurrentUnsafe(server, operation) || operation.Cancellation.IsCancellationRequested)
+            {
+                return false;
+            }
+
             server.OAuthToken = token;
-            // User may have clicked Sign-in with Discord while AuthProvider was set to XIVAuth
-            // (or vice versa). Reconcile the config field to whichever button they pressed.
             server.AuthProvider = provider switch
             {
                 OAuth2Provider.Discord => AuthProvider.Discord,
                 OAuth2Provider.XIVAuth => AuthProvider.XIVAuth,
                 _ => server.AuthProvider,
             };
-            _serverConfigurationManager.Save();
-
-            await RaiseSignedInAsync(server, provider).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            _lastFailures[server] = new OAuth2SignInFailure("Sign-in cancelled.");
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "OAuth2 sign-in failed for {server}", server.ServerName);
-            _lastFailures[server] = new OAuth2SignInFailure("Something went wrong. See /xllog for details.");
+            return true;
         }
     }
+
+    private bool TrySetFailure(
+        ServerStorage server,
+        SignInOperation operation,
+        OAuth2SignInFailure failure)
+    {
+        lock (_signInLock)
+        {
+            if (!IsCurrentUnsafe(server, operation))
+            {
+                return false;
+            }
+
+            _lastFailures[server] = failure;
+            return true;
+        }
+    }
+
+    private bool IsCurrent(ServerStorage server, SignInOperation operation)
+    {
+        lock (_signInLock)
+        {
+            return IsCurrentUnsafe(server, operation);
+        }
+    }
+
+    private bool IsCurrentUnsafe(ServerStorage server, SignInOperation operation)
+        => _signIns.TryGetValue(server, out var current) && ReferenceEquals(current, operation);
 
     private async Task RaiseSignedInAsync(ServerStorage server, OAuth2Provider provider)
     {

@@ -27,6 +27,7 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
     private readonly string _snapshotPath;
     private readonly string _snapshotBakPath;
     private readonly string _currentGameDataVersion;
+    private readonly Lock _mutationLock = new();
     private readonly Lock _snapshotLock = new();
     private readonly SemaphoreSlim _checkpointSemaphore = new(1, 1);
     private readonly Timer _checkpointTimer;
@@ -34,6 +35,7 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
     private readonly ConcurrentDictionary<string, CachedSkeletonCapabilityCacheEntry> _skeletonCapabilities = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, PapValidationRuntimeCacheEntry> _papValidationResults = new(StringComparer.Ordinal);
     private long _mutationCountSinceCheckpoint;
+    private long _mutationVersion;
     private DateTime _lastCheckpointUtc = DateTime.UtcNow;
     private DateTime _lastCheckpointAttemptUtc = DateTime.MinValue;
     private volatile bool _checkpointDirty;
@@ -45,20 +47,30 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
         ILogger<AnimationRuntimeCacheManager> logger,
         LightlessConfigService configService,
         AnimationCacheMutationService mutationService)
+        : this(logger, configService.ConfigurationDirectory, mutationService, ResolveGameDataVersion())
+    {
+    }
+
+    internal AnimationRuntimeCacheManager(
+        ILogger<AnimationRuntimeCacheManager> logger,
+        string configurationDirectory,
+        AnimationCacheMutationService mutationService,
+        string currentGameDataVersion)
     {
         _logger = logger;
         _mutationService = mutationService;
-        _currentGameDataVersion = ResolveGameDataVersion();
-        _snapshotPath = Path.Combine(configService.ConfigurationDirectory, "AnimationRuntimeCache.json");
+        _currentGameDataVersion = AnimationCacheUtility.NormalizeGameDataVersion(currentGameDataVersion);
+        _snapshotPath = Path.Combine(configurationDirectory, "AnimationRuntimeCache.json");
         _snapshotBakPath = _snapshotPath + ".bak";
         _checkpointTimer = new Timer(CheckpointTimerCallback, null, Timeout.Infinite, Timeout.Infinite);
     }
 
     public bool TryGetPapMetadata(string hash, out PapMetadata metadata)
     {
-        if (_papMetadata.TryGetValue(AnimationCacheUtility.NormalizeCacheKey(hash), out var cachedEntry))
+        var normalizedHash = AnimationCacheUtility.NormalizeCacheKey(hash);
+        if (_papMetadata.TryGetValue(normalizedHash, out var cachedEntry))
         {
-            TouchEntryOnRead(cachedEntry);
+            TouchPapMetadataOnRead(normalizedHash, cachedEntry);
             metadata = ToPapMetadata(cachedEntry);
             return true;
         }
@@ -75,12 +87,14 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
 
         var clonedEntry = ClonePapMetadataEntry(entry);
         clonedEntry.LastSeenUtc = DateTime.UtcNow;
-        _papMetadata[normalizedHash] = clonedEntry;
+        lock (_mutationLock)
+        {
+            _papMetadata[normalizedHash] = clonedEntry;
+            if (persistMutation)
+                _mutationService.AppendUpsertPapMetadata(normalizedHash, ClonePapMetadataEntry(clonedEntry));
 
-        if (persistMutation)
-            _mutationService.AppendUpsertPapMetadata(normalizedHash, ClonePapMetadataEntry(clonedEntry));
-
-        MarkMutationPersisted();
+            MarkMutationPersisted();
+        }
     }
 
     public void DeletePapMetadata(string hash, bool persistMutation = true)
@@ -89,18 +103,22 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
         if (string.IsNullOrWhiteSpace(normalizedHash))
             return;
 
-        _papMetadata.TryRemove(normalizedHash, out _);
-        if (persistMutation)
-            _mutationService.AppendDeletePapMetadata(normalizedHash);
+        lock (_mutationLock)
+        {
+            _papMetadata.TryRemove(normalizedHash, out _);
+            if (persistMutation)
+                _mutationService.AppendDeletePapMetadata(normalizedHash);
 
-        MarkMutationPersisted();
+            MarkMutationPersisted();
+        }
     }
 
     public bool TryGetSkeletonCapability(string identity, out SkeletonDefinition definition)
     {
-        if (_skeletonCapabilities.TryGetValue(AnimationCacheUtility.NormalizeCacheKey(identity), out var cachedEntry))
+        var normalizedIdentity = AnimationCacheUtility.NormalizeCacheKey(identity);
+        if (_skeletonCapabilities.TryGetValue(normalizedIdentity, out var cachedEntry))
         {
-            TouchEntryOnRead(cachedEntry);
+            TouchSkeletonCapabilityOnRead(normalizedIdentity, cachedEntry);
             definition = ToSkeletonDefinition(cachedEntry);
             return true;
         }
@@ -123,7 +141,7 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
 
         if ((DateTime.UtcNow - entry.CreatedUtc) > PapValidationEntryMaxAge)
         {
-            _papValidationResults.TryRemove(normalizedKey, out _);
+            _papValidationResults.TryRemove(new KeyValuePair<string, PapValidationRuntimeCacheEntry>(normalizedKey, entry));
             return false;
         }
 
@@ -150,12 +168,14 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
 
         var clonedEntry = CloneSkeletonCapabilityEntry(entry);
         clonedEntry.LastSeenUtc = DateTime.UtcNow;
-        _skeletonCapabilities[normalizedIdentity] = clonedEntry;
+        lock (_mutationLock)
+        {
+            _skeletonCapabilities[normalizedIdentity] = clonedEntry;
+            if (persistMutation)
+                _mutationService.AppendUpsertSkeletonCapability(normalizedIdentity, CloneSkeletonCapabilityEntry(clonedEntry), _currentGameDataVersion);
 
-        if (persistMutation)
-            _mutationService.AppendUpsertSkeletonCapability(normalizedIdentity, CloneSkeletonCapabilityEntry(clonedEntry), _currentGameDataVersion);
-
-        MarkMutationPersisted();
+            MarkMutationPersisted();
+        }
     }
 
     public void DeleteSkeletonCapability(string identity, bool persistMutation = true)
@@ -164,11 +184,14 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
         if (string.IsNullOrWhiteSpace(normalizedIdentity))
             return;
 
-        _skeletonCapabilities.TryRemove(normalizedIdentity, out _);
-        if (persistMutation)
-            _mutationService.AppendDeleteSkeletonCapability(normalizedIdentity, _currentGameDataVersion);
+        lock (_mutationLock)
+        {
+            _skeletonCapabilities.TryRemove(normalizedIdentity, out _);
+            if (persistMutation)
+                _mutationService.AppendDeleteSkeletonCapability(normalizedIdentity, _currentGameDataVersion);
 
-        MarkMutationPersisted();
+            MarkMutationPersisted();
+        }
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
@@ -238,7 +261,7 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
             ApplyMutation(mutation);
         }
 
-        PruneCaches();
+        var prunedPersistedEntries = PruneCaches();
         if (staleVanillaSkeletonsSkipped)
         {
             _logger.LogInformation(
@@ -246,9 +269,10 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
                 string.IsNullOrWhiteSpace(_currentGameDataVersion) ? "<unknown>" : _currentGameDataVersion);
         }
 
-        _lastCheckpointUtc = staleVanillaSkeletonsSkipped ? DateTime.MinValue : DateTime.UtcNow;
-        _checkpointDirty = staleVanillaSkeletonsSkipped;
-        Interlocked.Exchange(ref _mutationCountSinceCheckpoint, staleVanillaSkeletonsSkipped ? CheckpointMutationThreshold : 0);
+        var checkpointRequired = staleVanillaSkeletonsSkipped || prunedPersistedEntries;
+        _lastCheckpointUtc = checkpointRequired ? DateTime.MinValue : DateTime.UtcNow;
+        _checkpointDirty = checkpointRequired;
+        Interlocked.Exchange(ref _mutationCountSinceCheckpoint, checkpointRequired ? CheckpointMutationThreshold : 0);
     }
 
     private AnimationRuntimeCacheSnapshot? TryLoadSnapshot()
@@ -325,15 +349,28 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
 
     private void MarkMutationPersisted()
     {
+        _mutationVersion++;
         Interlocked.Increment(ref _mutationCountSinceCheckpoint);
         _checkpointDirty = true;
     }
 
-    private void TouchEntryOnRead(CachedPapMetadataCacheEntry entry)
-        => entry.LastSeenUtc = DateTime.UtcNow;
+    private void TouchPapMetadataOnRead(string normalizedHash, CachedPapMetadataCacheEntry entry)
+    {
+        lock (_mutationLock)
+        {
+            if (_papMetadata.TryGetValue(normalizedHash, out var current) && ReferenceEquals(current, entry))
+                current.LastSeenUtc = DateTime.UtcNow;
+        }
+    }
 
-    private void TouchEntryOnRead(CachedSkeletonCapabilityCacheEntry entry)
-        => entry.LastSeenUtc = DateTime.UtcNow;
+    private void TouchSkeletonCapabilityOnRead(string normalizedIdentity, CachedSkeletonCapabilityCacheEntry entry)
+    {
+        lock (_mutationLock)
+        {
+            if (_skeletonCapabilities.TryGetValue(normalizedIdentity, out var current) && ReferenceEquals(current, entry))
+                current.LastSeenUtc = DateTime.UtcNow;
+        }
+    }
 
     private async Task TryCheckpointAsync(CancellationToken cancellationToken, bool force)
     {
@@ -358,21 +395,7 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
             if (!_checkpointDirty && !force)
                 return;
 
-            PruneCaches();
-
-            var snapshot = new AnimationRuntimeCacheSnapshot
-            {
-                Version = SnapshotVersion,
-                GameDataVersion = _currentGameDataVersion,
-                PapMetadata = _papMetadata.ToDictionary(
-                    static kvp => kvp.Key,
-                    static kvp => ClonePapMetadataEntry(kvp.Value),
-                    StringComparer.OrdinalIgnoreCase),
-                SkeletonCapabilities = _skeletonCapabilities.ToDictionary(
-                    static kvp => kvp.Key,
-                    static kvp => CloneSkeletonCapabilityEntry(kvp.Value),
-                    StringComparer.OrdinalIgnoreCase),
-            };
+            var (snapshot, snapshotMutationVersion) = CaptureCheckpoint();
 
             lock (_snapshotLock)
             {
@@ -401,10 +424,7 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
                 File.Move(tempPath, _snapshotPath, overwrite: true);
             }
 
-            _mutationService.Clear();
-            _checkpointDirty = false;
-            Interlocked.Exchange(ref _mutationCountSinceCheckpoint, 0);
-            _lastCheckpointUtc = DateTime.UtcNow;
+            TryFinalizeCheckpoint(snapshotMutationVersion);
         }
         catch (Exception ex)
         {
@@ -416,12 +436,67 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
         }
     }
 
-    private void PruneCaches()
+    private (AnimationRuntimeCacheSnapshot Snapshot, long MutationVersion) CaptureCheckpoint()
+    {
+        lock (_mutationLock)
+        {
+            PruneCaches();
+            return (new AnimationRuntimeCacheSnapshot
+            {
+                Version = SnapshotVersion,
+                GameDataVersion = _currentGameDataVersion,
+                PapMetadata = _papMetadata.ToDictionary(
+                    static kvp => kvp.Key,
+                    static kvp => ClonePapMetadataEntry(kvp.Value),
+                    StringComparer.OrdinalIgnoreCase),
+                SkeletonCapabilities = _skeletonCapabilities.ToDictionary(
+                    static kvp => kvp.Key,
+                    static kvp => CloneSkeletonCapabilityEntry(kvp.Value),
+                    StringComparer.OrdinalIgnoreCase),
+            }, _mutationVersion);
+        }
+    }
+
+    private void TryFinalizeCheckpoint(long snapshotMutationVersion)
+    {
+        lock (_mutationLock)
+        {
+            if (_mutationVersion != snapshotMutationVersion)
+            {
+                _checkpointDirty = true;
+                return;
+            }
+
+            if (!_mutationService.Clear())
+            {
+                _checkpointDirty = true;
+                return;
+            }
+
+            Interlocked.Exchange(ref _mutationCountSinceCheckpoint, 0);
+            _checkpointDirty = false;
+            _lastCheckpointUtc = DateTime.UtcNow;
+        }
+    }
+
+    private bool PruneCaches()
     {
         var now = DateTime.UtcNow;
-        PruneDictionary(_papMetadata, now - PapEntryMaxAge, MaxPapEntries, static entry => entry.LastSeenUtc);
-        PruneDictionary(_skeletonCapabilities, now - SkeletonEntryMaxAge, MaxSkeletonEntries, static entry => entry.LastSeenUtc);
+        var prunedPapMetadata = PruneDictionary(
+            _papMetadata,
+            now - PapEntryMaxAge,
+            MaxPapEntries,
+            static entry => entry.LastSeenUtc,
+            _mutationService.AppendDeletePapMetadata);
+        var prunedSkeletonCapabilities = PruneDictionary(
+            _skeletonCapabilities,
+            now - SkeletonEntryMaxAge,
+            MaxSkeletonEntries,
+            static entry => entry.LastSeenUtc,
+            key => _mutationService.AppendDeleteSkeletonCapability(key, _currentGameDataVersion));
+
         PruneValidationResults();
+        return prunedPapMetadata || prunedSkeletonCapabilities;
     }
 
     private void PruneValidationResults()
@@ -431,46 +506,58 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
         foreach (var (key, entry) in _papValidationResults)
         {
             if (entry.CreatedUtc < cutoffUtc)
-                _papValidationResults.TryRemove(key, out _);
+                _papValidationResults.TryRemove(new KeyValuePair<string, PapValidationRuntimeCacheEntry>(key, entry));
         }
 
         if (_papValidationResults.Count <= MaxPapValidationEntries)
             return;
 
-        var keysToRemove = _papValidationResults
+        var entriesToRemove = _papValidationResults
             .OrderBy(static pair => pair.Value.CreatedUtc)
             .Take(Math.Max(0, _papValidationResults.Count - MaxPapValidationEntries))
-            .Select(static pair => pair.Key)
             .ToList();
 
-        foreach (var key in keysToRemove)
-            _papValidationResults.TryRemove(key, out _);
+        foreach (var entry in entriesToRemove)
+            _papValidationResults.TryRemove(entry);
     }
 
-    private static void PruneDictionary<TEntry>(
+    private static bool PruneDictionary<TEntry>(
         ConcurrentDictionary<string, TEntry> dictionary,
         DateTime cutoffUtc,
         int maxEntries,
-        Func<TEntry, DateTime> getLastSeenUtc)
+        Func<TEntry, DateTime> getLastSeenUtc,
+        Action<string> onRemoved)
         where TEntry : class
     {
+        var removed = false;
         foreach (var (key, entry) in dictionary)
         {
-            if (getLastSeenUtc(entry) < cutoffUtc)
-                dictionary.TryRemove(key, out _);
+            if (getLastSeenUtc(entry) < cutoffUtc
+                && dictionary.TryRemove(new KeyValuePair<string, TEntry>(key, entry)))
+            {
+                onRemoved(key);
+                removed = true;
+            }
         }
 
         if (dictionary.Count <= maxEntries)
-            return;
+            return removed;
 
-        var keysToRemove = dictionary
+        var entriesToRemove = dictionary
             .OrderBy(kvp => getLastSeenUtc(kvp.Value))
             .Take(Math.Max(0, dictionary.Count - maxEntries))
-            .Select(static kvp => kvp.Key)
             .ToList();
 
-        foreach (var key in keysToRemove)
-            dictionary.TryRemove(key, out _);
+        foreach (var entry in entriesToRemove)
+        {
+            if (dictionary.TryRemove(entry))
+            {
+                onRemoved(entry.Key);
+                removed = true;
+            }
+        }
+
+        return removed;
     }
 
     private static CachedPapMetadataCacheEntry NormalizePapMetadataEntry(CachedPapMetadataCacheEntry entry)

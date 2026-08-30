@@ -135,11 +135,28 @@ public partial class ApiController
         return await _lightlessHub!.InvokeAsync<IReadOnlyList<UserBlacklistDto>>(nameof(UserGetBlacklistedUsers)).ConfigureAwait(false);
     }
 
+    internal Task<IReadOnlyList<UserBlacklistDto>> UserGetBlacklistedUsers(
+        ApiConnectionSession session,
+        CancellationToken cancellationToken)
+        => session.InvokeAsync<IReadOnlyList<UserBlacklistDto>>(
+            nameof(UserGetBlacklistedUsers),
+            [],
+            cancellationToken);
+
     public async Task TryUserBlacklistByHashedCid(string targetHashedCid)
     {
         if (!IsConnected || _lightlessHub is null) return;
         await _lightlessHub!.InvokeAsync(nameof(TryUserBlacklistByHashedCid), targetHashedCid).ConfigureAwait(false);
     }
+
+    internal Task TryUserBlacklistByHashedCid(
+        ApiConnectionSession session,
+        string targetHashedCid,
+        CancellationToken cancellationToken)
+        => session.InvokeAsync(
+            nameof(TryUserBlacklistByHashedCid),
+            [targetHashedCid],
+            cancellationToken);
 
     public async Task UserBlacklist(string targetUid)
     {
@@ -147,11 +164,23 @@ public partial class ApiController
         await _lightlessHub!.InvokeAsync(nameof(UserBlacklist), targetUid).ConfigureAwait(false);
     }
 
+    internal Task UserBlacklist(
+        ApiConnectionSession session,
+        string targetUid,
+        CancellationToken cancellationToken)
+        => session.InvokeAsync(nameof(UserBlacklist), [targetUid], cancellationToken);
+
     public async Task UserUnblacklist(string targetUid)
     {
         if (!IsConnected || _lightlessHub is null) return;
         await _lightlessHub!.InvokeAsync(nameof(UserUnblacklist), targetUid).ConfigureAwait(false);
     }
+
+    internal Task UserUnblacklist(
+        ApiConnectionSession session,
+        string targetUid,
+        CancellationToken cancellationToken)
+        => session.InvokeAsync(nameof(UserUnblacklist), [targetUid], cancellationToken);
 
     public async Task<TimeSpan?> GetBroadcastTtl()
     {
@@ -299,7 +328,7 @@ public partial class ApiController
 
             return true;
         }
-        catch (Exception ex) when (IsMissingHubRoute(ex))
+        catch (Exception ex) when (HubExceptionClassifier.IsMissingMethod(ex))
         {
             Logger.LogDebug("PairPushVisualSingle route unavailable on server, falling back to visual batch or full push");
             return false;
@@ -326,7 +355,7 @@ public partial class ApiController
                 dto.Recipients.Count);
             return true;
         }
-        catch (Exception ex) when (IsMissingHubRoute(ex))
+        catch (Exception ex) when (HubExceptionClassifier.IsMissingMethod(ex))
         {
             Logger.LogDebug("PairPushVisualDelta route unavailable on server, falling back to full push");
             return false;
@@ -361,7 +390,7 @@ public partial class ApiController
                 dto.HasManipulationUpdate);
             return true;
         }
-        catch (Exception ex) when (IsMissingHubRoute(ex))
+        catch (Exception ex) when (HubExceptionClassifier.IsMissingMethod(ex))
         {
             Logger.LogDebug("PairPushModDelta route unavailable on server, falling back to full push");
             return false;
@@ -615,7 +644,7 @@ public partial class ApiController
         {
             throw;
         }
-        catch (Exception exception) when (IsMissingHubRoute(exception))
+        catch (Exception exception) when (HubExceptionClassifier.IsMissingMethod(exception))
         {
             Logger.LogDebug("Pair {description} route unavailable on server", description);
             return false;
@@ -646,9 +675,6 @@ public partial class ApiController
         await _lightlessHub!.InvokeAsync(method, payload).ConfigureAwait(false);
         return true;
     }
-
-    private static bool IsMissingHubRoute(Exception ex)
-        => ex.Message.Contains("does not exist", StringComparison.OrdinalIgnoreCase);
 
     public async Task UpdateLocation(LocationDto locationDto, bool offline = false)
     {

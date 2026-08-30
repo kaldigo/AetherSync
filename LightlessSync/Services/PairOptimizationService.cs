@@ -488,13 +488,8 @@ public sealed class PairOptimizationService : IDisposable
 
     private void TryRemoveAccumulatorEntry(PairUniqueIdentifier pairIdent, PairOptimizationAccumulator accumulator)
     {
-        if (!_pendingOptimizationWork.TryGetValue(pairIdent, out var existingAccumulator)
-            || !ReferenceEquals(existingAccumulator, accumulator))
-        {
-            return;
-        }
-
-        _pendingOptimizationWork.TryRemove(pairIdent, out _);
+        _pendingOptimizationWork.TryRemove(
+            new KeyValuePair<PairUniqueIdentifier, PairOptimizationAccumulator>(pairIdent, accumulator));
     }
 
     public void RestorePairOriginalAssets(
