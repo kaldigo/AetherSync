@@ -19,4 +19,5 @@ internal readonly record struct DownloadPreparationResult(
     DownloadPreparationWaitReason WaitReason,
     IReadOnlyList<DownloadFileTransfer> Transfers,
     IReadOnlyList<DownloadFileTransfer> DiscoveredTransfers,
-    long ObservedStateVersion);
+    long ObservedStateVersion,
+    FileTransferConnection? Connection);

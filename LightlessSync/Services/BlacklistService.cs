@@ -40,16 +40,17 @@ namespace LightlessSync.Services
 
         public async Task RefreshFromServerAsync()
         {
-            ApiController api = _api.Value;
-            ApiConnectionSession? session = api.ConnectionSession;
-            if (session is null)
-                return;
-
-            int generation;
-            lock (_lock) generation = _connectionGeneration;
-
+            await _mutationLock.WaitAsync().ConfigureAwait(false);
             try
             {
+                ApiController api = _api.Value;
+                ApiConnectionSession? session = api.ConnectionSession;
+                if (session is null)
+                    return;
+
+                int generation;
+                lock (_lock) generation = _connectionGeneration;
+
                 var list = await api.UserGetBlacklistedUsers(session, CancellationToken.None).ConfigureAwait(false);
 
                 var uids = list
@@ -75,12 +76,16 @@ namespace LightlessSync.Services
 
                 PublishChanged();
             }
-            catch (OperationCanceledException) when (session.Lifetime.IsCancellationRequested)
+            catch (OperationCanceledException)
             {
             }
             catch (Exception ex)
             {
                 Logger.LogError(ex, "Failed to refresh blacklist from server.");
+            }
+            finally
+            {
+                _mutationLock.Release();
             }
         }
 
