@@ -84,6 +84,7 @@ jobs:
         run: |
           package="LightlessSync/bin/x64/Release/LightlessSync/latest.zip"
           test -f "$package"
+          package_entries="$(unzip -Z1 "$package")"
 
           for entry in \
             LightlessSync.json \
@@ -93,7 +94,7 @@ jobs:
             LightlessCompactorWorker.deps.json \
             LightlessCompactorWorker.runtimeconfig.json
           do
-            unzip -Z1 "$package" | grep -Fxq "$entry" || {
+            grep -Fxq "$entry" <<< "$package_entries" || {
               echo "Missing required package entry: $entry" >&2
               exit 1
             }
