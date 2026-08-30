@@ -32,6 +32,9 @@ jobs:
     timeout-minutes: 45
 
     steps:
+      - name: Configure GitHub submodule URLs
+        run: git config --global url."https://github.com/".insteadOf "git@github.com:"
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
