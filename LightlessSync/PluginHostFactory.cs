@@ -496,6 +496,7 @@ internal static class PluginHostFactory
 #endif
         // begin cache loading before synchronous hook initialization
         services.AddHostedService(sp => sp.GetRequiredService<FileCacheManager>());
+        services.AddHostedService(sp => sp.GetRequiredService<FileTransferOrchestrator>());
         services.AddHostedService(sp => sp.GetRequiredService<ConfigurationSaveService>());
         services.AddHostedService(sp => sp.GetRequiredService<ActorObjectService>());
         services.AddHostedService(sp => sp.GetRequiredService<DrawObjectTrackingService>());

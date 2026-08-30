@@ -6,6 +6,7 @@ using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.Mediator;
 using LightlessSync.WebAPI.Files.Models;
 using LightlessSync.WebAPI.SignalR;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Diagnostics;
@@ -54,10 +55,10 @@ internal sealed record FileTransferServerList(
     FileTransferConnection Connection,
     IReadOnlyList<string> Servers);
 
-public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
+public class FileTransferOrchestrator : DisposableMediatorSubscriberBase, IHostedService
 {
     private readonly ConcurrentDictionary<Guid, TaskCompletionSource> _downloadReady = new();
-    private readonly ApiController _apiController;
+    private readonly Lazy<ApiController> _apiController;
     private readonly HttpClient _httpClient;
     private readonly LightlessConfigService _lightlessConfig;
     private readonly List<FileTransfer> _forbiddenTransfers = [];
@@ -76,7 +77,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
         LightlessConfigService lightlessConfig,
         LightlessMediator mediator,
         TokenProvider tokenProvider,
-        ApiController apiController,
+        Lazy<ApiController> apiController,
         HttpClient httpClient) : base(logger, mediator)
     {
         _lightlessConfig = lightlessConfig;
@@ -88,7 +89,6 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
 
         _downloadScheduler = new DownloadTransferScheduler(ConfiguredParallelDownloads);
 
-        _apiController.SubscribeConnectionSession(SetConnectionSession);
         Mediator.Subscribe<DownloadReadyMessage>(this, msg => GetDownloadReadySignal(msg.RequestId).TrySetResult());
     }
 
@@ -501,6 +501,24 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
         }
     }
 
+    public Task StartAsync(CancellationToken cancellationToken)
+    {
+        _apiController.Value.SubscribeConnectionSession(SetConnectionSession);
+        return Task.CompletedTask;
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken)
+    {
+        UnsubscribeConnectionSession();
+        return Task.CompletedTask;
+    }
+
+    private void UnsubscribeConnectionSession()
+    {
+        if (_apiController.IsValueCreated)
+            _apiController.Value.UnsubscribeConnectionSession(SetConnectionSession);
+    }
+
     private void SetConnectionSession(ApiConnectionSession? session)
     {
         FileTransferConnection? connection = null;
@@ -518,7 +536,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
 
     private bool IsCurrentConnection(FileTransferConnection connection)
         => ReferenceEquals(connection, Volatile.Read(ref _connection))
-            && _apiController.IsCurrentConnectionSession(connection.Session);
+            && _apiController.Value.IsCurrentConnectionSession(connection.Session);
 
     private void RecordNegotiatedProtocol(HttpRequestMessage request, HttpResponseMessage response)
     {
@@ -565,7 +583,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     {
         if (disposing)
         {
-            _apiController.UnsubscribeConnectionSession(SetConnectionSession);
+            UnsubscribeConnectionSession();
             _downloadScheduler.Dispose();
         }
 
