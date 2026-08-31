@@ -13,6 +13,7 @@ using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Models;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI.Files;
+using LightlessSync.WebAPI.Files.Models;
 using Microsoft.Extensions.Logging;
 using System.Buffers;
 
@@ -141,7 +142,12 @@ internal sealed class CharaDataFileHandler
 
     public async Task DownloadFilesAsync(GameObjectHandler tempHandler, List<FileReplacementData> missingFiles, Dictionary<string, string> modPaths, CancellationToken token)
     {
-        await _fileDownloadManager.DownloadFiles(tempHandler, missingFiles, token).ConfigureAwait(false);
+        var result = await _fileDownloadManager.DownloadFiles(tempHandler, missingFiles, token).ConfigureAwait(false);
+        if (result.FailureKind == DownloadExecutionFailureKind.StorageUnavailable)
+        {
+            throw new IOException("Lightless storage does not have enough free space for the download.");
+        }
+
         token.ThrowIfCancellationRequested();
         foreach (var file in missingFiles.SelectMany(m => m.GamePaths, (FileEntry, GamePath) => (FileEntry.Hash, GamePath)))
         {

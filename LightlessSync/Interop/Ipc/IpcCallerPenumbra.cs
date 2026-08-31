@@ -6,6 +6,7 @@ using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.Notifications;
 using Microsoft.Extensions.Logging;
 using Penumbra.Api.Enums;
 using Penumbra.Api.IpcSubscribers;
@@ -29,7 +30,6 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
     private readonly OpenMainWindow _penumbraOpenMainWindow;
 
     private volatile bool _runtimeDisposed;
-    private bool _shownPenumbraUnavailable;
 
     internal IpcCallerPenumbra(
         ILogger<IpcCallerPenumbra> logger,
@@ -300,26 +300,18 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
         if (current == IpcConnectionState.Available)
         {
             _runtimeLifetime.ObserveAvailable();
-            _shownPenumbraUnavailable = false;
             if (string.IsNullOrEmpty(ModDirectory))
             {
                 CheckModDirectory();
             }
 
+            ReconcileAvailabilityAlert(current);
             return;
         }
 
         ModDirectory = string.Empty;
         _redraw.CancelPendingRedraws();
-        if (_shownPenumbraUnavailable || current == IpcConnectionState.Unknown)
-        {
-            return;
-        }
-
-        _shownPenumbraUnavailable = true;
-        Mediator.Publish(new NotificationMessage("Penumbra inactive",
-            "Your Penumbra installation is not active or out of date. Update Penumbra and/or the Enable Mods setting in Penumbra to continue to use Lightless. If you just updated Penumbra, ignore this message.",
-            NotificationType.Error));
+        ReconcileAvailabilityAlert(current);
     }
 
     private void SubscribeMediatorEvents()
@@ -329,7 +321,8 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
             _redraw.TryRequestImmediateRedraw(msg.Character.ObjectIndex, RedrawType.AfterGPose);
         });
 
-        Mediator.Subscribe<DalamudLoginMessage>(this, _ => _shownPenumbraUnavailable = false);
+        Mediator.Subscribe<DalamudLoginMessage>(this, _ => ReconcileAvailabilityAlert(State));
+
     }
 
     private void HandlePenumbraInitialized()
@@ -373,6 +366,30 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
     private void HandlePenumbraModDirectoryChanged(string path, bool valid)
     {
         ModDirectory = valid ? NormalizeModDirectory(path) : string.Empty;
+        ReconcileAvailabilityAlert(State);
+    }
+
+    private void ReconcileAvailabilityAlert(IpcConnectionState state)
+    {
+        if (state == IpcConnectionState.Unknown)
+        {
+            return;
+        }
+
+        if (state == IpcConnectionState.Available && !string.IsNullOrEmpty(ModDirectory))
+        {
+            Mediator.Publish(NotificationAlerts.Resolved(NotificationAlertIds.PenumbraUnavailable));
+            return;
+        }
+
+        var directoryMissing = state == IpcConnectionState.Available;
+        Mediator.Publish(NotificationAlerts.Active(
+            NotificationAlertIds.PenumbraUnavailable,
+            directoryMissing ? "Penumbra not configured" : "Penumbra inactive",
+            directoryMissing
+                ? "Lightless cannot find Penumbra's mod directory. Configure a valid mod directory in Penumbra to continue using Lightless."
+                : "Your Penumbra installation is not active or out of date. Update Penumbra and enable mods in Penumbra to continue using Lightless.",
+            NotificationType.Error));
     }
 
     private void HandlePenumbraModSettingChanged(ModSettingChange change, Guid _, string __, bool ___)

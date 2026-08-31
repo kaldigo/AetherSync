@@ -84,6 +84,7 @@ public sealed partial class CacheMonitor : DisposableMediatorSubscriberBase, IHo
     public long CurrentFileProgress => Interlocked.Read(ref _currentFileProgress);
     public long FileCacheDriveFree => _cacheSizeTracker.FileCacheDriveFree;
     public long FileCacheSize => _cacheSizeTracker.FileCacheSize;
+    internal StorageCapacitySnapshot StorageCapacity => _cacheSizeTracker.StorageCapacity;
     public ConcurrentDictionary<string, int> HaltScanLocks { get; set; } = new(StringComparer.Ordinal);
     public bool IsScanRunning => Volatile.Read(ref _scanWorkerRunning) || CurrentFileProgress > 0 || TotalFiles > 0;
     public FileSystemWatcher? LightlessWatcher { get; private set; }

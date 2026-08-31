@@ -28,6 +28,7 @@ using LightlessSync.Services.Images;
 using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ModelDecimation;
+using LightlessSync.Services.Notifications;
 using LightlessSync.Services.PairProcessing;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.Services.TemporarySync;
@@ -117,6 +118,7 @@ internal static class PluginHostFactory
         services.AddSingleton<FileCacheMutationService>();
         services.AddSingleton<FileCacheHashService>();
         services.AddSingleton<FileCacheManager>();
+        services.AddSingleton<StorageCapacityService>();
         services.AddSingleton<CacheSizeTracker>();
         services.AddSingleton<ServerConfigurationManager>();
         services.AddSingleton<ApiConnectionSessionSource>();
@@ -362,6 +364,7 @@ internal static class PluginHostFactory
 
         // Notifications / HTTP
         services.AddSingleton<NotificationService>();
+        services.AddSingleton<ClientEnvironmentAlertService>();
 
         services.AddSingleton(sp =>
         {
@@ -505,6 +508,8 @@ internal static class PluginHostFactory
         services.AddHostedService(sp => sp.GetRequiredService<TemporarySyncCoordinator>());
         services.AddHostedService(sp => sp.GetRequiredService<ZoneChatService>());
         services.AddHostedService(sp => sp.GetRequiredService<NotificationService>());
+        services.AddHostedService(sp => sp.GetRequiredService<ClientEnvironmentAlertService>());
+        services.AddHostedService(sp => sp.GetRequiredService<StorageCapacityService>());
         services.AddHostedService(sp => sp.GetRequiredService<CacheSizeTracker>());
         services.AddHostedService(sp => sp.GetRequiredService<CacheMonitor>());
         services.AddHostedService(sp => sp.GetRequiredService<ConfigurationMigrator>());

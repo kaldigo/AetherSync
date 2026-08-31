@@ -480,6 +480,9 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
             ? _managedCacheWrites.Begin(path!)
             : null;
 
+    internal bool IsManagedCacheWriteActive(string path)
+        => _managedCacheWrites.IsActive(path);
+
     internal bool ShouldSuppressManagedCacheWatcherChange(string path, WatcherChangeTypes changeType)
     {
         if (changeType is not (WatcherChangeTypes.Created or WatcherChangeTypes.Changed))
@@ -4214,13 +4217,6 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
         using var startupNotificationBatch = BeginCacheInventoryNotificationBatch(CacheInventoryBatchCompletion.Reset);
         var hasSnapshot = File.Exists(_snapshotPath);
         var hasLegacyCsv = File.Exists(_legacyCsvPath);
-        if ((hasSnapshot || hasLegacyCsv)
-            && (!_ipcManager.Penumbra.APIAvailable || string.IsNullOrEmpty(_ipcManager.Penumbra.ModDirectory)))
-        {
-            _lightlessMediator.Publish(new NotificationMessage("Penumbra not connected",
-                "Could not resolve local file cache paths. Penumbra is not connected or not properly set up. Please enable and configure Penumbra, then reload Lightless.",
-                LightlessConfiguration.Models.NotificationType.Error));
-        }
 
         var loadedPersistentIndex = false;
         var importedLegacyCsv = false;

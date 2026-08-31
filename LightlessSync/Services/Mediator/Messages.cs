@@ -120,9 +120,15 @@ public record TrackedModResourceObservedMessage(ObjectKind ObjectKind, string Ga
 public record TrackedModStateChangedMessage(ObjectKind ObjectKind) : MessageBase;
 public record TransientResourceChangedMessage(ObjectKind ObjectKind) : MessageBase;
 public record HaltScanMessage(string Source) : SameThreadMessage;
+public enum NotificationDelivery
+{
+    Configured,
+    RequireChat,
+}
 public record NotificationMessage
     (string Title, string Message, NotificationType Type, TimeSpan? TimeShownOnScreen = null,
-     List<LightlessNotificationAction>? Actions = null, UserData? ProfileUser = null) : MessageBase;
+     List<LightlessNotificationAction>? Actions = null, UserData? ProfileUser = null,
+     NotificationDelivery Delivery = NotificationDelivery.Configured, string? AlertKey = null) : MessageBase;
 public enum PerformanceThresholdKind
 {
     Performance,
@@ -142,6 +148,7 @@ public record PairOutboundStateSeedRequestedMessage(TimeSpan Delay, string Reaso
 public record LocalModdedPathRefreshRequestedMessage : MessageBase;
 public record LightlessNotificationMessage(LightlessNotification Notification) : MessageBase;
 public record LightlessNotificationDismissMessage(string NotificationId) : MessageBase;
+internal record NotificationAlertResolvedMessage(string AlertKey) : MessageBase;
 public record ClearAllNotificationsMessage : MessageBase;
 public record CharacterDataAnalyzedMessage : MessageBase;
 public record PenumbraStartRedrawMessage(IntPtr Address) : MessageBase;
@@ -154,6 +161,8 @@ public record HubReconnectedMessage(long Generation, string? Arg) : SameThreadMe
 public record HubClosedMessage(long Generation, Exception? Exception) : SameThreadMessage;
 public record ResumeScanMessage(string Source) : SameThreadMessage;
 public record FileCacheInitializedMessage : MessageBase;
+internal record StoragePressureDetectedMessage(long RequiredFreeBytes) : MessageBase;
+internal record StorageCapacityRecoveredMessage : MessageBase;
 public record DownloadReadyMessage(Guid RequestId) : SameThreadMessage;
 public record DownloadStartedMessage(
     string DownloadKey,

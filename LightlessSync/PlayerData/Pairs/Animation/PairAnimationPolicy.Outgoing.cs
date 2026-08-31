@@ -5,6 +5,7 @@ using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Factories;
 using LightlessSync.Services.Animation;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.Notifications;
 using Microsoft.Extensions.Logging;
 using LightlessSync.PlayerData.Data;
 
@@ -51,7 +52,10 @@ internal sealed partial class PairAnimationPolicy
         var mode = configService.Current.AnimationValidationModeV2;
 
         if (mode == AnimationValidationMode.Off)
+        {
+            lightlessMediator.Publish(NotificationAlerts.Resolved(NotificationAlertIds.InvalidSkeletonSetup));
             return;
+        }
 
         var papGroups = replacements
             .Where(f => !f.IsFileSwap
@@ -169,14 +173,19 @@ internal sealed partial class PairAnimationPolicy
 
         if (noValidationFailed > 0)
         {
-            lightlessMediator.Publish(new NotificationMessage(
+            lightlessMediator.Publish(NotificationAlerts.Active(
+                NotificationAlertIds.InvalidSkeletonSetup,
                 "Invalid Skeleton Setup",
                 $"Your client is attempting to send {noValidationFailed} animation files that failed parsing, could not be checked against your current local skeletons, or don't match your current animation validation mode ({mode}). " +
                 "Please adjust your skeleton/mods or change the validation mode if this is unexpected. " +
                 "Those animation files have been removed from your sent (player) data. (Check /xllog for details).",
                 NotificationType.Warning,
-                TimeSpan.FromSeconds(10)));
+                TimeSpan.FromSeconds(10),
+                delivery: NotificationDelivery.Configured));
+            return;
         }
+
+        lightlessMediator.Publish(NotificationAlerts.Resolved(NotificationAlertIds.InvalidSkeletonSetup));
     }
 
     private async Task<PapMetadata?> GetPapMetadataByHashAsync(string hash, CancellationToken ct)

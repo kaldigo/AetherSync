@@ -817,6 +817,11 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
                     ["totalFiles"] = _ctx.CacheMonitor.TotalFilesStorage,
                     ["cacheEntryCount"] = _ctx.FileCacheManager.FileCacheEntryCount,
                     ["driveFreeBytes"] = _ctx.CacheMonitor.FileCacheDriveFree,
+                    ["capacityState"] = _ctx.CacheMonitor.StorageCapacity.State.ToString(),
+                    ["capacitySafetyReserveBytes"] = _ctx.CacheMonitor.StorageCapacity.SafetyReserveBytes,
+                    ["capacityReservedBytes"] = _ctx.CacheMonitor.StorageCapacity.ReservedBytes,
+                    ["capacityBlockedRequestBytes"] = _ctx.CacheMonitor.StorageCapacity.BlockedRequestBytes,
+                    ["capacityRequiredFreeBytes"] = _ctx.CacheMonitor.StorageCapacity.RequiredFreeBytes,
                     ["isScanRunning"] = _ctx.CacheMonitor.IsScanRunning,
                     ["haltScanLocks"] = _ctx.CacheMonitor.HaltScanLocks
                         .Where(kvp => kvp.Value > 0)

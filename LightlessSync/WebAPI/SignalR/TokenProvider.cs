@@ -2,6 +2,7 @@
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.Notifications;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI.SignalR.Utils;
@@ -134,7 +135,7 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
             if (tokenTime <= dateTimeMinus10 || tokenTime >= dateTimePlus10)
             {
                 RemoveRenewalToken(identifier, renewalToken);
-                Mediator.Publish(new NotificationMessage("Invalid system clock", "The clock of your computer is invalid. " +
+                Mediator.Publish(NotificationAlerts.Required("Invalid system clock", "The clock of your computer is invalid. " +
                     "Lightless will not function properly if the time zone is not set correctly. " +
                     "Please set your computer's time zone correctly and keep your clock synchronized.",
                     NotificationType.Error));
@@ -149,7 +150,7 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
             _logger.LogError(ex, "GetNewToken: Failure to get token");
 
             if (!isRenewal)
-                Mediator.Publish(new NotificationMessage("Sign-in failed", "Couldn't sign in to Lightless. Open Lightless (/light) to see the error.",
+                Mediator.Publish(NotificationAlerts.Required("Sign-in failed", "Couldn't sign in to Lightless. Open Lightless (/light) to see the error.",
                 NotificationType.Error));
             var failure = AuthFailureClassifier.FromResponse(ex.StatusCode, response);
             throw new LightlessAuthFailureException(response, failure);

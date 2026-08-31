@@ -1,5 +1,6 @@
 ﻿using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.Notifications;
 using LightlessSync.UtilsEnum.Enum;
 using Microsoft.AspNetCore.SignalR.Client;
 
@@ -22,7 +23,7 @@ public class ForeverRetryPolicy : IRetryPolicy
             retryContext.RetryReason, context: AuthFailureContext.SignalRTransport);
         if (failure.IsTerminal)
         {
-            _mediator.Publish(new NotificationMessage("Account not accepted",
+            _mediator.Publish(NotificationAlerts.Required("Account not accepted",
                 "The server didn't accept this account. Open Lightless (/light) for details.",
                 NotificationType.Warning, TimeSpan.FromSeconds(10)));
             _mediator.Publish(new DisconnectedMessage());
@@ -31,7 +32,7 @@ public class ForeverRetryPolicy : IRetryPolicy
         }
         if (failure.ShouldInvalidateOAuthSession)
         {
-            _mediator.Publish(new NotificationMessage("Sign-in expired",
+            _mediator.Publish(NotificationAlerts.Required("Sign-in expired",
                 "Your sign-in token is no longer valid. You'll need to sign in again.",
                 NotificationType.Warning, TimeSpan.FromSeconds(10)));
             _mediator.Publish(new DisconnectedMessage());

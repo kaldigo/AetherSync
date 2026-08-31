@@ -13,6 +13,7 @@ using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.Notifications;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.Utils;
 using LightlessSync.UtilsEnum.Enum;
@@ -169,7 +170,6 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     private readonly ServerConfigurationManager _serverManager;
     private readonly ApiConnectionSessionSource _connectionSessionSource;
     private readonly TokenProvider _tokenProvider;
-    private readonly LightlessConfigService _lightlessConfigService;
     private readonly Channel<InboundDispatchItem> _inboundDispatchChannel = Channel.CreateUnbounded<InboundDispatchItem>(new UnboundedChannelOptions()
     {
         SingleReader = true,
@@ -206,7 +206,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
     public ApiController(ILogger<ApiController> logger, HubFactory hubFactory, DalamudUtilService dalamudUtil,
         PairManager pairManager, PairPauseService pauseService, ServerConfigurationManager serverManager, LightlessMediator mediator,
-        ApiConnectionSessionSource connectionSessionSource, TokenProvider tokenProvider, LightlessConfigService lightlessConfigService,
+        ApiConnectionSessionSource connectionSessionSource, TokenProvider tokenProvider,
         NotificationService lightlessNotificationService) : base(logger, mediator)
     {
         _hubFactory = hubFactory;
@@ -216,7 +216,6 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         _serverManager = serverManager;
         _connectionSessionSource = connectionSessionSource;
         _tokenProvider = tokenProvider;
-        _lightlessConfigService = lightlessConfigService;
         _inboundShards = [.. _pairInboundShards, .. _groupInboundShards];
 
         Mediator.Subscribe<DalamudLoginMessage>(this, (_) => DalamudUtilOnLogIn());
@@ -586,8 +585,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             {
                 Logger.LogWarning("Multiple secret keys for current character");
                 _connectionDto = null;
-                Mediator.Publish(new NotificationMessage("Multiple Identical Characters detected", "Your Service configuration has multiple characters with the same name and world set up. Delete the duplicates in the character management to be able to connect to Lightless.",
-                    NotificationType.Error));
+                PublishDuplicateCharacterAlert();
                 await StopConnectionCoreAsync(ServerState.MultiChara).ConfigureAwait(false);
                 return;
             }
@@ -607,8 +605,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             {
                 Logger.LogWarning("Multiple secret keys for current character");
                 _connectionDto = null;
-                Mediator.Publish(new NotificationMessage("Multiple Identical Characters detected", "Your Service configuration has multiple characters with the same name and world set up. Delete the duplicates in the character management to be able to connect to Lightless.",
-                    NotificationType.Error));
+                PublishDuplicateCharacterAlert();
                 await StopConnectionCoreAsync(ServerState.MultiChara).ConfigureAwait(false);
                 return;
             }
@@ -668,9 +665,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                     {
                         Logger.LogWarning("OAuth2 login token could not be updated");
                         _connectionDto = null;
-                        Mediator.Publish(new NotificationMessage("Session expired",
-                            "Your sign-in session expired. Open Lightless (/light) to sign in again.",
-                            NotificationType.Error));
+                        PublishSessionExpiredAlert();
                         await StopConnectionCoreAsync(ServerState.OAuthLoginTokenStale).ConfigureAwait(false);
                         return;
                     }
@@ -698,9 +693,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                         _connectionDto = null;
                         AuthFailureMessage = uidLookup.Failure?.Reason ?? string.Empty;
                         RecordFailure(uidLookup.Failure?.Status, AuthFailureMessage);
-                        Mediator.Publish(new NotificationMessage("Session expired",
-                            "Your sign-in session expired. Open Lightless (/light) to sign in again.",
-                            NotificationType.Error));
+                        PublishSessionExpiredAlert();
                         await StopConnectionCoreAsync(ServerState.OAuthLoginTokenStale).ConfigureAwait(false);
                         return;
                     }
@@ -767,7 +760,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                 {
                     if (connectionDto.CurrentClientVersion > currentClientVer)
                     {
-                        Mediator.Publish(new NotificationMessage("Client incompatible",
+                        Mediator.Publish(NotificationAlerts.Required("Client incompatible",
                             $"Your client is outdated ({currentClientVer.Major}.{currentClientVer.Minor}.{currentClientVer.Build}), current is: " +
                             $"{connectionDto.CurrentClientVersion.Major}.{connectionDto.CurrentClientVersion.Minor}.{connectionDto.CurrentClientVersion.Build}. " +
                             $"This client version is incompatible and will not be able to connect. Please update your Lightless Sync client.",
@@ -786,36 +779,6 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                         $"{connectionDto.CurrentClientVersion.Major}.{connectionDto.CurrentClientVersion.Minor}.{connectionDto.CurrentClientVersion.Build}. " +
                         $"Please keep your Lightless Sync client up-to-date.",
                         NotificationType.Warning));
-                }
-
-                if (_dalamudUtil.HasModifiedGameFiles)
-                {
-                    Logger.LogError("Detected modified game files on connection");
-                    if (!_lightlessConfigService.Current.DebugStopWhining)
-                        Mediator.Publish(new NotificationMessage("Modified Game Files detected",
-                            "Dalamud is reporting your FFXIV installation has modified game files. Any mods installed through TexTools will produce this message. " +
-                            "Lightless Sync, Penumbra, and some other plugins assume your FFXIV installation is unmodified in order to work. " +
-                            "Synchronization with pairs/shells can break because of this. Exit the game, open XIVLauncher, click the arrow next to Log In " +
-                            "and select 'repair game files' to resolve this issue. Afterwards, do not install any mods with TexTools. Your plugin configurations will remain, as will mods enabled in Penumbra.",
-                            NotificationType.Error, TimeSpan.FromSeconds(15)));
-                }
-
-                if (_dalamudUtil.IsLodEnabled && !_naggedAboutLod)
-                {
-                    _naggedAboutLod = true;
-                    Logger.LogWarning("Model LOD is enabled during connection");
-                    if (!_lightlessConfigService.Current.DebugStopWhining)
-                    {
-                        Mediator.Publish(new NotificationMessage("Model LOD is enabled",
-                            "You have \"Use low-detail models on distant objects (LOD)\" enabled. Having model LOD enabled is known to be a reason to cause " +
-                            "random crashes when loading in or rendering modded pairs. Disabling LOD has a very low performance impact. Disable LOD while using Lightless: " +
-                            "Go to XIV Menu -> System Configuration -> Graphics Settings and disable the model LOD option.", NotificationType.Warning, TimeSpan.FromSeconds(15)));
-                    }
-                }
-
-                if (_naggedAboutLod && !_dalamudUtil.IsLodEnabled)
-                {
-                    _naggedAboutLod = false;
                 }
 
                 await LoadBootstrapPairsAsync(hub, attemptToken).ConfigureAwait(false);
@@ -934,7 +897,18 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         }
     }
 
-    private bool _naggedAboutLod = false;
+    private void PublishDuplicateCharacterAlert()
+        => Mediator.Publish(NotificationAlerts.Required(
+            "Multiple Identical Characters detected",
+            "Your Service configuration has multiple characters with the same name and world set up. " +
+            "Delete the duplicates in the character management to be able to connect to Lightless.",
+            NotificationType.Error));
+
+    private void PublishSessionExpiredAlert()
+        => Mediator.Publish(NotificationAlerts.Required(
+            "Session expired",
+            "Your sign-in session expired. Open Lightless (/light) to sign in again.",
+            NotificationType.Error));
 
     public Task CyclePauseAsync(Pair pair)
     {

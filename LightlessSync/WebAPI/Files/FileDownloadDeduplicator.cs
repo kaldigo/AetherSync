@@ -1,11 +1,12 @@
 using System.Collections.Concurrent;
 using LightlessSync.Utils;
+using LightlessSync.WebAPI.Files.Models;
 
 namespace LightlessSync.WebAPI.Files;
 
-internal sealed record InFlightDownload(long Generation, TaskCompletionSource<bool> Completion);
+internal sealed record InFlightDownload(long Generation, TaskCompletionSource<DownloadExecutionResult> Completion);
 
-public readonly record struct DownloadClaim(bool IsOwner, Task<bool> Completion)
+public readonly record struct DownloadClaim(bool IsOwner, Task<DownloadExecutionResult> Completion)
 {
     internal InFlightDownload? Operation { get; init; }
 }
@@ -20,13 +21,13 @@ public sealed class FileDownloadDeduplicator
     {
         if (string.IsNullOrWhiteSpace(hash))
         {
-            return new DownloadClaim(false, Task.FromResult(true));
+            return new DownloadClaim(false, Task.FromResult(DownloadExecutionResult.Completed));
         }
 
         var generation = Volatile.Read(ref _generation);
         while (true)
         {
-            var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var completion = new TaskCompletionSource<DownloadExecutionResult>(TaskCreationOptions.RunContinuationsAsynchronously);
             var created = new InFlightDownload(generation, completion);
             var operation = _inFlight.GetOrAdd(hash, created);
 
@@ -35,17 +36,17 @@ public sealed class FileDownloadDeduplicator
                 if (ReferenceEquals(operation, created) &&
                     _inFlight.TryRemove(new KeyValuePair<string, InFlightDownload>(hash, created)))
                 {
-                    completion.TrySetResult(false);
+                    completion.TrySetResult(DownloadExecutionResult.TransferFailed);
                 }
 
-                return new DownloadClaim(false, Task.FromResult(false));
+                return new DownloadClaim(false, Task.FromResult(DownloadExecutionResult.TransferFailed));
             }
 
             if (operation.Generation != generation)
             {
                 if (_inFlight.TryRemove(new KeyValuePair<string, InFlightDownload>(hash, operation)))
                 {
-                    operation.Completion.TrySetResult(false);
+                    operation.Completion.TrySetResult(DownloadExecutionResult.TransferFailed);
                 }
 
                 continue;
@@ -58,7 +59,7 @@ public sealed class FileDownloadDeduplicator
         }
     }
 
-    public void Complete(string hash, DownloadClaim claim, bool success)
+    public void Complete(string hash, DownloadClaim claim, DownloadExecutionResult result)
     {
         if (string.IsNullOrWhiteSpace(hash) || !claim.IsOwner || claim.Operation is not { } operation)
         {
@@ -67,11 +68,11 @@ public sealed class FileDownloadDeduplicator
 
         if (_inFlight.TryRemove(new KeyValuePair<string, InFlightDownload>(hash, operation)))
         {
-            operation.Completion.TrySetResult(success);
+            operation.Completion.TrySetResult(result);
         }
     }
 
-    public void CompleteAll(bool success)
+    public void CompleteAll(DownloadExecutionResult result)
     {
         var generation = Interlocked.Increment(ref _generation);
         foreach (var entry in _inFlight.Snapshot())
@@ -83,7 +84,7 @@ public sealed class FileDownloadDeduplicator
 
             if (_inFlight.TryRemove(entry))
             {
-                entry.Value.Completion.TrySetResult(success);
+                entry.Value.Completion.TrySetResult(result);
             }
         }
     }

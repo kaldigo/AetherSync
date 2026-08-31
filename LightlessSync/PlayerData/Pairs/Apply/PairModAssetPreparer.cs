@@ -170,7 +170,7 @@ namespace LightlessSync.PlayerData.Pairs
 
                 using (OperationTimingProfile.MeasureCurrent("download.execute"))
                 {
-                    await downloadManager.DownloadFiles(
+                    var downloadResult = await downloadManager.DownloadFiles(
                             preparation.Connection
                             ?? throw new InvalidOperationException("Download preparation has no connection"),
                             downloadHandler,
@@ -179,6 +179,11 @@ namespace LightlessSync.PlayerData.Pairs
                             cancellationToken,
                             true, true, ownerKey, priority)
                         .ConfigureAwait(false);
+                    if (downloadResult.FailureKind == DownloadExecutionFailureKind.StorageUnavailable)
+                    {
+                        return Block(PairAssetPreparationFailureKind.StorageUnavailable,
+                            "Storage does not have enough free space for required character files");
+                    }
                 }
 
                 cancellationToken.ThrowIfCancellationRequested();

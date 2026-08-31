@@ -1,11 +1,14 @@
 using System.Diagnostics;
+using LightlessSync.FileCache;
 using LightlessSync.Services.ModelDecimation.Engine;
 using Microsoft.Extensions.Logging;
 using MdlFile = Penumbra.GameData.Files.MdlFile;
 
 namespace LightlessSync.Services.ModelDecimation;
 
-public sealed class MdlDecimationPipeline(ILogger<MdlDecimationPipeline> logger)
+public sealed class MdlDecimationPipeline(
+    ILogger<MdlDecimationPipeline> logger,
+    FileCacheManager fileCacheManager)
 {
     private const int ReadAttempts = 8;
     private const int ReadRetryDelayMs = 100;
@@ -266,6 +269,8 @@ public sealed class MdlDecimationPipeline(ILogger<MdlDecimationPipeline> logger)
 
         Directory.CreateDirectory(directory);
         var temporaryPath = Path.Combine(directory, $".{Path.GetFileName(destinationPath)}.{Guid.NewGuid():N}.tmp");
+        using var temporaryWrite = fileCacheManager.BeginManagedCacheWrite(temporaryPath);
+        using var destinationWrite = fileCacheManager.BeginManagedCacheWrite(destinationPath);
         try
         {
             await File.WriteAllBytesAsync(temporaryPath, data, cancellationToken).ConfigureAwait(false);

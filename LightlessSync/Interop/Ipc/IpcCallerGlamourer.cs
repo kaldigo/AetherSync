@@ -7,6 +7,7 @@ using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.Notifications;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Interop.Ipc;
@@ -24,7 +25,6 @@ public sealed class IpcCallerGlamourer : IpcServiceBase, IGlamourerCharacterIpc
     private readonly RevertStateName _glamourerRevertByName;
     private readonly UnlockState _glamourerUnlock;
     private readonly UnlockStateName _glamourerUnlockByName;
-    private bool _shownGlamourerUnavailable;
     private const uint LockCode = 0x6D617265;
 
     public IpcCallerGlamourer(ILogger<IpcCallerGlamourer> logger, IDalamudPluginInterface pi, DalamudUtilService dalamudUtil,
@@ -49,7 +49,7 @@ public sealed class IpcCallerGlamourer : IpcServiceBase, IGlamourerCharacterIpc
         DisposeWithService(redrawManager.Cancel);
         DisposeWithService(stateChanged.Dispose);
 
-        Mediator.Subscribe<DalamudLoginMessage>(this, _ => _shownGlamourerUnavailable = false);
+        Mediator.Subscribe<DalamudLoginMessage>(this, _ => ReconcileAvailabilityAlert(State));
     }
 
     public async Task ApplyAllAsync(
@@ -221,19 +221,25 @@ public sealed class IpcCallerGlamourer : IpcServiceBase, IGlamourerCharacterIpc
     {
         base.OnConnectionStateChanged(previous, current);
 
-        if (current == IpcConnectionState.Available)
+        ReconcileAvailabilityAlert(current);
+    }
+
+    private void ReconcileAvailabilityAlert(IpcConnectionState state)
+    {
+        if (state == IpcConnectionState.Available)
         {
-            _shownGlamourerUnavailable = false;
+            Mediator.Publish(NotificationAlerts.Resolved(NotificationAlertIds.GlamourerUnavailable));
             return;
         }
 
-        if (_shownGlamourerUnavailable || current == IpcConnectionState.Unknown)
+        if (state == IpcConnectionState.Unknown)
         {
             return;
         }
 
-        _shownGlamourerUnavailable = true;
-        Mediator.Publish(new NotificationMessage("Glamourer inactive",
+        Mediator.Publish(NotificationAlerts.Active(
+            NotificationAlertIds.GlamourerUnavailable,
+            "Glamourer inactive",
             "Your Glamourer installation is not active or out of date. Update Glamourer to continue to use Lightless. If you just updated Glamourer, ignore this message.",
             NotificationType.Error));
     }

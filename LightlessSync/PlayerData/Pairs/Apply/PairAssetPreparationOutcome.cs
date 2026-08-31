@@ -8,6 +8,7 @@ namespace LightlessSync.PlayerData.Pairs
         FileTransferNotInitialized,
         HandlerUnavailable,
         VRAMThreshold,
+        StorageUnavailable,
         AssetResolutionPending,
         PerformanceThreshold
     }

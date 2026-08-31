@@ -9,6 +9,7 @@ using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.Notifications;
 using LightlessSync.UI;
 using LightlessSync.UI.Models;
 using LightlessSync.UI.Services;
@@ -32,6 +33,8 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
     private readonly HashSet<string> _shownPairRequestNotifications = [];
     private readonly PairUiService _pairUiService;
     private readonly PlayerPerformanceConfigService _playerPerformanceConfigService;
+    private readonly NotificationAlertRegistry _alertRegistry = new();
+    private readonly Lock _alertRegistryLock = new();
 
     public NotificationService(
         ILogger<NotificationService> logger,
@@ -65,6 +68,9 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         Mediator.Subscribe<PairRequestsUpdatedMessage>(this, HandlePairRequestsUpdated);
         Mediator.Subscribe<PairDownloadStatusMessage>(this, HandlePairDownloadStatus);
         Mediator.Subscribe<PerformanceNotificationMessage>(this, HandlePerformanceNotification);
+        Mediator.Subscribe<NotificationAlertResolvedMessage>(this, HandleAlertResolved);
+        Mediator.Subscribe<DalamudLoginMessage>(this, _ => HandleLogin());
+        Mediator.Subscribe<DalamudLogoutMessage>(this, _ => HandleLogout());
         return Task.CompletedTask;
     }
 
@@ -73,8 +79,14 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
     public void ShowNotification(string title, string message, NotificationType type = NotificationType.Info,
         TimeSpan? duration = null, List<LightlessNotificationAction>? actions = null, uint? soundEffectId = null,
         UserData? profileUser = null)
+        => ShowNotificationCore(title, message, type, duration, actions, soundEffectId, profileUser, null, false);
+
+    private void ShowNotificationCore(string title, string message, NotificationType type, TimeSpan? duration,
+        List<LightlessNotificationAction>? actions, uint? soundEffectId, UserData? profileUser, string? id,
+        bool isActiveAlert)
     {
-        var notification = CreateNotification(title, message, type, duration, actions, soundEffectId, profileUser);
+        var notification = CreateNotification(title, message, type, duration, actions, soundEffectId, profileUser, id,
+            isActiveAlert);
 
         if (_configService.Current.AutoDismissOnAction && notification.Actions.Count != 0)
         {
@@ -96,21 +108,37 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
     }
 
     private LightlessNotification CreateNotification(string title, string message, NotificationType type,
-        TimeSpan? duration, List<LightlessNotificationAction>? actions, uint? soundEffectId, UserData? profileUser = null)
+        TimeSpan? duration, List<LightlessNotificationAction>? actions, uint? soundEffectId, UserData? profileUser,
+        string? id, bool isActiveAlert)
     {
         return new LightlessNotification
         {
+            Id = id ?? Guid.NewGuid().ToString(),
             Title = title,
             Message = message,
             Type = type,
             Duration = duration ?? GetDefaultDurationForType(type),
-            Actions = actions ?? [],
+            IsActiveAlert = isActiveAlert,
+            Actions = actions?.Select(CloneAction).ToList() ?? [],
             SoundEffectId = GetSoundEffectId(type, soundEffectId),
             ShowProgress = _configService.Current.ShowNotificationProgress,
             CreatedAt = DateTime.UtcNow,
             ProfileUser = profileUser
         };
     }
+
+    private static LightlessNotificationAction CloneAction(LightlessNotificationAction action)
+        => new()
+        {
+            Id = action.Id,
+            Label = action.Label,
+            Icon = action.Icon,
+            Color = action.Color,
+            OnClick = action.OnClick,
+            IsPrimary = action.IsPrimary,
+            IsDestructive = action.IsDestructive,
+            Tooltip = action.Tooltip,
+        };
 
     private void WrapActionsWithAutoDismiss(LightlessNotification notification)
     {
@@ -441,11 +469,85 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
 
     private void HandleNotificationMessage(NotificationMessage msg)
     {
-        _logger.LogInformation("{msg}", msg.ToString());
-        if (!_dalamudUtilService.IsLoggedIn) return;
+        if (msg.AlertKey is not null)
+        {
+            lock (_alertRegistryLock)
+            {
+                var update = _alertRegistry.Activate(msg, _dalamudUtilService.IsLoggedIn);
+                if (update.Message is { } updatedMessage)
+                {
+                    _logger.LogInformation("{msg}", updatedMessage.ToString());
+                    if (update.Change == NotificationAlertChange.Deliver)
+                    {
+                        DispatchNotification(updatedMessage);
+                    }
+                    else if (update.Change == NotificationAlertChange.RefreshVisual)
+                    {
+                        RefreshActiveAlertVisual(updatedMessage);
+                    }
+                }
+            }
 
+            return;
+        }
+
+        if (!_dalamudUtilService.IsLoggedIn)
+        {
+            return;
+        }
+
+        _logger.LogInformation("{msg}", msg.ToString());
+        DispatchNotification(msg);
+    }
+
+    private void DispatchNotification(NotificationMessage msg)
+    {
         var location = GetNotificationLocation(msg.Type);
         ShowNotificationLocationBased(msg, location);
+        if (NotificationDeliveryPolicy.RequiresAdditionalChat(msg, location))
+        {
+            ShowChat(msg);
+        }
+    }
+
+    private void HandleAlertResolved(NotificationAlertResolvedMessage message)
+    {
+        lock (_alertRegistryLock)
+        {
+            if (_alertRegistry.Resolve(message.AlertKey))
+            {
+                Mediator.Publish(new LightlessNotificationDismissMessage(message.AlertKey));
+            }
+        }
+    }
+
+    private void HandleLogin()
+    {
+        lock (_alertRegistryLock)
+        {
+            foreach (var pending in _alertRegistry.MarkLoggedIn())
+            {
+                _logger.LogInformation("{msg}", pending.ToString());
+                DispatchNotification(pending);
+            }
+        }
+    }
+
+    private void RefreshActiveAlertVisual(NotificationMessage message)
+    {
+        var location = GetNotificationLocation(message.Type);
+        if (location is NotificationLocation.LightlessUi or NotificationLocation.ChatAndLightlessUi)
+        {
+            ShowLightlessNotification(message);
+        }
+    }
+
+    private void HandleLogout()
+    {
+        lock (_alertRegistryLock)
+        {
+            _alertRegistry.MarkLoggedOut();
+        }
     }
 
     private NotificationLocation GetNotificationLocation(NotificationType type) =>
@@ -508,7 +610,8 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
     private void ShowLightlessNotification(NotificationMessage msg)
     {
         var duration = msg.TimeShownOnScreen ?? GetDefaultDurationForType(msg.Type);
-        ShowNotification(msg.Title ?? "Lightless Sync", msg.Message ?? string.Empty, msg.Type, duration, msg.Actions, null, msg.ProfileUser);
+        ShowNotificationCore(msg.Title, msg.Message, msg.Type, duration, msg.Actions, null, msg.ProfileUser, msg.AlertKey,
+            msg.AlertKey is not null);
     }
 
     private void ShowToast(NotificationMessage msg)
@@ -538,30 +641,35 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
 
     private void ShowChat(NotificationMessage msg)
     {
+        var content = NotificationDeliveryPolicy.FormatChatContent(msg.Title, msg.Message);
         switch (msg.Type)
         {
             case NotificationType.Info:
-                PrintInfoChat(msg.Message);
+                PrintInfoChat(content);
                 break;
 
             case NotificationType.Warning:
-                PrintWarnChat(msg.Message);
+                PrintWarnChat(content);
                 break;
 
             case NotificationType.Error:
-                PrintErrorChat(msg.Message);
+                PrintErrorChat(content);
                 break;
 
             case NotificationType.PairRequest:
-                PrintPairRequestChat(msg.Title, msg.Message);
+                PrintCategoryChat("Pair Request: ", 541, content);
                 break;
 
             case NotificationType.Performance:
-                PrintPerformanceChat(msg.Title, msg.Message);
+                PrintCategoryChat("Performance: ", 508, content);
                 break;
             
-            // Download notifications don't support chat output, will be a giga spam otherwise
             case NotificationType.Download:
+                if (msg.Delivery == NotificationDelivery.RequireChat)
+                {
+                    PrintInfoChat(content);
+                }
+
                 break;
         }
     }
@@ -586,19 +694,11 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         _chatGui.Print(se.BuiltString);
     }
 
-    private void PrintPairRequestChat(string? title, string? message)
+    private void PrintCategoryChat(string category, ushort color, string content)
     {
         SeStringBuilder se = new SeStringBuilder().AddText("[Lightless Sync] ")
-            .AddUiForeground("Pair Request: ", 541).AddUiForegroundOff()
-            .AddText(title ?? message ?? string.Empty);
-        _chatGui.Print(se.BuiltString);
-    }
-
-    private void PrintPerformanceChat(string? title, string? message)
-    {
-        SeStringBuilder se = new SeStringBuilder().AddText("[Lightless Sync] ")
-            .AddUiForeground("Performance: ", 508).AddUiForegroundOff()
-            .AddText(title ?? message ?? string.Empty);
+            .AddUiForeground(category, color).AddUiForegroundOff()
+            .AddText(content);
         _chatGui.Print(se.BuiltString);
     }
 

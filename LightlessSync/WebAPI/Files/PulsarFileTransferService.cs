@@ -53,10 +53,14 @@ namespace LightlessSync.WebAPI.Files
                 return immediate;
             }
 
-            await downloads.DownloadFiles(null, [
+            var result = await downloads.DownloadFiles(null, [
                     new FileReplacementData { Hash = normalized, GamePaths = ["pulsar-file.bin"] }
                 ], token, true, true, ownerUid, priority)
                 .ConfigureAwait(false);
+            if (result.FailureKind == DownloadExecutionFailureKind.StorageUnavailable)
+            {
+                return FileTransferStatus.Failed;
+            }
 
             return ResolveDownload(normalized) ?? FileTransferStatus.Missing;
         }

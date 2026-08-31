@@ -328,6 +328,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             _textureDownscaleService, _characterSyncAlgebra, _pairProcessingLimiter, this,
             _disposeCancellationTokenSource.Token);
         _playerReconciler = new PairPlayerReconciler(this);
+        Mediator.Subscribe<StorageCapacityRecoveredMessage>(this,
+            _ => _playerReconciler.Wake(PairChangeType.ModdedPaths));
         RefreshOwnedObjectParentState();
     }
 

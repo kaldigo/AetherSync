@@ -162,6 +162,8 @@ public sealed class TextureDerivedCacheService
         var stagingId = Guid.NewGuid().ToString("N");
         var directory = Path.GetDirectoryName(destinationPath) ?? GetXubc7Directory();
         var texStagingPath = Path.Combine(directory, $"{hash}.{stagingId}.tex.tmp");
+        using var stagingWrite = _fileCacheManager.BeginManagedCacheWrite(texStagingPath);
+        using var destinationWrite = _fileCacheManager.BeginManagedCacheWrite(destinationPath);
 
         try
         {
@@ -199,6 +201,10 @@ public sealed class TextureDerivedCacheService
             return destinationPath;
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (StorageFailureClassifier.IsDiskFull(ex))
         {
             throw;
         }

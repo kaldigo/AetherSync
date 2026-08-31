@@ -6,6 +6,7 @@ using LightlessSync.Services;
 using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ModelDecimation;
+using LightlessSync.Services.Notifications;
 using LightlessSync.Services.TextureCompression;
 using LightlessSync.UI;
 using Microsoft.Extensions.Hosting;
@@ -20,8 +21,8 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
     private readonly DalamudUtilService _dalamudUtil;
     private readonly FileCacheManager _fileDbManager;
     private readonly FileCompactor _fileCompactor;
-    private readonly NotificationService _notificationService;
     private readonly PairManager _pairManager;
+    private readonly StorageCapacityService _storageCapacity;
     private readonly Lock _cacheSizeStateLock = new();
     private readonly Dictionary<string, CacheEvictionCandidate> _trackedCacheCandidates = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _activeCacheMaintenanceDownloads = new(StringComparer.Ordinal);
@@ -46,7 +47,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
     private bool _cacheSizeInitialized;
     private bool _cacheSizeDirty = true;
     private bool _periodicCalculationStarted;
-    private DateTime _lastCacheFullWarningUtc = DateTime.MinValue;
+    private long _requestedFreeSpaceBytes;
     private static readonly TimeSpan CacheSizeAuditMinInterval = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan CacheSizeDirtyAuditDebounce = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan CacheMaintenanceDownloadIdleDelay = TimeSpan.FromSeconds(5);
@@ -73,19 +74,22 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
         DalamudUtilService dalamudUtil,
         FileCompactor fileCompactor,
         PairManager pairManager,
-        NotificationService notificationService) : base(logger, mediator)
+        StorageCapacityService storageCapacity) : base(logger, mediator)
     {
         _configService = configService;
         _fileDbManager = fileDbManager;
         _dalamudUtil = dalamudUtil;
         _fileCompactor = fileCompactor;
         _pairManager = pairManager;
-        _notificationService = notificationService;
+        _storageCapacity = storageCapacity;
 
         Mediator.Subscribe<FileCacheInitializedMessage>(this, _ => MarkReadyAndQueueAudit());
         Mediator.Subscribe<DownloadStartedMessage>(this, OnDownloadStarted);
         Mediator.Subscribe<DownloadFinishedMessage>(this, OnDownloadFinished);
         Mediator.Subscribe<DownloadClearedMessage>(this, OnDownloadCleared);
+        Mediator.Subscribe<StoragePressureDetectedMessage>(this, OnStoragePressureDetected);
+        Mediator.Subscribe<StorageCapacityRecoveredMessage>(this,
+            _ => Interlocked.Exchange(ref _requestedFreeSpaceBytes, 0));
         _fileDbManager.CachePathAddedOrUpdated += TrackCacheCandidateAddOrUpdate;
         _fileDbManager.CachePathRemoved += TrackCacheCandidateRemoval;
         _fileDbManager.CacheInventoryReset += ResetTrackedCacheState;
@@ -95,7 +99,9 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
 
     public long FileCacheSize { get; private set; }
 
-    public long FileCacheDriveFree { get; private set; }
+    public long FileCacheDriveFree => _storageCapacity.Snapshot.AvailableFreeBytes;
+
+    internal StorageCapacitySnapshot StorageCapacity => _storageCapacity.Snapshot;
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
@@ -179,8 +185,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
             _activeCacheMaintenanceDownloads.TryRemove(message.DownloadKey, out _);
         }
 
-        Volatile.Write(ref _lastDownloadActivityUtcTicks, DateTime.UtcNow.Ticks);
-        MarkTrackedCacheDirty();
+        QueuePostDownloadCacheAudit();
     }
 
     private void OnDownloadCleared(DownloadClearedMessage message)
@@ -194,15 +199,48 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
             _activeCacheMaintenanceDownloads.TryRemove(message.DownloadKey, out _);
         }
 
-        Volatile.Write(ref _lastDownloadActivityUtcTicks, DateTime.UtcNow.Ticks);
-        MarkTrackedCacheDirty();
+        QueuePostDownloadCacheAudit();
     }
 
-    private bool ShouldDeferCacheMaintenanceForDownloads()
+    private void OnStoragePressureDetected(StoragePressureDetectedMessage message)
+    {
+        var requiredFreeBytes = Math.Max(0, message.RequiredFreeBytes);
+        while (true)
+        {
+            var current = Interlocked.Read(ref _requestedFreeSpaceBytes);
+            if (requiredFreeBytes <= current
+                || Interlocked.CompareExchange(ref _requestedFreeSpaceBytes, requiredFreeBytes, current) == current)
+            {
+                break;
+            }
+        }
+
+        QueueImmediateCacheSizeAudit();
+    }
+
+    private void QueuePostDownloadCacheAudit()
+    {
+        Volatile.Write(ref _lastDownloadActivityUtcTicks, DateTime.UtcNow.Ticks);
+        if (Interlocked.Read(ref _requestedFreeSpaceBytes) > 0)
+        {
+            QueueImmediateCacheSizeAudit(forceFullAudit: true);
+        }
+        else
+        {
+            MarkTrackedCacheDirty();
+        }
+    }
+
+    private bool ShouldDeferCacheMaintenanceForDownloads(bool ignoreIdleDelay = false)
     {
         if (!_activeCacheMaintenanceDownloads.IsEmpty)
         {
             return true;
+        }
+
+        if (ignoreIdleDelay)
+        {
+            return false;
         }
 
         var lastActivityUtcTicks = Volatile.Read(ref _lastDownloadActivityUtcTicks);
@@ -608,7 +646,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
             return;
         }
 
-        UpdateCacheDriveFree();
+        _storageCapacity.Refresh();
 
         if (ShouldPerformFullCacheSizeAudit(forceFullAudit))
         {
@@ -649,23 +687,6 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
 
             return _trackedBytesChangedSinceAudit >= CacheSizeAuditMutationThresholdBytes
                 && DateTime.UtcNow - _lastCacheSizeAuditUtc >= CacheSizeAuditMinInterval;
-        }
-    }
-
-    private void UpdateCacheDriveFree()
-    {
-        try
-        {
-            var drive = DriveInfo.GetDrives()
-                .FirstOrDefault(d => _configService.Current.CacheFolder
-                    .StartsWith(d.Name, StringComparison.OrdinalIgnoreCase));
-
-            if (drive != null)
-                FileCacheDriveFree = drive.AvailableFreeSpace;
-        }
-        catch (Exception ex)
-        {
-            Logger.LogWarning(ex, "Could not determine drive size for storage folder {folder}", _configService.Current.CacheFolder);
         }
     }
 
@@ -735,19 +756,15 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
 
     private void RunTrackedCacheEviction(CancellationToken token)
     {
-        if (ShouldDeferCacheMaintenanceForDownloads())
-        {
-            return;
-        }
-
         var maxCacheInBytes = (long)(_configService.Current.MaxLocalCacheInGiB * 1024d * 1024d * 1024d);
-        if (maxCacheInBytes <= 0)
-        {
-            return;
-        }
+        var storage = _storageCapacity.Snapshot;
+        var requestedFreeSpaceBytes = Math.Max(
+            Interlocked.Read(ref _requestedFreeSpaceBytes),
+            storage.RequiredFreeBytes);
 
         List<CacheEvictionCandidate> candidates;
         long currentSize;
+        CacheEvictionPlan evictionPlan;
         lock (_cacheSizeStateLock)
         {
             if (!_cacheSizeInitialized)
@@ -756,17 +773,24 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
             }
 
             currentSize = _trackedCacheSizeBytes;
-            if (currentSize < maxCacheInBytes)
+            evictionPlan = StorageCapacityPolicy.CreateCacheEvictionPlan(
+                currentSize, maxCacheInBytes, storage.AvailableFreeBytes, requestedFreeSpaceBytes);
+            if (!evictionPlan.IsRequired)
             {
                 FileCacheSize = currentSize;
+                ResolveCacheStorageLimitAlert();
                 return;
             }
 
             candidates = [.. _trackedCacheCandidates.Values];
         }
 
-        var maxCacheBuffer = maxCacheInBytes * 0.05d;
-        var evictionTarget = maxCacheInBytes - (long)maxCacheBuffer;
+        if (ShouldDeferCacheMaintenanceForDownloads(ignoreIdleDelay: evictionPlan.StoragePressure))
+        {
+            return;
+        }
+
+        var evictionTarget = evictionPlan.TargetCacheSizeBytes;
         candidates.Sort(static (a, b) => a.LastAccessTimeUtc.CompareTo(b.LastAccessTimeUtc));
 
         var pinnedHashes = CollectActiveModPathHashes();
@@ -780,8 +804,13 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
                 if (_trackedCacheSizeBytes <= evictionTarget)
                 {
                     FileCacheSize = _trackedCacheSizeBytes;
-                    return;
+                    break;
                 }
+            }
+
+            if (_fileDbManager.IsManagedCacheWriteActive(candidate.FullPath))
+            {
+                continue;
             }
 
             var fileHash = Path.GetFileNameWithoutExtension(candidate.FullPath);
@@ -815,20 +844,18 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
             finalSize = _trackedCacheSizeBytes;
         }
 
-        if (finalSize > evictionTarget)
+        _storageCapacity.Refresh();
+        if (evictionPlan.CacheLimitExceeded && finalSize > evictionPlan.CacheLimitTargetBytes)
         {
             ShowCacheFullWarning(finalSize, maxCacheInBytes, pinnedHashes.Count);
+            return;
         }
+
+        ResolveCacheStorageLimitAlert();
     }
 
     private void ShowCacheFullWarning(long currentSizeBytes, long maxCacheInBytes, int pinnedCount)
     {
-        if ((DateTime.UtcNow - _lastCacheFullWarningUtc).TotalMinutes < 10)
-        {
-            return;
-        }
-
-        _lastCacheFullWarningUtc = DateTime.UtcNow;
         var currentLimitGiB = _configService.Current.MaxLocalCacheInGiB;
         Logger.LogWarning(
             "Cache storage limit exceeded after eviction ({currentMB:F0} MB > {limitMB:F0} MB). " +
@@ -839,7 +866,8 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
             pinnedCount);
 
         var newLimitGiB = currentLimitGiB + 10;
-        _notificationService.ShowNotification(
+        Mediator.Publish(NotificationAlerts.Active(
+            NotificationAlertIds.CacheStorageLimit,
             "Cache storage full",
             $"Your cache storage limit ({currentLimitGiB:F0} GB) is too small for the number " +
                 $"of visible pairs and the cache is growing beyond the configured maximum.",
@@ -858,6 +886,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
                     {
                         _configService.Current.MaxLocalCacheInGiB = newLimitGiB;
                         _configService.Save();
+                        ResolveCacheStorageLimitAlert();
                         Logger.LogInformation("Cache storage limit increased from {old} GB to {new} GB",
                             currentLimitGiB, newLimitGiB);
                     },
@@ -868,8 +897,11 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
                     Icon = FontAwesomeIcon.Times,
                     Color = UIColors.Get("DimRed"),
                 },
-            ]);
+            ]));
     }
+
+    private void ResolveCacheStorageLimitAlert()
+        => Mediator.Publish(NotificationAlerts.Resolved(NotificationAlertIds.CacheStorageLimit));
 
     private HashSet<string> CollectActiveModPathHashes()
     {
