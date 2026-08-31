@@ -11,6 +11,22 @@ on:
         options:
           - testing
           - release
+      increment:
+        description: Component to increase; automatic uses patch for releases and testing for testing builds
+        required: true
+        default: automatic
+        type: choice
+        options:
+          - automatic
+          - major
+          - minor
+          - patch
+          - testing
+          - none
+      version:
+        description: Explicit X.X.X.X assembly version; overrides the increment selection when set
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -63,6 +79,21 @@ jobs:
           curl -fsSL https://goatcorp.github.io/dalamud-distrib/stg/latest.zip -o latest.zip
           unzip -q latest.zip -d $HOME/.xlcore/dalamud/Hooks/dev
 
+      - name: Resolve version
+        id: version
+        shell: bash
+        env:
+          RELEASE_CHANNEL: ${{ inputs.channel }}
+          VERSION_INCREMENT: ${{ inputs.increment }}
+          VERSION_OVERRIDE: ${{ inputs.version }}
+        run: |
+          bash ./.gitea/scripts/Resolve-LightlessReleaseVersion.sh \
+            "LightlessSync/LightlessSync.csproj" \
+            "$RELEASE_CHANNEL" \
+            "$VERSION_INCREMENT" \
+            "$VERSION_OVERRIDE" \
+            "$GITHUB_OUTPUT"
+
       - name: Restore plugin
         run: >-
           dotnet restore LightlessSync/LightlessSync.csproj
@@ -75,6 +106,7 @@ jobs:
           --configuration Release
           --no-restore
           -p:Platform=x64
+          -p:Version=${{ steps.version.outputs.build_version }}
           -p:RunAnalyzers=true
           -p:RunAnalyzersDuringBuild=true
           -m:3
@@ -106,11 +138,8 @@ jobs:
         id: plugin
         shell: bash
         run: |
-          version=$(grep -oPm1 '(?<=<Version>)[^<]+' LightlessSync/LightlessSync.csproj)
           plugin_json="LightlessSync/bin/x64/Release/LightlessSync/LightlessSync.json"
-          test -n "$version"
 
-          echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "api_level=$(jq -er '.DalamudApiLevel' "$plugin_json")" >> "$GITHUB_OUTPUT"
           echo "internal_name=$(jq -er '.InternalName' "$plugin_json")" >> "$GITHUB_OUTPUT"
 
@@ -119,7 +148,7 @@ jobs:
         shell: bash
         env:
           CHANNEL: ${{ inputs.channel }}
-          VERSION: ${{ steps.plugin.outputs.version }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           if [ "$CHANNEL" = "release" ]; then
             tag="$VERSION"
@@ -143,6 +172,23 @@ jobs:
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git config --global user.name "Lightless Release Bot"
 
+      - name: Commit stable version
+        if: inputs.channel == 'release'
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/* ]]; then
+            echo "Stable releases must run from a branch" >&2
+            exit 1
+          fi
+
+          if ! git diff --quiet -- LightlessSync/LightlessSync.csproj; then
+            git add LightlessSync/LightlessSync.csproj
+            git commit -m "Release Lightless $VERSION"
+            git push origin "HEAD:$GITHUB_REF"
+          fi
+
       - name: Publish source tag
         shell: bash
         env:
@@ -150,21 +196,22 @@ jobs:
           TAG: ${{ steps.metadata.outputs.tag }}
         run: |
           git fetch --tags --force
+          target_commit=$(git rev-parse HEAD)
 
           if [ "$CHANNEL" = "testing" ]; then
-            git tag --force "$TAG" "$GITHUB_SHA"
+            git tag --force "$TAG" "$target_commit"
             git push --force origin "refs/tags/$TAG"
             exit 0
           fi
 
           existing_commit=$(git rev-list -n 1 "$TAG" 2>/dev/null || true)
-          if [ -n "$existing_commit" ] && [ "$existing_commit" != "$GITHUB_SHA" ]; then
-            echo "Tag $TAG already points to $existing_commit, not $GITHUB_SHA" >&2
+          if [ -n "$existing_commit" ] && [ "$existing_commit" != "$target_commit" ]; then
+            echo "Tag $TAG already points to $existing_commit, not $target_commit" >&2
             exit 1
           fi
 
           if [ -z "$existing_commit" ]; then
-            git tag "$TAG" "$GITHUB_SHA"
+            git tag "$TAG" "$target_commit"
             git push origin "refs/tags/$TAG"
           fi
 
@@ -227,7 +274,7 @@ jobs:
           CHANNEL: ${{ inputs.channel }}
           DOWNLOAD_URL: ${{ steps.metadata.outputs.download_url }}
           INTERNAL_NAME: ${{ steps.plugin.outputs.internal_name }}
-          VERSION: ${{ steps.plugin.outputs.version }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           cd LightlessSyncRepo
 
@@ -258,7 +305,7 @@ jobs:
         shell: bash
         env:
           CHANNEL: ${{ inputs.channel }}
-          VERSION: ${{ steps.plugin.outputs.version }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           cd LightlessSyncRepo
 
