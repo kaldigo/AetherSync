@@ -763,7 +763,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                         Mediator.Publish(NotificationAlerts.Required("Client incompatible",
                             $"Your client is outdated ({currentClientVer.Major}.{currentClientVer.Minor}.{currentClientVer.Build}), current is: " +
                             $"{connectionDto.CurrentClientVersion.Major}.{connectionDto.CurrentClientVersion.Minor}.{connectionDto.CurrentClientVersion.Build}. " +
-                            $"This client version is incompatible and will not be able to connect. Please update your Lightless Sync client.",
+                            $"This client version is incompatible and will not be able to connect. Please update your Lightless client.",
                             NotificationType.Error));
                     }
                     await StopConnectionCoreAsync(ServerState.VersionMisMatch).ConfigureAwait(false);
@@ -777,7 +777,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                     Mediator.Publish(new NotificationMessage("Client outdated",
                         $"Your client is outdated ({currentClientVer.Major}.{currentClientVer.Minor}.{currentClientVer.Build}), current is: " +
                         $"{connectionDto.CurrentClientVersion.Major}.{connectionDto.CurrentClientVersion.Minor}.{connectionDto.CurrentClientVersion.Build}. " +
-                        $"Please keep your Lightless Sync client up-to-date.",
+                        $"Please keep your Lightless client up-to-date.",
                         NotificationType.Warning));
                 }
 

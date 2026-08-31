@@ -491,7 +491,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
     }
 
     /// <summary>
-    /// Draws the controls related to GPose actors, allowing users to select a GPose target, see which characters in GPose are currently handled by Lightless Sync and apply or revert data to them.
+    /// Draws the controls related to GPose actors, allowing users to select a GPose target, see which characters in GPose are currently handled by Lightless and apply or revert data to them.
     /// </summary>
     private void DrawGposeControls()
     {

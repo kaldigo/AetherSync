@@ -1032,7 +1032,7 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
             var sb = new StringBuilder();
 
             sb.AppendLine("========================================");
-            sb.AppendLine("LIGHTLESS SYNC - DOCTOR DIAG");
+            sb.AppendLine("LIGHTLESS - DOCTOR DIAG");
             sb.AppendLine($"Generated: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             sb.AppendLine("========================================");
             sb.AppendLine();

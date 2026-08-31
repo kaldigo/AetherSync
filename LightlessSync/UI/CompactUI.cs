@@ -1893,7 +1893,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         content = new BannerContent(
             "compact-warning-version",
             "UNSUPPORTED VERSION",
-            $"Your Lightless Sync installation is out of date, the current version is {ver.Major}.{ver.Minor}.{ver.Build}. Open /xlplugins and update the plugin.",
+            $"Your Lightless installation is out of date, the current version is {ver.Major}.{ver.Minor}.{ver.Build}. Open /xlplugins and update the plugin.",
             UIColors.Get("DimRed"));
         return true;
     }
