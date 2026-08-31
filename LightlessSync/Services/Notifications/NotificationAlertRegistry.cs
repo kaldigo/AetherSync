@@ -1,4 +1,5 @@
 using LightlessSync.Services.Mediator;
+using LightlessSync.UI.Models;
 
 namespace LightlessSync.Services.Notifications;
 
@@ -9,48 +10,51 @@ internal enum NotificationAlertChange
     RefreshVisual,
 }
 
-internal readonly record struct NotificationAlertUpdate(
-    NotificationAlertChange Change,
-    NotificationMessage? Message);
-
 internal sealed class NotificationAlertRegistry
 {
     private readonly Dictionary<string, ActiveAlert> _activeAlerts = new(StringComparer.Ordinal);
 
-    public NotificationAlertUpdate Activate(NotificationMessage message, bool isLoggedIn)
+    public NotificationAlertChange Activate(NotificationMessage message, bool isLoggedIn)
     {
-        if (string.IsNullOrWhiteSpace(message.AlertKey))
+        var alertKey = message.AlertKey;
+        if (string.IsNullOrWhiteSpace(alertKey))
         {
             throw new ArgumentException("Active alerts require a stable key.", nameof(message));
         }
 
-        if (_activeAlerts.TryGetValue(message.AlertKey, out var active))
+        if (!_activeAlerts.TryGetValue(alertKey, out var active))
         {
-            var presentationChanged = !HasSamePresentation(active.Message, message);
-            active.Message = message;
-            if (!isLoggedIn || active.DeliveredForCurrentLogin)
-            {
-                var change = isLoggedIn && presentationChanged
-                    ? NotificationAlertChange.RefreshVisual
-                    : NotificationAlertChange.None;
-                return new NotificationAlertUpdate(change, change == NotificationAlertChange.None ? null : message);
-            }
-
-            active.DeliveredForCurrentLogin = true;
-            return new NotificationAlertUpdate(NotificationAlertChange.Deliver, message);
+            _activeAlerts.Add(alertKey, new ActiveAlert(message, isLoggedIn));
+            return isLoggedIn ? NotificationAlertChange.Deliver : NotificationAlertChange.None;
         }
 
-        _activeAlerts.Add(message.AlertKey, new ActiveAlert(message, isLoggedIn));
-        return isLoggedIn
-            ? new NotificationAlertUpdate(NotificationAlertChange.Deliver, message)
-            : default;
+        var presentationChanged = !HasSamePresentation(active.Message, message);
+        active.Message = message;
+        if (!isLoggedIn)
+        {
+            return NotificationAlertChange.None;
+        }
+
+        if (!active.DeliveredForCurrentLogin)
+        {
+            active.DeliveredForCurrentLogin = true;
+            return NotificationAlertChange.Deliver;
+        }
+
+        return presentationChanged ? NotificationAlertChange.RefreshVisual : NotificationAlertChange.None;
     }
 
-    public IReadOnlyList<NotificationMessage> MarkLoggedIn()
+    public IReadOnlyList<NotificationMessage> SetLoggedIn(bool isLoggedIn)
     {
         var pending = new List<NotificationMessage>();
         foreach (var alert in _activeAlerts.Values)
         {
+            if (!isLoggedIn)
+            {
+                alert.DeliveredForCurrentLogin = false;
+                continue;
+            }
+
             if (alert.DeliveredForCurrentLogin)
             {
                 continue;
@@ -63,36 +67,28 @@ internal sealed class NotificationAlertRegistry
         return pending;
     }
 
-    public void MarkLoggedOut()
-    {
-        foreach (var alert in _activeAlerts.Values)
-        {
-            alert.DeliveredForCurrentLogin = false;
-        }
-    }
-
     public bool Resolve(string alertKey) => _activeAlerts.Remove(alertKey);
 
     private static bool HasSamePresentation(NotificationMessage first, NotificationMessage second)
-    {
-        if (!string.Equals(first.Title, second.Title, StringComparison.Ordinal)
-            || !string.Equals(first.Message, second.Message, StringComparison.Ordinal)
-            || first.Type != second.Type
-            || first.TimeShownOnScreen != second.TimeShownOnScreen)
-        {
-            return false;
-        }
+        => string.Equals(first.Title, second.Title, StringComparison.Ordinal)
+            && string.Equals(first.Message, second.Message, StringComparison.Ordinal)
+            && first.Type == second.Type
+            && first.TimeShownOnScreen == second.TimeShownOnScreen
+            && HaveSameActions(first.Actions, second.Actions);
 
-        var actionCount = first.Actions?.Count ?? 0;
-        if (actionCount != (second.Actions?.Count ?? 0))
+    private static bool HaveSameActions(IReadOnlyList<LightlessNotificationAction>? first,
+        IReadOnlyList<LightlessNotificationAction>? second)
+    {
+        var actionCount = first?.Count ?? 0;
+        if (actionCount != (second?.Count ?? 0))
         {
             return false;
         }
 
         for (var index = 0; index < actionCount; ++index)
         {
-            var firstAction = first.Actions![index];
-            var secondAction = second.Actions![index];
+            var firstAction = first![index];
+            var secondAction = second![index];
             if (!string.Equals(firstAction.Label, secondAction.Label, StringComparison.Ordinal)
                 || firstAction.Icon != secondAction.Icon
                 || firstAction.Color != secondAction.Color

@@ -8,9 +8,27 @@ namespace LightlessSync.Services.Notifications;
 
 internal sealed class ClientEnvironmentAlertService : DisposableMediatorSubscriberBase, IHostedService
 {
+    private static readonly NotificationMessage ModifiedGameFilesAlert = NotificationAlerts.Active(
+        NotificationAlertIds.ModifiedGameFiles,
+        "Modified Game Files detected",
+        "Dalamud is reporting your FFXIV installation has modified game files. Any mods installed through TexTools will produce this message. " +
+        "Lightless, Penumbra, and some other plugins assume your FFXIV installation is unmodified in order to work. " +
+        "Synchronization with pairs/shells can break because of this. Exit the game, open XIVLauncher, click the arrow next to Log In " +
+        "and select 'repair game files' to resolve this issue. Afterwards, do not install any mods with TexTools. Your plugin configurations will remain, as will mods enabled in Penumbra.",
+        NotificationType.Error,
+        TimeSpan.FromSeconds(15));
+    private static readonly NotificationMessage ModelLodAlert = NotificationAlerts.Active(
+        NotificationAlertIds.ModelLodEnabled,
+        "Model LOD is enabled",
+        "You have \"Use low-detail models on distant objects (LOD)\" enabled. Having model LOD enabled is known to be a reason to cause " +
+        "random crashes when loading in or rendering modded pairs. Disabling LOD has a very low performance impact. Disable LOD while using Lightless: " +
+        "Go to XIV Menu -> System Configuration -> Graphics Settings and disable the model LOD option.",
+        NotificationType.Warning,
+        TimeSpan.FromSeconds(15));
+
     private readonly LightlessConfigService _configService;
     private readonly DalamudUtilService _dalamudUtil;
-    private EnvironmentAlertState? _lastState;
+    private (bool ShowWarnings, bool IsLodEnabled, bool HasModifiedGameFiles)? _lastState;
 
     public ClientEnvironmentAlertService(
         ILogger<ClientEnvironmentAlertService> logger,
@@ -32,61 +50,29 @@ internal sealed class ClientEnvironmentAlertService : DisposableMediatorSubscrib
 
     private void Reconcile()
     {
-        var state = new EnvironmentAlertState(
-            !_configService.Current.DebugStopWhining,
-            _dalamudUtil.IsLodEnabled,
-            _dalamudUtil.HasModifiedGameFiles);
+        var state = (
+            ShowWarnings: !_configService.Current.DebugStopWhining,
+            IsLodEnabled: _dalamudUtil.IsLodEnabled,
+            HasModifiedGameFiles: _dalamudUtil.HasModifiedGameFiles);
         if (_lastState == state)
         {
             return;
         }
 
         _lastState = state;
-        ReconcileModifiedFilesAlert(state.ShowWarnings && state.HasModifiedGameFiles);
-        ReconcileModelLodAlert(state.ShowWarnings && state.IsLodEnabled);
+        PublishAlert(state.ShowWarnings && state.HasModifiedGameFiles, ModifiedGameFilesAlert);
+        PublishAlert(state.ShowWarnings && state.IsLodEnabled, ModelLodAlert);
     }
 
-    private void ReconcileModifiedFilesAlert(bool active)
+    private void PublishAlert(bool active, NotificationMessage alert)
     {
         if (!active)
         {
-            Mediator.Publish(NotificationAlerts.Resolved(NotificationAlertIds.ModifiedGameFiles));
+            Mediator.Publish(NotificationAlerts.Resolved(alert.AlertKey!));
             return;
         }
 
-        Logger.LogError("Detected modified game files");
-        Mediator.Publish(NotificationAlerts.Active(
-            NotificationAlertIds.ModifiedGameFiles,
-            "Modified Game Files detected",
-            "Dalamud is reporting your FFXIV installation has modified game files. Any mods installed through TexTools will produce this message. " +
-            "Lightless, Penumbra, and some other plugins assume your FFXIV installation is unmodified in order to work. " +
-            "Synchronization with pairs/shells can break because of this. Exit the game, open XIVLauncher, click the arrow next to Log In " +
-            "and select 'repair game files' to resolve this issue. Afterwards, do not install any mods with TexTools. Your plugin configurations will remain, as will mods enabled in Penumbra.",
-            NotificationType.Error,
-            TimeSpan.FromSeconds(15)));
+        Logger.Log(alert.Type == NotificationType.Error ? LogLevel.Error : LogLevel.Warning, "{Alert}", alert.Title);
+        Mediator.Publish(alert);
     }
-
-    private void ReconcileModelLodAlert(bool active)
-    {
-        if (!active)
-        {
-            Mediator.Publish(NotificationAlerts.Resolved(NotificationAlertIds.ModelLodEnabled));
-            return;
-        }
-
-        Logger.LogWarning("Model LOD is enabled");
-        Mediator.Publish(NotificationAlerts.Active(
-            NotificationAlertIds.ModelLodEnabled,
-            "Model LOD is enabled",
-            "You have \"Use low-detail models on distant objects (LOD)\" enabled. Having model LOD enabled is known to be a reason to cause " +
-            "random crashes when loading in or rendering modded pairs. Disabling LOD has a very low performance impact. Disable LOD while using Lightless: " +
-            "Go to XIV Menu -> System Configuration -> Graphics Settings and disable the model LOD option.",
-            NotificationType.Warning,
-            TimeSpan.FromSeconds(15)));
-    }
-
-    private readonly record struct EnvironmentAlertState(
-        bool ShowWarnings,
-        bool IsLodEnabled,
-        bool HasModifiedGameFiles);
 }

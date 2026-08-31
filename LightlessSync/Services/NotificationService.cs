@@ -69,8 +69,8 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         Mediator.Subscribe<PairDownloadStatusMessage>(this, HandlePairDownloadStatus);
         Mediator.Subscribe<PerformanceNotificationMessage>(this, HandlePerformanceNotification);
         Mediator.Subscribe<NotificationAlertResolvedMessage>(this, HandleAlertResolved);
-        Mediator.Subscribe<DalamudLoginMessage>(this, _ => HandleLogin());
-        Mediator.Subscribe<DalamudLogoutMessage>(this, _ => HandleLogout());
+        Mediator.Subscribe<DalamudLoginMessage>(this, _ => HandleLoginState(true));
+        Mediator.Subscribe<DalamudLogoutMessage>(this, _ => HandleLoginState(false));
         return Task.CompletedTask;
     }
 
@@ -119,26 +119,13 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
             Type = type,
             Duration = duration ?? GetDefaultDurationForType(type),
             IsActiveAlert = isActiveAlert,
-            Actions = actions?.Select(CloneAction).ToList() ?? [],
+            Actions = actions?.Select(static action => action.Clone()).ToList() ?? [],
             SoundEffectId = GetSoundEffectId(type, soundEffectId),
             ShowProgress = _configService.Current.ShowNotificationProgress,
             CreatedAt = DateTime.UtcNow,
             ProfileUser = profileUser
         };
     }
-
-    private static LightlessNotificationAction CloneAction(LightlessNotificationAction action)
-        => new()
-        {
-            Id = action.Id,
-            Label = action.Label,
-            Icon = action.Icon,
-            Color = action.Color,
-            OnClick = action.OnClick,
-            IsPrimary = action.IsPrimary,
-            IsDestructive = action.IsDestructive,
-            Tooltip = action.Tooltip,
-        };
 
     private void WrapActionsWithAutoDismiss(LightlessNotification notification)
     {
@@ -473,21 +460,22 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         {
             lock (_alertRegistryLock)
             {
-                var update = _alertRegistry.Activate(msg, _dalamudUtilService.IsLoggedIn);
-                if (update.Message is { } updatedMessage)
+                var change = _alertRegistry.Activate(msg, _dalamudUtilService.IsLoggedIn);
+                if (change == NotificationAlertChange.None)
                 {
-                    _logger.LogInformation("{msg}", updatedMessage.ToString());
-                    if (update.Change == NotificationAlertChange.Deliver)
-                    {
-                        DispatchNotification(updatedMessage);
-                    }
-                    else if (update.Change == NotificationAlertChange.RefreshVisual)
-                    {
-                        RefreshActiveAlertVisual(updatedMessage);
-                    }
+                    return;
+                }
+
+                _logger.LogInformation("{msg}", msg.ToString());
+                if (change == NotificationAlertChange.Deliver)
+                {
+                    DispatchNotification(msg);
+                }
+                else
+                {
+                    RefreshActiveAlertVisual(msg);
                 }
             }
-
             return;
         }
 
@@ -504,11 +492,17 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
     {
         var location = GetNotificationLocation(msg.Type);
         ShowNotificationLocationBased(msg, location);
-        if (NotificationDeliveryPolicy.RequiresAdditionalChat(msg, location))
+        if (RequiresAdditionalChat(msg, location))
         {
             ShowChat(msg);
         }
     }
+
+    internal static bool RequiresAdditionalChat(NotificationMessage message, NotificationLocation configuredLocation)
+        => message.Delivery == NotificationDelivery.RequireChat
+            && configuredLocation is not (NotificationLocation.Chat
+                or NotificationLocation.Both
+                or NotificationLocation.ChatAndLightlessUi);
 
     private void HandleAlertResolved(NotificationAlertResolvedMessage message)
     {
@@ -521,14 +515,14 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         }
     }
 
-    private void HandleLogin()
+    private void HandleLoginState(bool isLoggedIn)
     {
         lock (_alertRegistryLock)
         {
-            foreach (var pending in _alertRegistry.MarkLoggedIn())
+            foreach (var message in _alertRegistry.SetLoggedIn(isLoggedIn))
             {
-                _logger.LogInformation("{msg}", pending.ToString());
-                DispatchNotification(pending);
+                _logger.LogInformation("{msg}", message.ToString());
+                DispatchNotification(message);
             }
         }
     }
@@ -539,14 +533,6 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         if (location is NotificationLocation.LightlessUi or NotificationLocation.ChatAndLightlessUi)
         {
             ShowLightlessNotification(message);
-        }
-    }
-
-    private void HandleLogout()
-    {
-        lock (_alertRegistryLock)
-        {
-            _alertRegistry.MarkLoggedOut();
         }
     }
 
@@ -641,7 +627,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
 
     private void ShowChat(NotificationMessage msg)
     {
-        var content = NotificationDeliveryPolicy.FormatChatContent(msg.Title, msg.Message);
+        var content = FormatChatContent(msg.Title, msg.Message);
         switch (msg.Type)
         {
             case NotificationType.Info:
@@ -665,13 +651,20 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
                 break;
             
             case NotificationType.Download:
-                if (msg.Delivery == NotificationDelivery.RequireChat)
-                {
-                    PrintInfoChat(content);
-                }
-
                 break;
         }
+    }
+
+    internal static string FormatChatContent(string? title, string? message)
+    {
+        var normalizedTitle = title?.Trim() ?? string.Empty;
+        var normalizedMessage = message?.Trim() ?? string.Empty;
+        return (normalizedTitle.Length, normalizedMessage.Length) switch
+        {
+            (0, _) => normalizedMessage,
+            (_, 0) => normalizedTitle,
+            _ => $"{normalizedTitle}: {normalizedMessage}",
+        };
     }
 
     private void PrintErrorChat(string? message)
