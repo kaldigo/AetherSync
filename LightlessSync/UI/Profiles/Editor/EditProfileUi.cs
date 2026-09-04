@@ -1088,12 +1088,6 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         UpdateUserProfilePreview();
     }
 
-    private void ReplaceProfilePresentation(ProfilePresentation presentation)
-    {
-        _presentationDraft.Replace(presentation);
-        UpdateUserProfilePreview();
-    }
-
     private bool HasProfilePortrait(LightlessUserProfileData profile)
         => !_profileMediaDraft
             .GetPreview(ProfileImageKind.Portrait)

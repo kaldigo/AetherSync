@@ -7,4 +7,12 @@ public readonly record struct ProfilePresentation(
     ProfileOpenMode OpenMode = ProfileOpenMode.FullProfile,
     ProfileSide ProfileSide = default,
     ProfileSide QuickProfileSide = default,
-    int QuickProfileContentOffset = 0);
+    int QuickProfileContentOffset = 0)
+{
+    internal ProfilePresentation WithoutPortrait()
+        => this with
+        {
+            Layout = ProfileLayoutMode.Standard,
+            OpenMode = ProfileOpenMode.FullProfile
+        };
+}

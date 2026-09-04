@@ -116,6 +116,8 @@ public partial class EditProfileUi
         bool groupIsHidden = _groupIsHidden;
         IReadOnlyList<ProfileMediaDraftEntry> media = _profileMediaDraft.Capture();
         bool portraitWillBeCleared = media.Any(entry => entry.Kind == ProfileImageKind.Portrait && entry.Change.IsClear);
+        if (portraitWillBeCleared)
+            presentation = presentation.WithoutPortrait();
         List<PendingProfileFrame> frames = mode == ProfileEditorMode.User
             ? FrameDrafts
                 .Where(draft => draft.IsLoaded
@@ -137,22 +139,8 @@ public partial class EditProfileUi
             frame.Draft.Error = string.Empty;
         }
 
-        bool settingsSaved = true;
-        if (settings is { } pendingSettings)
-        {
-            settingsSaved = mode == ProfileEditorMode.Group
-                ? await SubmitGroupUpdateAsync(
-                    group!,
-                    pendingSettings.ToUpdate(),
-                    groupIsHidden,
-                    "update syncshell profile settings").ConfigureAwait(false)
-                : await SubmitUserUpdateAsync(
-                    pendingSettings.ToUpdate(),
-                    presentation,
-                    "update profile settings").ConfigureAwait(false);
-        }
         List<ProfileMediaDraftEntry> savedMedia = [];
-        bool saveContinues = settingsSaved;
+        bool saveContinues = true;
         foreach (ProfileMediaDraftEntry entry in media)
         {
             if (!saveContinues)
@@ -164,6 +152,22 @@ public partial class EditProfileUi
                 CancellationToken.None).ConfigureAwait(false);
             if (saveContinues)
                 savedMedia.Add(entry);
+        }
+
+        bool settingsSaved = settings is null;
+        if (saveContinues && settings is { } pendingSettings)
+        {
+            settingsSaved = mode == ProfileEditorMode.Group
+                ? await SubmitGroupUpdateAsync(
+                    group!,
+                    pendingSettings.ToUpdate(),
+                    groupIsHidden,
+                    "update syncshell profile settings").ConfigureAwait(false)
+                : await SubmitUserUpdateAsync(
+                    pendingSettings.ToUpdate(),
+                    presentation,
+                    "update profile settings").ConfigureAwait(false);
+            saveContinues = settingsSaved;
         }
 
         List<PendingProfileFrame> savedFrames = [];
@@ -241,11 +245,8 @@ public partial class EditProfileUi
         {
             ResetProfileFrameDraft(_portraitFrameDraft);
             _portraitFrameDraft.Clear();
-            ReplaceProfilePresentation(_presentationDraft.Saved with
-            {
-                Layout = ProfileLayoutMode.Standard,
-                OpenMode = ProfileOpenMode.FullProfile
-            });
+            _presentationDraft.RemovePortraitModes();
+            UpdateUserProfilePreview();
         }
     }
 

@@ -22,13 +22,6 @@ internal sealed class ProfilePresentationDraft
         Current = presentation;
     }
 
-    public void Replace(ProfilePresentation presentation)
-    {
-        Current = presentation;
-        Saved = presentation;
-        IsInitialized = true;
-    }
-
     public void Commit(ProfilePresentation presentation)
     {
         if (!IsInitialized)
@@ -36,6 +29,12 @@ internal sealed class ProfilePresentationDraft
 
         Saved = presentation;
         IsInitialized = true;
+    }
+
+    public void RemovePortraitModes()
+    {
+        Current = Current.WithoutPortrait();
+        Saved = Saved.WithoutPortrait();
     }
 
     public void Clear()
