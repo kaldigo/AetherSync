@@ -43,7 +43,12 @@ internal sealed class GlamourerIntegration(IGlamourerCharacterIpc ipc)
 
         if (string.IsNullOrEmpty(desired))
         {
-            return previous is null || receipts.Remove(context.Target.Lease, previous)
+            if (previous is null)
+            {
+                return IntegrationApplyResult.Applied();
+            }
+
+            return receipts.Remove(context.Target.Lease, previous)
                 ? IntegrationApplyResult.Applied(IntegrationRedrawIntent.SoftReapply)
                 : IntegrationApplyResult.Retry("Glamourer receipt changed during explicit clear");
         }
