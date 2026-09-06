@@ -1362,9 +1362,16 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 _assetReadinessService.MarkReady(hash, extension, success);
             }
 
-            var result = success ? DownloadExecutionResult.Completed : session.CreateResult();
-            _downloadDeduplicator.Complete(hash, claim,
-                result.Succeeded ? DownloadExecutionResult.TransferFailed : result);
+            var result = DownloadExecutionResult.Completed;
+            if (!success)
+            {
+                result = session.CreateResult();
+                // The file did not complete, but the session may have no recorded failure reason.
+                if (result.NoFailureRecorded)
+                    result = DownloadExecutionResult.TransferFailed;
+            }
+
+            _downloadDeduplicator.Complete(hash, claim, result);
             SignalDownloadStateChanged();
         }
     }
@@ -3050,7 +3057,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 session.RecordFailure(result.FailureKind);
             }
 
-            if (dedupResults.Any(static result => !result.Succeeded))
+            if (dedupResults.Any(static result => !result.NoFailureRecorded))
             {
                 Logger.LogWarning("{dlName}: One or more shared downloads failed; missing files may remain.", objectName);
             }

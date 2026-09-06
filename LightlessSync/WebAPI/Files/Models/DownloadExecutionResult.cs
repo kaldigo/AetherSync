@@ -13,5 +13,5 @@ public readonly record struct DownloadExecutionResult(DownloadExecutionFailureKi
     public static DownloadExecutionResult TransferFailed { get; } = new(DownloadExecutionFailureKind.Transfer);
     public static DownloadExecutionResult StorageUnavailable { get; } = new(DownloadExecutionFailureKind.StorageUnavailable);
 
-    public bool Succeeded => FailureKind == DownloadExecutionFailureKind.None;
+    public bool NoFailureRecorded => FailureKind == DownloadExecutionFailureKind.None;
 }
