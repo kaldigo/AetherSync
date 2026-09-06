@@ -1510,7 +1510,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
                 ImGuiHelpers.ScaledDummy(0.2f);
                 DrawCopyHintLine();
             }
-        });
+        }, accent, unscaledFixedWidth: 220f);
     }
 
     private static string GetTitlebarBuildVersion()
