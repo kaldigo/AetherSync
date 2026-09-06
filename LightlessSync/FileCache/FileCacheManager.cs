@@ -1174,7 +1174,8 @@ public sealed partial class FileCacheManager :
                 failure.Entity.ResolvedFilepath,
                 "invalid cache file",
                 contentHash: failure.Entity.EffectiveContentHash,
-                beforeDelete: () => RemoveHashedFile(failure.Entity.Hash, failure.Entity.PrefixedFilePath));
+                beforeDelete: () => RemoveHashedFile(failure.Entity.Hash, failure.Entity.PrefixedFilePath),
+                ignoreLeases: true);
         }
 
         _logger.LogInformation("Validation complete. Found {count} invalid entries.", failures.Count);
@@ -2777,7 +2778,8 @@ public sealed partial class FileCacheManager :
     public async Task<ClearLocalCacheResult> ClearLocalCacheStorageAsync(CancellationToken cancellationToken = default)
     {
         using var scanPause = PauseFileScanning(nameof(ClearLocalCacheStorageAsync));
-        using var deletionBatch = _cacheLeaseRegistry.BeginEvictionBatch();
+        // Ignore cache leases for the manual storage clear function, since it's mostly used for testing things
+        using var deletionBatch = _cacheLeaseRegistry.BeginEvictionBatch(ignoreLeases: true);
         var removedEntries = 0;
         var deletedFiles = 0;
         var deletedDirectories = 0;
@@ -2920,7 +2922,7 @@ public sealed partial class FileCacheManager :
         if (skippedProtectedHashes > 0)
         {
             _logger.LogWarning(
-                "Skipped {count} leased or concurrently deleted cache hash(es) while clearing local storage",
+                "Skipped {count} concurrently deleted cache hash(es) while clearing local storage",
                 skippedProtectedHashes);
         }
 
@@ -3950,7 +3952,8 @@ public sealed partial class FileCacheManager :
         string reason,
         CacheInventoryNotificationBatch? notificationBatch = null,
         string? contentHash = null,
-        Action? beforeDelete = null)
+        Action? beforeDelete = null,
+        bool ignoreLeases = false)
     {
         if (!CanMutateCacheFilePath(path))
         {
@@ -3958,7 +3961,7 @@ public sealed partial class FileCacheManager :
             return false;
         }
 
-        using var deletionBatch = _cacheLeaseRegistry.BeginEvictionBatch();
+        using var deletionBatch = _cacheLeaseRegistry.BeginEvictionBatch(ignoreLeases);
         var fileNameHash = TryGetHashFromFileName(new FileInfo(path), out var normalizedFileNameHash)
             ? normalizedFileNameHash
             : null;

@@ -28,7 +28,7 @@ internal interface IPenumbraRealization
 
     void UnregisterJanitor(Guid collectionId);
 
-    void RelinquishJanitor(Guid collectionId);
+    void RelinquishJanitor(PairPenumbraSessionSnapshot collection);
 }
 
 internal sealed class PenumbraRealization(
@@ -75,8 +75,8 @@ internal sealed class PenumbraRealization(
         janitor.Unregister(collectionId);
     }
 
-    public void RelinquishJanitor(Guid collectionId)
+    public void RelinquishJanitor(PairPenumbraSessionSnapshot collection)
     {
-        janitor.RelinquishCollectionForCleanupRetry(collectionId);
+        janitor.RelinquishCollectionForCleanupRetry(collection);
     }
 }

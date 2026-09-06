@@ -1,4 +1,5 @@
 using LightlessSync.API.Data.Enum;
+using LightlessSync.FileCache;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.Interop.Ipc.Penumbra;
@@ -300,7 +301,7 @@ namespace LightlessSync.Tests
 
         public void UnregisterJanitor(Guid collectionId) { }
 
-        public void RelinquishJanitor(Guid collectionId) { }
+        public void RelinquishJanitor(PairPenumbraSessionSnapshot collection) => collection.ModState.Dispose();
     }
 
     internal static class TestCharacterIntegrationComposition
@@ -337,7 +338,7 @@ namespace LightlessSync.Tests
 
         public static PenumbraIntegration CreatePenumbra()
         {
-            return new PenumbraIntegration(new TestPenumbraCapture(), new TestPenumbraRealization());
+            return new PenumbraIntegration(new TestPenumbraCapture(), new TestPenumbraRealization(), new CacheLeaseRegistry());
         }
 
         public static CharacterSyncAlgebra CreateEngine(IEnumerable<CharacterFieldIntegration> integrations)

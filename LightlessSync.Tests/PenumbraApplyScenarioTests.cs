@@ -1,4 +1,6 @@
 using LightlessSync.API.Data.Enum;
+using LightlessSync.API.Data;
+using LightlessSync.FileCache;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.Interop.Ipc.Penumbra;
 using LightlessSync.LightlessConfiguration;
@@ -19,6 +21,206 @@ namespace LightlessSync.Tests
         private const string Identity = "penumbra apply scenario";
         private const string CollectionName = "scenario pair";
         private static readonly nint Address = (nint)0x7100;
+
+        [Fact]
+        public async Task Resolved_material_stays_pinned_through_preparation_publication_and_manipulation_updates()
+        {
+            var hash = new string('A', 64);
+            var runtime = new PenumbraRuntimeHarness();
+            var integration = runtime.CreateIntegration();
+            using var session = new TestTargetAuthority();
+            var target = BeginTarget(session, 71);
+            var desired = SnapshotWithFiles(hash);
+            using (var preparation = await integration.AcquireModFileLeaseAsync(desired, CancellationToken.None))
+            {
+                var material = new PairAssetResolutionWorkItem(1, ObjectKind.Player, "chara/body.mtrl", hash,
+                    string.Empty, PairAssetResolutionStatus.Pending);
+                var resolution = new PairAssetResolutionSession(Guid.NewGuid(), [material], new HashSet<string>(),
+                    new HashSet<string>());
+                resolution.SetWorkItemState(material, PairAssetResolutionStatus.Resolved, $"cache/{hash}.mtrl");
+
+                // Zura's interleaving: a material is accepted, then eviction runs while other files download.
+                using var sweep = runtime.CacheLeases.BeginEvictionBatch();
+                Assert.False(sweep.TryReserve(hash));
+                Assert.False(material.NeedsResolution);
+                var result = await ApplyMods(integration,
+                    CreateApplyContext(session, target, desired, PairChangeType.ModdedPaths),
+                    resolution.CreateResolvedModdedPathSnapshot(), desired);
+                Assert.Equal(IntegrationApplyDisposition.Applied, result.Disposition);
+            }
+
+            Assert.Null(runtime.CacheLeases.TryBeginEviction(hash));
+            var manipulation = Snapshot("changed manipulation");
+            await integration.ApplyManipulationAsync(
+                CreateApplyContext(session, target, manipulation, PairChangeType.Manipulation), CollectionName);
+            Assert.Null(runtime.CacheLeases.TryBeginEviction(hash));
+
+            await ApplyMods(integration, CreateApplyContext(session, target, desired, PairChangeType.ModdedPaths),
+                ModPaths(), desired);
+            using var eviction = runtime.CacheLeases.TryBeginEviction(hash);
+            Assert.NotNull(eviction);
+        }
+
+        [Fact]
+        public async Task Eviction_already_in_progress_finishes_before_preparation_can_resolve_the_material()
+        {
+            var hash = new string('A', 64);
+            var runtime = new PenumbraRuntimeHarness();
+            var integration = runtime.CreateIntegration();
+            var path = Path.GetTempFileName();
+            try
+            {
+                using var eviction = runtime.CacheLeases.TryBeginEviction(hash);
+                Assert.NotNull(eviction);
+                var preparation = integration.AcquireModFileLeaseAsync(SnapshotWithFiles(hash), CancellationToken.None);
+                Assert.False(preparation.IsCompleted);
+
+                File.Delete(path);
+                eviction.Dispose();
+                using var lease = await preparation.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.False(File.Exists(path)); // The first lookup sees missing and can download again.
+                Assert.Null(runtime.CacheLeases.TryBeginEviction(hash));
+            }
+            finally
+            {
+                File.Delete(path);
+            }
+            Assert.Empty(runtime.CacheLeases.GetLeasedHashesSnapshot());
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task Collection_lease_tracks_accepted_state_even_when_assignment_fails(bool stateAccepted)
+        {
+            var previousHash = new string('A', 64);
+            var nextHash = new string('B', 64);
+            var runtime = new PenumbraRuntimeHarness();
+            var integration = runtime.CreateIntegration();
+            using var session = new TestTargetAuthority();
+            var target = BeginTarget(session, 71);
+            var desired = Snapshot();
+            await ApplyMods(integration, CreateApplyContext(session, target, desired, PairChangeType.ModdedPaths),
+                CachedMaterial(previousHash), desired);
+
+            target = BeginTarget(session, 72);
+            runtime.EnqueueReconcileResult(new PenumbraTemporaryCollectionApplyResult(stateAccepted, false));
+            var result = await ApplyMods(integration,
+                CreateApplyContext(session, target, desired, PairChangeType.ModdedPaths), CachedMaterial(nextHash), desired);
+
+            Assert.True(result.RequiresRetry);
+            Assert.Equal([stateAccepted ? nextHash : previousHash], runtime.CacheLeases.GetLeasedHashesSnapshot());
+        }
+
+        [Fact]
+        public async Task Cancellation_before_publication_releases_only_the_attempts_lease()
+        {
+            var hash = new string('A', 64);
+            using var cancellation = new CancellationTokenSource();
+            var runtime = new PenumbraRuntimeHarness { BeforeFrameworkDispatch = cancellation.Cancel };
+            var integration = runtime.CreateIntegration();
+            using var session = new TestTargetAuthority();
+            var target = BeginTarget(session, 71);
+            var desired = SnapshotWithFiles(hash);
+            using (var preparation = await integration.AcquireModFileLeaseAsync(desired, cancellation.Token))
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ApplyMods(integration,
+                    CreateApplyContext(session, target, desired, PairChangeType.ModdedPaths, cancellation.Token),
+                    CachedMaterial(hash), desired));
+                Assert.Null(runtime.CacheLeases.TryBeginEviction(hash));
+            }
+            Assert.Empty(runtime.CacheLeases.GetLeasedHashesSnapshot());
+        }
+
+        [Fact]
+        public async Task Failed_quiesce_keeps_files_pinned_until_the_empty_state_is_accepted()
+        {
+            var hash = new string('A', 64);
+            var runtime = new PenumbraRuntimeHarness();
+            var integration = runtime.CreateIntegration();
+            using var session = new TestTargetAuthority();
+            var target = BeginTarget(session, 71);
+            var desired = Snapshot();
+            await ApplyMods(integration, CreateApplyContext(session, target, desired, PairChangeType.ModdedPaths),
+                CachedMaterial(hash), desired);
+
+            runtime.EnqueueReconcileResult(new PenumbraTemporaryCollectionApplyResult(false, false));
+            await integration.QuiesceAsync(CreateCleanupContext(session, target), CancellationToken.None);
+            Assert.Null(runtime.CacheLeases.TryBeginEviction(hash));
+            await integration.QuiesceAsync(CreateCleanupContext(session, target), CancellationToken.None);
+            Assert.Empty(runtime.CacheLeases.GetLeasedHashesSnapshot());
+        }
+
+        [Fact]
+        public async Task Handler_close_keeps_the_installed_lease_with_the_janitor_until_collection_removal()
+        {
+            var hash = new string('A', 64);
+            await using var persistedJanitor = new PersistedJanitorScenario();
+            PairPenumbraSessionSnapshot? handedOff = null;
+            var runtime = new PenumbraRuntimeHarness
+            {
+                OnRegisterJanitor = persistedJanitor.Janitor.Register,
+                OnRelinquishCollection = collection =>
+                {
+                    handedOff = collection;
+                    persistedJanitor.Janitor.RelinquishCollectionForCleanupRetry(collection);
+                }
+            };
+            var integration = runtime.CreateIntegration();
+            using var session = new TestTargetAuthority();
+            var target = BeginTarget(session, 71);
+            var desired = Snapshot();
+            await ApplyMods(integration, CreateApplyContext(session, target, desired, PairChangeType.ModdedPaths),
+                CachedMaterial(hash), desired);
+
+            var penumbraSession = TestTargetEffectAdmission.Penumbra(session);
+            var installed = penumbraSession.Current;
+            var collectionId = integration.CloseSessionAndRelinquishCollection(penumbraSession);
+            Assert.NotNull(collectionId);
+            Assert.Same(installed, handedOff);
+            Assert.Equal($"cache/{hash}.mtrl", handedOff!.ModPaths["chara/body.mtrl"]);
+            Assert.Null(penumbraSession.Current);
+            Assert.Null(integration.CloseSessionAndRelinquishCollection(penumbraSession));
+            penumbraSession.Dispose(); // The former owner can no longer release the transferred lease.
+            Assert.Null(runtime.CacheLeases.TryBeginEviction(hash));
+            persistedJanitor.Janitor.Unregister(collectionId.Value);
+            Assert.Empty(runtime.CacheLeases.GetLeasedHashesSnapshot());
+        }
+
+        [Fact]
+        public async Task Runtime_ending_after_IPC_acceptance_releases_both_retired_and_unpublished_states()
+        {
+            var runtime = new PenumbraRuntimeHarness();
+            var integration = runtime.CreateIntegration();
+            using var session = new TestTargetAuthority();
+            var target = BeginTarget(session, 71);
+            var desired = Snapshot();
+            var context = CreateApplyContext(session, target, desired, PairChangeType.ModdedPaths);
+            await ApplyMods(integration, context, CachedMaterial(new string('A', 64)), desired);
+            runtime.AfterReconcile = () =>
+            {
+                var oldRuntime = runtime.RuntimeSession;
+                runtime.ReplaceRuntimeSession();
+                integration.InvalidateRuntimeSession(TestTargetEffectAdmission.Penumbra(session), oldRuntime);
+            };
+
+            var result = await ApplyMods(integration, context, CachedMaterial(new string('B', 64)), desired);
+
+            Assert.True(result.RequiresRetry);
+            Assert.Null(TestTargetEffectAdmission.Penumbra(session).Current);
+            Assert.Empty(runtime.CacheLeases.GetLeasedHashesSnapshot());
+        }
+
+        private static CharacterSyncSnapshot SnapshotWithFiles(string hash)
+        {
+            var builder = new CharacterSyncBuilder();
+            builder.SetFiles(PairChangeType.ModdedPaths, ObjectKind.Player,
+                [new FileReplacementData { Hash = hash, GamePaths = ["chara/body.mtrl"] }]);
+            return builder.Build();
+        }
+
+        private static Dictionary<(string GamePath, string? Hash), string> CachedMaterial(string hash)
+            => new() { [("chara/body.mtrl", hash)] = $"cache/{hash}.mtrl" };
 
         [Fact]
         public async Task
@@ -490,7 +692,8 @@ namespace LightlessSync.Tests
             Assert.True(persistedJanitor.ContainsPersisted(collectionId));
             Assert.DoesNotContain(collectionId, persistedJanitor.Janitor.PrepareEligibleCleanupRetries(now));
 
-            persistedJanitor.Janitor.RelinquishCollectionForCleanupRetry(collectionId);
+            persistedJanitor.Janitor.RelinquishCollectionForCleanupRetry(PairPenumbraSessionSnapshot.Empty(
+                new PenumbraTemporaryCollectionHandle(collectionId, new PenumbraRuntimeSession())));
 
             Assert.Contains(collectionId, persistedJanitor.Janitor.PrepareEligibleCleanupRetries(now));
         }
@@ -701,6 +904,7 @@ namespace LightlessSync.Tests
             private readonly Queue<Guid> _createdIds;
             private readonly Queue<PenumbraTemporaryCollectionApplyResult> _reconcileResults = [];
             private readonly HashSet<Guid> _janitorCollections = [];
+            public CacheLeaseRegistry CacheLeases { get; } = new();
 
             public PenumbraRuntimeHarness(params Guid[] createdIds)
             {
@@ -712,6 +916,8 @@ namespace LightlessSync.Tests
             public PenumbraRuntimeSession RuntimeSession { get; private set; } = new();
 
             public Action? BeforeFrameworkDispatch { get; init; }
+
+            public Action? AfterReconcile { get; set; }
 
             public Func<string, Task<Guid>>? CreateCollectionAsync { get; init; }
 
@@ -726,7 +932,7 @@ namespace LightlessSync.Tests
 
             public Action<Guid>? OnUnregisterJanitor { get; init; }
 
-            public Action<Guid>? OnRelinquishCollection { get; init; }
+            public Action<PairPenumbraSessionSnapshot>? OnRelinquishCollection { get; init; }
 
             public int FrameworkDispatchCalls { get; private set; }
 
@@ -754,7 +960,7 @@ namespace LightlessSync.Tests
 
             public PenumbraIntegration CreateIntegration()
             {
-                return new PenumbraIntegration(new TestPenumbraCapture(), this);
+                return new PenumbraIntegration(new TestPenumbraCapture(), this, CacheLeases);
             }
 
             public bool IsCollectionCurrent(PenumbraTemporaryCollectionHandle handle)
@@ -800,6 +1006,7 @@ namespace LightlessSync.Tests
                 }
 
                 Reconciliations.Add(new Reconciliation(applicationId, handle, Copy(state)));
+                AfterReconcile?.Invoke();
                 return PenumbraRuntimeResult<PenumbraTemporaryCollectionApplyResult>.Success(_reconcileResults.Count > 0
                     ? _reconcileResults.Dequeue()
                     : Acknowledged);
@@ -855,15 +1062,19 @@ namespace LightlessSync.Tests
                 OnUnregisterJanitor?.Invoke(collectionId);
             }
 
-            public void RelinquishJanitor(Guid collectionId)
+            public void RelinquishJanitor(PairPenumbraSessionSnapshot collection)
             {
+                var collectionId = collection.CollectionId;
                 if (!_janitorCollections.Remove(collectionId))
                 {
                     throw new InvalidOperationException("The scenario attempted to relinquish a collection it did not own.");
                 }
 
                 RelinquishedCollections.Add(collectionId);
-                OnRelinquishCollection?.Invoke(collectionId);
+                if (OnRelinquishCollection is { } relinquish)
+                    relinquish(collection);
+                else
+                    collection.ModState.Dispose();
             }
 
             private static PenumbraTemporaryCollectionState Copy(PenumbraTemporaryCollectionState state)

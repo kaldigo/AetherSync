@@ -1,7 +1,8 @@
 namespace LightlessSync.FileCache;
 
 /// <summary>
-/// Keeps leased files from being evicted. If eviction has already started for a hash,
+/// Keeps leased files from being automatically evicted. Explicit storage clear and
+/// invalid-file removal may ignore leases. If eviction has already started for a hash,
 /// acquiring a lease waits for it to finish.
 /// </summary>
 public sealed class CacheLeaseRegistry
@@ -65,13 +66,15 @@ public sealed class CacheLeaseRegistry
     internal sealed class CacheEvictionBatch : IDisposable
     {
         private readonly CacheLeaseRegistry _owner;
+        private readonly bool _ignoreLeases;
         private readonly Dictionary<string, CacheEvictionReservation?> _reservations = new(StringComparer.Ordinal);
         private readonly HashSet<string> _skippedHashes = new(StringComparer.Ordinal);
         private bool _disposed;
 
-        internal CacheEvictionBatch(CacheLeaseRegistry owner)
+        internal CacheEvictionBatch(CacheLeaseRegistry owner, bool ignoreLeases)
         {
             _owner = owner;
+            _ignoreLeases = ignoreLeases;
         }
 
         internal IReadOnlySet<string> SkippedHashes => _skippedHashes;
@@ -90,7 +93,7 @@ public sealed class CacheLeaseRegistry
                 return existing is not null;
             }
 
-            var reservation = _owner.TryBeginEviction(normalizedHash);
+            var reservation = _owner.TryBeginEviction(normalizedHash, _ignoreLeases);
             _reservations.Add(normalizedHash, reservation);
             if (reservation is null)
             {
@@ -200,7 +203,7 @@ public sealed class CacheLeaseRegistry
         }
     }
 
-    internal CacheEvictionReservation? TryBeginEviction(string hash)
+    internal CacheEvictionReservation? TryBeginEviction(string hash, bool ignoreLeases = false)
     {
         if (!FileCacheKey.TryNormalizeHash(hash, out var normalizedHash))
         {
@@ -215,7 +218,7 @@ public sealed class CacheLeaseRegistry
                 _states.Add(normalizedHash, state);
             }
 
-            if (state.LeaseCount != 0 || state.EvictionCompletion is not null)
+            if ((!ignoreLeases && state.LeaseCount != 0) || state.EvictionCompletion is not null)
             {
                 return null;
             }
@@ -227,8 +230,8 @@ public sealed class CacheLeaseRegistry
         }
     }
 
-    internal CacheEvictionBatch BeginEvictionBatch()
-        => new(this);
+    internal CacheEvictionBatch BeginEvictionBatch(bool ignoreLeases = false)
+        => new(this, ignoreLeases);
 
     internal IReadOnlySet<string> GetLeasedHashesSnapshot()
     {

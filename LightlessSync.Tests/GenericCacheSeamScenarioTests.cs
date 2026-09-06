@@ -154,6 +154,51 @@ public sealed class GenericCacheSeamScenarioTests
         Assert.NotNull(independentEviction);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExplicitDeletionBypassesLeasesWithoutRevokingThemOrOverlappingAnotherDeletion(
+        bool releaseLeaseDuringDeletion)
+    {
+        var registry = new CacheLeaseRegistry();
+        var hash = Crypto.ComputeHash("explicit deletion"u8, Crypto.HashAlgo.Blake3);
+        using var existingLease = await registry.AcquireAsync([hash]);
+        Assert.Null(registry.TryBeginEviction(hash));
+
+        using var deletion = registry.BeginEvictionBatch(ignoreLeases: true);
+        Assert.True(deletion.TryReserve(hash));
+        Assert.Empty(deletion.SkippedHashes);
+        Assert.Contains(hash, registry.GetLeasedHashesSnapshot());
+
+        using var competingDeletion = registry.BeginEvictionBatch(ignoreLeases: true);
+        Assert.False(competingDeletion.TryReserve(hash));
+        Assert.Null(registry.TryAcquire([hash]));
+        var waitingLease = registry.AcquireAsync([hash]);
+        Assert.False(waitingLease.IsCompleted);
+
+        if (releaseLeaseDuringDeletion)
+        {
+            existingLease.Dispose();
+            Assert.Empty(registry.GetLeasedHashesSnapshot());
+            Assert.False(waitingLease.IsCompleted);
+        }
+
+        deletion.Dispose();
+        using var acquired = await waitingLease.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Null(registry.TryBeginEviction(hash));
+        acquired.Dispose();
+
+        if (!releaseLeaseDuringDeletion)
+        {
+            Assert.Null(registry.TryBeginEviction(hash));
+            existingLease.Dispose();
+        }
+
+        Assert.Empty(registry.GetLeasedHashesSnapshot());
+        using var nextEviction = registry.TryBeginEviction(hash);
+        Assert.NotNull(nextEviction);
+    }
+
     [Fact]
     public void ManagedPathRecoveryPinsLookupAndContentHashesOnlyAfterStableValidation()
     {

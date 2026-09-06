@@ -1,4 +1,5 @@
 using LightlessSync.API.Data.Enum;
+using LightlessSync.FileCache;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.Interop.Ipc.Penumbra;
 using LightlessSync.PlayerData.Integrations;
@@ -607,7 +608,7 @@ namespace LightlessSync.Tests
 
             public PenumbraIntegration CreateIntegration()
             {
-                return new PenumbraIntegration(new TestPenumbraCapture(), this);
+                return new PenumbraIntegration(new TestPenumbraCapture(), this, new CacheLeaseRegistry());
             }
 
             public bool IsCollectionCurrent(PenumbraTemporaryCollectionHandle handle)
@@ -687,10 +688,12 @@ namespace LightlessSync.Tests
                 OnUnregister?.Invoke(collectionId);
             }
 
-            public void RelinquishJanitor(Guid collectionId)
+            public void RelinquishJanitor(PairPenumbraSessionSnapshot collection)
             {
+                var collectionId = collection.CollectionId;
                 Assert.True(_janitorCollections.Remove(collectionId));
                 RelinquishedCollections.Add(collectionId);
+                collection.ModState.Dispose();
             }
 
             public void TrackExistingCollection(Guid collectionId)

@@ -1,4 +1,5 @@
 using LightlessSync.API.Data;
+using LightlessSync.FileCache;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.PlayerData.Data;
@@ -46,7 +47,7 @@ namespace LightlessSync.Tests
             ], "manipulation");
             var integration = new PenumbraIntegration(
                 new TestPenumbraCapture { Capture = (_, _, _, _, _) => Task.FromResult(nextCapture) },
-                new TestPenumbraRealization());
+                new TestPenumbraRealization(), new CacheLeaseRegistry());
             var populated = await integration.CaptureSlot.CaptureFullAsync(ObjectKindSet.From(PlayerOnly()),
                 EmptyPlayerContext(), CancellationToken.None);
 
@@ -92,7 +93,7 @@ namespace LightlessSync.Tests
                     {
                         Capture = (_, objectKinds, _, includeManipulation, _) =>
                             Task.FromResult(EmptyPenumbraCapture(objectKinds, includeManipulation))
-                    }, new TestPenumbraRealization()),
+                    }, new TestPenumbraRealization(), new CacheLeaseRegistry()),
                 PulsarScenarioFixture.CreateStoppedIntegration(() => pulsarCaptureCalls++, () => state)
             ];
             var captureSources = TestCharacterIntegrationComposition.CreateCaptureSources(integrations);
@@ -177,7 +178,7 @@ namespace LightlessSync.Tests
                             objectKinds.ToDictionary(static kind => kind, static _ => LocalModCaptureSidecar.Empty),
                             string.Empty));
                     }
-                }, new TestPenumbraRealization()),
+                }, new TestPenumbraRealization(), new CacheLeaseRegistry()),
                 PulsarScenarioFixture.CreateStoppedIntegration()
             };
             var captureSources = TestCharacterIntegrationComposition.CreateCaptureSources(integrations);
@@ -432,7 +433,7 @@ namespace LightlessSync.Tests
                         penumbraCaptureCount++;
                         return Task.FromResult(EmptyPenumbraCapture(objectKinds, includeManipulation));
                     }
-                }, new TestPenumbraRealization()),
+                }, new TestPenumbraRealization(), new CacheLeaseRegistry()),
                 PulsarScenarioFixture.CreateStoppedIntegration()
             ];
             var captureSources = TestCharacterIntegrationComposition.CreateCaptureSources(integrations);
@@ -498,7 +499,7 @@ namespace LightlessSync.Tests
                         penumbraCaptureCount++;
                         return Task.FromResult(EmptyPenumbraCapture(objectKinds, includeManipulation));
                     }
-                }, new TestPenumbraRealization()),
+                }, new TestPenumbraRealization(), new CacheLeaseRegistry()),
                 PulsarScenarioFixture.CreateStoppedIntegration()
             ];
             var captureSources = TestCharacterIntegrationComposition.CreateCaptureSources(integrations);
@@ -593,7 +594,7 @@ namespace LightlessSync.Tests
                         penumbraCaptureCalls++;
                         return Task.FromResult(EmptyPenumbraCapture(objectKinds, includeManipulation));
                     }
-                }, new TestPenumbraRealization()),
+                }, new TestPenumbraRealization(), new CacheLeaseRegistry()),
                 PulsarScenarioFixture.CreateStoppedIntegration(() => playerOnlyCaptureCalls++)
             ];
             var captureSources = TestCharacterIntegrationComposition.CreateCaptureSources(integrations);
@@ -623,7 +624,7 @@ namespace LightlessSync.Tests
                 {
                     Capture = static (_, objectKinds, _, includeManipulation, _) =>
                         Task.FromResult(EmptyPenumbraCapture(objectKinds, includeManipulation))
-                }, new TestPenumbraRealization());
+                }, new TestPenumbraRealization(), new CacheLeaseRegistry());
             var admittedKinds = PlayerAndMinion();
             var result = await penumbra.CaptureSlot.CaptureFullAsync(ObjectKindSet.From(admittedKinds),
                 new LocalCaptureContext(CharacterSyncSnapshot.Empty, TrackedAddresses()), CancellationToken.None);
@@ -694,7 +695,7 @@ namespace LightlessSync.Tests
                     {
                         Capture = (_, objectKinds, _, includeManipulation, cancellationToken) =>
                             capturePenumbra(objectKinds, includeManipulation, cancellationToken)
-                    }, new TestPenumbraRealization()),
+                    }, new TestPenumbraRealization(), new CacheLeaseRegistry()),
                 PulsarScenarioFixture.CreateStoppedIntegration()
             ];
             var captureSources = TestCharacterIntegrationComposition.CreateCaptureSources(integrations);

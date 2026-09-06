@@ -108,6 +108,16 @@ internal sealed partial class PairHandler
 
                 using var cleanupLease = cleanupAdmission;
 
+                // Acquire a lease to prevent cache files included in this pair's desired files from being cleaned up
+                // during realization.
+                // This is one of the many causes of missing body parts, though it's a somewhat uncommon race condition.
+                // Note: *this* lease only covers realization; PenumbraIntegration grabs its own lease while building
+                // the Penumbra collection, which is retained for the lifetime of those files.
+                await using var cacheLease = plan.ChangeSet.RequiresModdedPathUpdate
+                    ? await host._penumbraIntegration.AcquireModFileLeaseAsync(plan.DesiredSnapshot, preparationToken)
+                        .ConfigureAwait(false)
+                    : null;
+
                 var prepared = await PreparePlayerStateAsync(plan, result, preparationToken).ConfigureAwait(false);
                 if (prepared is not { } preparedState)
                 {

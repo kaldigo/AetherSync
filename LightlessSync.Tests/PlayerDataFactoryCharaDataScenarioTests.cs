@@ -1,4 +1,5 @@
 using LightlessSync.API.Data;
+using LightlessSync.FileCache;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.PlayerData.Data;
 using LightlessSync.PlayerData.Factories;
@@ -171,7 +172,7 @@ namespace LightlessSync.Tests
                         Assert.True(includeManipulation);
                         return Task.FromResult(CreatePenumbraCapture());
                     }
-                }, new TestPenumbraRealization()),
+                }, new TestPenumbraRealization(), new CacheLeaseRegistry()),
                 PulsarScenarioFixture.CreateStoppedIntegration(() => Observe(typeof(PulsarIntegration)))
             ];
             var captureSources = TestCharacterIntegrationComposition.CreateCaptureSources(integrations);

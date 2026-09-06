@@ -1,19 +1,40 @@
 using System.Collections.Immutable;
+using LightlessSync.FileCache;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.Interop.Ipc.Penumbra;
 
 namespace LightlessSync.PlayerData.Integrations;
 
+/// <summary>Mod file mappings and a cache lease for the files on disk.</summary>
+internal sealed class PenumbraModState(
+    ImmutableDictionary<string, string> paths,
+    CacheLeaseRegistry.CacheLease? cacheLease = null) : IDisposable
+{
+    public static PenumbraModState Empty { get; } = new(
+        ImmutableDictionary<string, string>.Empty.WithComparers(StringComparer.Ordinal));
+
+    private CacheLeaseRegistry.CacheLease? _cacheLease = cacheLease;
+
+    public ImmutableDictionary<string, string> Paths { get; } = paths;
+
+    public void Dispose() => Interlocked.Exchange(ref _cacheLease, null)?.Dispose();
+}
+
 /// <summary>Recorded state of the Penumbra collection used by one pair handler.</summary>
 internal sealed record PairPenumbraSessionSnapshot(
     PenumbraTemporaryCollectionHandle Handle,
     PairTarget? Assignment,
-    ImmutableDictionary<string, string> ModPaths,
+    PenumbraModState ModState,
     string Manipulation,
     long DiagnosticBytes,
     Guid? CleanupId)
 {
+    public static PairPenumbraSessionSnapshot Empty(PenumbraTemporaryCollectionHandle handle)
+        => new(handle, null, PenumbraModState.Empty, string.Empty, -1, null);
+
     public Guid CollectionId => Handle.CollectionId;
+
+    public ImmutableDictionary<string, string> ModPaths => ModState.Paths;
 
     public bool IsQuiesced => CleanupId is not null;
 
@@ -37,9 +58,6 @@ internal sealed record PairPenumbraSessionSnapshot(
 /// <summary>Stores and updates the Penumbra collection used by one pair handler.</summary>
 internal sealed class PairPenumbraSession : IDisposable
 {
-    private static readonly ImmutableDictionary<string, string> EmptyPaths =
-        ImmutableDictionary<string, string>.Empty.WithComparers(StringComparer.Ordinal);
-
     private readonly Lock _gate = new();
     private PairPenumbraSessionSnapshot? _current;
     private bool _disposed;
@@ -67,7 +85,7 @@ internal sealed class PairPenumbraSession : IDisposable
                     return;
                 }
 
-                _current = new PairPenumbraSessionSnapshot(handle, null, EmptyPaths, string.Empty, -1, null);
+                _current = PairPenumbraSessionSnapshot.Empty(handle);
                 adopted = true;
             }
         });
@@ -99,6 +117,7 @@ internal sealed class PairPenumbraSession : IDisposable
                 }
 
                 _current = null;
+                existing.ModState.Dispose();
                 invalidated = existing.CollectionId;
             }
         });
@@ -117,12 +136,17 @@ internal sealed class PairPenumbraSession : IDisposable
     public bool TryAcknowledgeState(PairPenumbraSessionSnapshot expectedCollection,
         ImmutableDictionary<string, string> paths, string manipulation, long diagnosticBytes,
         PairTarget? assignment = null)
+        => TryAcknowledgeState(expectedCollection, new PenumbraModState(paths), manipulation, diagnosticBytes, assignment);
+
+    /// <summary>Takes ownership of the modState on success.</summary>
+    public bool TryAcknowledgeState(PairPenumbraSessionSnapshot expectedCollection,
+        PenumbraModState modState, string manipulation, long diagnosticBytes, PairTarget? assignment = null)
     {
         return TryUpdate(expectedCollection,
             current => current with
             {
                 Assignment = assignment ?? current.Assignment,
-                ModPaths = paths,
+                ModState = modState,
                 Manipulation = manipulation,
                 DiagnosticBytes = diagnosticBytes,
                 CleanupId = null
@@ -143,10 +167,12 @@ internal sealed class PairPenumbraSession : IDisposable
                 return null;
             }
 
-            return _current = expected with
+            _current = expected with
             {
-                ModPaths = EmptyPaths, Manipulation = string.Empty, DiagnosticBytes = -1, CleanupId = cleanupId
+                ModState = PenumbraModState.Empty, Manipulation = string.Empty, DiagnosticBytes = -1, CleanupId = cleanupId
             };
+            expected.ModState.Dispose();
+            return _current;
         }
     }
 
@@ -174,6 +200,7 @@ internal sealed class PairPenumbraSession : IDisposable
             }
 
             _current = null;
+            expected.ModState.Dispose();
             return expected.CollectionId;
         }
     }
@@ -188,6 +215,7 @@ internal sealed class PairPenumbraSession : IDisposable
             }
 
             _current = null;
+            current.ModState.Dispose();
             return current.CollectionId;
         }
     }
@@ -202,15 +230,16 @@ internal sealed class PairPenumbraSession : IDisposable
             }
 
             _current = null;
+            current.ModState.Dispose();
             return current.CollectionId;
         }
     }
 
     /// <summary>
-    /// Closes the session and returns the ID of any collection that still
-    /// needs to be deleted. Later calls return null.
+    /// Transfers the remaining collection and its mod state to the caller for cleanup.
+    /// Later calls return null.
     /// </summary>
-    public Guid? CloseAndTakeCollectionForCleanup()
+    public PairPenumbraSessionSnapshot? CloseAndTakeCollectionForCleanup()
     {
         lock (_gate)
         {
@@ -220,15 +249,15 @@ internal sealed class PairPenumbraSession : IDisposable
             }
 
             _disposed = true;
-            var collectionId = _current?.CollectionId;
+            var collection = _current;
             _current = null;
-            return collectionId;
+            return collection;
         }
     }
 
     public void Dispose()
     {
-        _ = CloseAndTakeCollectionForCleanup();
+        CloseAndTakeCollectionForCleanup()?.ModState.Dispose();
     }
 
     private bool TryUpdate(PairPenumbraSessionSnapshot expected,
@@ -242,6 +271,10 @@ internal sealed class PairPenumbraSession : IDisposable
             }
 
             _current = update(current);
+            if (!ReferenceEquals(current.ModState, _current.ModState))
+            {
+                current.ModState.Dispose();
+            }
             return true;
         }
     }

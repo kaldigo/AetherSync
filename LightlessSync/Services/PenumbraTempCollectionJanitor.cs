@@ -2,6 +2,7 @@
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.LightlessConfiguration;
+using LightlessSync.PlayerData.Integrations;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -19,7 +20,7 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
     private readonly Lock _stateLock = new();
     private readonly Lock _lifecycleLock = new();
     private readonly HashSet<Guid> _activeCollections = [];
-    private readonly HashSet<Guid> _inactiveCollections = [];
+    private readonly Dictionary<Guid, PairPenumbraSessionSnapshot> _inactiveCollections = [];
     private readonly SemaphoreSlim _cleanupLock = new(1, 1);
     private readonly Channel<byte> _inactiveCleanupSignal = Channel.CreateBounded<byte>(
         new BoundedChannelOptions(1)
@@ -100,7 +101,7 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
         lock (_stateLock)
         {
             _activeCollections.Add(id);
-            _inactiveCollections.Remove(id);
+            ReleaseInactiveCollection(id);
 
             var changed = false;
             var config = _config.Current;
@@ -132,13 +133,21 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
         }
     }
 
+    private void ReleaseInactiveCollection(Guid id)
+    {
+        if (_inactiveCollections.Remove(id, out var collection))
+        {
+            collection.ModState.Dispose();
+        }
+    }
+
     public void Unregister(Guid id)
     {
         if (id == Guid.Empty) return;
         lock (_stateLock)
         {
             _activeCollections.Remove(id);
-            _inactiveCollections.Remove(id);
+            ReleaseInactiveCollection(id);
 
             var changed = false;
             var config = _config.Current;
@@ -152,20 +161,27 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
     }
 
     /// <summary>
-    /// Marks a collection for background deletion when its owner could not
-    /// confirm that deletion succeeded. Its saved record is kept for retries.
+    /// Takes ownership of a collection and its installed mod state until background deletion succeeds.
+    /// Its saved record is kept for retries.
     /// </summary>
-    public void RelinquishCollectionForCleanupRetry(Guid id)
+    internal void RelinquishCollectionForCleanupRetry(PairPenumbraSessionSnapshot collection)
     {
+        var id = collection.CollectionId;
         if (id == Guid.Empty)
         {
+            collection.ModState.Dispose();
             return;
         }
 
         lock (_stateLock)
         {
             _activeCollections.Remove(id);
-            _inactiveCollections.Add(id);
+            if (_inactiveCollections.TryGetValue(id, out var previous)
+                && !ReferenceEquals(previous.ModState, collection.ModState))
+            {
+                previous.ModState.Dispose();
+            }
+            _inactiveCollections[id] = collection;
         }
 
         _inactiveCleanupSignal.Writer.TryWrite(0);
@@ -314,7 +330,7 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
             var eligible = entries
                 .Where(entry => entry.Id != Guid.Empty &&
                                 !activeCollections.Contains(entry.Id) &&
-                                (_inactiveCollections.Contains(entry.Id) ||
+                                (_inactiveCollections.ContainsKey(entry.Id) ||
                                  (entry.LastSeenAtUtc != DateTime.MinValue && ToUtc(entry.LastSeenAtUtc) <= cutoff)))
                 .Select(entry => entry.Id)
                 .Distinct()
@@ -424,7 +440,7 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
                     continue;
                 }
 
-                _inactiveCollections.Remove(id);
+                ReleaseInactiveCollection(id);
                 removedFromConfig += RemoveEntry(entries, id);
             }
 
@@ -439,7 +455,7 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
     {
         lock (_stateLock)
         {
-            return _inactiveCollections
+            return _inactiveCollections.Keys
                 .Where(id => !_activeCollections.Contains(id))
                 .ToList();
         }

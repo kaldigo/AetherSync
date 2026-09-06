@@ -1,4 +1,5 @@
 using LightlessSync.API.Data.Enum;
+using LightlessSync.FileCache;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.Interop.Ipc.Penumbra;
 using LightlessSync.PlayerData.Integrations;
@@ -8,6 +9,41 @@ namespace LightlessSync.Tests
 {
     public sealed class PairPenumbraSessionScenarioTests
     {
+        [Fact]
+        public async Task Replacing_owned_paths_keeps_shared_files_pinned_and_stale_cleanup_cannot_release_them()
+        {
+            var registry = new CacheLeaseRegistry();
+            var firstHash = new string('A', 64);
+            var sharedHash = new string('B', 64);
+            var nextHash = new string('C', 64);
+            using var session = new PairPenumbraSession();
+            var runtime = new PenumbraRuntimeSession();
+            var collection = Adopt(session, runtime);
+            var first = new PenumbraModState(
+                ImmutableDictionary<string, string>.Empty.Add("chara/first.mtrl", $"cache/{firstHash}.mtrl")
+                    .Add("chara/shared.tex", $"cache/{sharedHash}.tex"),
+                await registry.AcquireAsync([firstHash, sharedHash]));
+            Assert.True(session.TryAcknowledgeState(collection, first, string.Empty, 0));
+            var stale = Current(session);
+            var next = new PenumbraModState(
+                ImmutableDictionary<string, string>.Empty.Add("chara/next.mtrl", $"cache/{nextHash}.mtrl")
+                    .Add("chara/shared.tex", $"cache/{sharedHash}.tex"),
+                await registry.AcquireAsync([nextHash, sharedHash]));
+            Assert.True(session.TryAcknowledgeState(stale, next, string.Empty, 0));
+
+            Assert.Same(next, Current(session).ModState);
+            using var eviction = registry.TryBeginEviction(firstHash);
+            Assert.NotNull(eviction);
+            Assert.Null(registry.TryBeginEviction(sharedHash));
+            Assert.Null(session.CommitQuiesced(stale, Guid.NewGuid()));
+            Assert.Null(session.InvalidateRuntimeSession(new PenumbraRuntimeSession()));
+            Assert.Null(registry.TryBeginEviction(nextHash));
+            Assert.Null(registry.TryBeginEviction(sharedHash));
+
+            session.InvalidateRuntimeSession(runtime);
+            Assert.Empty(registry.GetLeasedHashesSnapshot());
+        }
+
         [Fact]
         public void Admission_is_runtime_session_fenced_and_disposal_is_terminal()
         {

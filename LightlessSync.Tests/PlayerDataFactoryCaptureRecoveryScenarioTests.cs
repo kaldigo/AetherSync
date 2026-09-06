@@ -1,4 +1,5 @@
 using LightlessSync.API.Data.Enum;
+using LightlessSync.FileCache;
 using LightlessSync.PlayerData.Data;
 using LightlessSync.PlayerData.Factories;
 using LightlessSync.PlayerData.Integrations;
@@ -34,7 +35,7 @@ namespace LightlessSync.Tests
                         new PenumbraCaptureResult(
                             objectKinds.ToDictionary(static kind => kind, static _ => CreateSidecar()),
                             includeManipulation ? "captured-manipulation" : string.Empty))
-                }, new TestPenumbraRealization());
+                }, new TestPenumbraRealization(), new CacheLeaseRegistry());
             CharacterFieldIntegration[] integrations =
             [
                 heels,
