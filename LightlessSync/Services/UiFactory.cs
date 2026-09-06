@@ -78,6 +78,7 @@ public class UiFactory
             _communityBoardManager,
             _imageAssets,
             _pairUiService,
+            _dalamudUtilService,
             _lifestreamIpc,
             posting,
             isPreview,

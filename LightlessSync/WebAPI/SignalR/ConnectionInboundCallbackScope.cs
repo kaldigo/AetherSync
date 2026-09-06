@@ -94,6 +94,21 @@ namespace LightlessSync.WebAPI.SignalR
             return true;
         }
 
+        /// <summary>
+        /// Records a callback only if this connection has not already retired.
+        /// </summary>
+        internal bool TryObserve(Action observe)
+        {
+            lock (_gate)
+            {
+                if (_state == ScopeState.Retired)
+                    return false;
+
+                observe();
+                return true;
+            }
+        }
+
         internal void Activate()
         {
             var drain = false;

@@ -8,6 +8,12 @@
         "resolved": "1.2.39",
         "contentHash": "fcFN01tDTIQqDuTwr1jUQK/geofiwjG5DycJQOnC72i1SsLAk1ELe+apBOuZ11UMQG8YKFZG1FgvjZPbqHyatg=="
       },
+      "Microsoft.Extensions.TimeProvider.Testing": {
+        "type": "Direct",
+        "requested": "[10.0.0, )",
+        "resolved": "10.0.0",
+        "contentHash": "aX2J/3k8BNWzIVCATarxY3xcS2iZm9kW2aN+tAD/qE29OcaySBU+8DC/KhoDk9gfqfYtptnN/eJ+WOZ4yT/hcQ=="
+      },
       "Microsoft.NET.Test.Sdk": {
         "type": "Direct",
         "requested": "[17.14.1, )",
@@ -577,15 +583,6 @@
           "NETStandard.Library": "1.6.1"
         }
       },
-      "SharpDX.D3DCompiler": {
-        "type": "Transitive",
-        "resolved": "4.2.0",
-        "contentHash": "Rnsd6Ilp127xbXqhTit8WKFQUrXwWxqVGpglyWDNkIBCk0tWXNQEjrJpsl0KAObzyZaa33+EXAikLVt5fnd3GA==",
-        "dependencies": {
-          "NETStandard.Library": "1.6.1",
-          "SharpDX": "4.2.0"
-        }
-      },
       "SharpDX.Direct3D11": {
         "type": "Transitive",
         "resolved": "4.2.0",
@@ -691,6 +688,12 @@
           "System.IO.Hashing": "[9.0.8, )"
         }
       },
+      "Intoner.Api": {
+        "type": "Project",
+        "dependencies": {
+          "MessagePack.Annotations": "[3.1.7, )"
+        }
+      },
       "lightlesscompactor": {
         "type": "Project",
         "dependencies": {
@@ -706,6 +709,7 @@
           "DalamudPackager": "[15.0.0, )",
           "Downloader": "[4.1.1, )",
           "Glamourer.Api": "[2.8.0, )",
+          "Intoner.Api": "[1.0.0, )",
           "K4os.Compression.LZ4.Legacy": "[1.3.8, )",
           "LightlessCompactor": "[1.0.0, )",
           "LightlessSync.API": "[1.0.0, )",
@@ -720,7 +724,6 @@
           "Penumbra.String": "[1.0.8, )",
           "Pulsar.Api": "[0.1.0, )",
           "SharpDX": "[4.2.0, )",
-          "SharpDX.D3DCompiler": "[4.2.0, )",
           "SharpDX.DXGI": "[4.2.0, )",
           "SharpDX.Direct3D11": "[4.2.0, )",
           "SharpDX.Mathematics": "[4.2.0, )",

@@ -40,6 +40,7 @@ public sealed class TopTabMenu : IDisposable
     private readonly Action                         _toggleCompactLightfinder;
     private readonly Func<bool>                     _isCompactLightfinderOpen;
     private readonly Func<bool>                     _isLightfinderPoppedOut;
+    private readonly Func<bool>                     _isIntonerInstalled;
     private readonly Func<CompactUiSidebarPosition> _getCompactSidebarPosition;
 
     private readonly HashSet<string> _pendingPairRequestActions = new(StringComparer.Ordinal);
@@ -76,6 +77,7 @@ public sealed class TopTabMenu : IDisposable
         Action toggleCompactLightfinder,
         Func<bool> isCompactLightfinderOpen,
         Func<bool> isLightfinderPoppedOut,
+        Func<bool> isIntonerInstalled,
         Func<CompactUiSidebarPosition> getCompactSidebarPosition)
     {
         _lightlessMediator          = lightlessMediator;
@@ -95,6 +97,7 @@ public sealed class TopTabMenu : IDisposable
         _toggleCompactLightfinder   = toggleCompactLightfinder;
         _isCompactLightfinderOpen   = isCompactLightfinderOpen;
         _isLightfinderPoppedOut     = isLightfinderPoppedOut;
+        _isIntonerInstalled         = isIntonerInstalled;
         _getCompactSidebarPosition  = getCompactSidebarPosition;
     }
 
@@ -490,6 +493,19 @@ public sealed class TopTabMenu : IDisposable
             FontAwesomeIcon.UserCog,
             "Your User Menu");
         DrawSidebarSeparator();
+
+        if (_isIntonerInstalled())
+        {
+            if (DrawSidebarButton(
+                "intoner",
+                FontAwesomeIcon.Cubes,
+                "Shared Intoner Layouts",
+                false))
+            {
+                _lightlessMediator.Publish(new UiToggleMessage(typeof(IntonerLayoutSharingUi)));
+            }
+            DrawSidebarSeparator();
+        }
 
         if (DrawSidebarButton(
             "settings",

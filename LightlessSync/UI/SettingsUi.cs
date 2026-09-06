@@ -878,7 +878,9 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         ];
 
     private SettingsPluginStatus[] BuildOptionalPluginStatuses()
-        =>
+    {
+        var intoner = _ipcManager.FindService("Intoner");
+        return
         [
             new("SimpleHeels", _ipcManager.Heels.APIAvailable, BuildPluginTooltip("SimpleHeels", _ipcManager.Heels.APIAvailable, _ipcManager.Heels.State.ToString())),
             new("Customize+", _ipcManager.CustomizePlus.APIAvailable, BuildPluginTooltip("Customize+", _ipcManager.CustomizePlus.APIAvailable, _ipcManager.CustomizePlus.State.ToString())),
@@ -887,7 +889,9 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
             new("PetNicknames", _ipcManager.PetNames.APIAvailable, BuildPluginTooltip("PetNicknames", _ipcManager.PetNames.APIAvailable, _ipcManager.PetNames.State.ToString())),
             new("Pulsar", _ipcManager.Pulsar.APIAvailable, BuildPluginTooltip("Pulsar", _ipcManager.Pulsar.APIAvailable, _ipcManager.Pulsar.State.ToString())),
             new("Brio", _ipcManager.Brio.APIAvailable, BuildPluginTooltip("Brio", _ipcManager.Brio.APIAvailable, _ipcManager.Brio.State.ToString())),
+            new("Intoner", intoner?.APIAvailable == true, BuildPluginTooltip("Intoner", intoner?.APIAvailable == true, intoner?.State.ToString() ?? "Not registered")),
         ];
+    }
 
     private static string BuildPluginTooltip(string pluginName, bool isAvailable, string ipcState)
     {

@@ -1,3 +1,4 @@
+using LightlessSync.API.Dto;
 using LightlessSync.API.Dto.User;
 using LightlessSync.API.SignalR;
 using LightlessSync.LightlessConfiguration.Models;
@@ -24,10 +25,14 @@ public sealed class HubFactory(
     ILoggerProvider pluginLog)
 {
     private static readonly TimeSpan ShutdownTimeout = TimeSpan.FromSeconds(5);
-    private static readonly ClientCapabilitiesDto ClientCapabilities = new(
-        ClientVersion: Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "unknown",
-        DeltaUpdates: true,
-        TemporarySync: true);
+    private static readonly ClientCapabilitiesDto ClientCapabilities = CreateClientCapabilities(
+        Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "unknown");
+
+    internal static ClientCapabilitiesDto CreateClientCapabilities(string clientVersion)
+        => new(
+            ClientVersion: clientVersion,
+            DeltaUpdates: true,
+            TemporarySync: true);
 
     public (HubConnection Hub, string ServiceUri) Create(ServerStorage server, JwtIdentifier identifier)
     {

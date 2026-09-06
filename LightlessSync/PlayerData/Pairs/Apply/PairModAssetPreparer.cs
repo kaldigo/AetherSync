@@ -158,7 +158,7 @@ namespace LightlessSync.PlayerData.Pairs
                 if (!playerPerformanceService.ComputeAndAutoPauseOnVRAMUsageThresholds(performanceSubject, compatibilityData,
                         transfers, false))
                 {
-                    downloadManager.ClearDownload(ownerKey);
+                    downloadManager.ClearCharacterDownloads(ownerKey);
                     return Block(PairAssetPreparationFailureKind.VRAMThreshold,
                         "Auto pause triggered by VRAM usage thresholds");
                 }

@@ -137,24 +137,28 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         string settingsRowTitleFontPath = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.Fonts),
             "NotoSans-Bold.ttf");
-        SettingsRowTitleFont = _pluginInterface.UiBuilder.FontAtlas.NewDelegateFontHandle(e =>
-        {
-            e.OnPreBuild(tk =>
+        IFontHandle CreateTitleFont(float sizePx) =>
+            _pluginInterface.UiBuilder.FontAtlas.NewDelegateFontHandle(e =>
             {
-                SafeFontConfig config = new()
+                e.OnPreBuild(tk =>
                 {
-                    SizePx = UiBuilder.DefaultFontSizePx,
-                };
+                    SafeFontConfig config = new()
+                    {
+                        SizePx = sizePx,
+                    };
 
-                if (File.Exists(settingsRowTitleFontPath))
-                {
-                    tk.AddFontFromFile(settingsRowTitleFontPath, config);
-                    return;
-                }
+                    if (File.Exists(settingsRowTitleFontPath))
+                    {
+                        tk.AddFontFromFile(settingsRowTitleFontPath, config);
+                        return;
+                    }
 
-                tk.AddDalamudAssetFont(Dalamud.DalamudAsset.NotoSansCjkMedium, config);
+                    tk.AddDalamudAssetFont(Dalamud.DalamudAsset.NotoSansCjkMedium, config);
+                });
             });
-        });
+
+        SettingsRowTitleFont = CreateTitleFont(UiBuilder.DefaultFontSizePx);
+        TooltipTitleFont = CreateTitleFont(UiBuilder.DefaultFontSizePx + 2f);
 
         GameFont = _pluginInterface.UiBuilder.FontAtlas.NewGameFontHandle(new(GameFontFamilyAndSize.Axis12));
         IconFont = _pluginInterface.UiBuilder.IconFontFixedWidthHandle;
@@ -177,6 +181,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
     public IFontHandle UidFont { get; init; }
     public IFontHandle MediumFont { get; init; }
     public IFontHandle SettingsRowTitleFont { get; init; }
+    public IFontHandle TooltipTitleFont { get; init; }
 
     public Dictionary<ushort, string> WorldData => _dalamudUtil.WorldData.Value;
     public Dictionary<uint, string> DataCenterData => _dalamudUtil.DataCenterData.Value;
@@ -2295,6 +2300,7 @@ private static void SetOptionalContentStart(float? contentStartX)
         GameFont.Dispose();
         MediumFont.Dispose();
         SettingsRowTitleFont.Dispose();
+        TooltipTitleFont.Dispose();
     }
 
     private static void CenterWindow(float width, float height, ImGuiCond cond = ImGuiCond.None)

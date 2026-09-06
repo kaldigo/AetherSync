@@ -5,6 +5,7 @@ using LightlessSync.API.Dto;
 using LightlessSync.API.Dto.CharaData;
 using LightlessSync.API.Dto.Chat;
 using LightlessSync.API.Dto.Group;
+using LightlessSync.API.Dto.Intoner;
 using LightlessSync.API.Dto.User;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Pairs;
@@ -17,6 +18,18 @@ namespace LightlessSync.WebAPI;
 
 public partial class ApiController
 {
+    public Task Client_IntonerLayoutCatalogChanged()
+    {
+        _intonerLayoutCatalog.RecordInvalidation();
+        return Task.CompletedTask;
+    }
+
+    public Task Client_IntonerLayoutCatalogEntriesChanged(List<IntonerLayoutActivationKeyDto> keys)
+    {
+        _intonerLayoutCatalog.RecordInvalidation(keys);
+        return Task.CompletedTask;
+    }
+
     public Task Client_DownloadReady(Guid requestId)
     {
         Logger.LogDebug("Server sent {requestId} ready", requestId);

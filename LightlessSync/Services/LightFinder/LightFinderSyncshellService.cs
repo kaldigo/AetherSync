@@ -179,7 +179,8 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
 
     internal async Task<bool> FinalizeJoinAsync(
         LightFinderPendingSyncshellJoin pending,
-        DefaultPermissionsDto ownPermissions)
+        DefaultPermissionsDto ownPermissions,
+        bool subscribeToIntonerLayout)
     {
         var permissions = GroupUserPreferredPermissions.NoneSet;
         permissions.SetDisableSounds(ownPermissions.DisableGroupSounds);
@@ -189,7 +190,10 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
         try
         {
             bool joined = await new LightFinderApiClient(pending.Session).GroupJoinFinalizeAsync(
-                new GroupJoinDto(pending.Dto.Group, pending.Dto.Password, permissions),
+                new GroupJoinDto(pending.Dto.Group, pending.Dto.Password, permissions)
+                {
+                    SubscribeToIntonerLayout = subscribeToIntonerLayout,
+                },
                 CancellationToken.None).ConfigureAwait(false);
             if (!joined || pending.Session.Lifetime.IsCancellationRequested)
             {

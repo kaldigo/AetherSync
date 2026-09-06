@@ -225,6 +225,7 @@ namespace LightlessSync.Services
 
         private void PublishChanged()
         {
+            Mediator.Publish(new BlacklistChangedMessage());
             Mediator.Publish(new RefreshUiMessage());
             Mediator.Publish(new VisibilityChange());
         }

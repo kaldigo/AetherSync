@@ -18,6 +18,7 @@ namespace LightlessSync.FileCache;
 public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHostedService
 {
     private readonly LightlessConfigService _configService;
+    private readonly CacheLeaseRegistry _cacheLeaseRegistry;
     private readonly DalamudUtilService _dalamudUtil;
     private readonly FileCacheManager _fileDbManager;
     private readonly FileCompactor _fileCompactor;
@@ -70,6 +71,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
         ILogger<CacheSizeTracker> logger,
         LightlessConfigService configService,
         FileCacheManager fileDbManager,
+        CacheLeaseRegistry cacheLeaseRegistry,
         LightlessMediator mediator,
         DalamudUtilService dalamudUtil,
         FileCompactor fileCompactor,
@@ -78,6 +80,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
     {
         _configService = configService;
         _fileDbManager = fileDbManager;
+        _cacheLeaseRegistry = cacheLeaseRegistry;
         _dalamudUtil = dalamudUtil;
         _fileCompactor = fileCompactor;
         _pairManager = pairManager;
@@ -793,7 +796,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
         var evictionTarget = evictionPlan.TargetCacheSizeBytes;
         candidates.Sort(static (a, b) => a.LastAccessTimeUtc.CompareTo(b.LastAccessTimeUtc));
 
-        var pinnedHashes = CollectActiveModPathHashes();
+        var pinnedHashes = CollectPinnedCacheHashes();
         var cacheFolder = _configService.Current.CacheFolder;
         foreach (var candidate in candidates)
         {
@@ -815,6 +818,18 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
 
             var fileHash = Path.GetFileNameWithoutExtension(candidate.FullPath);
             if (pinnedHashes.Contains(fileHash))
+            {
+                continue;
+            }
+
+            using var evictionReservations = _cacheLeaseRegistry.BeginEvictionBatch();
+            var canEvict = evictionReservations.TryReserve(fileHash);
+            foreach (var indexedHash in _fileDbManager.GetManagedCacheHashesForPath(candidate.FullPath))
+            {
+                canEvict &= evictionReservations.TryReserve(indexedHash);
+            }
+
+            if (!canEvict)
             {
                 continue;
             }
@@ -859,7 +874,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
         var currentLimitGiB = _configService.Current.MaxLocalCacheInGiB;
         Logger.LogWarning(
             "Cache storage limit exceeded after eviction ({currentMB:F0} MB > {limitMB:F0} MB). " +
-            "Active pairs have {pinnedCount} pinned files that cannot be evicted. " +
+            "Active cache consumers have {pinnedCount} pinned files that cannot be evicted. " +
             "Consider increasing your cache storage limit.",
             currentSizeBytes / (1024d * 1024d),
             maxCacheInBytes / (1024d * 1024d),
@@ -869,8 +884,8 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
         Mediator.Publish(NotificationAlerts.Active(
             NotificationAlertIds.CacheStorageLimit,
             "Cache storage full",
-            $"Your cache storage limit ({currentLimitGiB:F0} GB) is too small for the number " +
-                $"of visible pairs and the cache is growing beyond the configured maximum.",
+            $"Your cache storage limit ({currentLimitGiB:F0} GB) is too small for active content " +
+                $"and the cache is growing beyond the configured maximum.",
             NotificationType.Warning,
             TimeSpan.FromSeconds(30),
             actions:
@@ -903,7 +918,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
     private void ResolveCacheStorageLimitAlert()
         => Mediator.Publish(NotificationAlerts.Resolved(NotificationAlertIds.CacheStorageLimit));
 
-    private HashSet<string> CollectActiveModPathHashes()
+    private HashSet<string> CollectPinnedCacheHashes()
     {
         var hashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var pair in _pairManager.EnumeratePairs())
@@ -924,6 +939,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
             }
         }
 
+        hashes.UnionWith(_cacheLeaseRegistry.GetLeasedHashesSnapshot());
         return hashes;
     }
 

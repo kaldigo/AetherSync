@@ -388,7 +388,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
     private void ClearDownloadState()
     {
-        _downloadManager.ClearDownload(GetRuntimeKey());
+        _downloadManager.ClearCharacterDownloads(GetRuntimeKey());
     }
 
     private string GetRuntimeKey()

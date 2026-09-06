@@ -58,7 +58,7 @@ public sealed class LightFinderSyncshellRowRenderer
         _joinSyncshellUi.OpenConfirmation(new SyncshellJoinConfirmationRequest(
             pending.Info,
             pending.Permissions,
-            permissions => _syncshellService.FinalizeJoinAsync(pending, permissions)));
+            (permissions, subscribe) => _syncshellService.FinalizeJoinAsync(pending, permissions, subscribe)));
     }
 
     private bool IsJoinUnavailable(LightFinderNearbySyncshell entry, out string tooltip)

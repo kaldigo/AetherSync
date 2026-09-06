@@ -320,3 +320,73 @@ full cleanup.
 So realization is another desired/current reconciler, but with more gates:
 prepare effective desired state, apply it to the current targets, acknowledge
 only what succeeded, and clean up before those targets or lifetimes are reused.
+
+## Intoner Layout Sharing
+
+Intoner works differently than regular character data sync. We're sharing
+furniture and objects, not a character appearance. It has its own publishing
+and receiving pipeline, though it uses the same file upload/download mechanics.
+
+A **layout snapshot** is the content of a layout at the time it was published:
+objects, locations, collections, and mod file references. A **publication** is
+the server-side listing. Each user and each syncshell can have one publication.
+Editing and publishing again gives the publication a new snapshot.
+
+Publishing starts with `IntonerLayoutPublisher`, which asks Intoner to build
+content from a saved layout. Intoner knows which objects and collections belong
+to it, and which files those collections need. Lightless makes that content
+portable: game paths stay game paths, while local file paths become BLAKE3
+hashes. The snapshot uses those references, rather than the file contents
+thesmelves. Those files go through the usual uploader before the publication is
+committed.
+
+The first publication is explicit. That links the local saved layout to the
+publication. `IntonerLayoutAutoPublisher` watches for edits and publishes after
+a 3s debounce. Publishing always works with a server revision, to avoid
+silently overwriting a publication from someone else (like another mod of the
+same syncshell).
+
+The server stores snapshots, similar to MCDOs. It enforces a variety of limits
+(and file size quotas) against snapshots.
+
+On the receiving side, the **catalog** contains "which layouts can I see, and
+which am I subscribed to already?". It's a list of summaries and saved
+subscription choices. `IntonerLayoutCatalogService` maintains that view,
+refreshing entries when the server reports changes.
+
+`IntonerLayoutReceivePolicy` combines those subscriptions with pair and
+syncshell membership, pauses, and blacklisting to decide which layouts to load.
+Visiblity, online/offline, and location aren't factors. For location, Intoner
+itself handles knowing if a location is subject to a layout.
+
+Leaving or being kicked from a syncshell removes its subscription on the server.
+The updated catalog will be missing that subscription, so the receive policy will
+unload it.
+
+Incoming changes get a short debounce period, mostly because someone could
+update the same publication across multiple publications (e.g. pair and
+syncshell both). Debounce gives those a chance to arrive together, though it
+isn't guaranteed, just best-effort to avoid flickering in most cases. Explicit
+actions (like clicking subscribe) bypass debounce entirely.
+
+`IntonerLayoutPreparer` is responsible for downloading snapshots and their mod
+files. It fills in receiver-local paths and returns a layout 100% ready to
+pass to Intoner. This is also where file cache leases are maintained, to avoid
+files disappearing from cache while they're still needed.
+
+`IntonerLayoutCoordinator` handles actually loading/installing layouts. This
+includes deduping layouts, so being subscribed to the same layout via personal
+and syncshell doesn't result in multiple copies of the same furniture.
+
+The coordinator installs prepared layouts as a Lightless-owned temporary source
+in Intoner. Intoner does the rest. Note that an installed layout doesn't mean
+it affects the current location. And, further, Intoner can report failures
+even if a source is installed.
+
+As with character realization, the coordinator keeps working towards desired
+state. While a replacement downloads, the old source can stay installed. Failed
+preparation doesn't replace it with half a layout. And an unknown catalog entry
+during a refresh or reconnect isn't an instruction to remove an accepted source.
+Confirmed unsubscription or ineligibility is different: once no activation still
+needs the installation, the coordinator removes its temporary source and releases
+its file leases. Throughout all of this, Lightless only cleans up what it owns.

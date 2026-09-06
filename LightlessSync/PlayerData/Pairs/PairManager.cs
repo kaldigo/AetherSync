@@ -193,6 +193,28 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
         }
     }
 
+    internal GroupData[] GetManagedGroups(string uid)
+    {
+        lock (_registryStateLock)
+        {
+            return _registryState.GroupsByGid.Values
+                .Where(group => string.Equals(group.OwnerUID, uid, StringComparison.Ordinal)
+                    || group.GroupUserInfo.IsModerator())
+                .Select(static group => group.Group)
+                .ToArray();
+        }
+    }
+
+    internal Pair[] GetDirectPairs()
+    {
+        lock (_registryStateLock)
+        {
+            return _registryState.PairsByUid.Values
+                .Where(static pair => pair.IndividualPairStatus != IndividualPairStatus.None)
+                .ToArray();
+        }
+    }
+
     internal bool TryGetOnlinePairByIdent(string ident, out Pair pair)
     {
         return Volatile.Read(ref _onlinePairsByIdent).TryGetValue(ident, out pair!);

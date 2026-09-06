@@ -186,12 +186,12 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
         var accent = UIColors.Get("LightlessPurple");
 
         var reportLayout = BeginSettingsCard("Diagnostics Report");
-        DrawDiagnosticsReport(reportLayout.ContentStartX);
+        DrawDiagnosticsReport(reportLayout.ContentStartX, reportLayout.ContentWidth);
         EndSettingsCard("Diagnostics Report", accent, reportLayout);
 
         var doctorLayout = BeginSettingsCard("Doctor Diag");
         SetCardContentStart(doctorLayout.ContentStartX);
-        DrawDoctorDiag(doctorLayout.ContentStartX);
+        DrawDoctorDiag(doctorLayout.ContentStartX, doctorLayout.ContentWidth);
         EndSettingsCard("Doctor Diag", accent, doctorLayout);
     }
 
@@ -527,12 +527,13 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
         }
     }
 
-    private void DrawDiagnosticsReport(float contentStartX)
+    private void DrawDiagnosticsReport(float contentStartX, float contentWidth)
     {
+        var wrapPos = contentStartX + contentWidth;
         SetCardContentStart(contentStartX);
         UiSharedService.TextWrapped(
             "Generates a comprehensive diagnostics report including plugin settings, configuration, " +
-            "performance metrics, and trace logs from today. The report is saved as a zip file.");
+            "performance metrics, and trace logs from today. The report is saved as a zip file.", wrapPos);
         ImGuiHelpers.ScaledDummy(5);
 
         using (ImRaii.Disabled(_diagnosticsReportTask != null && !_diagnosticsReportTask.IsCompleted))
@@ -548,7 +549,8 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
         if (_diagnosticsReportTask != null && !_diagnosticsReportTask.IsCompleted)
         {
             ImGuiHelpers.ScaledDummy(5);
-            UiSharedService.ColorText("Generating report...", UIColors.Get("LightlessYellow"));
+            SetCardContentStart(contentStartX);
+            UiSharedService.ColorTextWrapped("Generating report...", UIColors.Get("LightlessYellow"), wrapPos);
         }
 
         if (_diagnosticsReportTask != null && _diagnosticsReportTask.IsCompleted)
@@ -556,13 +558,14 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
             _diagnosticsReportResult ??= _diagnosticsReportTask.Result;
             if (_diagnosticsReportResult != null)
             {
+                SetCardContentStart(contentStartX);
                 if (_diagnosticsReportResult.StartsWith("Error", StringComparison.OrdinalIgnoreCase))
                 {
-                    UiSharedService.ColorTextWrapped(_diagnosticsReportResult, UIColors.Get("DimRed"));
+                    UiSharedService.ColorTextWrapped(_diagnosticsReportResult, UIColors.Get("DimRed"), wrapPos);
                 }
                 else
                 {
-                    UiSharedService.ColorTextWrapped(_diagnosticsReportResult, UIColors.Get("LightlessGreen"));
+                    UiSharedService.ColorTextWrapped(_diagnosticsReportResult, UIColors.Get("LightlessGreen"), wrapPos);
                     SetCardContentStart(contentStartX);
                     if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.FolderOpen, "Open Location"))
                     {
@@ -579,12 +582,13 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
         }
     }
 
-    private void DrawDoctorDiag(float contentStartX)
+    private void DrawDoctorDiag(float contentStartX, float contentWidth)
     {
+        var wrapPos = contentStartX + contentWidth;
         SetCardContentStart(contentStartX);
         UiSharedService.TextWrapped(
             "Runs storage validation and speed test automatically, then generates a full diagnostics report " +
-            "with the results included.");
+            "with the results included.", wrapPos);
         ImGuiHelpers.ScaledDummy(5);
 
         ImGuiHelpers.ScaledDummy(5);
@@ -603,7 +607,8 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
         if (_doctorTask != null && !_doctorTask.IsCompleted)
         {
             ImGuiHelpers.ScaledDummy(5);
-            UiSharedService.ColorText(_doctorStatus ?? "Starting doctor...", UIColors.Get("LightlessYellow"));
+            SetCardContentStart(contentStartX);
+            UiSharedService.ColorTextWrapped(_doctorStatus ?? "Starting doctor...", UIColors.Get("LightlessYellow"), wrapPos);
         }
 
         if (_doctorTask != null && _doctorTask.IsCompleted)
@@ -611,13 +616,14 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
             _doctorResult ??= _doctorTask.Result;
             if (_doctorResult != null)
             {
+                SetCardContentStart(contentStartX);
                 if (_doctorResult.StartsWith("Error", StringComparison.OrdinalIgnoreCase))
                 {
-                    UiSharedService.ColorTextWrapped(_doctorResult, UIColors.Get("DimRed"));
+                    UiSharedService.ColorTextWrapped(_doctorResult, UIColors.Get("DimRed"), wrapPos);
                 }
                 else
                 {
-                    UiSharedService.ColorTextWrapped(_doctorResult, UIColors.Get("LightlessGreen"));
+                    UiSharedService.ColorTextWrapped(_doctorResult, UIColors.Get("LightlessGreen"), wrapPos);
                     SetCardContentStart(contentStartX);
                     if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.FolderOpen, "Open Location##doctor"))
                     {

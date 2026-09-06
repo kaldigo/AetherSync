@@ -622,6 +622,12 @@
           "System.IO.Hashing": "[9.0.8, )"
         }
       },
+      "Intoner.Api": {
+        "type": "Project",
+        "dependencies": {
+          "MessagePack.Annotations": "[3.1.7, )"
+        }
+      },
       "lightlesscompactor": {
         "type": "Project",
         "dependencies": {

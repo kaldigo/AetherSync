@@ -279,13 +279,14 @@ public record PairRequestReceivedMessage(string HashedCid, string Message) : Mes
 public record PairRequestsUpdatedMessage : MessageBase;
 public record PairDownloadStatusMessage(List<(string PlayerName, float Progress, string Status)> DownloadStatus, int QueueWaiting) : MessageBase;
 public record VisibilityChange : MessageBase;
+public record IntonerLayoutStateChangedMessage : MessageBase;
 public record ChatChannelsUpdated : MessageBase;
 public record ChatChannelMessageAdded(string ChannelKey, ChatMessageEntry Message) : MessageBase;
 public record GroupCollectionChangedMessage : MessageBase;
 public record LocationSharingMessage(UserData User, LocationInfo LocationInfo, DateTimeOffset ExpireAt) : MessageBase;
 public record LocationShareStateChangedMessage : MessageBase;
 public record MapChangedMessage(uint MapId) : MessageBase;
-public record BlacklistChangedMessage(string Uid, bool IsBlacklisted) : MessageBase;
+public record BlacklistChangedMessage : MessageBase;
 public record ApplyMoodlesMessage(UserData source, string data) : MessageBase;
 public record RequestApplyMoodlesMessage(nint target, string data) : MessageBase;
 public record OpenCommunityBoardMessage : MessageBase;

@@ -1,6 +1,7 @@
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.PlayerData.Pairs;
+using LightlessSync.Services.Intoner;
 using LightlessSync.UI.Models;
 
 namespace LightlessSync.UI.PairList;
@@ -27,7 +28,8 @@ public sealed record PairUiEntry(
     long LastAppliedApproximateEffectiveVramBytes,
     PairUiThresholdWarning? ThresholdWarning,
     PairUiSoundActivity? RecentSoundActivity,
-    PairUiLocation? Location)
+    PairUiLocation? Location,
+    IntonerLayoutUiState? IntonerLayout = null)
 {
     public PairUniqueIdentifier Ident => DisplayEntry.Ident;
     public IReadOnlyList<GroupFullInfoDto> Groups => DisplayEntry.Groups;

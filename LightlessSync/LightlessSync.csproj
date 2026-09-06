@@ -127,6 +127,7 @@
     <ProjectReference Include="..\Penumbra.Api\Penumbra.Api.csproj" />
     <ProjectReference Include="..\Penumbra.GameData\Penumbra.GameData.csproj" />
     <ProjectReference Include="..\Penumbra.String\Penumbra.String.csproj" />
+    <ProjectReference Include="..\Intoner.Api.Lightless\Intoner.Api.Lightless.csproj" />
   </ItemGroup>
 
   <ItemGroup>
@@ -160,6 +161,15 @@
     <PackageReference Update="DalamudPackager" Version="15.0.0" />
     <PackageReference Update="DotNet.ReproducibleBuilds" Version="2.0.2" />
   </ItemGroup>
+
+  <Target Name="RemovePublishOutputFromDalamudPackage"
+          BeforeTargets="DefaultDalamudPackagerRelease">
+    <!-- DalamudPackager scans OutputPath recursively. A previous `dotnet publish`
+         leaves this generated subtree behind, so remove it before constructing the
+         flat plugin ZIP; the Publish target recreates it after Build completes. -->
+    <RemoveDir Directories="$(OutputPath)publish"
+               Condition="Exists('$(OutputPath)publish')" />
+  </Target>
 
   <Target Name="CopyCompactorWorker"
           BeforeTargets="DefaultDalamudPackagerDebug;DefaultDalamudPackagerRelease">

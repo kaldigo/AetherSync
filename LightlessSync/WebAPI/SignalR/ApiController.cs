@@ -6,12 +6,14 @@ using LightlessSync.API.Dto;
 using LightlessSync.API.Dto.CharaData;
 using LightlessSync.API.Dto.Chat;
 using LightlessSync.API.Dto.Group;
+using LightlessSync.API.Dto.Intoner;
 using LightlessSync.API.Dto.User;
 using LightlessSync.API.SignalR;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
+using LightlessSync.Services.Intoner;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.Notifications;
 using LightlessSync.Services.ServerConfiguration;
@@ -169,6 +171,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     private readonly PairPauseService _pauseService;
     private readonly ServerConfigurationManager _serverManager;
     private readonly ApiConnectionSessionSource _connectionSessionSource;
+    private readonly IntonerLayoutCatalogService _intonerLayoutCatalog;
     private readonly TokenProvider _tokenProvider;
     private readonly Channel<InboundDispatchItem> _inboundDispatchChannel = Channel.CreateUnbounded<InboundDispatchItem>(new UnboundedChannelOptions()
     {
@@ -206,7 +209,8 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
     public ApiController(ILogger<ApiController> logger, HubFactory hubFactory, DalamudUtilService dalamudUtil,
         PairManager pairManager, PairPauseService pauseService, ServerConfigurationManager serverManager, LightlessMediator mediator,
-        ApiConnectionSessionSource connectionSessionSource, TokenProvider tokenProvider,
+        ApiConnectionSessionSource connectionSessionSource, IntonerLayoutCatalogService intonerLayoutCatalog,
+        TokenProvider tokenProvider,
         NotificationService lightlessNotificationService) : base(logger, mediator)
     {
         _hubFactory = hubFactory;
@@ -215,6 +219,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         _pauseService = pauseService;
         _serverManager = serverManager;
         _connectionSessionSource = connectionSessionSource;
+        _intonerLayoutCatalog = intonerLayoutCatalog;
         _tokenProvider = tokenProvider;
         _inboundShards = [.. _pairInboundShards, .. _groupInboundShards];
 
@@ -226,7 +231,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         Mediator.Subscribe<UnpauseMessage>(this, (msg) => _ = UnpauseAsync(msg.UserData));
         Mediator.Subscribe<RequestApplyMoodlesMessage>(this, msg => _ = RequestApplyMoodles(msg.target, msg.data));
         Mediator.Subscribe<LightlessConfigurationSavedMessage>(this, (_) => OnLightlessConfigurationSaved());
-        Mediator.Subscribe<ActiveServerChangedMessage>(this, message => _ = CreateConnectionsAsync());
+        Mediator.Subscribe<ActiveServerChangedMessage>(this, _ => OnActiveServerChanged());
 
         ServerState = ServerState.Offline;
         List<Task> inboundWorkerTasks = new(_inboundShards.Length + 1)
@@ -781,8 +786,9 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                         NotificationType.Warning));
                 }
 
-                await LoadBootstrapPairsAsync(hub, attemptToken).ConfigureAwait(false);
-                if (!TryPublishReadySession(transport, connectionDto, attemptToken))
+                await LoadBootstrapStateAsync(hub, attemptToken).ConfigureAwait(false);
+                var session = TryPublishReadySession(transport, connectionDto, attemptToken);
+                if (session is null)
                 {
                     return;
                 }
@@ -1074,6 +1080,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
     private void DalamudUtilOnLogIn()
     {
+        ObserveConnectionConfiguration();
         var charaName = _dalamudUtil.GetPlayerName();
         var worldId = _dalamudUtil.GetHomeWorldId();
         var auth = _serverManager.CurrentServer.Authentications.Find(f => string.Equals(f.CharacterName, charaName, StringComparison.Ordinal) && f.WorldId == worldId);
@@ -1104,10 +1111,52 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     private void OnLightlessConfigurationSaved()
     {
         // config saves cover unrelated settings, so only reconnect when connection inputs change
-        var signature = ComputeConnectionConfigurationSignature();
-        if (signature == _lastSeenConnectionConfiguration) return;
-        _lastSeenConnectionConfiguration = signature;
+        if (!ObserveConnectionConfiguration()) return;
         _ = CreateConnectionsAsync();
+    }
+
+    private void OnActiveServerChanged()
+    {
+        ObserveConnectionConfiguration();
+        _ = CreateConnectionsAsync();
+    }
+
+    private bool ObserveConnectionConfiguration()
+    {
+        var signature = ComputeConnectionConfigurationSignature();
+        ConnectionConfigurationSignature? previous;
+        lock (_connectionLock)
+        {
+            previous = _lastSeenConnectionConfiguration;
+            if (signature == previous)
+                return false;
+            _lastSeenConnectionConfiguration = signature;
+        }
+
+        if (previous is not null && ChangesIntonerCatalogIdentity(previous, signature))
+        {
+            _intonerLayoutCatalog.PrepareForConnection(
+                signature.ServiceUri,
+                signature.UseOAuth2 ? signature.Uid : null);
+        }
+
+        return true;
+    }
+
+    internal static bool ChangesIntonerCatalogIdentity(
+        ConnectionConfigurationSignature previous,
+        ConnectionConfigurationSignature current)
+    {
+        if (!string.Equals(previous.ServiceUri, current.ServiceUri, StringComparison.OrdinalIgnoreCase)
+            || previous.UseOAuth2 != current.UseOAuth2)
+            return true;
+
+        return current.UseOAuth2
+            ? !string.Equals(previous.Uid, current.Uid, StringComparison.Ordinal)
+            : !string.Equals(
+                previous.CredentialFingerprint,
+                current.CredentialFingerprint,
+                StringComparison.Ordinal);
     }
 
     private ConnectionConfigurationSignature ComputeConnectionConfigurationSignature()
@@ -1139,10 +1188,11 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             (SystemInfoDto value) => _ = Client_UpdateSystemInfo(value));
 
         RegisterInbound(scope, hub, nameof(Client_UserSendOffline), (UserDto value) => _ = Client_UserSendOffline(value));
-        RegisterInbound(scope, hub, nameof(Client_UserAddClientPair),
+        RegisterCatalogInvalidatingInbound(scope, hub, nameof(Client_UserAddClientPair),
             (UserPairDto value) => _ = Client_UserAddClientPair(value));
-        RegisterInbound(scope, hub, nameof(Client_TemporarySyncPairChanged),
+        RegisterCatalogInvalidatingInbound(scope, hub, nameof(Client_TemporarySyncPairChanged),
             (TemporarySyncPairDto value) => _ = Client_TemporarySyncPairChanged(value));
+        RegisterIntonerCatalogInvalidation(scope, hub);
         RegisterInbound(scope, hub, nameof(Client_UserReceiveCharacterData),
             (OnlineUserCharaDataDto value) => _ = Client_UserReceiveCharacterData(value));
         RegisterInbound(scope, hub, nameof(Client_PairReceiveVisualSingle),
@@ -1151,7 +1201,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             (PairInboundDto<PairVisualDeltaDto> value) => _ = Client_PairReceiveVisualDelta(value));
         RegisterInbound(scope, hub, nameof(Client_PairReceiveModDelta),
             (OnlineUserModDataDto value) => _ = Client_PairReceiveModDelta(value));
-        RegisterInbound(scope, hub, nameof(Client_UserRemoveClientPair),
+        RegisterCatalogInvalidatingInbound(scope, hub, nameof(Client_UserRemoveClientPair),
             (UserDto value) => _ = Client_UserRemoveClientPair(value));
         RegisterInbound(scope, hub, nameof(Client_UserSendOnline),
             (OnlineUserIdentDto value) => _ = Client_UserSendOnline(value));
@@ -1172,13 +1222,15 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
         RegisterInbound(scope, hub, nameof(Client_GroupChangePermissions),
             (GroupPermissionDto value) => _ = Client_GroupChangePermissions(value));
-        RegisterInbound(scope, hub, nameof(Client_GroupDelete), (GroupDto value) => _ = Client_GroupDelete(value));
+        RegisterCatalogInvalidatingInbound(scope, hub, nameof(Client_GroupDelete),
+            (GroupDto value) => _ = Client_GroupDelete(value));
         RegisterInbound(scope, hub, nameof(Client_GroupPairChangeUserInfo),
             (GroupPairUserInfoDto value) => _ = Client_GroupPairChangeUserInfo(value));
-        RegisterInbound(scope, hub, nameof(Client_GroupPairJoined),
+        RegisterCatalogInvalidatingInbound(scope, hub, nameof(Client_GroupPairJoined),
             (GroupPairFullInfoDto value) => _ = Client_GroupPairJoined(value));
-        RegisterInbound(scope, hub, nameof(Client_GroupPairLeft), (GroupPairDto value) => _ = Client_GroupPairLeft(value));
-        RegisterInbound(scope, hub, nameof(Client_GroupSendFullInfo),
+        RegisterCatalogInvalidatingInbound(scope, hub, nameof(Client_GroupPairLeft),
+            (GroupPairDto value) => _ = Client_GroupPairLeft(value));
+        RegisterCatalogInvalidatingInbound(scope, hub, nameof(Client_GroupSendFullInfo),
             (GroupFullInfoDto value) => _ = Client_GroupSendFullInfo(value));
         RegisterInbound(scope, hub, nameof(Client_GroupSendInfo), (GroupInfoDto value) => _ = Client_GroupSendInfo(value));
         RegisterInbound(scope, hub, nameof(Client_GroupSendProfile),
@@ -1210,6 +1262,33 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         }));
     }
 
+    private void RegisterIntonerCatalogInvalidation(
+        ConnectionInboundCallbackScope scope,
+        HubConnection hub)
+    {
+        scope.Own(hub.On(nameof(Client_IntonerLayoutCatalogChanged), () =>
+        {
+            scope.TryObserve(() => _ = Client_IntonerLayoutCatalogChanged());
+        }));
+        scope.Own(hub.On<List<IntonerLayoutActivationKeyDto>>(nameof(Client_IntonerLayoutCatalogEntriesChanged), keys =>
+        {
+            scope.TryObserve(() => _ = Client_IntonerLayoutCatalogEntriesChanged(keys));
+        }));
+    }
+
+    private void RegisterCatalogInvalidatingInbound<T>(
+        ConnectionInboundCallbackScope scope,
+        HubConnection hub,
+        string method,
+        Action<T> callback)
+    {
+        scope.Own(hub.On<T>(method, value =>
+        {
+            if (scope.TryObserve(() => _ = Client_IntonerLayoutCatalogChanged()))
+                scope.Post(() => callback(value));
+        }));
+    }
+
     private static void RegisterInbound<T1, T2>(ConnectionInboundCallbackScope scope, HubConnection hub, string method,
         Action<T1, T2> callback)
     {
@@ -1237,7 +1316,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         }
     }
 
-    private async Task LoadBootstrapPairsAsync(
+    private async Task LoadBootstrapStateAsync(
         HubConnection hub,
         CancellationToken cancellationToken)
     {
@@ -1253,7 +1332,6 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                 nameof(UserGetPairedClients), [], cancellationToken);
             var onlinePairsTask = hub.InvokeCoreAsync<List<OnlineUserIdentDto>>(
                 nameof(UserGetOnlinePairs), [censusData], cancellationToken);
-
             await Task.WhenAll(groupsTask, pairedClientsTask, onlinePairsTask)
                 .WaitAndObserveAsync(cancellationToken)
                 .ConfigureAwait(false);
@@ -1267,7 +1345,6 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                 groups.Count,
                 pairedClients.Count,
                 onlinePairs.Count);
-
             cancellationToken.ThrowIfCancellationRequested();
             _pairManager.ApplyBootstrapSnapshot(groups, pairedClients, onlinePairs);
         }
@@ -1416,8 +1493,9 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                 return;
             }
             ClearFailureRecord();
-            await LoadBootstrapPairsAsync(hub, attemptToken).ConfigureAwait(false);
-            if (!TryPublishReadySession(transport, connectionDto, attemptToken))
+            await LoadBootstrapStateAsync(hub, attemptToken).ConfigureAwait(false);
+            var session = TryPublishReadySession(transport, connectionDto, attemptToken);
+            if (session is null)
                 return;
 
             ActivateInboundCallbacks(transport);
@@ -1576,7 +1654,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         }
     }
 
-    private bool TryPublishReadySession(
+    private ApiConnectionSession? TryPublishReadySession(
         TransportHandle transport,
         ConnectionDto connectionDto,
         CancellationToken cancellationToken)
@@ -1590,7 +1668,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                 || transport.Hub.State != HubConnectionState.Connected
                 || !ServiceUrisEqual(transport.ServiceUri, _serverManager.CurrentApiUrl))
             {
-                return false;
+                return null;
             }
 
             session = new ApiConnectionSession(
@@ -1604,7 +1682,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             _connectionSessionSource.SetCurrent(session);
         }
 
-        return true;
+        return session;
     }
 
     private bool EndConnectionSession(TransportHandle origin)

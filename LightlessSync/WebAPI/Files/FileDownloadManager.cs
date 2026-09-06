@@ -602,7 +602,9 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         Mediator.Publish(new DownloadClearedMessage());
     }
 
-    public void ClearDownload(string? ownerKey)
+    // Character runtime teardown must not cancel actorless downloads (for example,
+    // subscribed Intoner layouts) merely attributed to the same publisher.
+    public void ClearCharacterDownloads(string? ownerKey)
     {
         if (string.IsNullOrWhiteSpace(ownerKey))
             return;
@@ -612,7 +614,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
         foreach (var session in _activeSessions.SnapshotValues())
         {
-            if (!MatchesOwnerKey(session.OwnerUid, ownerKey))
+            if (session.Handler is null || !MatchesOwnerKey(session.OwnerUid, ownerKey))
                 continue;
 
             if (session.Handler is not null)
@@ -622,10 +624,10 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             clearedAnything = true;
         }
 
-        Predicate<DownloadRequest> matchesOwner = request =>
-            MatchesOwnerKey(request.Session.OwnerUid, ownerKey);
+        Predicate<DownloadRequest> matchesCharacter = request =>
+            request.Session.Handler is not null && MatchesOwnerKey(request.Session.OwnerUid, ownerKey);
         KeyedSerialTaskQueue<string, DownloadRequest>.RemovalResult removed =
-            _downloadQueue.RemovePending(matchesOwner);
+            _downloadQueue.RemovePending(matchesCharacter);
         foreach (DownloadRequest request in removed.Running)
         {
             if (request.Session.Handler is not null)
@@ -671,7 +673,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         session.Downloads.Clear();
 
         if (!string.IsNullOrWhiteSpace(session.SessionKey))
-            _activeSessions.TryRemove(session.SessionKey, out _);
+            _activeSessions.TryRemove(new KeyValuePair<string, DownloadSession>(session.SessionKey, session));
     }
 
     private void CancelDownload(DownloadSession session)

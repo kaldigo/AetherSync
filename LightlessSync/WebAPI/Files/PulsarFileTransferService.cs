@@ -22,10 +22,9 @@ namespace LightlessSync.WebAPI.Files
     internal sealed class PulsarFileTransferService(
         FileCacheManager cache,
         FileUploadManager uploads,
-        FileDownloadManager downloads) : IPulsarFileTransfer
+        FileCacheIngestionService ingestion,
+        FileResourceMaterializer materializer) : IPulsarFileTransfer
     {
-        private const int BufferSize = 128 * 1024;
-
         public async Task<FileTransferStatus> EnsureUploadedAsync(string hash, IReadOnlyList<UserData> recipients,
             CancellationToken token)
         {
@@ -48,21 +47,30 @@ namespace LightlessSync.WebAPI.Files
                 return FileTransferStatus.Invalid;
             }
 
-            if (ResolveDownload(normalized) is { } immediate)
+            if (ResolveManagedPath(normalized) is not null)
             {
-                return immediate;
+                return FileTransferStatus.Ready;
             }
 
-            var result = await downloads.DownloadFiles(null, [
-                    new FileReplacementData { Hash = normalized, GamePaths = ["pulsar-file.bin"] }
-                ], token, true, true, ownerUid, priority)
+            await using var result = await materializer
+                .MaterializeAsync([normalized], ownerUid, priority, token)
                 .ConfigureAwait(false);
             if (result.FailureKind == DownloadExecutionFailureKind.StorageUnavailable)
             {
                 return FileTransferStatus.Failed;
             }
 
-            return ResolveDownload(normalized) ?? FileTransferStatus.Missing;
+            if (!result.StatusByHash.TryGetValue(normalized, out var status))
+            {
+                return FileTransferStatus.Missing;
+            }
+
+            return status switch
+            {
+                FileResourceMaterializationStatus.Ready => FileTransferStatus.Ready,
+                FileResourceMaterializationStatus.Forbidden => FileTransferStatus.Forbidden,
+                _ => FileTransferStatus.Missing,
+            };
         }
 
         public string? ResolveManagedPath(string hash)
@@ -83,67 +91,31 @@ namespace LightlessSync.WebAPI.Files
                 return FileTransferStatus.Ready;
             }
 
-            if (!File.Exists(source.Path))
-            {
-                return FileTransferStatus.Missing;
-            }
-
-            var destination = cache.GetCacheFilePath(blake3, "bin");
-            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-            var temporary = destination + $".ingest-{Guid.NewGuid():N}.bin";
             try
             {
-                await using (var input = new FileStream(source.Path, FileMode.Open, FileAccess.Read, FileShare.Read,
-                                 BufferSize, true))
-                await using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None,
-                                 BufferSize, true))
-                {
-                    await input.CopyToAsync(output, BufferSize, token).ConfigureAwait(false);
-                }
-
-                if (ResolveManagedPath(blake3) is { } existingPath)
-                {
-                    destination = existingPath;
-                }
-                else
-                {
-                    File.Move(temporary, destination, true);
-                }
+                _ = await ingestion
+                    .IngestVerifiedAsync(source.Path, blake3, "bin", token)
+                    .ConfigureAwait(false);
+                return FileTransferStatus.Ready;
             }
-            finally
+            catch (FileCacheIngestionException ex)
             {
-                TryDelete(temporary);
+                return ex.Reason switch
+                {
+                    FileCacheIngestionFailureReason.SourceMissing => FileTransferStatus.Missing,
+                    FileCacheIngestionFailureReason.HashMismatch => FileTransferStatus.Invalid,
+                    _ => FileTransferStatus.Failed,
+                };
             }
-
-            if (cache.CreateCacheEntryWithKnownHash(destination, blake3, blake3) is null)
+            catch (ArgumentException)
             {
-                throw new InvalidOperationException("The managed cache copy could not be registered.");
+                return FileTransferStatus.Invalid;
             }
-
-            return FileTransferStatus.Ready;
-        }
-
-        private FileTransferStatus? ResolveDownload(string hash)
-        {
-            return ResolveManagedPath(hash) is not null ? FileTransferStatus.Ready :
-                downloads.IsForbiddenHash(hash) ? FileTransferStatus.Forbidden : null;
         }
 
         private static string? Normalize(string hash)
         {
             return hash.Length == 64 && hash.All(char.IsAsciiHexDigit) ? hash.ToUpperInvariant() : null;
-        }
-
-        private static void TryDelete(string path)
-        {
-            try
-            {
-                File.Delete(path);
-            }
-            catch
-            {
-                // Best-effort cleanup of a private incomplete copy.
-            }
         }
     }
 }

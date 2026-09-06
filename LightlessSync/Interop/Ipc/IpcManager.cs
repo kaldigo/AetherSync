@@ -16,6 +16,8 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
     private readonly PerformanceCollectorService _performanceCollector;
     private readonly IIpcService[] _ipcServices;
     private readonly PeriodicIpcCheck[] _periodicApiStateChecks;
+    private int _isIntonerInstalled;
+    private int _intonerInstalledRefreshPending;
 
     public IpcManager(
         ILogger<IpcManager> logger,
@@ -48,6 +50,7 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
         _ipcServices = ipcServices.ToArray();
         _periodicApiStateChecks = _ipcServices.Select(static service => new PeriodicIpcCheck(service)).ToArray();
         _pluginInterface.ActivePluginsChanged += OnActivePluginsChanged;
+        RefreshIntonerInstalledState();
 
         PublishCriticalReadyIfNeeded();
 
@@ -71,6 +74,14 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
     public IpcCallerBrio Brio { get; }
     public IpcCallerLifestream Lifestream { get; }
 
+    internal IIpcService? FindService(string internalName)
+        => _ipcServices.FirstOrDefault(service => string.Equals(
+            service.Descriptor.InternalName,
+            internalName,
+            StringComparison.OrdinalIgnoreCase));
+
+    internal bool IsIntonerInstalled => Volatile.Read(ref _isIntonerInstalled) != 0;
+
     public Dictionary<string, object?> GetDiagnosticInfo()
     {
         return new Dictionary<string, object?>
@@ -89,6 +100,9 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
 
     private void PeriodicApiStateCheck()
     {
+        if (Interlocked.Exchange(ref _intonerInstalledRefreshPending, 0) != 0)
+            RefreshIntonerInstalledState();
+
         var now = Environment.TickCount64;
         var check = GetNextDueApiStateCheck(now);
         if (check == null)
@@ -115,6 +129,9 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
     private void OnActivePluginsChanged(IActivePluginsChangedEventArgs args)
     {
         var affectedNames = args.AffectedInternalNames.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (affectedNames.Count == 0 || affectedNames.Contains("Intoner"))
+            Interlocked.Exchange(ref _intonerInstalledRefreshPending, 1);
+
         foreach (var check in _periodicApiStateChecks)
         {
             if (affectedNames.Count == 0 || affectedNames.Contains(check.InternalName))
@@ -122,6 +139,15 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
                 check.ScheduleFullCheckNow();
             }
         }
+    }
+
+    private void RefreshIntonerInstalledState()
+    {
+        var installed = _pluginInterface.InstalledPlugins.Any(plugin => string.Equals(
+            plugin.InternalName,
+            "Intoner",
+            StringComparison.OrdinalIgnoreCase));
+        Volatile.Write(ref _isIntonerInstalled, installed ? 1 : 0);
     }
 
     private PeriodicIpcCheck? GetNextDueApiStateCheck(long now)

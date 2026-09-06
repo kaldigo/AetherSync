@@ -25,6 +25,7 @@ using LightlessSync.Services.Diagnostics.Profiling;
 #endif
 using LightlessSync.Services.Events;
 using LightlessSync.Services.Images;
+using LightlessSync.Services.Intoner;
 using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ModelDecimation;
@@ -117,11 +118,19 @@ internal static class PluginHostFactory
         services.AddSingleton<LightlessMediator>();
         services.AddSingleton<FileCacheMutationService>();
         services.AddSingleton<FileCacheHashService>();
+        services.AddSingleton<CacheLeaseRegistry>();
         services.AddSingleton<FileCacheManager>();
         services.AddSingleton<StorageCapacityService>();
+        services.AddSingleton<IManagedCachePathIdentitySource>(
+            sp => sp.GetRequiredService<FileCacheManager>());
+        services.AddSingleton<IManagedCachePathLeaseProvider, ManagedCachePathLeaseProvider>();
+        services.AddSingleton<IManagedCacheFileStore, ManagedCacheFileStore>();
+        services.AddSingleton<FileCacheIngestionService>();
         services.AddSingleton<CacheSizeTracker>();
         services.AddSingleton<ServerConfigurationManager>();
         services.AddSingleton<ApiConnectionSessionSource>();
+        services.AddSingleton<IntonerLayoutCatalogService>();
+        services.AddSingleton<IntonerLayoutPersonalLeaseRenewer>();
         services.AddSingleton<Services.OAuth.OAuth2TokenInspector>();
         services.AddSingleton<Services.OAuth.OAuth2CapabilityProbe>();
         services.AddSingleton<Services.OAuth.OAuth2SignInCoordinator>();
@@ -181,6 +190,8 @@ internal static class PluginHostFactory
         services.AddSingleton<DownloadSessionStats>();
         services.AddSingleton<DownloadDecodeLimiter>();
         services.AddSingleton<FileDownloadManager>();
+        services.AddSingleton<IFileResourceDownloader, FileResourceDownloader>();
+        services.AddSingleton<FileResourceMaterializer>();
         services.AddSingleton<PairProcessingLimiter>();
         services.AddSingleton<PapRebuildArtifactProcessScope>();
         services.AddSingleton<XivDataAnalyzer>();
@@ -359,6 +370,10 @@ internal static class PluginHostFactory
         services.AddSingleton<IIpcService>(sp => sp.GetRequiredService<IpcCallerBrio>());
         services.AddSingleton<IIpcService>(sp => sp.GetRequiredService<IpcCallerLifestream>());
 
+        services.AddSingleton<IntonerIpcAdapter>();
+        services.AddSingleton<IIntonerIpcAdapter>(sp => sp.GetRequiredService<IntonerIpcAdapter>());
+        services.AddSingleton<IIpcService>(sp => sp.GetRequiredService<IntonerIpcAdapter>());
+
         services.AddSingleton<IpcManager>();
         services.AddSingleton<BlacklistService>();
 
@@ -405,16 +420,31 @@ internal static class PluginHostFactory
         AddConfigService(services, _ => new XivDataStorageService(configDir));
         AddConfigService(services, _ => new PlayerPerformanceConfigService(configDir));
         AddConfigService(services, _ => new CharaDataConfigService(configDir));
+        AddConfigService(services, _ => new IntonerLayoutConfigService(configDir));
 
         services.AddSingleton<ConfigurationMigrator>();
         services.AddSingleton<ConfigurationSaveService>();
+        services.AddSingleton<IntonerLayoutSnapshotClient>();
+        services.AddSingleton<IntonerLayoutPublisher>();
+        services.AddSingleton<IntonerLayoutAutoPublisher>();
+        services.AddSingleton<IntonerLayoutPreparer>();
+        services.AddSingleton<IIntonerLayoutPreparer>(sp => sp.GetRequiredService<IntonerLayoutPreparer>());
+        services.AddSingleton<IntonerLayoutCoordinator>();
+        services.AddSingleton<IntonerLayoutReceivePolicy>();
+        services.AddSingleton(sp => new IntonerLayoutUiService(
+            sp.GetRequiredService<ILogger<IntonerLayoutUiService>>(),
+            sp.GetRequiredService<IntonerLayoutCoordinator>(),
+            sp.GetRequiredService<IntonerLayoutSnapshotClient>(),
+            sp.GetRequiredService<ApiController>(),
+            sp.GetRequiredService<DalamudUtilService>()));
 
         // Scoped factories / UI
         services.AddScoped(sp => new PairUiEntryFactory(
             sp.GetRequiredService<ILogger<PairUiEntryFactory>>(),
             sp.GetRequiredService<LocationShareService>(),
             sp.GetRequiredService<PlayerPerformanceConfigService>(), sp.GetRequiredService<PlayerPerformanceService>(),
-            sp.GetRequiredService<ServerConfigurationManager>()));
+            sp.GetRequiredService<ServerConfigurationManager>(),
+            sp.GetRequiredService<IntonerLayoutUiService>()));
         services.AddScoped<PairLocationIndicatorRenderer>();
         services.AddScoped<PairListFlyoutMenuRenderer>();
         services.AddScoped<PairUiEntryRowRenderer>();
@@ -455,6 +485,7 @@ internal static class PluginHostFactory
         services.AddScoped<WindowMediatorSubscriberBase, CharaDataHubUi>();
         services.AddScoped<WindowMediatorSubscriberBase, UpdateNotesUi>();
         services.AddScoped<WindowMediatorSubscriberBase, StorageValidationUi>();
+        services.AddScoped<WindowMediatorSubscriberBase, IntonerLayoutSharingUi>();
         services.AddScoped<ZoneChatUi>();
         services.AddScoped<WindowMediatorSubscriberBase>(sp => sp.GetRequiredService<ZoneChatUi>());
         services.AddScoped<LightFinderPopoutUi>();
@@ -501,11 +532,17 @@ internal static class PluginHostFactory
         // begin cache loading before synchronous hook initialization
         services.AddHostedService(sp => sp.GetRequiredService<FileCacheManager>());
         services.AddHostedService(sp => sp.GetRequiredService<ConfigurationSaveService>());
-        services.AddHostedService(sp => sp.GetRequiredService<ActorObjectService>());
+        // Stable actor visibility includes draw-link eligibility, so establish that
+        // requirement before the actor snapshot owner begins publishing observations.
         services.AddHostedService(sp => sp.GetRequiredService<DrawObjectTrackingService>());
+        services.AddHostedService(sp => sp.GetRequiredService<ActorObjectService>());
         services.AddHostedService(sp => sp.GetRequiredService<ActorDrawReadinessService>());
         services.AddHostedService(sp => sp.GetRequiredService<LightlessMediator>());
         services.AddHostedService(sp => sp.GetRequiredService<TemporarySyncCoordinator>());
+        services.AddHostedService(sp => sp.GetRequiredService<IntonerLayoutCoordinator>());
+        services.AddHostedService(sp => sp.GetRequiredService<IntonerLayoutReceivePolicy>());
+        services.AddHostedService(sp => sp.GetRequiredService<IntonerLayoutPersonalLeaseRenewer>());
+        services.AddHostedService(sp => sp.GetRequiredService<IntonerLayoutAutoPublisher>());
         services.AddHostedService(sp => sp.GetRequiredService<ZoneChatService>());
         services.AddHostedService(sp => sp.GetRequiredService<NotificationService>());
         services.AddHostedService(sp => sp.GetRequiredService<ClientEnvironmentAlertService>());

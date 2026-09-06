@@ -21,12 +21,12 @@ namespace LightlessSync.UI;
 
 public class JoinSyncshellUI : WindowMediatorSubscriberBase
 {
-    private readonly ApiController             _apiController;
-    private readonly UiSharedService           _uiSharedService;
-    private readonly PairUiService             _pairUiService;
-    private readonly LightlessConfigService    _configService;
+    private readonly ApiController _apiController;
+    private readonly UiSharedService _uiSharedService;
+    private readonly PairUiService _pairUiService;
+    private readonly LightlessConfigService _configService;
     private readonly SyncshellJoinConfirmation _joinConfirmation;
-    private readonly AnimatedHeader            _animatedHeader = new();
+    private readonly AnimatedHeader _animatedHeader = new();
 
     private string _desiredSyncshellToJoin = string.Empty;
     private string _syncshellPassword = string.Empty;
@@ -37,6 +37,7 @@ public class JoinSyncshellUI : WindowMediatorSubscriberBase
     private bool _isJoining;
     private bool _isFinalizing;
     private bool _joinLookupFailed;
+    private bool _subscribeToIntonerLayout;
 
     public JoinSyncshellUI(
         ILogger<JoinSyncshellUI> logger,
@@ -45,6 +46,7 @@ public class JoinSyncshellUI : WindowMediatorSubscriberBase
         UiSharedService uiSharedService,
         ApiController apiController,
         LightlessConfigService configService,
+        DalamudUtilService dalamudUtil,
         PerformanceCollectorService performanceCollectorService)
         : base(logger, mediator, "Join existing Syncshell###LightlessSyncJoinSyncshell", performanceCollectorService)
     {
@@ -52,7 +54,7 @@ public class JoinSyncshellUI : WindowMediatorSubscriberBase
         _apiController = apiController;
         _configService = configService;
         _pairUiService = pairUiService;
-        _joinConfirmation = new SyncshellJoinConfirmation(uiSharedService);
+        _joinConfirmation = new SyncshellJoinConfirmation(uiSharedService, dalamudUtil);
 
         ApplySizeConstraints();
 
@@ -68,7 +70,7 @@ public class JoinSyncshellUI : WindowMediatorSubscriberBase
 
     private void ApplySizeConstraints()
     {
-        Vector2 baseSize = new Vector2(400f, 400f) * ImGuiHelpers.GlobalScale;
+        Vector2 baseSize = new Vector2(400f, 460f) * ImGuiHelpers.GlobalScale;
         SizeConstraints = new()
         {
             MinimumSize = baseSize,
@@ -105,6 +107,7 @@ public class JoinSyncshellUI : WindowMediatorSubscriberBase
         _isJoining = false;
         _isFinalizing = false;
         _joinLookupFailed = false;
+        _subscribeToIntonerLayout = false;
     }
 
     protected override void DrawInternal()
@@ -196,7 +199,7 @@ public class JoinSyncshellUI : WindowMediatorSubscriberBase
                 _confirmation = new SyncshellJoinConfirmationRequest(
                     result,
                     _apiController.DefaultPermissions.DeepClone()!,
-                    permissions => FinalizeNormalJoinAsync(result, password, permissions));
+                    (permissions, subscribe) => FinalizeNormalJoinAsync(result, password, permissions, subscribe));
             }
             _syncshellPassword = string.Empty;
         }
@@ -236,14 +239,19 @@ public class JoinSyncshellUI : WindowMediatorSubscriberBase
     private async Task<bool> FinalizeNormalJoinAsync(
         GroupJoinInfoDto info,
         string password,
-        DefaultPermissionsDto ownPermissions)
+        DefaultPermissionsDto ownPermissions,
+        bool subscribeToIntonerLayout)
     {
         GroupUserPreferredPermissions permissions = GroupUserPreferredPermissions.NoneSet;
         permissions.SetDisableSounds(ownPermissions.DisableGroupSounds);
         permissions.SetDisableAnimations(ownPermissions.DisableGroupAnimations);
         permissions.SetDisableVFX(ownPermissions.DisableGroupVFX);
 
-        bool joined = await _apiController.GroupJoinFinalize(new GroupJoinDto(info.Group, password, permissions));
+        bool joined = await _apiController.GroupJoinFinalize(
+            new GroupJoinDto(info.Group, password, permissions)
+            {
+                SubscribeToIntonerLayout = subscribeToIntonerLayout,
+            });
         if (joined)
             Mediator.Publish(new UserJoinedSyncshell(info.Group.GID));
         return joined;
@@ -254,7 +262,7 @@ public class JoinSyncshellUI : WindowMediatorSubscriberBase
         SyncshellJoinConfirmationRequest confirmation = _confirmation!;
         GroupJoinInfoDto info = confirmation.Info;
         ImGuiHelpers.ScaledDummy(5f);
-        _joinConfirmation.DrawDetails(info, confirmation.Permissions);
+        _joinConfirmation.DrawDetails(info, confirmation.Permissions, ref _subscribeToIntonerLayout);
 
         float footerHeight = ImGui.GetFrameHeightWithSpacing()
                              + ImGui.GetStyle().ItemSpacing.Y
@@ -276,13 +284,25 @@ public class JoinSyncshellUI : WindowMediatorSubscriberBase
         _isFinalizing = true;
         try
         {
-            bool joined = await confirmation.FinalizeAsync(confirmation.Permissions);
+            bool joined = await confirmation.FinalizeAsync(
+                confirmation.Permissions,
+                _subscribeToIntonerLayout);
             if (joined)
+            {
                 IsOpen = false;
+                return;
+            }
+
+            _confirmation = null;
+            _subscribeToIntonerLayout = false;
+            _joinLookupFailed = true;
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to finalize Syncshell join");
+            _confirmation = null;
+            _subscribeToIntonerLayout = false;
+            _joinLookupFailed = true;
         }
         finally
         {

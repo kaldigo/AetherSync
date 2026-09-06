@@ -11,6 +11,7 @@ using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Services.LightFinder;
+using LightlessSync.Services.Intoner;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.OAuth;
 using LightlessSync.Services.ServerConfiguration;
@@ -109,6 +110,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
     private readonly LightFinderPanel _lightFinderPanel;
     private readonly LightFinderPopoutUi _lightFinderPopoutUi;
     private readonly OAuth2StatusPanel _oauthPanel;
+    private readonly IntonerLayoutUiService _intonerLayouts;
 
     #endregion
 
@@ -207,7 +209,8 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         ModelProcessingQueue modelProcessingQueue,
         ITextureProvider textureProvider,
         OAuth2StatusPanel oauthPanel,
-        OAuth2StateService oauthState)
+        OAuth2StateService oauthState,
+        IntonerLayoutUiService intonerLayouts)
         : base(logger, mediator, "###LightlessSyncMainUI", performanceCollectorService)
     {
         _uiSharedService = uiShared;
@@ -215,6 +218,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         _chatConfigService = chatConfigService;
         _configService = configService;
         _apiController = apiController;
+        _intonerLayouts = intonerLayouts;
         _pairUiService = pairUiService;
         _serverManager = serverManager;
         _fileTransferManager = fileTransferManager;
@@ -257,6 +261,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             ToggleCompactLightfinder,
             IsCompactLightfinderOpen,
             IsLightfinderPoppedOut,
+            () => _ipcManager.IsIntonerInstalled,
             GetCompactSidebarPosition);
         Mediator.Subscribe<PairFocusCharacterMessage>(this, msg => RegisterFocusCharacter(msg.Pair));
 
@@ -331,6 +336,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         Mediator.Subscribe<RefreshUiMessage>(this, _ => InvalidatePairList(immediate: true));
         Mediator.Subscribe<PairListFolderStyleChangedMessage>(this, _ => InvalidatePairList(immediate: true));
         Mediator.Subscribe<PairDataChangedMessage>(this, _ => InvalidatePairList());
+        Mediator.Subscribe<IntonerLayoutStateChangedMessage>(this, _ => InvalidatePairList());
         Mediator.Subscribe<PairPerformanceMetricsChangedMessage>(this, _ => InvalidatePairList());
         Mediator.Subscribe<LocationShareStateChangedMessage>(this, _ => InvalidatePairList());
         Mediator.Subscribe<SoundActivityChangedMessage>(this, _ => InvalidatePairListForSoundActivity());
