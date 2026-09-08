@@ -1042,10 +1042,15 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 return false;
             }
 
+            var previous = _playerRealizationTarget;
             _playerRealizationTarget = new PairTarget(ObjectKind.Player, address, objectIndex, Ident,
                 new PairTargetIncarnationLease(_realizationHandlerLease.SessionId, ObjectKind.Player,
                     checked(++_nextPlayerTargetIncarnation)));
             _playerReconciler.ClearAcknowledged();
+            if (previous is { } retired)
+            {
+                _ = ReleasePulsarTargetAsync(retired.Lease);
+            }
         }
 
         _playerReconciler.Wake(_allPlayerFieldTypes);
@@ -1265,6 +1270,32 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
             _playerRealizationTarget = null;
             _playerReconciler.ClearAcknowledged();
+            _ = ReleasePulsarTargetAsync(current.Lease);
+        }
+    }
+
+    private async Task ReleasePulsarTargetAsync(PairTargetIncarnationLease lease)
+    {
+        if (IsGameFrameworkExiting())
+        {
+            return;
+        }
+
+        try
+        {
+            // for Pulsar, playback isn't *actually* bound to an in-game object; the API just pretends it is...
+            // which was probably a mistake. but, here we are. so anyway, we need to clean up Pulsar ourselves,
+            // for sure, rather than assuming Pulsar will do it.
+            var result = await _pulsarIntegration.ReleaseTargetAsync(_effectReceipts, lease).ConfigureAwait(false);
+            if (!result.IsSuccessful)
+            {
+                Logger.LogWarning("Pulsar target release deferred for {handler}: {reason}",
+                    GetLogIdentifier(), result.Reason);
+            }
+        }
+        catch (Exception exception)
+        {
+            Logger.LogWarning(exception, "Pulsar target release failed for {handler}", GetLogIdentifier());
         }
     }
 

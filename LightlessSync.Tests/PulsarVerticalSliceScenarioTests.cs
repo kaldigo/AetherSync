@@ -207,7 +207,7 @@ namespace LightlessSync.Tests
             Assert.Equal([
                 (scenario.Target.Address, "/cache/current.opus", prefetchAvailable ? "/cache/prefetch.opus" : null, Payload)
             ], calls);
-            Assert.True(scenario.Receipts.TryGet<PulsarIntegration>(scenario.Target.Lease, out _));
+            Assert.True(scenario.Receipts.TryGet<PulsarEffectReceipt>(scenario.Target.Lease, out _));
         }
 
         [Fact]
@@ -260,7 +260,7 @@ namespace LightlessSync.Tests
 
             Assert.True(result.RequiresRetry);
             Assert.Equal(1, clears);
-            Assert.False(scenario.Receipts.TryGet<PulsarIntegration>(scenario.Target.Lease, out _));
+            Assert.False(scenario.Receipts.TryGet<PulsarEffectReceipt>(scenario.Target.Lease, out _));
         }
 
         [Fact]
@@ -290,7 +290,173 @@ namespace LightlessSync.Tests
 
             Assert.False(afterStop.EffectCompleted);
             Assert.Equal(2, clears);
-            Assert.False(scenario.Receipts.TryGet<PulsarIntegration>(scenario.Target.Lease, out _));
+            Assert.False(scenario.Receipts.TryGet<PulsarEffectReceipt>(scenario.Target.Lease, out _));
+        }
+
+        [Fact]
+        public async Task Target_retirement_releases_playback_after_the_character_is_gone()
+        {
+            List<nint> clears = [];
+            var pulsar = CreatePulsar(new ScriptedFileTransfer(), clear: address =>
+            {
+                clears.Add(address);
+                return true;
+            });
+            using var authority = new TestTargetAuthority();
+            var target = PlaybackTarget(authority, 0x1234);
+            ApplyPlayback(pulsar, authority, target);
+            authority.Retire(target.Lease);
+
+            var result = await pulsar.ReleaseTargetAsync(authority.EffectReceipts, target.Lease);
+            var duplicate = await pulsar.ReleaseTargetAsync(authority.EffectReceipts, target.Lease);
+
+            Assert.True(result.IsSuccessful);
+            Assert.False(duplicate.EffectCompleted);
+            Assert.Equal([(nint)0x1234], clears);
+            Assert.Empty(authority.EffectReceipts.Snapshot<PulsarEffectReceipt>());
+        }
+
+        [Fact]
+        public async Task Handler_disposal_releases_retained_playback_without_a_current_target()
+        {
+            List<nint> clears = [];
+            var pulsar = CreatePulsar(new ScriptedFileTransfer(), clear: address =>
+            {
+                clears.Add(address);
+                return true;
+            });
+            using var authority = new TestTargetAuthority();
+            var first = PlaybackTarget(authority, 0x1234);
+            ApplyPlayback(pulsar, authority, first);
+            authority.EffectReceipts.AbandonAddressScopedTarget(first.Lease);
+            var second = PlaybackTarget(authority, 0x5678);
+            ApplyPlayback(pulsar, authority, second);
+            authority.Retire(second.Lease);
+            var cleanup = new PairCleanupContext(Guid.NewGuid(), "runtime disposal",
+                PairCleanupMode.RevertAndReleaseStructuralSources, null, TestTargetEffectAdmission.For(authority),
+                authority.EffectReceipts, PairCleanupScope.Handler);
+
+            var result = await pulsar.RestoreAsync(cleanup, CancellationToken.None);
+
+            Assert.True(result.IsSuccessful);
+            Assert.Equal([(nint)0x1234, (nint)0x5678], clears);
+            Assert.Empty(authority.EffectReceipts.Snapshot<PulsarEffectReceipt>());
+        }
+
+        [Fact]
+        public async Task Releasing_a_replaced_address_preserves_playback_at_the_new_address()
+        {
+            Dictionary<nint, string> playing = [];
+            var pulsar = CreatePulsar(new ScriptedFileTransfer(), apply: (address, _, _, cursor) =>
+            {
+                playing[address] = cursor;
+                return true;
+            }, clear: address => { playing.Remove(address); return true; });
+            using var authority = new TestTargetAuthority();
+            var first = PlaybackTarget(authority, 0x1234);
+            ApplyPlayback(pulsar, authority, first, "old");
+            var second = PlaybackTarget(authority, 0x5678);
+            ApplyPlayback(pulsar, authority, second, "new");
+
+            await pulsar.ReleaseTargetAsync(authority.EffectReceipts, first.Lease);
+
+            Assert.Single(playing);
+            Assert.Equal("new", playing[(nint)0x5678]);
+        }
+
+        [Fact]
+        public async Task Delayed_cleanup_cannot_clear_another_handlers_playback_at_a_reused_address()
+        {
+            List<string> calls = [];
+            var releaseQueued = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var executeRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var ipc = new TestPulsarCharacterIpc
+            {
+                Apply = (_, _, _, cursor) => { calls.Add(cursor); return true; },
+                Clear = _ => { calls.Add("clear"); return true; },
+                ReleaseOnFramework = async (release, token) =>
+                {
+                    releaseQueued.TrySetResult();
+                    await executeRelease.Task.WaitAsync(token);
+                    return release();
+                }
+            };
+            var pulsar = new PulsarIntegration(ipc, new ScriptedFileTransfer());
+            using var oldHandler = new TestTargetAuthority();
+            var oldTarget = PlaybackTarget(oldHandler, 0x1234);
+            ApplyPlayback(pulsar, oldHandler, oldTarget, "old");
+            oldHandler.Retire(oldTarget.Lease);
+            var cleanup = pulsar.ReleaseTargetAsync(oldHandler.EffectReceipts, oldTarget.Lease).AsTask();
+            await releaseQueued.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            using var newHandler = new TestTargetAuthority();
+            var newTarget = PlaybackTarget(newHandler, 0x1234);
+            ApplyPlayback(pulsar, newHandler, newTarget, "new");
+            executeRelease.TrySetResult();
+            Assert.True((await cleanup.WaitAsync(TimeSpan.FromSeconds(5))).IsSuccessful);
+
+            Assert.Equal(["old", "clear", "new"], calls);
+            Assert.Empty(oldHandler.EffectReceipts.Snapshot<PulsarEffectReceipt>());
+            Assert.Single(newHandler.EffectReceipts.Snapshot<PulsarEffectReceipt>());
+        }
+
+        [Fact]
+        public async Task Failed_release_retains_ownership_and_blocks_reuse_until_clear_succeeds()
+        {
+            var allowClear = false;
+            List<string> calls = [];
+            var pulsar = CreatePulsar(new ScriptedFileTransfer(), apply: (_, _, _, cursor) =>
+            {
+                calls.Add(cursor);
+                return true;
+            }, clear: _ => allowClear);
+            using var oldHandler = new TestTargetAuthority();
+            var oldTarget = PlaybackTarget(oldHandler, 0x1234);
+            ApplyPlayback(pulsar, oldHandler, oldTarget, "old");
+            Assert.False((await pulsar.ReleaseTargetAsync(oldHandler.EffectReceipts, oldTarget.Lease)).IsSuccessful);
+            Assert.Single(oldHandler.EffectReceipts.Snapshot<PulsarEffectReceipt>());
+
+            using var newHandler = new TestTargetAuthority();
+            var newTarget = PlaybackTarget(newHandler, 0x1234);
+            Assert.True(ApplyPlayback(pulsar, newHandler, newTarget, "new").RequiresRetry);
+            Assert.Equal(["old"], calls);
+            allowClear = true;
+            Assert.True((await pulsar.ReleaseTargetAsync(oldHandler.EffectReceipts, oldTarget.Lease)).IsSuccessful);
+            Assert.False(ApplyPlayback(pulsar, newHandler, newTarget, "new").RequiresRetry);
+            Assert.Equal(["old", "new"], calls);
+        }
+
+        [Fact]
+        public async Task Updates_for_the_same_target_do_not_stop_playback_and_explicit_stop_consumes_ownership()
+        {
+            var clears = 0;
+            var pulsar = CreatePulsar(new ScriptedFileTransfer(), clear: _ => { clears++; return true; });
+            using var authority = new TestTargetAuthority();
+            var target = PlaybackTarget(authority, 0x1234);
+            ApplyPlayback(pulsar, authority, target, "first cursor");
+            ApplyPlayback(pulsar, authority, target, "next cursor");
+            Assert.Equal(0, clears);
+
+            pulsar.ApplyPreparedOnFrameworkThread(new AdmittedPairApplyContext(Guid.NewGuid(), "", target, null,
+                authority.EffectReceipts), default);
+            await pulsar.ReleaseTargetAsync(authority.EffectReceipts, target.Lease);
+
+            Assert.Equal(1, clears);
+            Assert.Empty(authority.EffectReceipts.Snapshot<PulsarEffectReceipt>());
+        }
+
+        private static PairTarget PlaybackTarget(TestTargetAuthority authority, nint address)
+        {
+            return new PairTarget(ObjectKind.Player, address, 51, "pair",
+                authority.BeginTarget(ObjectKind.Player));
+        }
+
+        private static IntegrationApplyResult ApplyPlayback(PulsarIntegration pulsar, TestTargetAuthority authority,
+            PairTarget target, string cursor = "playing")
+        {
+            return pulsar.ApplyPreparedOnFrameworkThread(new AdmittedPairApplyContext(Guid.NewGuid(), "", target, null,
+                authority.EffectReceipts), new PulsarPreparationResult(null,
+                Playback: new PulsarPreparedPlayback("/cache/current.opus", null, cursor)));
         }
 
         [Theory]

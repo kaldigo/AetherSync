@@ -12,6 +12,7 @@ namespace LightlessSync.Interop.Ipc;
 public sealed class IpcCallerPulsar : IpcServiceBase, IPulsarCharacterIpc
 {
     private readonly DalamudUtilService _dalamudUtil;
+    private readonly PulsarPlaybackState _playback;
 
     private readonly ICallGateSubscriber<bool> _isEnabled;
     private readonly ICallGateSubscriber<PulsarApiVersion> _apiVersion;
@@ -31,6 +32,10 @@ public sealed class IpcCallerPulsar : IpcServiceBase, IPulsarCharacterIpc
         _setPlayerData =
             pluginInterface.GetIpcSubscriber<ulong, string, string?, string, object?>(PulsarIpcEndpoints.SetPlayerData);
         _clearPlayerData = pluginInterface.GetIpcSubscriber<ulong, object?>(PulsarIpcEndpoints.ClearPlayerData);
+        _playback = new PulsarPlaybackState(
+            (address, current, prefetch, payload) => TryMutate(address,
+                key => _setPlayerData.InvokeAction(key, current, prefetch, payload), "apply"),
+            address => TryMutate(address, _clearPlayerData.InvokeAction, "clear"));
 
         SubscribeIpc(pluginInterface.GetIpcSubscriber<object?>(PulsarIpcEndpoints.Ready), OnReady);
         SubscribeIpc(pluginInterface.GetIpcSubscriber<object?>(PulsarIpcEndpoints.Disposing), OnDisposing);
@@ -45,16 +50,26 @@ public sealed class IpcCallerPulsar : IpcServiceBase, IPulsarCharacterIpc
         return CaptureAuthoritative(_getPlayerData.InvokeFunc);
     }
 
-    bool IPulsarCharacterIpc.TryApplyOnFrameworkThread(nint characterAddress, string currentPath, string? prefetchPath,
-        string payload)
+    PulsarPlaybackHandle? IPulsarCharacterIpc.TryApplyOnFrameworkThread(nint characterAddress, string currentPath,
+        string? prefetchPath, string payload, PulsarPlaybackHandle? previous)
     {
-        return TryMutate(characterAddress,
-            address => _setPlayerData.InvokeAction(address, currentPath, prefetchPath, payload), "apply");
+        _dalamudUtil.EnsureIsOnFramework();
+        return _playback.Apply(characterAddress, currentPath, prefetchPath, payload, previous);
     }
 
     bool IPulsarCharacterIpc.TryClearOnFrameworkThread(nint characterAddress)
     {
-        return TryMutate(characterAddress, _clearPlayerData.InvokeAction, "clear");
+        _dalamudUtil.EnsureIsOnFramework();
+        return _playback.Clear(characterAddress);
+    }
+
+    async ValueTask<bool> IPulsarCharacterIpc.TryReleaseAsync(PulsarPlaybackHandle handle,
+        CancellationToken cancellationToken)
+    {
+        // The character doesn't actually need to exist to clean up Pulsar. Pulsar playback is not truly character-bound.
+        return await _dalamudUtil.RunOnFrameworkAsync(() =>
+            _playback.Release(handle, CharacterIntegrationIpcState.IsMissingOrDisabled(State)), cancellationToken)
+            .ConfigureAwait(false);
     }
 
     private bool TryMutate(nint characterAddress, Action<ulong> mutation, string operation)

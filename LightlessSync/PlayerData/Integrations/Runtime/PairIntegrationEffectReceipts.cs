@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using LightlessSync.Interop.Ipc;
 
 namespace LightlessSync.PlayerData.Integrations;
 
@@ -11,6 +12,8 @@ internal interface IRetainedEffectReceipt
 internal sealed record GlamourerEffectReceipt(int ObjectIndex, string? TargetDisplayName) : IRetainedEffectReceipt;
 
 internal sealed record CustomizePlusEffectReceipt(Guid ProfileId) : IRetainedEffectReceipt;
+
+internal sealed record PulsarEffectReceipt(PulsarPlaybackHandle Handle) : IRetainedEffectReceipt;
 
 /// <summary>Stores the information needed to undo plugin changes for each target.</summary>
 internal sealed class PairIntegrationEffectReceipts

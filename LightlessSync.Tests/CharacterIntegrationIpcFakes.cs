@@ -211,6 +211,19 @@ namespace LightlessSync.Tests
 
     internal sealed class TestPulsarCharacterIpc : IPulsarCharacterIpc
     {
+        private PulsarPlaybackState? _playback;
+        private PulsarPlaybackState Playback => _playback ??= new PulsarPlaybackState(
+            (address, current, prefetch, cursor) => State == IpcConnectionState.Available &&
+                Apply(address, current, prefetch, cursor),
+            address => State == IpcConnectionState.Available && Clear(address));
+
+        public Func<Func<bool>, CancellationToken, ValueTask<bool>> ReleaseOnFramework { get; init; } =
+            static (release, token) =>
+            {
+                token.ThrowIfCancellationRequested();
+                return ValueTask.FromResult(release());
+            };
+
         public Func<IpcConnectionState> GetState { get; init; } = static () => IpcConnectionState.Available;
 
         public Func<PulsarPlayerData?> Capture { get; init; } = static () => null;
@@ -235,14 +248,21 @@ namespace LightlessSync.Tests
                     $"Pulsar cannot provide an authoritative capture while its IPC state is {state}.");
         }
 
-        public bool TryApplyOnFrameworkThread(nint address, string currentPath, string? prefetchPath, string payload)
+        public PulsarPlaybackHandle? TryApplyOnFrameworkThread(nint address, string currentPath, string? prefetchPath,
+            string payload, PulsarPlaybackHandle? previous)
         {
-            return Apply(address, currentPath, prefetchPath, payload);
+            return Playback.Apply(address, currentPath, prefetchPath, payload, previous);
         }
 
         public bool TryClearOnFrameworkThread(nint address)
         {
-            return Clear(address);
+            return Playback.Clear(address);
+        }
+
+        public ValueTask<bool> TryReleaseAsync(PulsarPlaybackHandle handle, CancellationToken cancellationToken)
+        {
+            return ReleaseOnFramework(() => Playback.Release(handle,
+                CharacterIntegrationIpcState.IsMissingOrDisabled(State)), cancellationToken);
         }
     }
 

@@ -64,6 +64,8 @@ internal interface IPetNamesCharacterIpc : ICharacterIntegrationIpc
 internal interface IPulsarCharacterIpc : ICharacterIntegrationIpc
 {
     PulsarPlayerData? CapturePlayerData();
-    bool TryApplyOnFrameworkThread(nint address, string currentPath, string? prefetchPath, string payload);
+    PulsarPlaybackHandle? TryApplyOnFrameworkThread(nint address, string currentPath, string? prefetchPath,
+        string payload, PulsarPlaybackHandle? previous);
     bool TryClearOnFrameworkThread(nint address);
+    ValueTask<bool> TryReleaseAsync(PulsarPlaybackHandle handle, CancellationToken cancellationToken);
 }

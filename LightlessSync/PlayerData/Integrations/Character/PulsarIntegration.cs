@@ -70,22 +70,60 @@ internal sealed class PulsarIntegration(IPulsarCharacterIpc ipc, IPulsarFileTran
     private IntegrationApplyResult ApplyPlaybackOnFrameworkThread(AdmittedPairApplyContext context,
         PulsarPreparedPlayback playback)
     {
-        if (!ipc.TryApplyOnFrameworkThread(context.Target.Address, playback.CurrentPath, playback.PrefetchPath,
-                playback.Cursor))
+        context.EffectReceipts.TryGet<PulsarEffectReceipt>(context.Target.Lease, out var previous);
+        var handle = ipc.TryApplyOnFrameworkThread(context.Target.Address, playback.CurrentPath, playback.PrefetchPath,
+            playback.Cursor, previous?.Handle);
+        if (handle is null)
         {
             return IntegrationApplyResult.IpcCallFailed("Pulsar rejected the apply IPC");
         }
 
-        context.EffectReceipts.Set(context.Target.Lease, this);
+        context.EffectReceipts.Set(context.Target.Lease, new PulsarEffectReceipt(handle));
         return IntegrationApplyResult.Applied();
     }
 
-    public ValueTask<PairCleanupStepResult> RestoreAsync(PairCleanupContext context, CancellationToken cancellationToken)
+    public async ValueTask<PairCleanupStepResult> RestoreAsync(PairCleanupContext context,
+        CancellationToken cancellationToken)
     {
-        return context.RestoreCurrentTargetEffectAsync<PulsarIntegration>(DisplayName, () => ipc.State,
-            (target, _) => ipc.TryClearOnFrameworkThread(target.Address)
-                ? PairCleanupStepResult.Completed()
-                : PairCleanupStepResult.Retry("Pulsar rejected the cleanup IPC"), cancellationToken);
+        if (!context.CoversHandlerLifetime)
+        {
+            return context.Target is { } target
+                ? await ReleaseTargetAsync(context.EffectReceipts, target.Lease, cancellationToken).ConfigureAwait(false)
+                : PairCleanupStepResult.NoOp();
+        }
+
+        var completedAny = false;
+        var retryRequired = false;
+        foreach (var (lease, _) in context.EffectReceipts.Snapshot<PulsarEffectReceipt>())
+        {
+            var result = await ReleaseTargetAsync(context.EffectReceipts, lease, cancellationToken).ConfigureAwait(false);
+            completedAny |= result.EffectCompleted;
+            retryRequired |= !result.IsSuccessful;
+        }
+
+        return retryRequired ? PairCleanupStepResult.Retry("Pulsar could not release every playback entry") :
+            completedAny ? PairCleanupStepResult.Completed() : PairCleanupStepResult.NoOp();
+    }
+
+    internal async ValueTask<PairCleanupStepResult> ReleaseTargetAsync(PairIntegrationEffectReceipts receipts,
+        PairTargetIncarnationLease lease, CancellationToken cancellationToken = default)
+    {
+        if (!receipts.TryGet<PulsarEffectReceipt>(lease, out var receipt))
+        {
+            return PairCleanupStepResult.NoOp();
+        }
+
+        if (!await ipc.TryReleaseAsync(receipt.Handle, cancellationToken).ConfigureAwait(false))
+        {
+            return PairCleanupStepResult.Retry("Pulsar rejected playback release");
+        }
+
+        if (!receipts.Remove(lease, receipt) && receipts.TryGet<PulsarEffectReceipt>(lease, out _))
+        {
+            return PairCleanupStepResult.Retry("Pulsar receipt changed during playback release");
+        }
+
+        return PairCleanupStepResult.Completed();
     }
 
     internal async ValueTask<PulsarPreparationResult> PrepareOutboundAsync(PulsarData? data,
@@ -195,7 +233,10 @@ internal sealed class PulsarIntegration(IPulsarCharacterIpc ipc, IPulsarFileTran
             return false;
         }
 
-        context.EffectReceipts.Remove(context.Target.Lease, this);
+        if (context.EffectReceipts.TryGet<PulsarEffectReceipt>(context.Target.Lease, out var receipt))
+        {
+            context.EffectReceipts.Remove(context.Target.Lease, receipt);
+        }
         return true;
     }
 
