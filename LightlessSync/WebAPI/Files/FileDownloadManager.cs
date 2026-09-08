@@ -918,11 +918,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             }
             finally
             {
-                if (session.Handler is not null)
-                {
-                    if (!string.IsNullOrWhiteSpace(session.SessionKey))
-                        Mediator.Publish(new DownloadFinishedMessage(session.SessionKey, session.Handler, Interlocked.Increment(ref _downloadFinishedEventId), session.OwnerUid));
-                }
+                if (!string.IsNullOrWhiteSpace(session.SessionKey))
+                    Mediator.Publish(new DownloadFinishedMessage(session.SessionKey, session.Handler, Interlocked.Increment(ref _downloadFinishedEventId), session.OwnerUid));
 
                 if (!string.IsNullOrWhiteSpace(session.SessionKey))
                 {

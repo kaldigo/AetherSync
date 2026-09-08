@@ -1,6 +1,9 @@
 using LightlessSync.API.Data;
+using LightlessSync.LightlessConfiguration;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.TextureCompression;
+using LightlessSync.UI;
 using LightlessSync.WebAPI.Files;
 using LightlessSync.WebAPI.Files.Models;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -87,6 +90,42 @@ public sealed class CharacterDownloadCleanupScenarioTests
         Assert.Equal(expected, result.FailureKind);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Completed_download_removes_its_ui_entry_with_or_without_an_actor(bool hasActor)
+    {
+        await using var harness = new DownloadHarness();
+        using var ui = new DownloadUiState(NullLogger<DownloadUiState>.Instance, harness.Mediator,
+            null!, new DownloadUiNotificationController(harness.Mediator));
+        List<DownloadStartedMessage> started = [];
+        List<DownloadFinishedMessage> finished = [];
+        harness.Mediator.Subscribe<DownloadStartedMessage>(harness.Manager, started.Add);
+        harness.Mediator.Subscribe<DownloadFinishedMessage>(harness.Manager, finished.Add);
+        harness.Mediator.Subscribe<BarrierMessage>(harness.Manager, msg => msg.Completion.TrySetResult());
+        await harness.Mediator.StartAsync(CancellationToken.None);
+        harness.Mediator.StartQueueProcessing();
+
+        // Another owner's entry must survive this download's completion.
+        harness.Mediator.Publish(new DownloadStartedMessage("owner:other", null, "Other",
+            new Dictionary<string, FileDownloadStatus> { ["file"] = new() { TotalFiles = 1 } }, "other"));
+        await harness.ExecuteEmptyDownloadAsync(hasActor, "publisher");
+        var barrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.Mediator.Publish(new BarrierMessage(barrier));
+        await barrier.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var start = Assert.Single(started, msg => msg.OwnerKey == "publisher");
+        var finish = Assert.Single(finished);
+        Assert.Equal(start.DownloadKey, finish.DownloadKey);
+        Assert.Equal(start.OwnerKey, finish.OwnerKey);
+        Assert.Same(start.Handler, finish.Handler);
+        Assert.Equal(hasActor, finish.Handler is not null);
+        Assert.Equal("owner:other", Assert.Single(ui.EnumerateDownloads()).Key);
+        Assert.False(harness.Manager.IsDownloadingFor("publisher"));
+    }
+
+    private sealed record BarrierMessage(TaskCompletionSource Completion) : MessageBase;
+
     // Exercise actual session tracking, completion, and queue removal without network
     // or game dependencies. Reflection accesses the private session boundaries.
     private sealed class DownloadHarness : IAsyncDisposable
@@ -98,14 +137,19 @@ public sealed class CharacterDownloadCleanupScenarioTests
         private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly List<IDisposable> _sessions = [];
         private readonly object _queue;
+        private readonly LightlessConfigService _config = new(Path.Combine(Path.GetTempPath(),
+            "lightless-download-tests", Guid.NewGuid().ToString("N")));
 
         public DownloadHarness()
         {
-            var mediator = new LightlessMediator(NullLogger<LightlessMediator>.Instance, null!, null!);
+            Mediator = new LightlessMediator(NullLogger<LightlessMediator>.Instance, null!, _config);
+            _config.Current.LogPerformance = false;
+            var textureOptimization = new TextureDownloadOptimizationService(
+                NullLogger<TextureDownloadOptimizationService>.Instance, null!, null!, null!);
             Manager = new FileDownloadManager(
-                NullLogger<FileDownloadManager>.Instance, mediator,
-                orchestrator: null!, fileCacheManager: null!, storageCapacity: null!, fileCompactor: null!, configService: null!,
-                textureDerivedCacheService: null!, textureDownloadOptimizationService: null!,
+                NullLogger<FileDownloadManager>.Instance, Mediator,
+                orchestrator: null!, fileCacheManager: null!, storageCapacity: null!, fileCompactor: null!, configService: _config,
+                textureDerivedCacheService: null!, textureDownloadOptimizationService: textureOptimization,
                 modelDecimationService: null!, shardHealthTracker: null!, sessionStats: null!,
                 downloadDecodeLimiter: null!, downloadDeduplicator: Deduplicator, assetReadinessService: null!,
                 blacklist: null);
@@ -116,8 +160,22 @@ public sealed class CharacterDownloadCleanupScenarioTests
                 GetType().GetMethod(nameof(HoldDownload), BindingFlags.Instance | BindingFlags.NonPublic)!));
         }
 
+        public LightlessMediator Mediator { get; }
         public FileDownloadManager Manager { get; }
         public FileDownloadDeduplicator Deduplicator { get; } = new();
+
+        public async Task ExecuteEmptyDownloadAsync(bool hasActor, string ownerUid)
+        {
+            // Run the real execution/completion path with no network or file work.
+            var completion = new TaskCompletionSource<DownloadExecutionResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var request = Activator.CreateInstance(RequestType,
+                [CreateSession(hasActor, ownerUid), new List<FileReplacementData>(), CancellationToken.None,
+                    true, true, completion])!;
+            await ((Task)typeof(FileDownloadManager)
+                .GetMethod("ExecuteDownloadRequestAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(Manager, [request])!).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True((await completion.Task.WaitAsync(TimeSpan.FromSeconds(5))).NoFailureRecorded);
+        }
 
         public Action<bool> OwnDownload(string hash, DownloadExecutionFailureKind sessionFailure)
         {
@@ -183,6 +241,8 @@ public sealed class CharacterDownloadCleanupScenarioTests
         public async ValueTask DisposeAsync()
         {
             Manager.Dispose();
+            await Mediator.StopAsync(CancellationToken.None);
+            _config.Dispose();
             _release.TrySetResult();
             var deadline = DateTime.UtcNow.AddSeconds(5);
             while ((bool)_queue.GetType().GetProperty("HasWork")!.GetValue(_queue)!)
