@@ -347,13 +347,13 @@ internal sealed class PapAnimationService
         var now = DateTime.UtcNow;
         if ((now - cached.LastAccessUtc) > PapMetadataCacheTtl)
         {
-            _papMetadataCache.TryRemove(normalizedHash, out _);
+            _papMetadataCache.TryRemove(new KeyValuePair<string, CachedPapMetadataEntry>(normalizedHash, cached));
             return false;
         }
 
         var refreshed = cached with { LastAccessUtc = now };
-        _papMetadataCache[normalizedHash] = refreshed;
-        metadata = refreshed.Metadata;
+        _papMetadataCache.TryUpdate(normalizedHash, refreshed, cached);
+        metadata = cached.Metadata;
         return true;
     }
 
@@ -426,14 +426,13 @@ internal sealed class PapAnimationService
         if (_papMetadataCache.Count <= MaxPapMetadataCacheEntries)
             return;
 
-        var keysToRemove = _papMetadataCache
+        var entriesToRemove = _papMetadataCache
             .OrderBy(static pair => pair.Value.LastAccessUtc)
             .Take(Math.Max(0, _papMetadataCache.Count - MaxPapMetadataCacheEntries))
-            .Select(static pair => pair.Key)
             .ToList();
 
-        foreach (var key in keysToRemove)
-            _papMetadataCache.TryRemove(key, out _);
+        foreach (var entry in entriesToRemove)
+            _papMetadataCache.TryRemove(entry);
     }
 
     private void TrimPapParseArtifactCacheNoLock(DateTime now)

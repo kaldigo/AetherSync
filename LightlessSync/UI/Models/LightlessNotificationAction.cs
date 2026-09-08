@@ -13,4 +13,6 @@ public class LightlessNotificationAction
     public bool IsPrimary { get; set; } = false;
     public bool IsDestructive { get; set; } = false;
     public string? Tooltip { get; set; } = null;
+
+    internal LightlessNotificationAction Clone() => (LightlessNotificationAction)MemberwiseClone();
 }

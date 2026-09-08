@@ -7,32 +7,24 @@ namespace LightlessSync.Services.TextureCompression;
 
 internal enum TextureTelemetryStage
 {
-    Upload,
-    Dispatch,
-    Readback,
+    Load,
     Compress,
     MipGeneration,
     Downscale,
     Trim,
     Convert,
     Save,
-    Penumbra,
-    CpuProcess,
 }
 
 internal struct TextureTelemetryData
 {
-    public long UploadTicks;
-    public long DispatchTicks;
-    public long ReadbackTicks;
+    public long LoadTicks;
     public long CompressTicks;
     public long MipGenerationTicks;
     public long DownscaleTicks;
     public long TrimTicks;
     public long ConvertTicks;
     public long SaveTicks;
-    public long PenumbraTicks;
-    public long CpuProcessTicks;
 
     public int SourceWidth;
     public int SourceHeight;
@@ -83,14 +75,8 @@ internal static class TextureProcessingTelemetry
 
         switch (stage)
         {
-            case TextureTelemetryStage.Upload:
-                telemetry.UploadTicks += ticks;
-                break;
-            case TextureTelemetryStage.Dispatch:
-                telemetry.DispatchTicks += ticks;
-                break;
-            case TextureTelemetryStage.Readback:
-                telemetry.ReadbackTicks += ticks;
+            case TextureTelemetryStage.Load:
+                telemetry.LoadTicks += ticks;
                 break;
             case TextureTelemetryStage.Compress:
                 telemetry.CompressTicks += ticks;
@@ -110,12 +96,6 @@ internal static class TextureProcessingTelemetry
             case TextureTelemetryStage.Save:
                 telemetry.SaveTicks += ticks;
                 break;
-            case TextureTelemetryStage.Penumbra:
-                telemetry.PenumbraTicks += ticks;
-                break;
-            case TextureTelemetryStage.CpuProcess:
-                telemetry.CpuProcessTicks += ticks;
-                break;
             default:
                 return;
         }
@@ -124,7 +104,6 @@ internal static class TextureProcessingTelemetry
     public static void Log(
         ILogger logger,
         LogLevel level,
-        string pipeline,
         string operation,
         in TextureTelemetryData telemetry,
         string? path = null,
@@ -135,18 +114,14 @@ internal static class TextureProcessingTelemetry
             return;
         }
 
-        var uploadMs = ConvertTicksToMilliseconds(telemetry.UploadTicks);
-        var dispatchMs = ConvertTicksToMilliseconds(telemetry.DispatchTicks);
-        var readbackMs = ConvertTicksToMilliseconds(telemetry.ReadbackTicks);
+        var loadMs = ConvertTicksToMilliseconds(telemetry.LoadTicks);
         var compressMs = ConvertTicksToMilliseconds(telemetry.CompressTicks);
         var mipMs = ConvertTicksToMilliseconds(telemetry.MipGenerationTicks);
         var downscaleMs = ConvertTicksToMilliseconds(telemetry.DownscaleTicks);
         var trimMs = ConvertTicksToMilliseconds(telemetry.TrimTicks);
         var convertMs = ConvertTicksToMilliseconds(telemetry.ConvertTicks);
         var saveMs = ConvertTicksToMilliseconds(telemetry.SaveTicks);
-        var penumbraMs = ConvertTicksToMilliseconds(telemetry.PenumbraTicks);
-        var cpuMs = ConvertTicksToMilliseconds(telemetry.CpuProcessTicks);
-        var totalMs = uploadMs + dispatchMs + readbackMs + compressMs + mipMs + downscaleMs + trimMs + convertMs + saveMs + penumbraMs + cpuMs;
+        var totalMs = loadMs + compressMs + mipMs + downscaleMs + trimMs + convertMs + saveMs;
 
         if (totalMs <= 0d)
         {
@@ -155,20 +130,15 @@ internal static class TextureProcessingTelemetry
 
         logger.Log(
             level,
-            "Texture telemetry [{Pipeline}/{Operation}]: upload={UploadMs:F2}ms dispatch={DispatchMs:F2}ms readback={ReadbackMs:F2}ms compress={CompressMs:F2}ms mip={MipMs:F2}ms downscale={DownscaleMs:F2}ms trim={TrimMs:F2}ms convert={ConvertMs:F2}ms save={SaveMs:F2}ms penumbra={PenumbraMs:F2}ms cpu={CpuMs:F2}ms total={TotalMs:F2}ms source={SourceWidth}x{SourceHeight} target={TargetWidth}x{TargetHeight} mipLevels={MipLevels} format={Format} path={Path} note={Note}.",
-            pipeline,
+            "Texture telemetry [cpu/{Operation}]: load={LoadMs:F2}ms compress={CompressMs:F2}ms mip={MipMs:F2}ms downscale={DownscaleMs:F2}ms trim={TrimMs:F2}ms convert={ConvertMs:F2}ms save={SaveMs:F2}ms total={TotalMs:F2}ms source={SourceWidth}x{SourceHeight} target={TargetWidth}x{TargetHeight} mipLevels={MipLevels} format={Format} path={Path} note={Note}.",
             operation,
-            uploadMs,
-            dispatchMs,
-            readbackMs,
+            loadMs,
             compressMs,
             mipMs,
             downscaleMs,
             trimMs,
             convertMs,
             saveMs,
-            penumbraMs,
-            cpuMs,
             totalMs,
             telemetry.SourceWidth,
             telemetry.SourceHeight,

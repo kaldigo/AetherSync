@@ -1,3 +1,5 @@
+using LightlessSync.API.Data.Enum;
+
 namespace LightlessSync.PlayerData.Pairs;
 
 internal enum PairHardRedrawBaselinePhase
@@ -8,15 +10,10 @@ internal enum PairHardRedrawBaselinePhase
     BeforeManipulation,
 }
 
-internal readonly record struct PairPlayerRedrawScopeCompletion(
-    bool IsFinal,
-    bool Succeeded,
-    PairRedrawDecision Decision);
-
-/// <summary> owns player redraw state across apply attempts </summary>
+/// <summary>Tracks pending and completed player redraws across apply attempts.</summary>
 internal sealed class PairPlayerRedrawState
 {
-    private int _scopeDepth;
+    private bool _scopeActive;
     private long _nextApplyVersion;
     private long _consumedNextApplyVersion;
     private PairRedrawDecision _nextApply = PairRedrawDecision.None;
@@ -27,31 +24,22 @@ internal sealed class PairPlayerRedrawState
     private bool _consumeNextApply;
     private bool _consumeNextGlamourer;
     private bool _completionPrepared;
-    private bool _scopeFailed;
 
-    public bool HasPendingNextApply => _nextApply != PairRedrawDecision.None;
     public bool HasQueuedRedraw => _queued != PairRedrawDecision.None;
 
-    public bool BeginScope()
+    public void BeginScope()
     {
-        if (_completionPrepared)
+        if (_scopeActive || _completionPrepared)
         {
-            throw new InvalidOperationException("A redraw scope cannot begin before the prepared completion is resolved.");
+            throw new InvalidOperationException("A redraw scope is already active.");
         }
 
-        var isFirst = _scopeDepth == 0;
-        if (isFirst)
-        {
-            ClearScope();
-        }
-
-        _scopeDepth++;
-        return isFirst;
+        ClearScope();
+        _scopeActive = true;
     }
 
     public void Reset()
     {
-        _scopeDepth = 0;
         _nextApply = PairRedrawDecision.None;
         _nextGlamourer = PairRedrawDecision.None;
         _nextApplyVersion = 0;
@@ -69,9 +57,9 @@ internal sealed class PairPlayerRedrawState
         _nextApplyVersion++;
     }
 
-    public PairRedrawDecision QueuePending(PairApplyObjectChanges changes)
+    public PairRedrawDecision QueuePending(PairChangeType changes)
     {
-        if (changes == PairApplyObjectChanges.None)
+        if (changes == PairChangeType.None)
         {
             return PairRedrawDecision.None;
         }
@@ -83,7 +71,7 @@ internal sealed class PairPlayerRedrawState
             _consumedNextApplyVersion = _nextApplyVersion;
         }
 
-        if (changes.Has(PlayerChanges.Glamourer) && _nextGlamourer != PairRedrawDecision.None)
+        if (changes.Has(PairChangeType.Glamourer) && _nextGlamourer != PairRedrawDecision.None)
         {
             decision = Max(decision, _nextGlamourer);
             _consumeNextGlamourer = true;
@@ -93,12 +81,10 @@ internal sealed class PairPlayerRedrawState
         return decision;
     }
 
-    public void QueueModChange(PairRedrawDecision decision, PairApplyObjectChanges changes)
+    public void QueueModChange(PairRedrawDecision decision, PairChangeType changes)
     {
         QueueCurrent(decision, changes);
-        if (decision == PairRedrawDecision.None
-            || changes.Has(PlayerChanges.Glamourer)
-            || !HasPenumbraChanges(changes))
+        if (decision == PairRedrawDecision.None || changes.Has(PairChangeType.Glamourer) || !HasPenumbraChanges(changes))
         {
             return;
         }
@@ -107,30 +93,28 @@ internal sealed class PairPlayerRedrawState
     }
 
     public bool ShouldCaptureBaseline(PairHardRedrawBaselinePhase phase)
-        => _queued == PairRedrawDecision.HardRedraw
-            && _hardRedrawBaselinePhase == phase;
-
-    public PairPlayerRedrawScopeCompletion PrepareCompletion(bool succeeded)
     {
-        if (_scopeDepth == 0)
+        return _queued == PairRedrawDecision.HardRedraw && _hardRedrawBaselinePhase == phase;
+    }
+
+    public bool TryPrepareCompletion(bool succeeded, out PairRedrawDecision decision)
+    {
+        decision = PairRedrawDecision.None;
+        if (!_scopeActive)
         {
-            return default;
+            return false;
         }
 
-        _scopeFailed |= !succeeded;
-        if (--_scopeDepth > 0)
-        {
-            return default;
-        }
-
-        if (_scopeFailed)
+        _scopeActive = false;
+        if (!succeeded)
         {
             ClearScope();
-            return new PairPlayerRedrawScopeCompletion(true, false, PairRedrawDecision.None);
+            return true;
         }
 
         _completionPrepared = true;
-        return new PairPlayerRedrawScopeCompletion(true, true, _queued);
+        decision = _queued;
+        return true;
     }
 
     public void CommitCompletion()
@@ -155,9 +139,11 @@ internal sealed class PairPlayerRedrawState
     }
 
     public void AbortCompletion()
-        => ClearScope();
+    {
+        ClearScope();
+    }
 
-    private void QueueCurrent(PairRedrawDecision decision, PairApplyObjectChanges changes)
+    private void QueueCurrent(PairRedrawDecision decision, PairChangeType changes)
     {
         _queued = Max(_queued, decision);
         if (decision != PairRedrawDecision.HardRedraw)
@@ -174,29 +160,31 @@ internal sealed class PairPlayerRedrawState
 
     private void ClearScope()
     {
+        _scopeActive = false;
         _queued = PairRedrawDecision.None;
         _queuedNextGlamourer = PairRedrawDecision.None;
         _hardRedrawBaselinePhase = PairHardRedrawBaselinePhase.None;
         _consumeNextApply = false;
         _consumeNextGlamourer = false;
         _completionPrepared = false;
-        _scopeFailed = false;
     }
 
-    private static bool HasPenumbraChanges(PairApplyObjectChanges changes)
-        => changes.Has(PlayerChanges.ModFiles) || changes.Has(PlayerChanges.ModManip);
-
-    private static PairHardRedrawBaselinePhase ResolveHardRedrawBaselinePhase(PairApplyObjectChanges changes)
+    private static bool HasPenumbraChanges(PairChangeType changes)
     {
-        if (changes.Has(PlayerChanges.ModFiles))
+        return changes.Has(PairChangeType.ModdedPaths) || changes.Has(PairChangeType.Manipulation);
+    }
+
+    private static PairHardRedrawBaselinePhase ResolveHardRedrawBaselinePhase(PairChangeType changes)
+    {
+        if (changes.Has(PairChangeType.ModdedPaths))
         {
-            var remainingChanges = changes & ~(PairApplyObjectChanges.ModFiles | PairApplyObjectChanges.ModManip);
+            var remainingChanges = changes & ~(PairChangeType.ModdedPaths | PairChangeType.Manipulation);
             return remainingChanges.RequiresCustomizationStage()
                 ? PairHardRedrawBaselinePhase.BeforeCustomization
                 : PairHardRedrawBaselinePhase.BeforePenumbra;
         }
 
-        if (changes.Has(PlayerChanges.ModManip))
+        if (changes.Has(PairChangeType.Manipulation))
         {
             return PairHardRedrawBaselinePhase.BeforeManipulation;
         }
@@ -207,5 +195,7 @@ internal sealed class PairPlayerRedrawState
     }
 
     private static PairRedrawDecision Max(PairRedrawDecision left, PairRedrawDecision right)
-        => left >= right ? left : right;
+    {
+        return left >= right ? left : right;
+    }
 }

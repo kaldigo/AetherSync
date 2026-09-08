@@ -7,6 +7,7 @@ using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI.FreyjaUI;
+using LightlessSync.WebAPI.Files;
 using LightlessSync.WebAPI.Files.Models;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
@@ -36,15 +37,7 @@ public sealed class TransfersSettingsTab
         DownloadSpeeds.MBps,
     ];
 
-    private static readonly InfoCalloutStyle SettingsCardInfoCalloutStyle = new()
-    {
-        TopSpacing = 0f,
-        BottomSpacing = 0f,
-        PaddingX = 14f,
-        PaddingY = 12f,
-    };
-
-    private Task<List<string>?>? _downloadServersTask;
+    private Task<FileTransferServerList?>? _downloadServersTask;
     private Task<List<string>?>? _speedTestTask;
     private CancellationTokenSource? _speedTestCts;
 
@@ -291,7 +284,7 @@ public sealed class TransfersSettingsTab
             $"Based on {physicalCoreCount} {physicalCoreCountKind} physical {physicalCoreLabel}: "
             + $"{recommendation.ParallelDownloads} max parallel downloads, "
             + $"{recommendation.ProcessingWorkers} processing workers, "
-            + $"{recommendation.ConcurrentPairs} concurrent pair downloads.");
+            + $"{recommendation.ConcurrentPairs} concurrent pair operations.");
 
         EndSettingsCard(title, accent, layout);
     }
@@ -402,7 +395,7 @@ public sealed class TransfersSettingsTab
         {
             SetCardContentStart(layout.ContentStartX);
             if (UiSharedService.SliderInt(
-                    "Maximum Concurrent Pair Downloads##transfer",
+                    "Maximum Concurrent Downloads / Applications##transfer",
                     ref maxConcurrentPairApplications,
                     TransferConcurrencyLimits.MinConcurrentPairApplications,
                     TransferConcurrencyLimits.MaxConcurrentPairApplications))
@@ -424,10 +417,12 @@ public sealed class TransfersSettingsTab
         if (limiterSnapshot.IsEnabled)
         {
             var queueColor = limiterSnapshot.Waiting > 0 ? ImGuiColors.DalamudYellow : ImGuiColors.DalamudGrey;
-            var queueText = $"Pair queue {limiterSnapshot.InFlight}/{limiterSnapshot.Limit}";
+            var queueText = $"Pair queue {limiterSnapshot.InFlight}/{limiterSnapshot.CombinedLimit}";
+            queueText += $" (downloads {limiterSnapshot.ActiveDownloads}/{limiterSnapshot.DownloadLimit}, "
+                + $"applications {limiterSnapshot.ActiveApplications}/{limiterSnapshot.ApplicationLimit}";
             queueText += limiterSnapshot.Waiting > 0
-                ? $" ({limiterSnapshot.Waiting} waiting, {limiterSnapshot.Remaining} free)"
-                : $" ({limiterSnapshot.Remaining} free)";
+                ? $", {limiterSnapshot.Waiting} waiting)"
+                : ")";
             ImGui.TextColored(queueColor, queueText);
         }
         else
@@ -668,7 +663,7 @@ public sealed class TransfersSettingsTab
         {
             AddSettingsCardSectionSpacing(layout.ContentStartX);
             SetCardContentStart(layout.ContentStartX);
-            var serverCount = _downloadServersTask.Result?.Count ?? 0;
+            var serverCount = _downloadServersTask.Result?.Servers.Count ?? 0;
             ImGui.TextColored(UIColors.Get("LightlessBlue"), $"Loaded {serverCount} file server(s).");
 
             AddSettingsCardSectionSpacing(layout.ContentStartX);
@@ -677,7 +672,9 @@ public sealed class TransfersSettingsTab
             {
                 if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.ArrowRight, "Start Speed Test"))
                 {
-                    _speedTestTask = RunSpeedTest(_downloadServersTask.Result ?? [], _speedTestCts?.Token ?? CancellationToken.None);
+                    _speedTestTask = RunSpeedTest(
+                        _downloadServersTask.Result!,
+                        _speedTestCts?.Token ?? CancellationToken.None);
                 }
             }
             else
@@ -973,18 +970,7 @@ public sealed class TransfersSettingsTab
     }
 
     private static void DrawNestedToggleRow(float contentStartX, string id, string label, ref bool value, Action<bool> onChanged)
-    {
-        var scale = ImGuiHelpers.GlobalScale;
-        SetCardContentStart(contentStartX);
-        if (UiSharedService.ToggleSwitch(id, ref value))
-        {
-            onChanged(value);
-        }
-
-        ImGui.SameLine(0f, 10f * scale);
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted(label);
-    }
+        => SettingsToggleRow.Draw(contentStartX, id, label, ref value, onChanged);
 
     private readonly record struct SettingsCardLayout(
         SettingsCardStyle Style,
@@ -1034,7 +1020,7 @@ public sealed class TransfersSettingsTab
     private static void DrawSettingsCardInfoCallout(float contentStartX, float contentWidth, Vector4 accent, params string[] sections)
     {
         AddSettingsCardSectionSpacing(contentStartX);
-        InfoCallout.Draw("INFO", sections, accent, contentWidth, SettingsCardInfoCalloutStyle);
+        InfoCallout.Draw(sections, accent, contentWidth, InfoCalloutStyle.InsideCard);
     }
 
     private void PruneInvalidDownloads()
@@ -1050,16 +1036,17 @@ public sealed class TransfersSettingsTab
         }
     }
 
-    private async Task<List<string>?> RunSpeedTest(List<string> servers, CancellationToken token)
+    private async Task<List<string>?> RunSpeedTest(FileTransferServerList serverList, CancellationToken token)
     {
         var speedTestResults = new List<string>();
-        foreach (var server in servers)
+        foreach (var server in serverList.Servers)
         {
             HttpResponseMessage? result = null;
             Stopwatch? stopwatch = null;
             try
             {
                 result = await _ctx.FileTransferOrchestrator.SendRequestAsync(
+                        serverList.Connection,
                         HttpMethod.Get,
                         new Uri(new Uri(server), "speedtest/run"),
                         token,
@@ -1122,24 +1109,28 @@ public sealed class TransfersSettingsTab
             finally
             {
                 stopwatch?.Stop();
+                result?.Dispose();
             }
         }
 
         return speedTestResults;
     }
 
-    private async Task<List<string>?> GetDownloadServerList()
+    private async Task<FileTransferServerList?> GetDownloadServerList()
     {
         try
         {
-            var result = await _ctx.FileTransferOrchestrator.SendRequestAsync(
+            FileTransferConnection connection = _ctx.FileTransferOrchestrator.GetConnection();
+            using var result = await _ctx.FileTransferOrchestrator.SendRequestAsync(
+                    connection,
                     HttpMethod.Get,
-                    new Uri(_ctx.FileTransferOrchestrator.FilesCdnUri!, "files/downloadServers"),
+                    new Uri(connection.FilesCdnUri, "files/downloadServers"),
                     CancellationToken.None)
                 .ConfigureAwait(false);
             result.EnsureSuccessStatusCode();
             using var stream = await result.Content.ReadAsStreamAsync().ConfigureAwait(false);
-            return await JsonSerializer.DeserializeAsync<List<string>>(stream).ConfigureAwait(false);
+            var servers = await JsonSerializer.DeserializeAsync<List<string>>(stream).ConfigureAwait(false);
+            return servers is null ? null : new FileTransferServerList(connection, servers);
         }
         catch (Exception)
         {

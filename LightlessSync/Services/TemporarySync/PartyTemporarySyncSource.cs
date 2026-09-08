@@ -15,7 +15,7 @@ internal sealed class PartyTemporarySyncSource : ITemporarySyncSource, IDisposab
     private readonly ICondition                   _condition;
     private readonly PartyRosterTransitionPolicy _transitionPolicy;
 
-    private ulong[] _lastContentIds = [];
+    private ulong[] _lastContentIds = []; // used to avoid re-hashing CIDs if they haven't changed
     private string[] _lastHashedCids = [];
 
     public PartyTemporarySyncSource(
@@ -31,17 +31,16 @@ internal sealed class PartyTemporarySyncSource : ITemporarySyncSource, IDisposab
         _transitionPolicy = new(IsInDuty());
 
         _clientState.ZoneInit += OnZoneInitialized;
-        _clientState.InstanceChanged += OnInstanceChanged;
         _clientState.Logout += OnLogout;
     }
 
-    public event Action<ITemporarySyncSource>? ObservationChanged;
-
     public TemporarySyncSource Source => TemporarySyncSource.Party;
-    public bool IsEnabled => _configService.Current.PartySyncEnabled;
 
     public TemporarySyncObservation Capture()
     {
+        if (!_configService.Current.PartySyncEnabled)
+            return TemporarySyncObservation.Disabled;
+
         Span<ulong> contentIds = stackalloc ulong[PartyRosterLayout.MaxMemberCapacity];
         if (!_rosterReader.TryCapture(contentIds, out int count, out PartyRosterIdentity identity))
         {
@@ -54,19 +53,21 @@ internal sealed class PartyTemporarySyncSource : ITemporarySyncSource, IDisposab
             return TemporarySyncObservation.Unavailable;
         }
 
-        if (!peers.SequenceEqual(_lastContentIds))
+        if (peers.SequenceEqual(_lastContentIds)) // skip re-hashing if they haven't changed
         {
-            _lastContentIds = peers.ToArray();
-            _lastHashedCids = _lastContentIds
-                .Select(static contentId => contentId.ToString().GetHash256())
-                .Order(StringComparer.Ordinal)
-                .ToArray();
+            return TemporarySyncObservation.Ready(_lastHashedCids);
         }
+
+        _lastContentIds = peers.ToArray();
+        _lastHashedCids = _lastContentIds
+            .Select(static contentId => contentId.ToString().GetHash256())
+            .Order(StringComparer.Ordinal)
+            .ToArray();
 
         return TemporarySyncObservation.Ready(_lastHashedCids);
     }
 
-    public void ResetSession()
+    private void Reset()
     {
         _lastContentIds = [];
         _lastHashedCids = [];
@@ -76,20 +77,13 @@ internal sealed class PartyTemporarySyncSource : ITemporarySyncSource, IDisposab
     {
         bool isInDuty = eventArgs.ContentFinderCondition.RowId != 0;
         _transitionPolicy.OnZoneChanged(isInDuty);
-        SignalObservationChanged();
     }
-
-    private void OnInstanceChanged(uint _)
-        => SignalObservationChanged();
 
     private void OnLogout(int _, int __)
     {
-        ResetSession();
+        Reset();
         _transitionPolicy.Reset();
     }
-
-    private void SignalObservationChanged()
-        => ObservationChanged?.Invoke(this);
 
     private bool IsInDuty()
         => _clientState.IsPvPExcludingDen
@@ -100,7 +94,6 @@ internal sealed class PartyTemporarySyncSource : ITemporarySyncSource, IDisposab
     public void Dispose()
     {
         _clientState.ZoneInit -= OnZoneInitialized;
-        _clientState.InstanceChanged -= OnInstanceChanged;
         _clientState.Logout -= OnLogout;
     }
 }

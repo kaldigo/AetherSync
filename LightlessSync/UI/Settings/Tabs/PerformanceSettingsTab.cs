@@ -6,6 +6,7 @@ using LightlessSync.API.Data;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Components;
 using LightlessSync.UI.FreyjaUI;
+using LightlessSync.Utils;
 using System.Numerics;
 
 namespace LightlessSync.UI.Settings.Tabs;
@@ -26,14 +27,6 @@ public sealed partial class PerformanceSettingsTab
         "Whitelisted UIDs",
     ];
 
-    private static readonly InfoCalloutStyle SettingsCardInfoCalloutStyle = new()
-    {
-        TopSpacing = 0f,
-        BottomSpacing = 0f,
-        PaddingX = 14f,
-        PaddingY = 12f,
-    };
-
     private string _uidToAddForIgnore = string.Empty;
     private int _selectedEntry = -1;
 
@@ -47,7 +40,7 @@ public sealed partial class PerformanceSettingsTab
         {
             "Warnings" => "performance indicator warning threshold vram triangles tris permissions",
             "Auto Pause" => "pause auto pause performance limiter combat gpose threshold vram triangle",
-            "Auto Pause Timing" => "auto pause timing duration timer grace period unpause history active timed permanent",
+            "Auto Pause Timing" => "auto pause timing duration timer grace period unpause history active timed permanent snooze temporary allow exempt",
             "Auto Height Pause" => HeightPauseSearchKeywords,
             "Texture Optimization" => OptimizationSettingsPanel.GetSearchSectionKeywords(OptimizationPanelSection.Texture),
             "Model Optimization" => OptimizationSettingsPanel.GetSearchSectionKeywords(OptimizationPanelSection.Model),
@@ -73,7 +66,9 @@ public sealed partial class PerformanceSettingsTab
             [
                 SettingsSearchTarget.Create("Auto pause duration", "duration timer permanent timed"),
                 SettingsSearchTarget.Create("Unpause grace period", "grace period unpause repeat"),
+                SettingsSearchTarget.Create("Temporary allow duration", "snooze temporary allow exempt skip whitelist"),
                 SettingsSearchTarget.Create("Active timed auto-pauses", "active timed paused players duration"),
+                SettingsSearchTarget.Create("Temporarily allowed pairs", "snooze temporary allow exempt revoke pairs"),
                 SettingsSearchTarget.Create("Recent triggered auto-pause", "history recent triggered auto pause threshold"),
             ],
             "Auto Height Pause" => GetHeightPauseSearchTargets(),
@@ -315,9 +310,11 @@ public sealed partial class PerformanceSettingsTab
     {
         var autoPauseExpirationHours = _ctx.PlayerPerformanceConfigService.Current.AutoPauseExpirationHours;
         var autoPauseGracePeriodMinutes = _ctx.PlayerPerformanceConfigService.Current.AutoPauseGracePeriodMinutes;
+        var autoPauseSnoozeDurationMinutes = _ctx.PlayerPerformanceConfigService.Current.AutoPauseSnoozeDurationMinutes;
 
-        DrawAutoPauseTimingCard(ref autoPauseExpirationHours, ref autoPauseGracePeriodMinutes);
+        DrawAutoPauseTimingCard(ref autoPauseExpirationHours, ref autoPauseGracePeriodMinutes, ref autoPauseSnoozeDurationMinutes);
         DrawAutoPauseManagementCard();
+        DrawAutoPauseSnoozeCard();
         DrawAutoPauseHistoryCard();
     }
 
@@ -452,7 +449,7 @@ public sealed partial class PerformanceSettingsTab
         EndSettingsCard(title, accent, layout);
     }
 
-    private void DrawAutoPauseTimingCard(ref int autoPauseExpirationHours, ref int autoPauseGracePeriodMinutes)
+    private void DrawAutoPauseTimingCard(ref int autoPauseExpirationHours, ref int autoPauseGracePeriodMinutes, ref int autoPauseSnoozeDurationMinutes)
     {
         const string title = "Auto pause timing";
         var accent = UIColors.Get("LightlessPurple");
@@ -485,11 +482,27 @@ public sealed partial class PerformanceSettingsTab
                 _ctx.PlayerPerformanceConfigService.Save();
             });
 
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        DrawIntInputRow(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "##auto-pause-snooze-duration",
+            "Temporary allow duration",
+            "(minute(s))",
+            ref autoPauseSnoozeDurationMinutes,
+            value =>
+            {
+                _ctx.PlayerPerformanceConfigService.Current.AutoPauseSnoozeDurationMinutes =
+                    Math.Clamp(value, AutoPauseSnoozeDisplay.MinimumMinutes, AutoPauseSnoozeDisplay.MaximumMinutes);
+                _ctx.PlayerPerformanceConfigService.Save();
+            });
+
         DrawSettingsCardInfoCallout(
             layout.ContentStartX,
             layout.ContentWidth,
             "Auto pause duration: how many hour(s) a player should stay paused after being auto-paused. Set to 0 to keep them paused until you unpause them manually.",
             "Unpause grace period: after you unpause a player, they will not be auto-paused again for this many minute(s) even if they exceed a threshold. Set to 0 to disable.",
+            "Temporary allow duration: how long the \"Allow for ...\" action on the auto-pause notification and pair menu exempts a single pair. Unlike a whitelist entry, it expires on its own.",
             "These settings are shared by threshold based auto pause and height threshold based auto pause.");
 
         EndSettingsCard(title, accent, layout);
@@ -571,6 +584,76 @@ public sealed partial class PerformanceSettingsTab
             layout.ContentWidth,
             "Shows players currently paused by threshold auto pause and their remaining time.",
             "Timed pauses are cleared automatically when the timer expires or if you manually unpause them.");
+
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private void DrawAutoPauseSnoozeCard()
+    {
+        const string title = "Temporarily allowed pairs";
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
+
+        var snoozedPlayers = _ctx.PlayerPerformanceConfigService.Current.AutoPauseSnoozedUntil;
+        if (snoozedPlayers.Count == 0)
+        {
+            ImGui.SetCursorPosX(layout.ContentStartX);
+            ImGui.TextDisabled("No player(s) are currently exempt from threshold auto pause.");
+        }
+        else
+        {
+            var now = DateTime.UtcNow;
+            var playersList = snoozedPlayers.OrderBy(entry => entry.Value).ToList();
+            for (int i = 0; i < playersList.Count; i++)
+            {
+                var (uid, expiration) = playersList[i];
+                var remainingStr = AutoPauseSnoozeDisplay.FormatRemaining(expiration - now);
+
+                var historyEntry = _ctx.PlayerPerformanceConfigService.Current.AutoPauseHistory
+                    .LastOrDefault(x => string.Equals(x.UID, uid, StringComparison.Ordinal));
+                var displayName = historyEntry != null && !string.IsNullOrEmpty(historyEntry.PlayerName)
+                    ? $"{historyEntry.PlayerName} ({uid})"
+                    : uid;
+
+                ImGui.AlignTextToFramePadding();
+                ImGui.SetCursorPosX(layout.ContentStartX);
+                ImGui.TextUnformatted(displayName);
+
+                var remainingStrWidth = ImGui.CalcTextSize(remainingStr).X;
+                var buttonWidth = 100f * layout.Scale;
+                var spaceBetween = 10f * layout.Scale;
+
+                var buttonStartX = layout.ContentStartX + layout.ContentWidth - buttonWidth;
+                var timeStartX = buttonStartX - spaceBetween - remainingStrWidth;
+
+                ImGui.SameLine();
+                ImGui.SetCursorPosX(timeStartX);
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextDisabled(remainingStr);
+
+                ImGui.SameLine();
+                ImGui.SetCursorPosX(buttonStartX);
+                if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.TimesCircle, "Revoke##snooze" + uid, buttonWidth))
+                {
+                    snoozedPlayers.Remove(uid);
+                    _ctx.PlayerPerformanceConfigService.Save();
+                }
+
+                AddSettingsCardSectionSpacing(layout.ContentStartX);
+
+                if (i < playersList.Count - 1)
+                {
+                    ImGui.Separator();
+                    AddSettingsCardSectionSpacing(layout.ContentStartX);
+                }
+            }
+        }
+
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "Pairs listed here are skipped by threshold and height auto pause until their timer runs out.",
+            "Use \"Allow for ...\" on an auto-pause notification or in the pair right-click menu to add one. Revoking here re-enables auto pause for that pair immediately.");
 
         EndSettingsCard(title, accent, layout);
     }
@@ -748,15 +831,7 @@ public sealed partial class PerformanceSettingsTab
     }
 
     private static void DrawNestedToggleRow(float contentStartX, string id, string label, ref bool value, Action<bool> onChanged)
-    {
-        ImGui.SetCursorPosX(contentStartX);
-        if (UiSharedService.ToggleSwitch(id, ref value))
-        {
-            onChanged(value);
-        }
-
-        DrawSettingsCardRowLabel(label);
-    }
+        => SettingsToggleRow.Draw(contentStartX, id, label, ref value, onChanged);
 
     private static void DrawIntInputRow(
         float contentStartX,
@@ -834,6 +909,6 @@ public sealed partial class PerformanceSettingsTab
     private static void DrawSettingsCardInfoCallout(float contentStartX, float contentWidth, params string[] sections)
     {
         AddSettingsCardSectionSpacing(contentStartX);
-        InfoCallout.Draw("INFO", sections, UIColors.Get("LightlessPurpleActive"), contentWidth, SettingsCardInfoCalloutStyle);
+        InfoCallout.Draw(sections, UIColors.Get("LightlessPurpleActive"), contentWidth, InfoCalloutStyle.InsideCard);
     }
 }

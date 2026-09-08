@@ -8,25 +8,17 @@ using Penumbra.Api.IpcSubscribers;
 
 namespace LightlessSync.Interop.Ipc.Penumbra;
 
-public sealed class PenumbraTexture : PenumbraBase
+public sealed class PenumbraTexture(
+    ILogger logger,
+    IDalamudPluginInterface pluginInterface,
+    DalamudUtilService dalamudUtil,
+    LightlessMediator mediator,
+    PenumbraRedraw redrawFeature) : PenumbraBase(logger, dalamudUtil, mediator)
 {
-    private readonly PenumbraRedraw _redrawFeature;
-    private readonly ConvertTextureFile _convertTextureFile;
+    private readonly ConvertTextureFile _convertTextureFile = new(pluginInterface);
 
-    public PenumbraTexture(
-        ILogger logger,
-        IDalamudPluginInterface pluginInterface,
-        DalamudUtilService dalamudUtil,
-        LightlessMediator mediator,
-        PenumbraRedraw redrawFeature) : base(logger, pluginInterface, dalamudUtil, mediator)
-    {
-        _redrawFeature = redrawFeature;
-        _convertTextureFile = new ConvertTextureFile(pluginInterface);
-    }
-
-    public override string Name => "Penumbra.Textures";
-
-    public async Task ConvertTextureFilesAsync(ILogger logger, IReadOnlyList<TextureConversionJob> jobs, IProgress<TextureConversionProgress>? progress, CancellationToken token, bool requestRedraw)
+    public async Task ConvertTextureFilesAsync(ILogger logger, IReadOnlyList<TextureConversionJob> jobs,
+        IProgress<TextureConversionProgress>? progress, bool requestRedraw, CancellationToken token)
     {
         if (!IsAvailable || jobs.Count == 0)
         {
@@ -72,7 +64,7 @@ public sealed class PenumbraTexture : PenumbraBase
                     return;
                 }
 
-                _redrawFeature.RequestImmediateRedraw(objectIndex, RedrawType.Redraw);
+                redrawFeature.TryRequestImmediateRedraw(objectIndex, RedrawType.Redraw);
             }).ConfigureAwait(false);
         }
     }
@@ -95,7 +87,7 @@ public sealed class PenumbraTexture : PenumbraBase
         var convertTask = _convertTextureFile.Invoke(job.InputFile, job.OutputFile, job.TargetType, job.IncludeMipMaps);
         await convertTask.ConfigureAwait(false);
 
-        if (!convertTask.IsCompletedSuccessfully || job.DuplicateTargets is not { Count: > 0 })
+        if (job.DuplicateTargets is not { Count: > 0 })
         {
             return;
         }
@@ -112,9 +104,5 @@ public sealed class PenumbraTexture : PenumbraBase
                 logger.LogError(ex, "Failed to copy duplicate {Duplicate}", duplicate);
             }
         }
-    }
-
-    protected override void HandleStateChange(IpcConnectionState previous, IpcConnectionState current)
-    {
     }
 }

@@ -42,7 +42,7 @@ public sealed class CommandManagerService : IDisposable
         });
         _commandManager.AddHandler(_shortName, new CommandInfo(OnCommand)
         {
-            HelpMessage = "Opens the Lightless Sync UI" + Environment.NewLine + Environment.NewLine +
+            HelpMessage = "Opens the Lightless UI" + Environment.NewLine + Environment.NewLine +
                 "Additionally possible commands:" + Environment.NewLine +
                 "\t /light toggle - Disconnects from Lightless, if connected. Connects to Lightless, if disconnected" + Environment.NewLine +
                 "\t /light toggle on|off - Connects or disconnects to Lightless respectively" + Environment.NewLine +
@@ -82,7 +82,7 @@ public sealed class CommandManagerService : IDisposable
         {
             if (_apiController.ServerState == WebAPI.SignalR.Utils.ServerState.Disconnecting)
             {
-                _mediator.Publish(new NotificationMessage("Lightless disconnecting", "Cannot use /toggle while Lightless Sync is still disconnecting",
+                _mediator.Publish(new NotificationMessage("Lightless disconnecting", "Cannot use /toggle while Lightless is still disconnecting",
                     NotificationType.Error));
             }
 

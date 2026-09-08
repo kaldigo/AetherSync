@@ -21,6 +21,7 @@ public sealed partial class TextureDownscaleService : IDisposable
         SkipNoFeatureEnabled,
         SkipAlreadySuppressed,
         SkipPathMissing,
+        SkipUnsupportedTexture,
         SkipNoTextureWorkNeeded,
         ScheduleHeaderUnavailable,
     }
@@ -273,6 +274,11 @@ public sealed partial class TextureDownscaleService : IDisposable
             return RecordScheduleDecision(mapKind, TextureScheduleDecisionKind.ScheduleHeaderUnavailable, "header unavailable");
         }
 
+        if (!headerInfo.IsSupported2D)
+        {
+            return RecordScheduleDecision(mapKind, TextureScheduleDecisionKind.SkipUnsupportedTexture, "unsupported texture layout");
+        }
+
         var targetMaxDimension = ResolveTargetMaxDimension();
         var onlyDownscaleUncompressed = performanceConfig.OnlyDownscaleUncompressedTextures;
         var isIndexTexture = IsIndexMap(mapKind);
@@ -287,14 +293,15 @@ public sealed partial class TextureDownscaleService : IDisposable
             && performanceConfig.EnableIndexTextureDownscale
             && (headerInfo.Width > targetMaxDimension || headerInfo.Height > targetMaxDimension)
             && (!onlyDownscaleUncompressed || !IsBlockCompressedFormat(headerInfo.Format));
-        var needsAutoCompress = TryResolveInlineAutoCompressionTarget(
-            filePath,
-            gamePath,
-            mapKind,
-            headerInfo,
-            DXGIFormat.Unknown,
-            out _,
-            out _);
+        var needsAutoCompress = TextureCompressionCapabilities.SupportsBlockCompressedDimensions(headerInfo.Width, headerInfo.Height)
+            && TryResolveInlineAutoCompressionTarget(
+                filePath,
+                gamePath,
+                mapKind,
+                headerInfo,
+                DXGIFormat.Unknown,
+                out _,
+                out _);
 
         if (needsMipTrim || needsIndexDownscale || needsAutoCompress)
         {
@@ -472,6 +479,12 @@ public sealed partial class TextureDownscaleService : IDisposable
     }
 
     public string GetPreferredPath(string hash, string originalPath)
+        => GetPreferredPathCore(hash, originalPath, null);
+
+    internal string GetPreferredPath(string hash, string originalPath, Func<string, bool> pathExists)
+        => GetPreferredPathCore(hash, originalPath, pathExists);
+
+    private string GetPreferredPathCore(string hash, string originalPath, Func<string, bool>? pathExists)
     {
         // force original path when pair requested original assets
         if (_suppressedHashes.ContainsKey(hash))
@@ -479,7 +492,7 @@ public sealed partial class TextureDownscaleService : IDisposable
             return originalPath;
         }
 
-        return _downscaledPaths.GetPreferredPath(hash, originalPath, () => GetExistingDownscaledPath(hash));
+        return _downscaledPaths.GetPreferredPath(hash, originalPath, () => GetExistingDownscaledPath(hash), pathExists);
     }
 
     internal long GetOutputVersion(string hash)

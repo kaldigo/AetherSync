@@ -1,17 +1,31 @@
 ﻿using LightlessSync.API.Data.Enum;
 
+using LightlessSync.Utils;
+
 namespace LightlessSync.LightlessConfiguration.Configurations;
 
 public class TransientConfig : ILightlessConfiguration
 {
     public Dictionary<string, TransientPlayerConfig> TransientConfigs { get; set; } = [];
-    public int Version { get; set; } = 3;
+    public int Version { get; set; } = 4;
+
+    public readonly record struct MinionOrMountIdentity(byte ObjectKind, uint DataId)
+    {
+        public bool IsValid => ObjectKind != 0 && DataId != 0;
+    }
+
+    public sealed class MinionOrMountTransientCache
+    {
+        public uint DataId { get; set; }
+        public List<string> GamePaths { get; set; } = [];
+    }
 
     public class TransientPlayerConfig
     {
         public List<string> GlobalPersistentCache { get; set; } = [];
         public Dictionary<uint, List<string>> JobSpecificCache { get; set; } = [];
         public Dictionary<uint, List<string>> JobSpecificPetCache { get; set; } = [];
+        public Dictionary<byte, MinionOrMountTransientCache> MinionOrMountCaches { get; set; } = [];
 
         private readonly Lock _cacheLock = new();
 
@@ -71,6 +85,106 @@ public class TransientConfig : ILightlessConfiguration
             }
         }
 
+        public bool ReplaceMinionOrMountIdentity(MinionOrMountIdentity identity)
+        {
+            lock (_cacheLock)
+            {
+                if (!identity.IsValid)
+                {
+                    return false;
+                }
+
+                if (MinionOrMountCaches.TryGetValue(identity.ObjectKind, out var cache) &&
+                    cache is not null &&
+                    cache.DataId == identity.DataId)
+                {
+                    return false;
+                }
+
+                MinionOrMountCaches = new Dictionary<byte, MinionOrMountTransientCache>(MinionOrMountCaches)
+                {
+                    [identity.ObjectKind] = new() { DataId = identity.DataId }
+                };
+                return true;
+            }
+        }
+
+        public bool TryGetMinionOrMountPaths(MinionOrMountIdentity identity, out IReadOnlyList<string> gamePaths)
+        {
+            lock (_cacheLock)
+            {
+                if (!TryGetMinionOrMountCacheUnsafe(identity, out var cache))
+                {
+                    gamePaths = [];
+                    return false;
+                }
+
+                gamePaths = cache.GamePaths;
+                return true;
+            }
+        }
+
+        public int AddMinionOrMountPaths(MinionOrMountIdentity identity, IEnumerable<string> gamePaths)
+        {
+            lock (_cacheLock)
+            {
+                if (!TryGetMinionOrMountCacheUnsafe(identity, out var cache))
+                {
+                    return 0;
+                }
+
+                var seen = new HashSet<string>(cache.GamePaths, StringComparer.OrdinalIgnoreCase);
+                var updatedPaths = new List<string>(cache.GamePaths);
+                var added = 0;
+                foreach (var gamePath in gamePaths)
+                {
+                    var normalized = NormalizePath(gamePath);
+                    if (string.IsNullOrEmpty(normalized) || !seen.Add(normalized))
+                    {
+                        continue;
+                    }
+
+                    updatedPaths.Add(normalized);
+                    added++;
+                }
+
+                if (added != 0)
+                {
+                    ReplaceMinionOrMountCacheUnsafe(identity, updatedPaths);
+                }
+
+                return added;
+            }
+        }
+
+        public int RemoveMinionOrMountPaths(MinionOrMountIdentity identity, IEnumerable<string> gamePaths)
+        {
+            lock (_cacheLock)
+            {
+                if (!TryGetMinionOrMountCacheUnsafe(identity, out var cache))
+                {
+                    return 0;
+                }
+
+                var pathsToRemove = gamePaths.Select(NormalizePath)
+                    .Where(static path => !string.IsNullOrEmpty(path))
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                if (pathsToRemove.Count == 0)
+                {
+                    return 0;
+                }
+
+                var updatedPaths = cache.GamePaths.Where(path => !pathsToRemove.Contains(path)).ToList();
+                var removed = cache.GamePaths.Count - updatedPaths.Count;
+                if (removed != 0)
+                {
+                    ReplaceMinionOrMountCacheUnsafe(identity, updatedPaths);
+                }
+
+                return removed;
+            }
+        }
+
         private void AddOrElevateUnsafe(uint jobId, string gamePath)
         {
             if (string.IsNullOrEmpty(gamePath))
@@ -101,22 +215,43 @@ public class TransientConfig : ILightlessConfiguration
 
         public bool NormalizePaths(out int removedEntries)
         {
-            bool changed = false;
-            removedEntries = 0;
-
-            GlobalPersistentCache = NormalizeList(GlobalPersistentCache, ref changed, ref removedEntries);
-
-            foreach (var jobId in JobSpecificCache.Keys.ToList())
+            lock (_cacheLock)
             {
-                JobSpecificCache[jobId] = NormalizeList(JobSpecificCache[jobId], ref changed, ref removedEntries);
-            }
+                var changed = false;
+                removedEntries = 0;
 
-            foreach (var jobId in JobSpecificPetCache.Keys.ToList())
-            {
-                JobSpecificPetCache[jobId] = NormalizeList(JobSpecificPetCache[jobId], ref changed, ref removedEntries);
-            }
+                GlobalPersistentCache = NormalizeList(GlobalPersistentCache, ref changed, ref removedEntries);
 
-            return changed;
+                foreach (var jobId in JobSpecificCache.Keys.ToList())
+                {
+                    JobSpecificCache[jobId] = NormalizeList(JobSpecificCache[jobId], ref changed, ref removedEntries);
+                }
+
+                foreach (var jobId in JobSpecificPetCache.Keys.ToList())
+                {
+                    JobSpecificPetCache[jobId] = NormalizeList(JobSpecificPetCache[jobId], ref changed, ref removedEntries);
+                }
+
+                var normalizedCaches = new Dictionary<byte, MinionOrMountTransientCache>();
+                foreach (var (objectKind, cache) in MinionOrMountCaches.ToList())
+                {
+                    if (objectKind == 0 || cache is null || cache.DataId == 0)
+                    {
+                        removedEntries += cache?.GamePaths.Count ?? 0;
+                        changed = true;
+                        continue;
+                    }
+
+                    var normalizedPaths = NormalizeList(cache.GamePaths, ref changed, ref removedEntries);
+                    normalizedCaches[objectKind] = new MinionOrMountTransientCache
+                    {
+                        DataId = cache.DataId, GamePaths = [.. normalizedPaths]
+                    };
+                }
+
+                MinionOrMountCaches = normalizedCaches;
+                return changed;
+            }
         }
 
         public bool RepairHumanCommonEmotePetCache(out int movedEntries)
@@ -143,6 +278,20 @@ public class TransientConfig : ILightlessConfiguration
                 }
 
                 return movedEntries > 0;
+            }
+        }
+
+        public bool RemovePetSnapshotResources(out int removedEntries)
+        {
+            lock (_cacheLock)
+            {
+                removedEntries = 0;
+                foreach (List<string> petCache in JobSpecificPetCache.Values)
+                {
+                    removedEntries += petCache.RemoveAll(IsPetSnapshotResourcePath);
+                }
+
+                return removedEntries > 0;
             }
         }
 
@@ -183,6 +332,29 @@ public class TransientConfig : ILightlessConfiguration
             return result;
         }
 
+        private bool TryGetMinionOrMountCacheUnsafe(MinionOrMountIdentity identity, out MinionOrMountTransientCache cache)
+        {
+            if (identity.IsValid &&
+                MinionOrMountCaches.TryGetValue(identity.ObjectKind, out var candidate) &&
+                candidate is not null &&
+                candidate.DataId == identity.DataId)
+            {
+                cache = candidate;
+                return true;
+            }
+
+            cache = null!;
+            return false;
+        }
+
+        private void ReplaceMinionOrMountCacheUnsafe(MinionOrMountIdentity identity, List<string> gamePaths)
+        {
+            MinionOrMountCaches = new Dictionary<byte, MinionOrMountTransientCache>(MinionOrMountCaches)
+            {
+                [identity.ObjectKind] = new() { DataId = identity.DataId, GamePaths = gamePaths }
+            };
+        }
+
         private static string NormalizePath(string path)
         {
             if (string.IsNullOrEmpty(path))
@@ -201,6 +373,16 @@ public class TransientConfig : ILightlessConfiguration
                 && normalized.Contains("/animation/", StringComparison.Ordinal)
                 && normalized.Contains("/bt_common/emote/", StringComparison.Ordinal)
                 && normalized.EndsWith(".pap", StringComparison.Ordinal);
+        }
+
+        public static bool IsPetSnapshotResourcePath(string? path)
+        {
+            if (string.IsNullOrEmpty(path))
+            {
+                return false;
+            }
+
+            return AssetPathClassifier.IsSklbPath(NormalizePath(path));
         }
     }
 }

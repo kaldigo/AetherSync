@@ -2,6 +2,7 @@
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.LightlessConfiguration;
+using LightlessSync.PlayerData.Integrations;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -19,7 +20,7 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
     private readonly Lock _stateLock = new();
     private readonly Lock _lifecycleLock = new();
     private readonly HashSet<Guid> _activeCollections = [];
-    private readonly HashSet<Guid> _inactiveCollections = [];
+    private readonly Dictionary<Guid, PairPenumbraSessionSnapshot> _inactiveCollections = [];
     private readonly SemaphoreSlim _cleanupLock = new(1, 1);
     private readonly Channel<byte> _inactiveCleanupSignal = Channel.CreateBounded<byte>(
         new BoundedChannelOptions(1)
@@ -100,7 +101,7 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
         lock (_stateLock)
         {
             _activeCollections.Add(id);
-            _inactiveCollections.Remove(id);
+            ReleaseInactiveCollection(id);
 
             var changed = false;
             var config = _config.Current;
@@ -132,13 +133,21 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
         }
     }
 
+    private void ReleaseInactiveCollection(Guid id)
+    {
+        if (_inactiveCollections.Remove(id, out var collection))
+        {
+            collection.ModState.Dispose();
+        }
+    }
+
     public void Unregister(Guid id)
     {
         if (id == Guid.Empty) return;
         lock (_stateLock)
         {
             _activeCollections.Remove(id);
-            _inactiveCollections.Remove(id);
+            ReleaseInactiveCollection(id);
 
             var changed = false;
             var config = _config.Current;
@@ -151,20 +160,31 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
         }
     }
 
-    public void MarkInactive(Guid id)
+    /// <summary>
+    /// Takes ownership of a collection and its installed mod state until background deletion succeeds.
+    /// Its saved record is kept for retries.
+    /// </summary>
+    internal void RelinquishCollectionForCleanupRetry(PairPenumbraSessionSnapshot collection)
     {
-        if (id == Guid.Empty) return;
-        var cleanupQueued = false;
+        var id = collection.CollectionId;
+        if (id == Guid.Empty)
+        {
+            collection.ModState.Dispose();
+            return;
+        }
+
         lock (_stateLock)
         {
             _activeCollections.Remove(id);
-            cleanupQueued = _inactiveCollections.Add(id);
+            if (_inactiveCollections.TryGetValue(id, out var previous)
+                && !ReferenceEquals(previous.ModState, collection.ModState))
+            {
+                previous.ModState.Dispose();
+            }
+            _inactiveCollections[id] = collection;
         }
 
-        if (cleanupQueued)
-        {
-            _inactiveCleanupSignal.Writer.TryWrite(0);
-        }
+        _inactiveCleanupSignal.Writer.TryWrite(0);
     }
 
     private void StartCleanupLoop()
@@ -243,7 +263,7 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
 
     private async Task RunPeriodicCleanupAsync(CancellationToken token)
     {
-        List<Guid> expired = PrepareExpiredSameProcessEntries();
+        var expired = PrepareEligibleCleanupRetries(DateTime.UtcNow);
         if (expired.Count == 0)
             return;
 
@@ -285,7 +305,7 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
         }
     }
 
-    private List<Guid> PrepareExpiredSameProcessEntries()
+    internal IReadOnlyList<Guid> PrepareEligibleCleanupRetries(DateTime utcNow)
     {
         lock (_stateLock)
         {
@@ -301,17 +321,17 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
                 return [];
             }
 
-            var now = DateTime.UtcNow;
+            var now = ToUtc(utcNow);
             changed |= EnsureEntryTimes(entries, now);
             changed |= RemovePreviousHostEntries(entries);
 
             var activeCollections = _activeCollections.ToHashSet();
             var cutoff = now - CleanupDelay;
-            var expired = entries
-                .Where(entry => entry.Id != Guid.Empty
-                    && !activeCollections.Contains(entry.Id)
-                    && entry.LastSeenAtUtc != DateTime.MinValue
-                    && ToUtc(entry.LastSeenAtUtc) <= cutoff)
+            var eligible = entries
+                .Where(entry => entry.Id != Guid.Empty &&
+                                !activeCollections.Contains(entry.Id) &&
+                                (_inactiveCollections.ContainsKey(entry.Id) ||
+                                 (entry.LastSeenAtUtc != DateTime.MinValue && ToUtc(entry.LastSeenAtUtc) <= cutoff)))
                 .Select(entry => entry.Id)
                 .Distinct()
                 .ToList();
@@ -321,7 +341,7 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
                 _config.Save();
             }
 
-            return expired;
+            return eligible;
         }
     }
 
@@ -368,9 +388,11 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
 
             try
             {
-                PenumbraApiEc? result = await _ipc.Penumbra
-                    .RemoveTemporaryCollectionAsync(Logger, appId, id, token)
-                    .ConfigureAwait(false);
+                // Orphan records survive a Lightless reload and identify collections
+                // only by Penumbra's randomly generated GUID. This delete-only path
+                // may therefore remove a collection from an older Penumbra session.
+                // The checks above exclude collections owned by this Lightless run.
+                var result = await _ipc.Penumbra.RemoveTemporaryCollectionAsync(Logger, appId, id).ConfigureAwait(false);
                 if (result is not (PenumbraApiEc.Success or PenumbraApiEc.CollectionMissing))
                 {
                     Logger.LogDebug("Keeping {reason} temp collection {id} after cleanup returned {result}", reason, id, result);
@@ -418,7 +440,7 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
                     continue;
                 }
 
-                _inactiveCollections.Remove(id);
+                ReleaseInactiveCollection(id);
                 removedFromConfig += RemoveEntry(entries, id);
             }
 
@@ -433,7 +455,7 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
     {
         lock (_stateLock)
         {
-            return _inactiveCollections
+            return _inactiveCollections.Keys
                 .Where(id => !_activeCollections.Contains(id))
                 .ToList();
         }

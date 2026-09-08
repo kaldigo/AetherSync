@@ -60,8 +60,18 @@ public sealed class TextureDerivedCacheService
     }
 
     public string GetPreferredPath(string hash, string originalPath)
+        => GetPreferredPathCore(hash, originalPath, null);
+
+    internal string GetPreferredPath(string hash, string originalPath, Func<string, bool> pathExists)
+        => GetPreferredPathCore(hash, originalPath, pathExists);
+
+    private string GetPreferredPathCore(string hash, string originalPath, Func<string, bool>? pathExists)
         => _configService.Current.PreferXubc7TextureDownloads
-            ? _xubc7Paths.GetPreferredPath(hash, originalPath, () => TryGetExistingXubc7Path(hash, out var path) ? path : null)
+            ? _xubc7Paths.GetPreferredPath(
+                hash,
+                originalPath,
+                () => TryGetExistingXubc7Path(hash, out var path) ? path : null,
+                pathExists)
             : originalPath;
 
     public string GetXubc7Path(string hash)
@@ -152,6 +162,8 @@ public sealed class TextureDerivedCacheService
         var stagingId = Guid.NewGuid().ToString("N");
         var directory = Path.GetDirectoryName(destinationPath) ?? GetXubc7Directory();
         var texStagingPath = Path.Combine(directory, $"{hash}.{stagingId}.tex.tmp");
+        using var stagingWrite = _fileCacheManager.BeginManagedCacheWrite(texStagingPath);
+        using var destinationWrite = _fileCacheManager.BeginManagedCacheWrite(destinationPath);
 
         try
         {
@@ -189,6 +201,10 @@ public sealed class TextureDerivedCacheService
             return destinationPath;
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (StorageFailureClassifier.IsDiskFull(ex))
         {
             throw;
         }

@@ -1,5 +1,6 @@
 ﻿using Dalamud.Plugin;
 using Dalamud.Plugin.Ipc;
+using LightlessSync.API.Data.Enum;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
@@ -7,175 +8,113 @@ using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Interop.Ipc;
 
-public sealed class IpcCallerPetNames : IpcServiceBase
+public sealed class IpcCallerPetNames : IpcServiceBase, IPetNamesCharacterIpc
 {
-    private static readonly IpcServiceDescriptor PetRenamerDescriptor = new("PetRenamer", "Pet Renamer", new Version(0, 0, 0, 0));
-
-    private readonly ILogger<IpcCallerPetNames> _logger;
     private readonly DalamudUtilService _dalamudUtil;
-    private readonly LightlessMediator _lightlessMediator;
 
-    private readonly ICallGateSubscriber<object> _petnamesReady;
-    private readonly ICallGateSubscriber<object> _petnamesDisposing;
     private readonly ICallGateSubscriber<(uint, uint)> _apiVersion;
     private readonly ICallGateSubscriber<bool> _enabled;
 
-    private readonly ICallGateSubscriber<string, object> _playerDataChanged;
     private readonly ICallGateSubscriber<string> _getPlayerData;
     private readonly ICallGateSubscriber<string, object> _setPlayerData;
     private readonly ICallGateSubscriber<ushort, object> _clearPlayerData;
 
     public IpcCallerPetNames(ILogger<IpcCallerPetNames> logger, IDalamudPluginInterface pi, DalamudUtilService dalamudUtil,
-        LightlessMediator lightlessMediator) : base(logger, lightlessMediator, pi, PetRenamerDescriptor)
+        LightlessMediator lightlessMediator) : base(logger, lightlessMediator, pi,
+        new IpcServiceDescriptor("PetRenamer", "Pet Renamer", new Version(0, 0, 0, 0)))
     {
-        _logger = logger;
         _dalamudUtil = dalamudUtil;
-        _lightlessMediator = lightlessMediator;
 
-        _petnamesReady = pi.GetIpcSubscriber<object>("PetRenamer.OnReady");
-        _petnamesDisposing = pi.GetIpcSubscriber<object>("PetRenamer.OnDisposing");
         _apiVersion = pi.GetIpcSubscriber<(uint, uint)>("PetRenamer.ApiVersion");
         _enabled = pi.GetIpcSubscriber<bool>("PetRenamer.IsEnabled");
 
-        _playerDataChanged = pi.GetIpcSubscriber<string, object>("PetRenamer.OnPlayerDataChanged");
         _getPlayerData = pi.GetIpcSubscriber<string>("PetRenamer.GetPlayerData");
         _setPlayerData = pi.GetIpcSubscriber<string, object>("PetRenamer.SetPlayerData");
         _clearPlayerData = pi.GetIpcSubscriber<ushort, object>("PetRenamer.ClearPlayerData");
 
-        _petnamesReady.Subscribe(OnPetNicknamesReady);
-        _petnamesDisposing.Subscribe(OnPetNicknamesDispose);
-        _playerDataChanged.Subscribe(OnLocalPetNicknamesDataChange);
+        SubscribeIpc(pi.GetIpcSubscriber<object>("PetRenamer.OnReady"), OnPetNicknamesReady);
+        SubscribeIpc(pi.GetIpcSubscriber<object>("PetRenamer.OnDisposing"), OnPetNicknamesDispose);
+        SubscribeIpc(pi.GetIpcSubscriber<string, object>("PetRenamer.OnPlayerDataChanged"), OnLocalPetNicknamesDataChange);
 
         CheckAPI();
     }
+
     private void OnPetNicknamesReady()
     {
         CheckAPI();
-        _lightlessMediator.Publish(new PetNamesReadyMessage());
     }
 
     private void OnPetNicknamesDispose()
     {
         SetConnectionState(IpcConnectionState.NotReady);
-        _lightlessMediator.Publish(new PetNamesMessage(string.Empty));
+        Mediator.Publish(new CharacterIntegrationDisabledMessage(PairChangeType.PetNames));
     }
 
     protected override IpcConnectionState EvaluateState()
     {
-        var state = base.EvaluateState();
-        if (state != IpcConnectionState.Available)
+        return EvaluateAvailableState(() =>
         {
-            return state;
-        }
-
-        try
-        {
-            var enabled = _enabled?.InvokeFunc() ?? false;
-            if (!enabled)
+            if (!_enabled.InvokeFunc())
             {
                 return IpcConnectionState.PluginDisabled;
             }
 
-            var version = _apiVersion?.InvokeFunc() ?? (0u, 0u);
-            return version.Item1 == 4 && version.Item2 >= 0
-                ? IpcConnectionState.Available
-                : IpcConnectionState.VersionMismatch;
-        }
-        catch (Exception ex)
+            var version = _apiVersion.InvokeFunc();
+            return version.Item1 == 4 ? IpcConnectionState.Available : IpcConnectionState.VersionMismatch;
+        });
+    }
+
+    protected override void OnConnectionStateChanged(IpcConnectionState previous, IpcConnectionState current)
+    {
+        base.OnConnectionStateChanged(previous, current);
+        if (current == IpcConnectionState.Available)
         {
-            _logger.LogDebug(ex, "Failed to query Pet Renamer API version");
-            return IpcConnectionState.Error;
+            Mediator.Publish(new CharacterIntegrationReadyMessage(PairChangeType.PetNames));
+        }
+        else if (CharacterIntegrationIpcState.IsMissingOrDisabled(current))
+        {
+            Mediator.Publish(new CharacterIntegrationDisabledMessage(PairChangeType.PetNames));
         }
     }
 
-    public string GetLocalNames()
+    string IPetNamesCharacterIpc.CaptureNames()
     {
-        if (!APIAvailable) return string.Empty;
-
-        try
+        return CaptureAuthoritative(() =>
         {
-            string localNameData = _getPlayerData.InvokeFunc();
-            return string.IsNullOrEmpty(localNameData) ? string.Empty : localNameData;
-        }
-        catch (Exception e)
-        {
-            _logger.LogWarning(e, "Could not obtain Pet Nicknames data");
-        }
-
-        return string.Empty;
-    }
-
-    public async Task SetPlayerData(nint character, string playerData)
-    {
-        if (!APIAvailable) return;
-
-        await _dalamudUtil.RunOnFrameworkThread(() => SetPlayerDataOnFrameworkThread(character, playerData)).ConfigureAwait(false);
-    }
-
-    public async Task ClearPlayerData(nint characterPointer, CancellationToken cancellationToken = default)
-    {
-        if (!APIAvailable) return;
-        await _dalamudUtil.RunOnFrameworkThread(
-            () => ClearPlayerDataOnFrameworkThread(characterPointer),
-            cancellationToken).ConfigureAwait(false);
-    }
-
-    internal void SetPlayerDataOnFrameworkThread(nint character, string playerData)
-    {
-        if (!APIAvailable) return;
-
-        _logger.LogTrace("Applying Pet Nicknames data to {chara}", character.ToString("X"));
-        try
-        {
-            _dalamudUtil.EnsureIsOnFramework();
+            var playerData = _getPlayerData.InvokeFunc();
             if (string.IsNullOrEmpty(playerData))
             {
-                ClearPlayerDataOnFrameworkThread(character);
-                return;
+                throw new InvalidOperationException("Pet Renamer returned no data for the local player.");
             }
 
-            _setPlayerData.InvokeAction(playerData);
-        }
-        catch (Exception e)
-        {
-            _logger.LogWarning(e, "Could not apply Pet Nicknames data");
-        }
+            return playerData;
+        });
     }
 
-    internal void ClearPlayerDataOnFrameworkThread(nint characterPointer)
+    bool IPetNamesCharacterIpc.TryApplyOnFrameworkThread(string playerData)
     {
-        if (!APIAvailable) return;
-
-        try
+        return CallIpcOr(() =>
         {
             _dalamudUtil.EnsureIsOnFramework();
-            if (IpcTargetResolver.TryGetPlayerCharacter(_dalamudUtil, characterPointer, out var player))
-            {
-                _logger.LogTrace("Pet Nicknames removing for {addr}", player.Address.ToString("X"));
-                _clearPlayerData.InvokeAction(player.ObjectIndex);
-            }
-        }
-        catch (Exception e)
+            Logger.LogTrace("Applying target-independent Pet Nicknames data");
+            _setPlayerData.InvokeAction(playerData);
+            return true;
+        }, false, "Could not apply Pet Nicknames data");
+    }
+
+    bool IPetNamesCharacterIpc.TryClearOnFrameworkThread(int objectIndex)
+    {
+        return CallIpcOr(() =>
         {
-            _logger.LogWarning(e, "Could not clear Pet Nicknames data");
-        }
+            _dalamudUtil.EnsureIsOnFramework();
+            Logger.LogTrace("Pet Nicknames removing for object index {objectIndex}", objectIndex);
+            _clearPlayerData.InvokeAction((ushort)objectIndex);
+            return true;
+        }, false, "Could not clear Pet Nicknames data");
     }
 
     private void OnLocalPetNicknamesDataChange(string data)
     {
-        _lightlessMediator.Publish(new PetNamesMessage(data));
-    }
-
-    protected override void Dispose(bool disposing)
-    {
-        base.Dispose(disposing);
-        if (!disposing)
-        {
-            return;
-        }
-
-        _petnamesReady.Unsubscribe(OnPetNicknamesReady);
-        _petnamesDisposing.Unsubscribe(OnPetNicknamesDispose);
-        _playerDataChanged.Unsubscribe(OnLocalPetNicknamesDataChange);
+        Mediator.Publish(new PetNamesMessage(data));
     }
 }

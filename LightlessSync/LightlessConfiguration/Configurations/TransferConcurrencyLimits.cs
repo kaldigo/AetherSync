@@ -14,8 +14,9 @@ public static partial class TransferConcurrencyLimits
     private const int MaxRecommendedDownloadDecompressionConcurrency = 16;
 
     public const int MinConcurrentPairApplications = 1;
-    public const int MaxConcurrentPairApplications = 6;
+    public const int MaxConcurrentPairApplications = 16;
     private const int MinRecommendedConcurrentPairApplications = 3;
+    private const int MaxRecommendedConcurrentPairApplications = 6;
 
     public static readonly TransferConcurrencyRecommendation LegacyDefaults = new(10, 1, 3);
 
@@ -68,9 +69,7 @@ public static partial class TransferConcurrencyLimits
             processingWorkers * 2,
             MaxRecommendedParallelDownloads);
         var concurrentPairs = Math.Clamp(
-            (processingWorkers + 1) / 2,
-            MinRecommendedConcurrentPairApplications,
-            MaxConcurrentPairApplications);
+            (processingWorkers + 1) / 2, MinRecommendedConcurrentPairApplications, MaxRecommendedConcurrentPairApplications);
 
         return new TransferConcurrencyRecommendation(
             parallelDownloads,

@@ -1,7 +1,6 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Colors;
-using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.API.Data.Enum;
@@ -11,7 +10,6 @@ using LightlessSync.Services;
 using LightlessSync.Services.CommunityBoard;
 using LightlessSync.Services.Images;
 using LightlessSync.Services.Mediator;
-using LightlessSync.UI.Optimization;
 using System.Numerics;
 
 namespace LightlessSync.UI.CommunityBoard;
@@ -19,7 +17,6 @@ namespace LightlessSync.UI.CommunityBoard;
 public sealed class CommunityBoardPromotionUi
 {
     private const float TooltipWidth = 390f;
-    private const float AdvertHeight = 136f;
     private const int IndicatorsPerPage = 7;
     private const double AdvertHoldSeconds = 4.25;
     private const double AdvertSlideSeconds = 0.38;
@@ -157,19 +154,8 @@ public sealed class CommunityBoardPromotionUi
             _manager.RequestRefresh(world);
     }
 
-    private Advertisement CreateAdvertisement(PostingDto posting)
-    {
-        string location = posting.Location is null
-            ? string.Empty
-            : CommunityBoardPresentation.FormatLocation(posting.Location);
-        return new Advertisement(
-            posting,
-            CommunityBoardPresentation.FormatTimeRange(posting),
-            posting.ServerId.ToString(),
-            location,
-            CommunityBoardPresentation.GetLocationIcon(posting.Location),
-            CommunityBoardPresentation.BuildTagSummary(posting.Tags));
-    }
+    private static Advertisement CreateAdvertisement(PostingDto posting)
+        => new(posting, PostingAdvertCard.Describe(posting));
 
     private void SelectRelative(int offset)
     {
@@ -206,7 +192,7 @@ public sealed class CommunityBoardPromotionUi
         }
 
         float scale = ImGuiHelpers.GlobalScale;
-        Vector2 size = new(UiSharedService.GetWindowContentRegionWidth(), AdvertHeight * scale);
+        Vector2 size = new(UiSharedService.GetWindowContentRegionWidth(), PostingAdvertCard.Height * scale);
         Vector2 min = ImGui.GetCursorScreenPos();
         ImGui.Dummy(size);
 
@@ -237,108 +223,14 @@ public sealed class CommunityBoardPromotionUi
     }
 
     private void DrawAdvertisement(ImDrawListPtr draw, Advertisement advertisement, Vector2 min, Vector2 size)
-    {
-        float scale = ImGuiHelpers.GlobalScale;
-        Vector2 max = min + size;
-        float rounding = 7f * scale;
-        Vector4 accent = UIColors.Get("LightlessPurple");
-        Vector4 activeAccent = UIColors.Get("LightlessPurpleActive");
-
-        draw.AddRectFilled(min, max, ImGui.GetColorU32(new Vector4(0.08f, 0.08f, 0.10f, 0.98f)), rounding);
-        IDalamudTextureWrap? banner = _imageAssets.GetTexture(_manager.GetBanner(advertisement.Posting));
-        if (banner is not null)
-            draw.AddImageRounded(banner.Handle, min, max, Vector2.Zero, Vector2.One, 0xD8FFFFFFu, rounding);
-
-        draw.AddRectFilled(min, max, ImGui.GetColorU32(new Vector4(0.025f, 0.025f, 0.04f, 0.68f)), rounding);
-        draw.AddRect(min, max, ImGui.GetColorU32(accent.WithAlpha(0.38f)), rounding, ImDrawFlags.None, scale);
-
-        float inset = 11f * scale;
-        float portraitSize = 54f * scale;
-        float titleY = min.Y + (10f * scale);
-        UiText.DrawClipped(
+        => PostingAdvertCard.Draw(
             draw,
-            advertisement.Posting.Title,
-            new Vector2(min.X + inset, titleY),
-            max.X - inset,
-            ImGui.GetColorU32(Vector4.One));
-
-        Vector2 portraitMin = min + new Vector2(inset, 47f * scale);
-        Vector2 portraitMax = portraitMin + new Vector2(portraitSize);
-        IDalamudTextureWrap? portrait = _imageAssets.GetTexture(_manager.GetImage(advertisement.Posting));
-        if (portrait is not null)
-            draw.AddImageRounded(portrait.Handle, portraitMin, portraitMax, Vector2.Zero, Vector2.One, uint.MaxValue, portraitSize * 0.5f);
-        draw.AddCircle(portraitMin + new Vector2(portraitSize * 0.5f), portraitSize * 0.5f, ImGui.GetColorU32(activeAccent.WithAlpha(0.82f)), 32, 1.5f * scale);
-
-        float textX = portraitMax.X + inset;
-        float textWidth = MathF.Max(1f, max.X - inset - textX);
-        float lineHeight = ImGui.GetTextLineHeight();
-        Vector2 text = new(textX, min.Y + (40f * scale));
-        DrawMacroMetadataLine(draw, ProfileLocationText.TimeIconPayload, ref text, advertisement.Time, textWidth, activeAccent, lineHeight + (3f * scale));
-        DrawMacroMetadataLine(draw, ProfileLocationText.WorldIconPayload, ref text, advertisement.World, textWidth, new Vector4(0.72f, 0.76f, 0.84f, 1f), lineHeight + (3f * scale));
-        if (!string.IsNullOrWhiteSpace(advertisement.Location))
-            DrawLocationLine(draw, advertisement.LocationIcon, ref text, advertisement.Location, textWidth, lineHeight + (4f * scale));
-        if (!string.IsNullOrWhiteSpace(advertisement.Tags))
-            DrawTagChip(draw, text, advertisement.Tags, textWidth, accent);
-    }
-
-    private static void DrawMacroMetadataLine(
-        ImDrawListPtr draw,
-        string icon,
-        ref Vector2 position,
-        string text,
-        float width,
-        Vector4 color,
-        float advance)
-    {
-        float scale = ImGuiHelpers.GlobalScale;
-        float textX = UiText.DrawMacro(
-            draw,
-            icon,
-            position,
-            ImGui.GetColorU32(color),
-            4f * scale);
-        UiText.DrawClipped(
-            draw,
-            text,
-            new Vector2(textX, position.Y),
-            position.X + width,
-            ImGui.GetColorU32(new Vector4(0.84f, 0.86f, 0.91f, 0.94f)));
-        position.Y += advance;
-    }
-
-    private void DrawLocationLine(
-        ImDrawListPtr draw,
-        uint? iconId,
-        ref Vector2 position,
-        string text,
-        float width,
-        float advance)
-    {
-        float scale = ImGuiHelpers.GlobalScale;
-        float iconWidth = iconId is { } icon
-            && _uiSharedService.DrawGameIconAt(icon, draw, position, scale, out Vector2 iconSize)
-                ? iconSize.X + (4f * scale)
-                : 0f;
-        UiText.DrawClipped(
-            draw,
-            text,
-            position + new Vector2(iconWidth, 0f),
-            position.X + width,
-            ImGui.GetColorU32(new Vector4(0.84f, 0.86f, 0.91f, 0.94f)));
-        position.Y += advance;
-    }
-
-    private static void DrawTagChip(ImDrawListPtr draw, Vector2 position, string text, float width, Vector4 accent)
-    {
-        float scale = ImGuiHelpers.GlobalScale;
-        float height = ImGui.GetTextLineHeight() + (4f * scale);
-        string clipped = UiText.ClipToWidth(text, MathF.Max(1f, width - (14f * scale)));
-        float chipWidth = MathF.Min(width, ImGui.CalcTextSize(clipped).X + (14f * scale));
-        Vector2 max = position + new Vector2(chipWidth, height);
-        draw.AddRectFilled(position, max, ImGui.GetColorU32(accent.WithAlpha(0.16f)), height * 0.5f);
-        draw.AddRect(position, max, ImGui.GetColorU32(accent.WithAlpha(0.34f)), height * 0.5f, ImDrawFlags.None, scale);
-        draw.AddText(position + new Vector2(7f * scale, 2f * scale), ImGui.GetColorU32(new Vector4(0.82f, 0.80f, 0.92f, 0.94f)), clipped);
-    }
+            _uiSharedService,
+            advertisement.Content,
+            min,
+            size,
+            _imageAssets.GetTexture(_manager.GetBanner(advertisement.Posting)),
+            _imageAssets.GetTexture(_manager.GetImage(advertisement.Posting)));
 
     private void DrawTooltipFooter(double elapsed)
     {
@@ -397,11 +289,5 @@ public sealed class CommunityBoardPromotionUi
         }
     }
 
-    private readonly record struct Advertisement(
-        PostingDto Posting,
-        string Time,
-        string World,
-        string Location,
-        uint? LocationIcon,
-        string Tags);
+    private readonly record struct Advertisement(PostingDto Posting, PostingAdvertContent Content);
 }

@@ -1,69 +1,66 @@
 ﻿using LightlessSync.API.Data;
 using LightlessSync.API.Data.Comparer;
-using LightlessSync.Interop.Ipc;
+using LightlessSync.API.Data.Enum;
+using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
+using LightlessSync.PlayerData.Integrations;
 using LightlessSync.Services.Mediator;
 using System.Collections.Concurrent;
 
 namespace LightlessSync.PlayerData.Pairs;
 
-public class PluginWarningNotificationService
+internal sealed class PluginWarningNotificationService
 {
-    private readonly ConcurrentDictionary<UserData, OptionalPluginWarning> _cachedOptionalPluginWarnings = new(UserDataComparer.Instance);
-    private readonly IpcManager _ipcManager;
+    private readonly ConcurrentDictionary<UserData, OptionalPluginWarning> _cachedOptionalPluginWarnings =
+        new(UserDataComparer.Instance);
     private readonly LightlessConfigService _lightlessConfigService;
     private readonly LightlessMediator _mediator;
+    private readonly IOptionalPluginWarningIntegration[] _optionalPluginWarningIntegrations;
+    private readonly PairChangeType _optionalPluginWarningTypes;
 
-    public PluginWarningNotificationService(LightlessConfigService lightlessConfigService, IpcManager ipcManager, LightlessMediator mediator)
+    public PluginWarningNotificationService(LightlessConfigService lightlessConfigService,
+        IntegrationRegistry registry, LightlessMediator mediator) : this(lightlessConfigService,
+        registry.OptionalPluginWarnings, mediator)
     {
-        _lightlessConfigService = lightlessConfigService;
-        _ipcManager = ipcManager;
-        _mediator = mediator;
     }
 
-    internal void NotifyForMissingPlugins(UserData user, string playerName, PairApplyObjectChanges changes)
+    internal PluginWarningNotificationService(LightlessConfigService lightlessConfigService,
+        IEnumerable<IOptionalPluginWarningIntegration> optionalPluginWarningIntegrations, LightlessMediator mediator)
+    {
+        _lightlessConfigService = lightlessConfigService;
+        _mediator = mediator;
+        _optionalPluginWarningIntegrations = optionalPluginWarningIntegrations.ToArray();
+        _optionalPluginWarningTypes = _optionalPluginWarningIntegrations.Aggregate(PairChangeType.None,
+            static (types, integration) => types | integration.OptionalPluginWarning.TriggerTypes);
+    }
+
+    internal void NotifyForMissingPlugins(UserData user, string playerName, PairChangeType changes)
     {
         if (!_cachedOptionalPluginWarnings.TryGetValue(user, out var warning))
         {
             _cachedOptionalPluginWarnings[user] = warning = new()
             {
-                ShownCustomizePlusWarning = _lightlessConfigService.Current.DisableOptionalPluginWarnings,
-                ShownHeelsWarning = _lightlessConfigService.Current.DisableOptionalPluginWarnings,
-                ShownHonorificWarning = _lightlessConfigService.Current.DisableOptionalPluginWarnings,
-                ShownMoodlesWarning = _lightlessConfigService.Current.DisableOptionalPluginWarnings,
-                ShowPetNicknamesWarning = _lightlessConfigService.Current.DisableOptionalPluginWarnings
+                ShownWarnings = _lightlessConfigService.Current.DisableOptionalPluginWarnings
+                    ? _optionalPluginWarningTypes
+                    : PairChangeType.None
             };
         }
 
         List<string> missingPluginsForData = [];
-        if (changes.Has(PlayerChanges.Heels) && !warning.ShownHeelsWarning && !_ipcManager.Heels.APIAvailable)
+        foreach (var integration in _optionalPluginWarningIntegrations)
         {
-            missingPluginsForData.Add("SimpleHeels");
-            warning.ShownHeelsWarning = true;
-        }
-        if (changes.Has(PlayerChanges.Customize) && !warning.ShownCustomizePlusWarning && !_ipcManager.CustomizePlus.APIAvailable)
-        {
-            missingPluginsForData.Add("Customize+");
-            warning.ShownCustomizePlusWarning = true;
-        }
+            var descriptor = integration.OptionalPluginWarning;
+            var triggerTypes = descriptor.TriggerTypes;
+            if (!changes.Has(triggerTypes) ||
+                warning.ShownWarnings.Has(triggerTypes) ||
+                integration.IpcState == IpcConnectionState.Available)
+            {
+                continue;
+            }
 
-        if (changes.Has(PlayerChanges.Honorific) && !warning.ShownHonorificWarning && !_ipcManager.Honorific.APIAvailable)
-        {
-            missingPluginsForData.Add("Honorific");
-            warning.ShownHonorificWarning = true;
-        }
-
-        if (changes.Has(PlayerChanges.Moodles) && !warning.ShownMoodlesWarning && !_ipcManager.Moodles.APIAvailable)
-        {
-            missingPluginsForData.Add("Moodles");
-            warning.ShownMoodlesWarning = true;
-        }
-
-        if (changes.Has(PlayerChanges.PetNames) && !warning.ShowPetNicknamesWarning && !_ipcManager.PetNames.APIAvailable)
-        {
-            missingPluginsForData.Add("PetNicknames");
-            warning.ShowPetNicknamesWarning = true;
+            missingPluginsForData.Add(descriptor.PluginName);
+            warning.ShownWarnings |= triggerTypes;
         }
 
         if (missingPluginsForData.Any())

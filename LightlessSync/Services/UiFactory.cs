@@ -63,7 +63,11 @@ public class UiFactory
         _imageAssets = imageAssets;
     }
 
-    public PostingDetailUi CreatePostingDetailUi(PostingDto posting)
+    public PostingDetailUi CreatePostingDetailUi(
+        PostingDto posting,
+        bool isPreview = false,
+        ImageAsset? imageOverride = null,
+        ImageAsset? bannerOverride = null)
     {
         return new PostingDetailUi(
             _loggerFactory.CreateLogger<PostingDetailUi>(),
@@ -74,8 +78,12 @@ public class UiFactory
             _communityBoardManager,
             _imageAssets,
             _pairUiService,
+            _dalamudUtilService,
             _lifestreamIpc,
             posting,
+            isPreview,
+            imageOverride,
+            bannerOverride,
             _performanceCollectorService);
     }
 

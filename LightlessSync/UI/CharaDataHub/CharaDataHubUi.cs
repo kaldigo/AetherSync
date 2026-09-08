@@ -290,6 +290,8 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         }
         _comboHybridUsedLastFrame = false;
 
+        var dataApplicationTask = _charaDataManager.DataApplicationTask;
+        var dataApplicationActive = dataApplicationTask is { IsCompleted: false };
         _disableUI = !(_charaDataManager.UiBlockingComputation?.IsCompleted ?? true);
         if (DateTime.UtcNow.Subtract(_lastFavoriteUpdateTime).TotalSeconds > 2)
         {
@@ -310,7 +312,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
 
         DisableUI(() =>
         {
-            if (_charaDataManager.DataApplicationTask != null)
+            if (dataApplicationActive)
             {
                 ImGui.AlignTextToFramePadding();
                 ImGui.TextUnformatted("Applying Data to Actor");
@@ -320,15 +322,20 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                     _charaDataManager.CancelDataApplication();
                 }
             }
-            if (!string.IsNullOrEmpty(_charaDataManager.DataApplicationProgress))
+            if (dataApplicationActive && !string.IsNullOrEmpty(_charaDataManager.DataApplicationProgress))
             {
                 UiSharedService.ColorTextWrapped(_charaDataManager.DataApplicationProgress, UIColors.Get("LightlessYellow"));
             }
-            if (_charaDataManager.DataApplicationTask != null)
+            if (dataApplicationActive)
             {
                 UiSharedService.ColorTextWrapped("WARNING: During the data application avoid interacting with this actor to prevent potential crashes.", ImGuiColors.DalamudRed);
                 ImGuiHelpers.ScaledDummy(5);
                 ImGui.Separator();
+            }
+            else if (dataApplicationTask is { IsFaulted: true })
+            {
+                _ = dataApplicationTask.Exception;
+                UiSharedService.ColorTextWrapped("Failed to apply character data. See /xllog for details.", UIColors.Get("DimRed"));
             }
         });
 
@@ -484,7 +491,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
     }
 
     /// <summary>
-    /// Draws the controls related to GPose actors, allowing users to select a GPose target, see which characters in GPose are currently handled by Lightless Sync and apply or revert data to them.
+    /// Draws the controls related to GPose actors, allowing users to select a GPose target, see which characters in GPose are currently handled by Lightless and apply or revert data to them.
     /// </summary>
     private void DrawGposeControls()
     {
@@ -597,6 +604,22 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         UiSharedService.Tab("DataApplicationTabs", dataAppOptions, ref _selectedDataApplicationTab);
 
         ImGuiHelpers.ScaledDummy(4f);
+
+        if (_selectedDataApplicationTab != DataApplicationTab.FromMcdf)
+        {
+            bool releaseMcdoCollection = _configService.Current.ReleaseMcdoCollectionAfterApply;
+            if (ImGui.Checkbox("Use actor's Penumbra collection after applying MCDO", ref releaseMcdoCollection))
+            {
+                _configService.Current.ReleaseMcdoCollectionAfterApply = releaseMcdoCollection;
+                _configService.Save();
+            }
+            UiSharedService.AttachToolTip(
+                "Allows the actor's assigned Penumbra collection and custom animations to work after the MCDO appearance is loaded."
+                + UiSharedService.TooltipSeparator
+                + "A later redraw can remove the loaded MCDO appearance. Disable this to keep Lightless's temporary collection assigned instead.");
+
+            ImGuiHelpers.ScaledDummy(4f);
+        }
 
         switch (_selectedDataApplicationTab)
         {
@@ -732,8 +755,12 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                                     + "To download a code the code requires correct access permissions to be set by the owner. If getting info from the code fails, contact the owner to make sure they set their Access Permissions for the code correctly.");
 
                     ImGuiHelpers.ScaledDummy(5);
-                    ImGui.InputTextWithHint("##importCode", "Enter Data Code", ref _importCode, 100);
-                    using (ImRaii.Disabled(string.IsNullOrEmpty(_importCode)))
+                    var metadataDownloadPending = _charaDataManager.DownloadMetaInfoTask is { IsCompleted: false };
+                    using (ImRaii.Disabled(metadataDownloadPending))
+                    {
+                        ImGui.InputTextWithHint("##importCode", "Enter Data Code", ref _importCode, 100);
+                    }
+                    using (ImRaii.Disabled(string.IsNullOrEmpty(_importCode) || metadataDownloadPending))
                     {
                         if (_uiSharedService.IconTextButton(FontAwesomeIcon.ArrowCircleDown, "Get Info from Code"))
                         {
@@ -760,13 +787,19 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                     DrawAddOrRemoveFavorite(_charaDataManager.LastDownloadedMetaInfo);
 
                     ImGui.NewLine();
-                    if (!_charaDataManager.DownloadMetaInfoTask?.IsCompleted ?? false)
+                    var downloadMetaInfoTask = _charaDataManager.DownloadMetaInfoTask;
+                    if (downloadMetaInfoTask is { IsCompleted: false })
                     {
                         UiSharedService.ColorTextWrapped("Downloading meta info. Please wait.", UIColors.Get("LightlessYellow"));
                     }
-                    if ((_charaDataManager.DownloadMetaInfoTask?.IsCompleted ?? false) && !_charaDataManager.DownloadMetaInfoTask.Result.Success)
+                    else if (downloadMetaInfoTask is { IsCompletedSuccessfully: true } && !downloadMetaInfoTask.Result.Success)
                     {
-                        UiSharedService.ColorTextWrapped(_charaDataManager.DownloadMetaInfoTask.Result.Result, ImGuiColors.DalamudRed);
+                        UiSharedService.ColorTextWrapped(downloadMetaInfoTask.Result.Result, UIColors.Get("DimRed"));
+                    }
+                    else if (downloadMetaInfoTask is { IsCompleted: true })
+                    {
+                        _ = downloadMetaInfoTask.Exception;
+                        UiSharedService.ColorTextWrapped("Failed to download character data metadata.", UIColors.Get("DimRed"));
                     }
 
                     using (ImRaii.Disabled(_charaDataManager.LastDownloadedMetaInfo == null))
@@ -917,19 +950,19 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                             }, 1, Directory.Exists(_configService.Current.LastSavedCharaDataLocation) ? _configService.Current.LastSavedCharaDataLocation : null);
                         }
                         UiSharedService.AttachToolTip("Load MCDF Metadata into memory");
-                        if ((_charaDataManager.LoadedMcdfHeader?.IsCompleted ?? false))
+                        if (_charaDataManager.LoadedMcdfHeader is { IsCompletedSuccessfully: true } loadedMcdfHeader)
                         {
                             ImGui.TextUnformatted("Loaded file");
                             ImGui.SameLine(200);
-                            UiSharedService.TextWrapped(_charaDataManager.LoadedMcdfHeader.Result.LoadedFile.FilePath);
+                            UiSharedService.TextWrapped(loadedMcdfHeader.Result.LoadedFile.FilePath);
                             ImGui.Text("Description");
                             ImGui.SameLine(200);
-                            UiSharedService.TextWrapped(_charaDataManager.LoadedMcdfHeader.Result.LoadedFile.CharaFileData.Description);
+                            UiSharedService.TextWrapped(loadedMcdfHeader.Result.LoadedFile.CharaFileData.Description);
 
                             ImGuiHelpers.ScaledDummy(5);
 
                             bool releaseMcdfCollection = _configService.Current.ReleaseMcdfCollectionAfterApply;
-                            if (ImGui.Checkbox("Use actor's Penumbra collection after applying", ref releaseMcdfCollection))
+                            if (ImGui.Checkbox("Use actor's Penumbra collection after applying MCDF", ref releaseMcdfCollection))
                             {
                                 _configService.Current.ReleaseMcdfCollectionAfterApply = releaseMcdfCollection;
                                 _configService.Save();
@@ -961,7 +994,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                         if ((_charaDataManager.LoadedMcdfHeader?.IsFaulted ?? false) || (_charaDataManager.McdfApplicationTask?.IsFaulted ?? false))
                         {
                             UiSharedService.ColorTextWrapped("Failure to read MCDF file. MCDF file is possibly corrupt. Re-export the MCDF file and try again.",
-                                ImGuiColors.DalamudRed);
+                                UIColors.Get("DimRed"));
                             UiSharedService.ColorTextWrapped("Note: if this is your MCDF, try redrawing yourself, wait and re-export the file. " +
                                 "If you received it from someone else have them do the same.", UIColors.Get("LightlessYellow"));
                         }

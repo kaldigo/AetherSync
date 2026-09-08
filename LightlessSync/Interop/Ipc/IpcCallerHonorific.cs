@@ -1,200 +1,116 @@
-﻿using Dalamud.Plugin;
+﻿using System.Text;
+using Dalamud.Plugin;
 using Dalamud.Plugin.Ipc;
+using LightlessSync.API.Data.Enum;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
-using System.Text;
 
 namespace LightlessSync.Interop.Ipc;
 
-public sealed class IpcCallerHonorific : IpcServiceBase
+public sealed class IpcCallerHonorific : IpcServiceBase, IHonorificCharacterIpc
 {
-    private static readonly IpcServiceDescriptor HonorificDescriptor = new("Honorific", "Honorific", new Version(0, 0, 0, 0));
-
     private readonly ICallGateSubscriber<(uint major, uint minor)> _honorificApiVersion;
     private readonly ICallGateSubscriber<int, object> _honorificClearCharacterTitle;
-    private readonly ICallGateSubscriber<object> _honorificDisposing;
     private readonly ICallGateSubscriber<string> _honorificGetLocalCharacterTitle;
-    private readonly ICallGateSubscriber<string, object> _honorificLocalCharacterTitleChanged;
-    private readonly ICallGateSubscriber<object> _honorificReady;
     private readonly ICallGateSubscriber<int, string, object> _honorificSetCharacterTitle;
-    private readonly ILogger<IpcCallerHonorific> _logger;
-    private readonly LightlessMediator _lightlessMediator;
     private readonly DalamudUtilService _dalamudUtil;
-    private int _localTitleChangeVersion;
 
     public IpcCallerHonorific(ILogger<IpcCallerHonorific> logger, IDalamudPluginInterface pi, DalamudUtilService dalamudUtil,
-        LightlessMediator lightlessMediator) : base(logger, lightlessMediator, pi, HonorificDescriptor)
+        LightlessMediator lightlessMediator) : base(logger, lightlessMediator, pi,
+        new IpcServiceDescriptor("Honorific", "Honorific", new Version(0, 0, 0, 0)))
     {
-        _logger = logger;
-        _lightlessMediator = lightlessMediator;
         _dalamudUtil = dalamudUtil;
         _honorificApiVersion = pi.GetIpcSubscriber<(uint, uint)>("Honorific.ApiVersion");
         _honorificGetLocalCharacterTitle = pi.GetIpcSubscriber<string>("Honorific.GetLocalCharacterTitle");
         _honorificClearCharacterTitle = pi.GetIpcSubscriber<int, object>("Honorific.ClearCharacterTitle");
         _honorificSetCharacterTitle = pi.GetIpcSubscriber<int, string, object>("Honorific.SetCharacterTitle");
-        _honorificLocalCharacterTitleChanged = pi.GetIpcSubscriber<string, object>("Honorific.LocalCharacterTitleChanged");
-        _honorificDisposing = pi.GetIpcSubscriber<object>("Honorific.Disposing");
-        _honorificReady = pi.GetIpcSubscriber<object>("Honorific.Ready");
-
-        _honorificLocalCharacterTitleChanged.Subscribe(OnHonorificLocalCharacterTitleChanged);
-        _honorificDisposing.Subscribe(OnHonorificDisposing);
-        _honorificReady.Subscribe(OnHonorificReady);
+        SubscribeIpc(pi.GetIpcSubscriber<string, object>("Honorific.LocalCharacterTitleChanged"),
+            OnHonorificLocalCharacterTitleChanged);
+        SubscribeIpc(pi.GetIpcSubscriber<object>("Honorific.Disposing"), OnHonorificDisposing);
+        SubscribeIpc(pi.GetIpcSubscriber<object>("Honorific.Ready"), OnHonorificReady);
 
         CheckAPI();
     }
-    protected override void Dispose(bool disposing)
+
+    ValueTask<string> IHonorificCharacterIpc.CaptureTitleAsync(CancellationToken cancellationToken)
     {
-        base.Dispose(disposing);
-        if (!disposing)
+        return new ValueTask<string>(CaptureAuthoritativeAsync(() =>
+                _dalamudUtil.RunOnFrameworkThread(() => EncodeTitleJson(_honorificGetLocalCharacterTitle.InvokeFunc())))
+            .WaitAsync(cancellationToken));
+    }
+
+    bool IHonorificCharacterIpc.TryApplyOnFrameworkThread(int objectIndex, string honorificDataB64)
+    {
+        return CallIpcOr(() =>
         {
-            return;
-        }
-
-        Interlocked.Increment(ref _localTitleChangeVersion);
-        _honorificLocalCharacterTitleChanged.Unsubscribe(OnHonorificLocalCharacterTitleChanged);
-        _honorificDisposing.Unsubscribe(OnHonorificDisposing);
-        _honorificReady.Unsubscribe(OnHonorificReady);
-    }
-
-    public async Task ClearTitleAsync(nint character, CancellationToken cancellationToken = default)
-    {
-        if (!APIAvailable) return;
-        await _dalamudUtil.RunOnFrameworkThread(
-            () => ClearTitleOnFrameworkThread(character),
-            cancellationToken).ConfigureAwait(false);
-    }
-
-    public async Task<string> GetTitle()
-    {
-        if (!APIAvailable) return string.Empty;
-        return await _dalamudUtil
-            .RunOnFrameworkThread(() => EncodeTitleJson(_honorificGetLocalCharacterTitle.InvokeFunc()))
-            .ConfigureAwait(false);
-    }
-
-    public async Task SetTitleAsync(IntPtr character, string honorificDataB64)
-    {
-        if (!APIAvailable) return;
-        await _dalamudUtil.RunOnFrameworkThread(() => SetTitleOnFrameworkThread(character, honorificDataB64)).ConfigureAwait(false);
-    }
-
-    internal void SetTitleOnFrameworkThread(IntPtr character, string honorificDataB64)
-    {
-        if (!APIAvailable) return;
-
-        _logger.LogTrace("Applying Honorific data to {chara}", character.ToString("X"));
-        try
-        {
-            if (!IpcTargetResolver.TryGetRemotePlayerObjectIndex(_dalamudUtil, _logger, character, "Honorific", "apply", out var objectIndex))
-                return;
-
-            string honorificData = string.IsNullOrEmpty(honorificDataB64) ? string.Empty : Encoding.UTF8.GetString(Convert.FromBase64String(honorificDataB64));
-            if (string.IsNullOrEmpty(honorificData))
+            _dalamudUtil.EnsureIsOnFramework();
+            Logger.LogTrace("Applying Honorific data for object index {objectIndex}", objectIndex);
+            var honorificData = Encoding.UTF8.GetString(Convert.FromBase64String(honorificDataB64));
+            if (honorificData.Length == 0)
             {
-                _honorificClearCharacterTitle!.InvokeAction(objectIndex);
+                _honorificClearCharacterTitle.InvokeAction(objectIndex);
             }
             else
             {
-                _honorificSetCharacterTitle!.InvokeAction(objectIndex, honorificData);
+                _honorificSetCharacterTitle.InvokeAction(objectIndex, honorificData);
             }
-        }
-        catch (Exception e)
-        {
-            _logger.LogWarning(e, "Could not apply Honorific data");
-        }
+
+            return true;
+        }, false, "Could not apply Honorific data");
     }
 
-    private void ClearTitleOnFrameworkThread(IntPtr character)
+    bool IHonorificCharacterIpc.TryClearOnFrameworkThread(int objectIndex)
     {
-        if (!APIAvailable) return;
-        if (!IpcTargetResolver.TryGetRemotePlayerObjectIndex(_dalamudUtil, _logger, character, "Honorific", "clear", out var objectIndex))
-            return;
-
-        _logger.LogTrace("Honorific removing for {addr}", character.ToString("X"));
-        _honorificClearCharacterTitle!.InvokeAction(objectIndex);
+        return CallIpcOr(() =>
+        {
+            _dalamudUtil.EnsureIsOnFramework();
+            Logger.LogTrace("Honorific removing for object index {objectIndex}", objectIndex);
+            _honorificClearCharacterTitle.InvokeAction(objectIndex);
+            return true;
+        }, false, "Could not clear Honorific data");
     }
 
     protected override IpcConnectionState EvaluateState()
     {
-        var state = base.EvaluateState();
-        if (state != IpcConnectionState.Available)
-        {
-            return state;
-        }
-
-        try
-        {
-            return _honorificApiVersion.InvokeFunc() is { Item1: 3, Item2: >= 1 }
+        return EvaluateAvailableState(() => _honorificApiVersion.InvokeFunc() is { Item1: 3, Item2: >= 1 }
                 ? IpcConnectionState.Available
-                : IpcConnectionState.VersionMismatch;
-        }
-        catch (Exception ex)
+                : IpcConnectionState.VersionMismatch);
+    }
+
+    protected override void OnConnectionStateChanged(IpcConnectionState previous, IpcConnectionState current)
+    {
+        base.OnConnectionStateChanged(previous, current);
+        if (current == IpcConnectionState.Available)
         {
-            _logger.LogDebug(ex, "Failed to query Honorific API version");
-            return IpcConnectionState.Error;
+            Mediator.Publish(new CharacterIntegrationReadyMessage(PairChangeType.Honorific));
+        }
+        else if (CharacterIntegrationIpcState.IsMissingOrDisabled(current))
+        {
+            Mediator.Publish(new CharacterIntegrationDisabledMessage(PairChangeType.Honorific));
         }
     }
 
     private void OnHonorificDisposing()
     {
-        Interlocked.Increment(ref _localTitleChangeVersion);
         SetConnectionState(IpcConnectionState.NotReady);
-        _logger.LogTrace("Honorific disposing; clearing local title");
-        _lightlessMediator.Publish(new HonorificMessage(string.Empty));
+        Logger.LogTrace("Honorific disposing; clearing the local title");
+        Mediator.Publish(new CharacterIntegrationDisabledMessage(PairChangeType.Honorific));
     }
 
     private void OnHonorificLocalCharacterTitleChanged(string titleJson)
     {
-        Interlocked.Increment(ref _localTitleChangeVersion);
-        _lightlessMediator.Publish(new HonorificMessage(EncodeTitleJson(titleJson)));
+        Mediator.Publish(new HonorificMessage(EncodeTitleJson(titleJson)));
     }
 
     private void OnHonorificReady()
     {
         CheckAPI();
-        _lightlessMediator.Publish(new HonorificReadyMessage());
-        _ = PublishCurrentLocalTitleAsync();
-    }
-
-    private async Task PublishCurrentLocalTitleAsync()
-    {
-        try
-        {
-            var version = Interlocked.Increment(ref _localTitleChangeVersion);
-            string? titleData = await GetCurrentLocalTitleDataIfPlayerPresentAsync().ConfigureAwait(false);
-            if (titleData is null || version != Volatile.Read(ref _localTitleChangeVersion))
-            {
-                return;
-            }
-
-            _lightlessMediator.Publish(new HonorificMessage(titleData));
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "Could not refresh Honorific local title");
-        }
-    }
-
-    private async Task<string?> GetCurrentLocalTitleDataIfPlayerPresentAsync()
-    {
-        if (!APIAvailable)
-        {
-            return null;
-        }
-
-        return await _dalamudUtil.RunOnFrameworkThread<string?>(() =>
-        {
-            if (!_dalamudUtil.GetIsPlayerPresent())
-            {
-                return null;
-            }
-
-            return EncodeTitleJson(_honorificGetLocalCharacterTitle.InvokeFunc());
-        }).ConfigureAwait(false);
     }
 
     private static string EncodeTitleJson(string titleJson)
-        => string.IsNullOrEmpty(titleJson) ? string.Empty : Convert.ToBase64String(Encoding.UTF8.GetBytes(titleJson));
+    {
+        return Convert.ToBase64String(Encoding.UTF8.GetBytes(titleJson));
+    }
 }

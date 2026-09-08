@@ -139,7 +139,7 @@ public sealed class LightFinderPanel
             lightFinderDisabled,
             buttonSize))
         {
-            _ = _lightFinderService.ToggleBroadcastAsync();
+            _lightFinderService.ToggleBroadcast();
         }
 
         if (lightFinderDisabled)
@@ -172,16 +172,50 @@ public sealed class LightFinderPanel
     private void DrawSyncshellBroadcastButton()
     {
         var selectedGid = _configService.Current.SelectedFinderSyncshell;
+        var broadcastState = _lightFinderService.State;
+        var desired = broadcastState.Desired;
+        var automatic = broadcastState.Automatic;
+        var estateOwnsBroadcast = automatic is not null;
+        var currentSyncshellGid = broadcastState.Current.Enabled
+            ? broadcastState.Current.ActiveGid
+            : null;
+        var syncshellTransitioning = !estateOwnsBroadcast
+            && !broadcastState.IsSettled
+            && (currentSyncshellGid is not null || desired.Gid is not null);
+        var estateControlsTarget = estateOwnsBroadcast
+            && desired is { Enabled: true, Gid: not null };
+        var estateBroadcastActive = estateControlsTarget
+            && broadcastState.IsSettled;
+        var estateTakeoverReady = broadcastState.Current.Known;
+        var displayedGid = estateOwnsBroadcast
+            ? automatic!.Gid
+            : syncshellTransitioning ? desired.Gid ?? currentSyncshellGid : selectedGid;
         var options = _syncshellService.Options;
         var hasAvailableSyncshell = options.Any(option => option.Gid is not null && option.Available);
-        var selectedOption = options.FirstOrDefault(option =>
+        var displayedOption = options.FirstOrDefault(option =>
+            string.Equals(option.Gid, displayedGid, StringComparison.Ordinal));
+        var configuredOption = options.FirstOrDefault(option =>
             string.Equals(option.Gid, selectedGid, StringComparison.Ordinal));
-        var selectedAvailable = selectedOption.Gid is not null && selectedOption.Available;
-        var enabled = _configService.Current.SyncshellFinderEnabled;
-        var broadcastDisabled = !enabled && !selectedAvailable;
-        var label = selectedAvailable
-            ? $"Broadcast: {selectedOption.Label}"
-            : hasAvailableSyncshell ? "Choose Syncshell" : "No Syncshell Available";
+        var displayedAvailable = displayedOption.Gid is not null && displayedOption.Available;
+        var configuredAvailable = configuredOption.Gid is not null && configuredOption.Available;
+        var configuredEnabled = _configService.Current.SyncshellFinderEnabled;
+        var enabled = estateOwnsBroadcast
+            ? estateBroadcastActive
+            : currentSyncshellGid is not null || configuredEnabled;
+        var broadcastDisabled = estateOwnsBroadcast
+            ? !estateTakeoverReady
+            : syncshellTransitioning || (!configuredEnabled && !configuredAvailable);
+        var label = displayedAvailable
+            ? $"Broadcast: {displayedOption.Label}"
+            : estateOwnsBroadcast || syncshellTransitioning
+                ? $"Broadcast: {displayedGid}"
+                : hasAvailableSyncshell ? "Choose Syncshell" : "No Syncshell Available";
+        var state = estateBroadcastActive
+            ? "AUTO (ESTATE)"
+            : estateOwnsBroadcast ? "AUTO..."
+            : syncshellTransitioning
+                ? desired.Gid is null ? "STOPPING..." : "UPDATING..."
+            : broadcastDisabled ? (hasAvailableSyncshell ? "SET UP" : "--") : null;
         if (DrawFeatureButton(
             "syncshell_broadcast",
             FontAwesomeIcon.BroadcastTower,
@@ -189,15 +223,40 @@ public sealed class LightFinderPanel
             enabled,
             broadcastDisabled,
             new Vector2(ImGui.GetContentRegionAvail().X, 32f * ImGuiHelpers.GlobalScale),
-            broadcastDisabled ? (hasAvailableSyncshell ? "SET UP" : "--") : null))
+            state))
         {
-            _syncshellService.SetBroadcastingEnabled(!enabled);
+            if (estateOwnsBroadcast)
+            {
+                _syncshellService.SetBroadcastingEnabled(false);
+                _lightFinderService.TakeManualControl();
+            }
+            else
+            {
+                _syncshellService.SetBroadcastingEnabled(!configuredEnabled);
+            }
         }
-        if (selectedAvailable)
+        if (estateOwnsBroadcast)
         {
-            UiSharedService.AttachToolTip($"Enable or disable broadcasting for {selectedOption.Label}. Use settings below to change the Syncshell.");
+            var shellName = displayedAvailable ? displayedOption.Label : displayedGid ?? "the estate Syncshell";
+            UiSharedService.AttachToolTip(
+                !estateTakeoverReady
+                    ? "Waiting for the current Lightfinder state before manual control is available."
+                    : estateBroadcastActive
+                    ? $"Automatically broadcasting {shellName} for the registered estate. Click to take manual control and stop Syncshell broadcasting."
+                    : $"Reconciling automatic estate broadcast {shellName}. Click to take manual control instead.");
         }
-        else if (enabled)
+        else if (syncshellTransitioning)
+        {
+            var shellName = displayedAvailable ? displayedOption.Label : displayedGid ?? "the current Syncshell";
+            UiSharedService.AttachToolTip(desired.Gid is null
+                ? $"Stopping the automatic {shellName} broadcast and retrying if needed."
+                : $"Updating the current {shellName} broadcast and retrying if needed.");
+        }
+        else if (configuredAvailable)
+        {
+            UiSharedService.AttachToolTip($"Enable or disable broadcasting for {configuredOption.Label}. Use settings below to change the Syncshell.");
+        }
+        else if (configuredEnabled)
         {
             UiSharedService.AttachToolTip("The selected Syncshell is unavailable. Disable broadcasting or use settings below to choose another.");
         }
@@ -357,20 +416,23 @@ public sealed class LightFinderPanel
 
         var enabled = _configService.Current.SyncshellFinderEnabled;
         var selectedGid = _configService.Current.SelectedFinderSyncshell;
+        var estateControlsTarget = _lightFinderService.State.Automatic is not null;
         var selectedAvailable = _syncshellService.Options.Any(option =>
             option.Gid is not null
             && option.Available
             && string.Equals(option.Gid, selectedGid, StringComparison.Ordinal));
-        using (ImRaii.Disabled(!enabled && !selectedAvailable))
+        using (ImRaii.Disabled(estateControlsTarget || (!enabled && !selectedAvailable)))
         {
             if (UiSharedService.ToggleSwitch("Enable Syncshell broadcasting", ref enabled))
             {
                 _syncshellService.SetBroadcastingEnabled(enabled);
             }
         }
-        UiSharedService.AttachToolTip(selectedAvailable
-            ? "Advertise the selected Syncshell to nearby Lightfinder users."
-            : "Select an available Syncshell below before enabling broadcasting.");
+        UiSharedService.AttachToolTip(estateControlsTarget
+            ? "The matched estate currently controls Syncshell broadcasting. Use the main Broadcast row to take manual control."
+            : selectedAvailable
+                ? "Advertise the selected Syncshell to nearby Lightfinder users."
+                : "Select an available Syncshell below before enabling broadcasting.");
 
         ImGuiHelpers.ScaledDummy(4f);
         ImGui.TextColored(ImGuiColors.DalamudGrey, "Syncshell to broadcast");

@@ -8,6 +8,7 @@ using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Events;
+using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.PairProcessing;
 using LightlessSync.Services.ServerConfiguration;
@@ -57,6 +58,8 @@ public sealed class SettingsContext
     public required IDalamudPluginInterface PluginInterface { get; init; }
     public required CacheMonitor CacheMonitor { get; init; }
     public required DalamudUtilService DalamudUtilService { get; init; }
+    public required EstateBroadcastCoordinator EstateBroadcastCoordinator { get; init; }
+    public required LightFinderSyncshellService LightFinderSyncshellService { get; init; }
     public required HttpClient HttpClient { get; init; }
     public required NameplateService NameplateService { get; init; }
     public required ActorObjectService ActorObjectService { get; init; }

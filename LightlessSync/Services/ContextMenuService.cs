@@ -19,7 +19,6 @@ namespace LightlessSync.Services;
 internal class ContextMenuService : IHostedService
 {
     private readonly IContextMenu _contextMenu;
-    private readonly IChatGui _chatGui;
     private readonly IDalamudPluginInterface _pluginInterface;
     private readonly ILogger<ContextMenuService> _logger;
     private readonly DalamudUtilService _dalamudUtil;
@@ -48,8 +47,7 @@ internal class ContextMenuService : IHostedService
         LightFinderScannerService broadcastScannerService,
         LightFinderService broadcastService,
         LightlessProfileManager lightlessProfileManager,
-        LightlessMediator mediator,
-        IChatGui chatGui)
+        LightlessMediator mediator)
     {
         _contextMenu = contextMenu;
         _pluginInterface = pluginInterface;
@@ -64,7 +62,6 @@ internal class ContextMenuService : IHostedService
         _broadcastService = broadcastService;
         _lightlessProfileManager = lightlessProfileManager;
         _mediator = mediator;
-        _chatGui = chatGui;
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
@@ -213,18 +210,6 @@ internal class ContextMenuService : IHostedService
             .Select(p => p.Ident)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-    private void NotifyInChat(string message, NotificationType type = NotificationType.Info)
-    {
-        if (!_configService.Current.UseLightlessNotifications || (_configService.Current.LightlessPairRequestNotification == NotificationLocation.Chat || _configService.Current.LightlessPairRequestNotification == NotificationLocation.ChatAndLightlessUi))
-        {
-            var chatMsg = $"[Lightless] {message}";
-            if (type == NotificationType.Error)
-                _chatGui.PrintError(chatMsg);
-            else
-                _chatGui.Print(chatMsg);
-        }
-    }
-
     private async Task HandleSelection(IMenuArgs args)
     {
         if (args.Target is not MenuTargetDefault target)
@@ -253,8 +238,11 @@ internal class ContextMenuService : IHostedService
                 _pairRequestService.RemoveRequest(receiverCid);
             }
 
-            // Notify in chat when NotificationService is disabled
-            NotifyInChat($"Pair request sent to {target.TargetName}@{target.TargetHomeWorld.Value.Name}.", NotificationType.Info);
+            _mediator.Publish(new NotificationMessage(
+                "Pair request sent",
+                $"Sent a direct pair request to {target.TargetName}@{target.TargetHomeWorld.Value.Name}.",
+                NotificationType.PairRequest,
+                TimeSpan.FromSeconds(5)));
         }
         catch (Exception ex)
         {
@@ -279,14 +267,14 @@ internal class ContextMenuService : IHostedService
             return;
         }
 
-        var result = await _lightlessProfileManager.GetLightfinderProfileAsync(hashedCid).ConfigureAwait(false);
-        if (result == null)
+        var profileUser = await _lightlessProfileManager.LoadLightfinderProfileAsync(hashedCid).ConfigureAwait(false);
+        if (profileUser is null)
         {
             Notify("Profile unavailable", "Unable to load Lightless profile for that player.", NotificationType.Error, 6);
             return;
         }
 
-        _mediator.Publish(new OpenLightfinderProfileMessage(result.Value.User, result.Value.ProfileData, hashedCid));
+        _mediator.Publish(new ProfileOpenRequestedMessage(profileUser, LightfinderCid: hashedCid));
     }
 
     private void Notify(string title, string message, NotificationType type, double durationSeconds)

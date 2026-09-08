@@ -8,61 +8,848 @@ using LightlessSync.UI;
 using LightlessSync.UI.Models;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI;
+using LightlessSync.WebAPI.SignalR;
+using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using System.Threading.Channels;
 
 namespace LightlessSync.Services.LightFinder;
-public class LightFinderService : IHostedService, IMediatorSubscriber
+
+public sealed record LightFinderBroadcastTarget
 {
+    private LightFinderBroadcastTarget(bool enabled, string? gid)
+    {
+        Enabled = enabled;
+        Gid = enabled && !string.IsNullOrWhiteSpace(gid) ? gid.Trim() : null;
+    }
+
+    public bool Enabled { get; }
+    public string? Gid { get; }
+
+    public static LightFinderBroadcastTarget Create(bool enabled, string? gid = null) => new(enabled, gid);
+    public static LightFinderBroadcastTarget Disabled { get; } = new(enabled: false, gid: null);
+}
+
+public sealed record LightFinderBroadcastSnapshot(
+    bool Known,
+    bool Enabled,
+    string? ActiveGid,
+    DateTimeOffset? ExpiresAt)
+{
+    public static LightFinderBroadcastSnapshot Unknown { get; } = new(
+        Known: false,
+        Enabled: false,
+        ActiveGid: null,
+        ExpiresAt: null);
+}
+
+/// <summary>
+/// One snapshot of Lightfinder state. Current is the state observed from the server.
+/// Manual is whatever the user's manual config is. Automatic comes from the estate
+/// registration and auto-broadcast system. LocationResultsReady is set to true
+/// whenever the location resolver finally figures out where we are. (Until that
+/// happens, we don't know whether we should be broadcasting an auto-registered
+/// shell or not.)
+/// </summary>
+public sealed record LightFinderBroadcastState(
+    LightFinderBroadcastSnapshot Current,
+    LightFinderBroadcastTarget Manual,
+    LightFinderBroadcastTarget? Automatic,
+    bool LocationResultsReady,
+    bool Connected,
+    string? LastError)
+{
+    public static LightFinderBroadcastState Initial { get; } = new(
+        LightFinderBroadcastSnapshot.Unknown,
+        Manual: LightFinderBroadcastTarget.Disabled,
+        Automatic: null,
+        LocationResultsReady: false,
+        Connected: false,
+        LastError: null);
+
+    public LightFinderBroadcastTarget Desired => Automatic ?? Manual;
+
+    public bool IsSettled => LocationResultsReady
+        && Current.Known
+        && Desired.Enabled == Current.Enabled
+        && (!Desired.Enabled || string.Equals(Desired.Gid, Current.ActiveGid, StringComparison.Ordinal));
+}
+
+/// <summary>
+/// Owns the Lightfinder broadcast state. Operates on a desired/current model.
+/// Methods update the desired state, and the service worker here drives
+/// the server to the desired state. Survives API disconnect/reconnect and such.
+///
+/// The actor loop works on a scheduled-wakeup system, where scheduling a wakeup
+/// can pull in the deadline for the next wakeup (but not exceed it). Various methods
+/// decide to wake up the actor later. Consequently, every method can also be woken up
+/// before it actually asked, so they all need to handle that as well (it's not hard).
+/// The alternative was much more complicated.
+/// </summary>
+public sealed class LightFinderService : IHostedService, IMediatorSubscriber
+{
+    private static readonly TimeSpan DisableCooldown = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan AutoRefreshGracePeriod = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan PeriodicReconcileInterval = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(5);
+
     private readonly ILogger<LightFinderService> _logger;
     private readonly ApiController _apiController;
-    private readonly LightlessMediator _mediator;
     private readonly LightlessConfigService _config;
     private readonly DalamudUtilService _dalamudUtil;
-    private CancellationTokenSource? _lightfinderCancelTokens;
-    private Action? _connectedHandler;
-    private int _tickWorkerRunning;
-    public LightlessMediator Mediator => _mediator;
+    private readonly Channel<ServiceCommand> _commands = Channel.CreateUnbounded<ServiceCommand>(
+        new UnboundedChannelOptions
+        {
+            SingleReader = true,
+            SingleWriter = false,
+            AllowSynchronousContinuations = false,
+        });
 
-    public bool IsLightFinderAvailable { get; private set; } = false;
+    private CancellationTokenSource? _hostCts;
+    private Task? _workerTask;
+    private LightFinderBroadcastState _state;
+    private long _lastForcedDisableUtcTicks;
 
-    public bool IsBroadcasting => _config.Current.BroadcastEnabled;
-    private bool _syncedOnStartup = false;
-    private bool _waitingForTtlFetch = false;
-    private TimeSpan? _remainingTtl = null;
-    private DateTime _lastTtlCheck = DateTime.MinValue;
-    private DateTime _lastForcedDisableTime = DateTime.MinValue;
-    private static readonly TimeSpan _disableCooldown = TimeSpan.FromSeconds(5);
-    private static readonly TimeSpan _autoRefreshGracePeriod = TimeSpan.FromMinutes(1);
-    public TimeSpan? RemainingTtl => _remainingTtl;
+    // RunAsync is the only thing that writes to all these fields.
+    private LightFinderBroadcastTarget _manual;
+    private LocationClassification? _locationClassification;
+    private bool _autoRefresh;
+    private ApiConnectionSession? _session;
+    private LightFinderBroadcastSnapshot _current = LightFinderBroadcastSnapshot.Unknown;
+    private string? _lastError;
+    private DateTimeOffset? _nextWakeupAt;
+    private bool _reconcileFailureReported;
+    private LightFinderBroadcastTarget? _pendingToggleNotice;
+    private bool _pendingAutoEnableNotice;
+
+    public LightlessMediator Mediator { get; }
+
+    public LightFinderBroadcastState State => Volatile.Read(ref _state);
+    public bool IsLightFinderAvailable => State.Current.Known;
+    public bool IsBroadcasting => State.Current is { Known: true, Enabled: true };
+
+    public TimeSpan? RemainingTtl
+    {
+        get
+        {
+            var current = State.Current;
+            return current is { Known: true, Enabled: true, ExpiresAt: { } expiry }
+                ? expiry - DateTimeOffset.UtcNow
+                : null;
+        }
+    }
+
     public TimeSpan? RemainingCooldown
     {
         get
         {
-            var elapsed = DateTime.UtcNow - _lastForcedDisableTime;
-            if (elapsed >= _disableCooldown) return null;
-            return _disableCooldown - elapsed;
+            var ticks = Interlocked.Read(ref _lastForcedDisableUtcTicks);
+            if (ticks == 0)
+                return null;
+
+            var remaining = DisableCooldown - (DateTime.UtcNow - new DateTime(ticks, DateTimeKind.Utc));
+            return remaining > TimeSpan.Zero ? remaining : null;
         }
     }
 
-    public LightFinderService(ILogger<LightFinderService> logger, LightlessMediator mediator, LightlessConfigService config, DalamudUtilService dalamudUtil, ApiController apiController)
+    public LightFinderService(
+        ILogger<LightFinderService> logger,
+        LightlessMediator mediator,
+        LightlessConfigService config,
+        DalamudUtilService dalamudUtil,
+        ApiController apiController)
     {
         _logger = logger;
-        _mediator = mediator;
+        Mediator = mediator;
         _config = config;
         _dalamudUtil = dalamudUtil;
         _apiController = apiController;
+        _manual = GetConfiguredBroadcastTarget(_config.Current.BroadcastEnabled);
+        _autoRefresh = _config.Current.LightfinderAutoRefresh;
+        _state = LightFinderBroadcastState.Initial with { Manual = _manual };
     }
 
-    private async Task RequireConnectionAsync(string context, Func<Task> action)
+    public Task StartAsync(CancellationToken cancellationToken)
     {
-        if (!_apiController.IsConnected)
+        var hostCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _hostCts = hostCts;
+        _workerTask = Task.Run(() => RunAsync(hostCts.Token), CancellationToken.None);
+
+        Mediator.Subscribe<DalamudLogoutMessage>(this, _ => Enqueue(new SessionEndedCommand()));
+        Mediator.Subscribe<ActiveServerChangedMessage>(this, _ =>
+            Enqueue(new ServiceChangedCommand()));
+        _config.ConfigSave += QueueConfigurationChanged;
+        _config.ConfigReload += QueueConfigurationChanged;
+        _apiController.SubscribeConnectionSession(QueueConnectionSession);
+        return Task.CompletedTask;
+    }
+
+    public async Task StopAsync(CancellationToken cancellationToken)
+    {
+        _apiController.UnsubscribeConnectionSession(QueueConnectionSession);
+        _config.ConfigSave -= QueueConfigurationChanged;
+        _config.ConfigReload -= QueueConfigurationChanged;
+        Mediator.UnsubscribeAll(this);
+        _commands.Writer.TryComplete();
+
+        var hostCts = _hostCts;
+        _hostCts = null;
+        if (hostCts is not null)
+            await hostCts.CancelAsync().ConfigureAwait(false);
+
+        var workerTask = _workerTask;
+        _workerTask = null;
+        if (workerTask is not null)
         {
-            _logger.LogDebug("{context} skipped, not connected", context);
+            try
+            {
+                await workerTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (
+                cancellationToken.IsCancellationRequested || hostCts?.IsCancellationRequested == true)
+            {
+            }
+        }
+
+        hostCts?.Dispose();
+    }
+
+    /// <summary>Set a new manual layer config.</summary>
+    public void SetManualBroadcastDesired(LightFinderBroadcastTarget target)
+        => Enqueue(new ManualDesiredCommand(target));
+
+    /// <summary>Clears the automatic layer so the manual layer resumes control.</summary>
+    public void TakeManualControl()
+        => Enqueue(new TakeManualControlCommand());
+
+    /// <summary>Replaces the automatic layer with a new target.</summary>
+    public void SetAutomaticSelection(string? gid)
+        => Enqueue(new AutomaticSelectionCommand(
+            string.IsNullOrWhiteSpace(gid)
+                ? null
+                : LightFinderBroadcastTarget.Create(enabled: true, gid)));
+
+    public void ToggleBroadcast()
+        => Enqueue(new ToggleCommand());
+
+    internal async Task<IReadOnlyDictionary<string, BroadcastStatusInfoDto?>?> AreUsersBroadcastingAsync(
+        List<string> hashedCids)
+    {
+        var session = _apiController.ConnectionSession;
+        if (session is null)
+            return null;
+
+        try
+        {
+            var batch = await new LightFinderApiClient(session)
+                .AreUsersBroadcastingAsync(hashedCids, session.Lifetime)
+                .ConfigureAwait(false);
+            if (session.Lifetime.IsCancellationRequested)
+                return null;
+
+            var result = new Dictionary<string, BroadcastStatusInfoDto?>(StringComparer.Ordinal);
+
+            foreach (var (cid, status) in batch?.Results ?? [])
+                result[cid] = status;
+
+            return result;
+        }
+        catch (OperationCanceledException) when (session.Lifetime.IsCancellationRequested)
+        {
+            return null;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to batch check broadcast status");
+            return null;
+        }
+    }
+
+    private abstract record ServiceCommand;
+    private abstract record SessionCommand : ServiceCommand;
+    private sealed record ManualDesiredCommand(LightFinderBroadcastTarget Target) : SessionCommand;
+    private sealed record AutomaticSelectionCommand(LightFinderBroadcastTarget? Automatic) : SessionCommand;
+    private sealed record TakeManualControlCommand : SessionCommand;
+    private sealed record ToggleCommand : SessionCommand;
+    private sealed record SessionEndedCommand : ServiceCommand;
+    private sealed record ConfigurationChangedCommand : ServiceCommand;
+    private sealed record ConnectionSessionCommand(ApiConnectionSession? Session) : ServiceCommand;
+    private sealed record ServiceChangedCommand : ServiceCommand;
+    private sealed record LocationClassification(LightFinderBroadcastTarget? Automatic);
+
+    private void Enqueue(ServiceCommand command)
+    {
+        if (!_commands.Writer.TryWrite(command))
+            _logger.LogDebug("Ignored Lightfinder input after the service stopped: {Command}", command.GetType().Name);
+    }
+
+    private void QueueConfigurationChanged(object? sender, EventArgs args)
+        => Enqueue(new ConfigurationChangedCommand());
+
+    private void QueueConnectionSession(ApiConnectionSession? session)
+        => Enqueue(new ConnectionSessionCommand(session));
+
+    private async Task RunAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (await WaitForWorkAsync(cancellationToken).ConfigureAwait(false))
+            {
+                while (_commands.Reader.TryRead(out var command))
+                {
+                    try
+                    {
+                        Apply(command);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(ex, "Failed to apply Lightfinder input {Command}", command.GetType().Name);
+                    }
+                }
+
+                PublishState();
+                if (WakeupDue())
+                {
+                    _nextWakeupAt = null;
+                    await ReconcileAsync(_session!, cancellationToken).ConfigureAwait(false);
+                    PublishState();
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Lightfinder reconciliation stopped unexpectedly");
+        }
+        finally
+        {
+            _session = null;
+            CommitCurrent(LightFinderBroadcastSnapshot.Unknown);
+            PublishState();
+            _commands.Writer.TryComplete();
+        }
+    }
+
+    private async ValueTask<bool> WaitForWorkAsync(CancellationToken cancellationToken)
+    {
+        var nextDeadline = _session is not null && _dalamudUtil.IsLoggedIn
+            ? _nextWakeupAt
+            : null;
+        if (nextDeadline is null)
+            return await _commands.Reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false);
+
+        var delay = nextDeadline.Value - DateTimeOffset.UtcNow;
+        if (delay <= TimeSpan.Zero)
+            return true;
+
+        using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadlineCts.CancelAfter(delay);
+        try
+        {
+            return await _commands.Reader.WaitToReadAsync(deadlineCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return true;
+        }
+    }
+
+    private bool WakeupDue()
+    {
+        if (_session is null || !_dalamudUtil.IsLoggedIn)
+            return false;
+
+        return _nextWakeupAt is { } deadline && deadline <= DateTimeOffset.UtcNow;
+    }
+
+    /// <summary>
+    /// Requests the actor to be awoken at a later date. Note, if there's an earlier deadline
+    /// already scheduled, this is a no-op. Any caller needs to be aware they could be awoken
+    /// sooner than the requested deadline.
+    /// </summary>
+    private void ScheduleWakeup(DateTimeOffset requested)
+    {
+        if (_session is not null && (_nextWakeupAt is null || requested < _nextWakeupAt))
+            _nextWakeupAt = requested;
+    }
+
+    private void ClearWakeup()
+        => _nextWakeupAt = null;
+
+    private void Apply(ServiceCommand command)
+    {
+        if (command is SessionCommand && !_dalamudUtil.IsLoggedIn)
+            return;
+
+        switch (command)
+        {
+            case ManualDesiredCommand manual:
+                ApplyManualDesired(manual.Target);
+                break;
+            case AutomaticSelectionCommand automatic:
+                ApplyAutomaticSelection(automatic.Automatic);
+                break;
+            case TakeManualControlCommand:
+                ApplyTakeManualControl();
+                break;
+            case ToggleCommand:
+                ApplyToggle();
+                break;
+            case SessionEndedCommand:
+                ApplySessionEnded();
+                break;
+            case ConfigurationChangedCommand:
+                ApplyConfigurationChanged();
+                break;
+            case ConnectionSessionCommand connection:
+                ApplyConnectionSession(connection.Session);
+                break;
+            case ServiceChangedCommand:
+                ApplyServiceChanged();
+                break;
+        }
+    }
+
+    private void ApplyManualDesired(LightFinderBroadcastTarget target)
+    {
+        if (Equals(_manual, target))
+            return;
+
+        _manual = target;
+        PersistManualEnabled(target.Enabled);
+        _pendingToggleNotice = null;
+        _pendingAutoEnableNotice = false;
+        ReconcileNow();
+    }
+
+    private void ApplyAutomaticSelection(LightFinderBroadcastTarget? automatic)
+    {
+        if (automatic is not null && (!automatic.Enabled || string.IsNullOrWhiteSpace(automatic.Gid)))
+            return;
+
+        var classification = new LocationClassification(automatic);
+        if (Equals(classification, _locationClassification))
+            return;
+
+        _pendingToggleNotice = null;
+        if (automatic is not null)
+            _pendingAutoEnableNotice = false;
+        _locationClassification = classification;
+        ReconcileNow();
+    }
+
+    private void ApplyTakeManualControl()
+    {
+        if (_locationClassification is not { Automatic: not null })
+            return;
+
+        _locationClassification = new LocationClassification(Automatic: null);
+        _pendingToggleNotice = null;
+        _pendingAutoEnableNotice = false;
+        ReconcileNow();
+    }
+
+    private void ApplyToggle()
+    {
+        if (!_current.Known)
+        {
+            Mediator.Publish(new NotificationMessage(
+                "Broadcast Unavailable",
+                "Lightfinder is not available on this server.",
+                NotificationType.Error));
             return;
         }
-        await action().ConfigureAwait(false);
+
+        var target = (_locationClassification?.Automatic ?? _manual).Enabled
+            ? LightFinderBroadcastTarget.Disabled
+            : GetConfiguredBroadcastTarget(enabled: true);
+        if (target.Enabled && RemainingCooldown is { } cooldown)
+        {
+            Mediator.Publish(new NotificationMessage(
+                "Broadcast Cooldown",
+                $"Please wait {cooldown.TotalSeconds:F0} seconds before re-enabling broadcast.",
+                NotificationType.Warning));
+            return;
+        }
+
+        if (!target.Enabled)
+            Interlocked.Exchange(ref _lastForcedDisableUtcTicks, DateTime.UtcNow.Ticks);
+
+        _manual = target;
+        PersistManualEnabled(target.Enabled);
+        ClearAutomaticForManualControl();
+        _pendingToggleNotice = target;
+        _pendingAutoEnableNotice = false;
+        ReconcileNow();
+    }
+
+    private void ApplySessionEnded()
+    {
+        _session = null;
+        _manual = LightFinderBroadcastTarget.Disabled;
+        _locationClassification = null;
+        PersistManualEnabled(enabled: false);
+        _pendingToggleNotice = null;
+        _pendingAutoEnableNotice = false;
+        ResetObservedState();
+    }
+
+    private void ApplyConfigurationChanged()
+    {
+        var manual = GetConfiguredBroadcastTarget(_config.Current.BroadcastEnabled);
+        var autoRefresh = _config.Current.LightfinderAutoRefresh;
+        if (Equals(manual, _manual) && autoRefresh == _autoRefresh)
+            return;
+
+        _manual = manual;
+        _autoRefresh = autoRefresh;
+        _pendingToggleNotice = null;
+        _pendingAutoEnableNotice = false;
+        ReconcileNow();
+    }
+
+    private void ApplyServiceChanged()
+    {
+        _session = null;
+        _manual = LightFinderBroadcastTarget.Disabled;
+        _locationClassification = null;
+        PersistManualEnabled(enabled: false);
+        _pendingToggleNotice = null;
+        _pendingAutoEnableNotice = false;
+        ResetObservedState();
+    }
+
+    private void ApplyConnectionSession(ApiConnectionSession? session)
+    {
+        _session = session is not null && _dalamudUtil.IsLoggedIn ? session : null;
+        _locationClassification = null; // estate coordinator will publish again once new session is ready
+        ResetObservedState();
+
+        if (_session is null)
+            return;
+
+        if (_config.Current.LightfinderAutoEnableOnConnect)
+        {
+            _manual = GetConfiguredBroadcastTarget(enabled: true);
+            PersistManualEnabled(enabled: true);
+            _pendingAutoEnableNotice = true;
+        }
+        else
+        {
+            _pendingAutoEnableNotice = false;
+        }
+
+        ReconcileNow();
+    }
+
+    private void ResetObservedState()
+    {
+        CommitCurrent(LightFinderBroadcastSnapshot.Unknown);
+        _lastError = null;
+        ClearWakeup();
+        _reconcileFailureReported = false;
+    }
+
+    private void ReconcileNow()
+    {
+        _lastError = null;
+        ScheduleWakeup(DateTimeOffset.UtcNow);
+        _reconcileFailureReported = false;
+    }
+
+    private bool TryGetDesired(
+        out LightFinderBroadcastTarget desired,
+        out bool refreshBeforeExpiry)
+    {
+        if (_locationClassification is not { } classification)
+        {
+            desired = LightFinderBroadcastTarget.Disabled;
+            refreshBeforeExpiry = false;
+            return false;
+        }
+
+        desired = classification.Automatic ?? _manual;
+        refreshBeforeExpiry = classification.Automatic is not null || _autoRefresh;
+        return true;
+    }
+
+    private async Task ReconcileAsync(ApiConnectionSession session, CancellationToken hostCancellationToken)
+    {
+        if (!_dalamudUtil.IsLoggedIn)
+            return;
+
+        var policyReady = TryGetDesired(out var desired, out var refreshBeforeExpiry);
+        var previous = _current;
+        var expiryDue = policyReady
+            && IsSettledExpiryDue(desired, refreshBeforeExpiry, previous, DateTimeOffset.UtcNow);
+
+        try
+        {
+            var observed = await ObserveBroadcastAsync(session, cancellationToken: hostCancellationToken)
+                .ConfigureAwait(false);
+            CommitCurrent(observed);
+
+            if (!policyReady)
+            {
+                Reconciled();
+                return;
+            }
+
+            if (expiryDue && !observed.Enabled)
+            {
+                _manual = LightFinderBroadcastTarget.Disabled;
+                PersistManualEnabled(enabled: false);
+                _pendingToggleNotice = null;
+                _pendingAutoEnableNotice = false;
+                Reconciled();
+                ShowBroadcastExpiredNotification();
+                return;
+            }
+
+            var alreadyObserved = TargetMatches(desired, observed);
+            var refreshDue = RefreshDue(desired, refreshBeforeExpiry, observed);
+            if (alreadyObserved && !refreshDue)
+            {
+                ApplyReconciled(desired, desiredWasAlreadyObserved: true);
+                Reconciled();
+                return;
+            }
+
+            var hashedCid = GetLocalHashedCid("Lightfinder reconciliation")
+                ?? throw new InvalidOperationException("The local character ID is unavailable.");
+            var group = desired.Gid is null
+                ? null
+                : new GroupBroadcastRequestDto
+                {
+                    HashedCID = hashedCid,
+                    GID = desired.Gid,
+                    Enabled = desired.Enabled,
+                };
+
+            var api = new LightFinderApiClient(session);
+            await api.SetBroadcastStatusAsync(desired.Enabled, group, hostCancellationToken).ConfigureAwait(false);
+            var confirmed = await ObserveBroadcastAsync(session, hashedCid, hostCancellationToken).ConfigureAwait(false);
+            CommitCurrent(confirmed);
+
+            if (!TargetMatches(desired, confirmed)
+                || (refreshDue && RefreshDue(desired, refreshBeforeExpiry, confirmed)))
+            {
+                throw new InvalidOperationException("The server did not confirm the requested broadcast state.");
+            }
+
+            _logger.LogInformation(
+                "Lightfinder broadcast {State} (GID: {Gid})",
+                desired.Enabled ? "enabled" : "disabled",
+                desired.Gid);
+            ApplyReconciled(desired, alreadyObserved);
+            Reconciled();
+        }
+        catch (HubException ex) when (HubExceptionClassifier.IsMissingMethod(ex))
+        {
+            _logger.LogWarning(ex, "Lightfinder unavailable on server (required method missing).");
+            CommitCurrent(LightFinderBroadcastSnapshot.Unknown);
+            _lastError = null;
+            ClearWakeup();
+            if (!_reconcileFailureReported && policyReady)
+            {
+                _reconcileFailureReported = true;
+                _pendingToggleNotice = null;
+                _pendingAutoEnableNotice = false;
+                Mediator.Publish(new NotificationMessage(
+                    "Broadcast Unavailable",
+                    "Lightfinder is not available on this server.",
+                    NotificationType.Error));
+            }
+        }
+        catch (OperationCanceledException) when (hostCancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            CommitCurrent(LightFinderBroadcastSnapshot.Unknown);
+            ClearWakeup();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to reconcile Lightfinder broadcast");
+            _lastError = ex.Message;
+            ScheduleWakeup(DateTimeOffset.UtcNow + RetryDelay);
+            ScheduleRefreshOrExpiryWakeup();
+            if (!_reconcileFailureReported && policyReady)
+            {
+                _reconcileFailureReported = true;
+                Mediator.Publish(new NotificationMessage(
+                    "Broadcast Change Failed",
+                    "Lightfinder could not apply the desired broadcast state and will retry. " + ex.Message,
+                    NotificationType.Error));
+            }
+        }
+    }
+
+    private void Reconciled()
+    {
+        _lastError = null;
+        _reconcileFailureReported = false;
+
+        ScheduleWakeup(DateTimeOffset.UtcNow + PeriodicReconcileInterval);
+        ScheduleRefreshOrExpiryWakeup();
+    }
+
+    private void ScheduleRefreshOrExpiryWakeup()
+    {
+        if (TryGetDesired(out var desired, out var refreshBeforeExpiry)
+            && _current is { Known: true, Enabled: true, ExpiresAt: { } expiresAt }
+            && TargetMatches(desired, _current))
+        {
+            ScheduleWakeup(refreshBeforeExpiry
+                ? expiresAt - AutoRefreshGracePeriod
+                : expiresAt);
+        }
+    }
+
+    private void ApplyReconciled(
+        LightFinderBroadcastTarget desired,
+        bool desiredWasAlreadyObserved)
+    {
+        if (_pendingToggleNotice is { } toggle && Equals(toggle, desired))
+        {
+            Mediator.Publish(new NotificationMessage(
+                desired.Enabled ? "Broadcast Enabled" : "Broadcast Disabled",
+                desired.Enabled
+                    ? "Your Lightfinder broadcast has been enabled."
+                    : "Your Lightfinder broadcast has been disabled.",
+                NotificationType.Info));
+            _pendingToggleNotice = null;
+        }
+
+        if (!_pendingAutoEnableNotice)
+            return;
+
+        if (_locationClassification?.Automatic is not null || desiredWasAlreadyObserved)
+        {
+            _pendingAutoEnableNotice = false;
+        }
+        else if (desired.Enabled)
+        {
+            Mediator.Publish(new NotificationMessage(
+                "Broadcast Auto-Enabled",
+                "Your Lightfinder broadcast has been automatically enabled.",
+                NotificationType.Info));
+            _pendingAutoEnableNotice = false;
+        }
+    }
+
+    private async Task<LightFinderBroadcastSnapshot> ObserveBroadcastAsync(
+        ApiConnectionSession session,
+        string? hashedCid = null,
+        CancellationToken cancellationToken = default)
+    {
+        hashedCid ??= GetLocalHashedCid("Lightfinder state check");
+        if (string.IsNullOrEmpty(hashedCid))
+            throw new InvalidOperationException("The local character ID is unavailable.");
+
+        var api = new LightFinderApiClient(session);
+        var info = await api.IsUserBroadcastingAsync(hashedCid, cancellationToken).ConfigureAwait(false);
+        if (info?.IsBroadcasting != true)
+            return new LightFinderBroadcastSnapshot(Known: true, Enabled: false, ActiveGid: null, ExpiresAt: null);
+
+        var ttl = info.TTL;
+        if (ttl is null || ttl <= TimeSpan.Zero)
+            ttl = await api.GetBroadcastTtlAsync(cancellationToken).ConfigureAwait(false);
+        if (ttl is null || ttl <= TimeSpan.Zero)
+            return new LightFinderBroadcastSnapshot(Known: true, Enabled: false, ActiveGid: null, ExpiresAt: null);
+
+        return new LightFinderBroadcastSnapshot(
+            Known: true,
+            Enabled: true,
+            info.GID,
+            DateTimeOffset.UtcNow + ttl.Value);
+    }
+
+    private static bool RefreshDue(
+        LightFinderBroadcastTarget desired,
+        bool refreshBeforeExpiry,
+        LightFinderBroadcastSnapshot current)
+        => refreshBeforeExpiry
+            && desired.Enabled
+            && TargetMatches(desired, current)
+            && current.ExpiresAt is { } expiresAt
+            && expiresAt - DateTimeOffset.UtcNow <= AutoRefreshGracePeriod;
+
+    private static bool IsSettledExpiryDue(
+        LightFinderBroadcastTarget desired,
+        bool refreshBeforeExpiry,
+        LightFinderBroadcastSnapshot current,
+        DateTimeOffset now)
+        => !refreshBeforeExpiry
+            && current is { Known: true, Enabled: true, ExpiresAt: { } expiresAt }
+            && expiresAt <= now
+            && TargetMatches(desired, current);
+
+    private static bool TargetMatches(
+        LightFinderBroadcastTarget target,
+        LightFinderBroadcastSnapshot current)
+        => current.Known
+            && target.Enabled == current.Enabled
+            && (!target.Enabled || string.Equals(target.Gid, current.ActiveGid, StringComparison.Ordinal));
+
+    private void CommitCurrent(LightFinderBroadcastSnapshot snapshot)
+    {
+        if (Equals(snapshot, _current))
+            return;
+
+        _current = snapshot;
+        TimeSpan? remainingTtl = snapshot is { Known: true, Enabled: true, ExpiresAt: { } expiresAt }
+            ? expiresAt - DateTimeOffset.UtcNow
+            : null;
+        Mediator.Publish(new BroadcastStatusChangedMessage(snapshot.Enabled, remainingTtl, snapshot.ActiveGid));
+    }
+
+    private void PublishState()
+    {
+        var snapshot = new LightFinderBroadcastState(
+            _current,
+            _manual,
+            _locationClassification?.Automatic,
+            LocationResultsReady: _locationClassification is not null,
+            Connected: _session is not null && !_session.Lifetime.IsCancellationRequested,
+            _lastError);
+        Interlocked.Exchange(ref _state, snapshot);
+    }
+
+    private void ClearAutomaticForManualControl()
+    {
+        _locationClassification = _session is null && _locationClassification is null
+            ? null
+            : new LocationClassification(Automatic: null);
+    }
+
+    private LightFinderBroadcastTarget GetConfiguredBroadcastTarget(bool enabled)
+        => LightFinderBroadcastTarget.Create(
+            enabled,
+            enabled && _config.Current.SyncshellFinderEnabled
+                ? _config.Current.SelectedFinderSyncshell
+                : null);
+
+    private void PersistManualEnabled(bool enabled)
+    {
+        if (_config.Current.BroadcastEnabled == enabled)
+            return;
+
+        _config.Current.BroadcastEnabled = enabled;
+        try
+        {
+            _config.Save();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to persist the manual Lightfinder preference");
+        }
     }
 
     private string? GetLocalHashedCid(string context)
@@ -70,535 +857,18 @@ public class LightFinderService : IHostedService, IMediatorSubscriber
         try
         {
             if (_dalamudUtil.TryGetLocalHashedCid(out var hashedCid))
-            {
                 return hashedCid;
-            }
-
             if (_dalamudUtil.IsOnFrameworkThread)
-            {
-                return GetLocalHashedCidOnFramework(context);
-            }
+                return _dalamudUtil.GetCID().ToString().GetHash256();
 
             _logger.LogDebug("Failed to resolve CID for {Context}: cached CID unavailable", context);
-            return null;
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failed to resolve CID for {Context}", context);
-            return null;
-        }
-    }
-
-    private string? GetLocalHashedCidOnFramework(string context)
-    {
-        try
-        {
-            _dalamudUtil.EnsureIsOnFramework();
-            return _dalamudUtil.GetCID().ToString().GetHash256();
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to resolve CID for {Context}", context);
-            return null;
-        }
-    }
-
-    private void ApplyBroadcastDisabled(bool forcePublish = false)
-    {
-        bool wasEnabled = _config.Current.BroadcastEnabled;
-        bool hadExpiry = _config.Current.BroadcastTtl != DateTime.MinValue;
-        bool hadRemaining = _remainingTtl.HasValue;
-
-        _config.Current.BroadcastEnabled = false;
-        _config.Current.BroadcastTtl = DateTime.MinValue;
-
-        if (wasEnabled || hadExpiry)
-            _config.Save();
-
-        _remainingTtl = null;
-        _waitingForTtlFetch = false;
-        _syncedOnStartup = false;
-
-        if (forcePublish || wasEnabled || hadRemaining)
-            _mediator.Publish(new BroadcastStatusChangedMessage(false, null));
-    }
-
-    private bool TryApplyBroadcastEnabled(TimeSpan? ttl, string context)
-    {
-        if (ttl is not { } validTtl || validTtl <= TimeSpan.Zero)
-        {
-            _logger.LogWarning("Lightfinder enable skipped ({Context}): invalid TTL ({TTL})", context, ttl);
-            return false;
         }
 
-        bool wasEnabled = _config.Current.BroadcastEnabled;
-        TimeSpan? previousRemaining = _remainingTtl;
-        DateTime previousExpiry = _config.Current.BroadcastTtl;
-
-        var newExpiry = DateTime.UtcNow + validTtl;
-
-        _config.Current.BroadcastEnabled = true;
-        _config.Current.BroadcastTtl = newExpiry;
-
-        if (!wasEnabled || previousExpiry != newExpiry)
-            _config.Save();
-
-        _remainingTtl = validTtl;
-        _waitingForTtlFetch = false;
-
-        if (!wasEnabled || previousRemaining != validTtl)
-        {
-            var gid = _config.Current.SyncshellFinderEnabled ? _config.Current.SelectedFinderSyncshell : null;
-            _mediator.Publish(new BroadcastStatusChangedMessage(true, validTtl, gid));
-        }
-
-        _logger.LogInformation("Lightfinder broadcast enabled ({Context}), TTL: {TTL}", context, validTtl);
-        return true;
-    }
-
-    private void HandleLightfinderUnavailable(string message, Exception? ex = null)
-    {
-        if (ex != null)
-            _logger.LogWarning(ex, message);
-        else
-            _logger.LogWarning(message);
-
-        IsLightFinderAvailable = false;
-        ApplyBroadcastDisabled(forcePublish: true);
-    }
-
-    private void OnDisconnected()
-    {
-        IsLightFinderAvailable = false;
-        ApplyBroadcastDisabled(forcePublish: true);
-        _logger.LogDebug("Cleared Lightfinder state due to disconnect.");
-
-    }
-
-    public Task StartAsync(CancellationToken cancellationToken)
-    {
-        _mediator.Subscribe<BroadcastStatusChangedMessage>(this, OnBroadcastStatusChanged);
-        _mediator.Subscribe<DelayedFrameworkUpdateMessage>(this, OnTick);
-        _mediator.Subscribe<DisconnectedMessage>(this, _ => OnDisconnected());
-
-        IsLightFinderAvailable = false;
-
-        _lightfinderCancelTokens?.Cancel();
-        _lightfinderCancelTokens?.Dispose();
-        _lightfinderCancelTokens = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        _connectedHandler = () => _ = CheckLightfinderSupportAsync(_lightfinderCancelTokens.Token);
-        _apiController.OnConnected += _connectedHandler;
-
-        if (_apiController.IsConnected)
-            _ = CheckLightfinderSupportAsync(_lightfinderCancelTokens.Token);
-
-        return Task.CompletedTask;
-    }
-
-    public Task StopAsync(CancellationToken cancellationToken)
-    {
-        _lightfinderCancelTokens?.Cancel();
-        _lightfinderCancelTokens?.Dispose();
-        _lightfinderCancelTokens = null;
-
-        if (_connectedHandler is not null)
-        {
-            _apiController.OnConnected -= _connectedHandler;
-            _connectedHandler = null;
-        }
-
-        _mediator.UnsubscribeAll(this);
-        return Task.CompletedTask;
-    }
-
-    private async Task CheckLightfinderSupportAsync(CancellationToken cancellationToken)
-    {
-        try
-        {
-            while (!_apiController.IsConnected && !cancellationToken.IsCancellationRequested)
-                await Task.Delay(250, cancellationToken).ConfigureAwait(false);
-
-            if (cancellationToken.IsCancellationRequested)
-                return;
-
-            var hashedCid = GetLocalHashedCid("Lightfinder state check");
-            if (string.IsNullOrEmpty(hashedCid))
-                return;
-
-            BroadcastStatusInfoDto? status = null;
-            try
-            {
-                status = await _apiController.IsUserBroadcasting(hashedCid).ConfigureAwait(false);
-            }
-            catch (HubException ex) when (ex.Message.Contains("Method does not exist", StringComparison.OrdinalIgnoreCase))
-            {
-                HandleLightfinderUnavailable("Lightfinder unavailable on server (required method missing).", ex);
-            }
-
-            if (!IsLightFinderAvailable)
-                _logger.LogInformation("Lightfinder is available.");
-
-            IsLightFinderAvailable = true;
-
-            bool isBroadcasting = status?.IsBroadcasting == true;
-            TimeSpan? ttl = status?.TTL;
-
-            if (isBroadcasting)
-            {
-                if (ttl is not { } remaining || remaining <= TimeSpan.Zero)
-                    ttl = await GetBroadcastTtlAsync(hashedCid).ConfigureAwait(false);
-
-                if (TryApplyBroadcastEnabled(ttl, "server handshake"))
-                {
-                    _syncedOnStartup = true;
-                }
-                else
-                {
-                    isBroadcasting = false;
-                }
-            }
-
-            if (!isBroadcasting)
-            {
-                ApplyBroadcastDisabled(forcePublish: true);
-                _logger.LogInformation("Lightfinder is available but no active broadcast was found.");
-            }
-
-            if (_config.Current.LightfinderAutoEnableOnConnect && !isBroadcasting)
-            {
-                _logger.LogInformation("Auto-enabling Lightfinder broadcast after reconnect.");
-                if (await RefreshBroadcastAsync(hashedCid, true).ConfigureAwait(false))
-                {
-                    _mediator.Publish(new NotificationMessage(
-                        "Broadcast Auto-Enabled",
-                        "Your Lightfinder broadcast has been automatically enabled.",
-                        NotificationType.Info));
-                }
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            _logger.LogInformation("Lightfinder check was canceled.");
-        }
-        catch (Exception ex)
-        {
-            HandleLightfinderUnavailable("Lightfinder check failed.", ex);
-        }
-    }
-
-    public async Task<bool> RefreshBroadcastAsync(bool enabled)
-    {
-        string? hashedCid = GetLocalHashedCid(nameof(RefreshBroadcastAsync));
-        if (string.IsNullOrEmpty(hashedCid))
-        {
-            _logger.LogWarning("HashedCid missing for RefreshBroadcastAsync");
-            return false;
-        }
-        return await RefreshBroadcastAsync(hashedCid, enabled).ConfigureAwait(false);
-    }
-
-    public async Task<bool> RefreshBroadcastAsync(string hashedCid, bool enabled)
-    {
-        if (!_apiController.IsConnected)
-        {
-            _logger.LogDebug("RefreshBroadcastAsync skipped, not connected");
-            return false;
-        }
-
-        if (_waitingForTtlFetch)
-        {
-            _logger.LogDebug("RefreshBroadcastAsync skipped, request already in flight");
-            return false;
-        }
-
-        _waitingForTtlFetch = true;
-        try
-        {
-            GroupBroadcastRequestDto? groupDto = null;
-            if (_config.Current.SyncshellFinderEnabled && _config.Current.SelectedFinderSyncshell != null)
-            {
-                groupDto = new GroupBroadcastRequestDto
-                {
-                    HashedCID = hashedCid,
-                    GID = _config.Current.SelectedFinderSyncshell,
-                    Enabled = enabled,
-                };
-            }
-
-            await _apiController.SetBroadcastStatus(enabled, groupDto).ConfigureAwait(false);
-
-            _logger.LogDebug("Broadcast {Status} for {Cid}", enabled ? "enabled" : "disabled", hashedCid);
-
-            if (!enabled)
-            {
-                ApplyBroadcastDisabled(forcePublish: true);
-                Mediator.Publish(new EventMessage(new Events.Event(nameof(LightFinderService), Services.Events.EventSeverity.Informational, $"Disabled Lightfinder for Player: {hashedCid}")));
-                return true;
-            }
-
-            TimeSpan? ttl = await GetBroadcastTtlAsync(hashedCid).ConfigureAwait(false);
-
-            if (TryApplyBroadcastEnabled(ttl, "client request"))
-            {
-                _logger.LogDebug("Fetched TTL from server: {TTL}", ttl);
-                Mediator.Publish(new EventMessage(new Events.Event(nameof(LightFinderService), Services.Events.EventSeverity.Informational, $"Enabled Lightfinder for Player: {hashedCid}")));
-                return true;
-            }
-
-            ApplyBroadcastDisabled(forcePublish: true);
-            _logger.LogWarning("No valid TTL returned after enabling broadcast. Disabling.");
-            return false;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to toggle broadcast for {Cid}", hashedCid);
-            return false;
-        }
-        finally
-        {
-            _waitingForTtlFetch = false;
-        }
-    }
-
-    private void OnBroadcastStatusChanged(BroadcastStatusChangedMessage msg)
-    {
-        _config.Current.BroadcastEnabled = msg.Enabled;
-        _config.Save();
-    }
-
-    public async Task<bool> CheckIfBroadcastingAsync(string targetCid)
-    {
-        bool result = false;
-        await RequireConnectionAsync(nameof(CheckIfBroadcastingAsync), async () =>
-        {
-            try
-            {
-                _logger.LogDebug("[BroadcastCheck] Checking CID: {cid}", targetCid);
-
-                var info = await _apiController.IsUserBroadcasting(targetCid).ConfigureAwait(false);
-                result = info?.TTL > TimeSpan.Zero;
-
-
-                _logger.LogDebug("[BroadcastCheck] Result for {cid}: {result} (TTL: {ttl}, GID: {gid})", targetCid, result, info?.TTL, info?.GID);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Failed to check broadcast status for {cid}", targetCid);
-            }
-        }).ConfigureAwait(false);
-
-
-        return result;
-    }
-
-    public async Task<TimeSpan?> GetBroadcastTtlAsync(string? cidForLog = null)
-    {
-        TimeSpan? ttl = null;
-        await RequireConnectionAsync(nameof(GetBroadcastTtlAsync), async () => {
-            try
-            {
-                ttl = await _apiController.GetBroadcastTtl().ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                if (cidForLog is { Length: > 0 })
-                {
-                    _logger.LogWarning(ex, "Failed to fetch broadcast TTL for {Cid}", cidForLog);
-                }
-                else
-                {
-                    _logger.LogWarning(ex, "Failed to fetch broadcast TTL");
-                }
-            }
-        }).ConfigureAwait(false);
-        return ttl;
-    }
-
-    public async Task<Dictionary<string, BroadcastStatusInfoDto?>> AreUsersBroadcastingAsync(List<string> hashedCids)
-    {
-        Dictionary<string, BroadcastStatusInfoDto?> result = new(StringComparer.Ordinal);
-
-        await RequireConnectionAsync(nameof(AreUsersBroadcastingAsync), async () =>
-        {
-            try
-            {
-                var batch = await _apiController.AreUsersBroadcasting(hashedCids).ConfigureAwait(false);
-
-                if (batch?.Results != null)
-                {
-                    foreach (var kv in batch.Results)
-                        result[kv.Key] = kv.Value;
-                }
-
-                _logger.LogTrace("Batch broadcast status check complete for {Count} CIDs", hashedCids.Count);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Failed to batch check broadcast status");
-            }
-        }).ConfigureAwait(false);
-
-        return result;
-    }
-
-    public async Task ToggleBroadcastAsync()
-    {
-
-        if (!IsLightFinderAvailable)
-        {
-            _logger.LogWarning("ToggleBroadcast - Lightfinder is not available.");
-            _mediator.Publish(new NotificationMessage(
-                "Broadcast Unavailable",
-                "Lightfinder is not available on this server.",
-                NotificationType.Error));
-            return;
-        }
-
-        await RequireConnectionAsync(nameof(ToggleBroadcastAsync), async () =>
-        {
-            var cooldown = RemainingCooldown;
-            if (!_config.Current.BroadcastEnabled && cooldown is { } cd && cd > TimeSpan.Zero)
-            {
-                _logger.LogWarning("Cooldown active. Must wait {Remaining}s before re-enabling.", cd.TotalSeconds);
-                _mediator.Publish(new NotificationMessage(
-                    "Broadcast Cooldown",
-                    $"Please wait {cd.TotalSeconds:F0} seconds before re-enabling broadcast.",
-                    NotificationType.Warning));
-                return;
-            }
-
-            var hashedCid = GetLocalHashedCid(nameof(ToggleBroadcastAsync));
-            if (string.IsNullOrEmpty(hashedCid))
-            {
-                _logger.LogWarning("ToggleBroadcast - unable to resolve CID.");
-                return;
-            }
-
-            try
-            {
-                var isCurrentlyBroadcasting = await CheckIfBroadcastingAsync(hashedCid).ConfigureAwait(false);
-                var newStatus = !isCurrentlyBroadcasting;
-
-                if (!newStatus)
-                {
-                    _lastForcedDisableTime = DateTime.UtcNow;
-                    _logger.LogDebug("Manual disable: cooldown timer started.");
-                }
-
-                _logger.LogDebug("Toggling broadcast. Server currently broadcasting: {ServerStatus}, setting to: {NewStatus}", isCurrentlyBroadcasting, newStatus);
-
-                if (await RefreshBroadcastAsync(hashedCid, newStatus).ConfigureAwait(false))
-                {
-                    _mediator.Publish(new NotificationMessage(
-                        newStatus ? "Broadcast Enabled" : "Broadcast Disabled",
-                        newStatus ? "Your Lightfinder broadcast has been enabled." : "Your Lightfinder broadcast has been disabled.",
-                        NotificationType.Info));
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Failed to determine current broadcast status for toggle");
-                _mediator.Publish(new NotificationMessage(
-                    "Broadcast Toggle Failed",
-                    $"Failed to toggle broadcast: {ex.Message}",
-                    NotificationType.Error));
-            }
-        }).ConfigureAwait(false);
-    }
-
-    private void OnTick(DelayedFrameworkUpdateMessage message)
-    {
-        _ = message;
-
-        if (!IsLightFinderAvailable)
-            return;
-
-        if (_config?.Current == null)
-            return;
-
-        if ((DateTime.UtcNow - _lastTtlCheck).TotalSeconds < 1)
-            return;
-
-        _lastTtlCheck = DateTime.UtcNow;
-
-        if (Interlocked.Exchange(ref _tickWorkerRunning, 1) != 0)
-            return;
-
-        var hashedCid = GetLocalHashedCid(nameof(OnTick));
-        _ = Task.Run(() => RunTickAsync(hashedCid));
-    }
-
-    private async Task RunTickAsync(string? hashedCid)
-    {
-        try
-        {
-            await RequireConnectionAsync(nameof(OnTick), async () =>
-            {
-                if (!_syncedOnStartup && _config.Current.BroadcastEnabled)
-                {
-                    try
-                    {
-                        if (string.IsNullOrEmpty(hashedCid))
-                        {
-                            _logger.LogDebug("Skipping TTL refresh; hashed CID unavailable.");
-                            return;
-                        }
-
-                        TimeSpan? ttl = await GetBroadcastTtlAsync(hashedCid).ConfigureAwait(false);
-                        if (TryApplyBroadcastEnabled(ttl, "startup TTL refresh"))
-                        {
-                            _syncedOnStartup = true;
-                            _logger.LogDebug("Refreshed broadcast TTL from server on first OnTick: {TTL}", ttl);
-                        }
-                        else
-                        {
-                            _logger.LogWarning("No valid TTL found on OnTick. Disabling broadcast state.");
-                            ApplyBroadcastDisabled(forcePublish: true);
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex, "Failed to refresh TTL in OnTick");
-                        _syncedOnStartup = false;
-                    }
-                }
-
-                if (_config.Current.BroadcastEnabled)
-                {
-                    if (_waitingForTtlFetch)
-                    {
-                        _logger.LogDebug("OnTick skipped: waiting for TTL fetch");
-                        return;
-                    }
-
-                    DateTime expiry = _config.Current.BroadcastTtl;
-                    _remainingTtl = expiry - DateTime.UtcNow;
-
-                    if (_config.Current.LightfinderAutoRefresh && _remainingTtl <= _autoRefreshGracePeriod)
-                    {
-                        _logger.LogInformation("Auto-refreshing Lightfinder before it expires");
-                        if (!string.IsNullOrEmpty(hashedCid))
-                        {
-                            await RefreshBroadcastAsync(hashedCid, enabled: true).ConfigureAwait(false);
-                        }
-                    }
-                    else if (_remainingTtl <= TimeSpan.Zero)
-                    {
-                        _logger.LogDebug("Broadcast TTL expired. Disabling broadcast locally.");
-                        ApplyBroadcastDisabled(forcePublish: true);
-                        ShowBroadcastExpiredNotification();
-                    }
-                }
-                else
-                {
-                    _remainingTtl = null;
-                }
-            }).ConfigureAwait(false);
-        }
-        finally
-        {
-            Interlocked.Exchange(ref _tickWorkerRunning, 0);
-        }
+        return null;
     }
 
     private void ShowBroadcastExpiredNotification()
@@ -610,39 +880,95 @@ public class LightFinderService : IHostedService, IMediatorSubscriber
             Message = "Your Lightfinder broadcast has expired after 3 hours. Would you like to re-enable it?",
             Type = NotificationType.PairRequest,
             Duration = TimeSpan.FromSeconds(180),
-            Actions = new List<LightlessNotificationAction>
-            {
-                new()
+            Actions =
+            [
+                new LightlessNotificationAction
                 {
                     Id = "re_enable",
                     Label = "Re-enable",
                     Icon = FontAwesomeIcon.Plus,
                     Color = UIColors.Get("PairBlue"),
                     IsPrimary = true,
-                    OnClick = (n) =>
+                    OnClick = notification =>
                     {
-                        _logger.LogInformation("Re-enabling broadcast from notification");
-                        _ = ToggleBroadcastAsync();
-                        n.IsDismissed = true;
-                        n.IsAnimatingOut = true;
-                    }
+                        SetManualBroadcastDesired(GetConfiguredBroadcastTarget(enabled: true));
+                        notification.IsDismissed = true;
+                        notification.IsAnimatingOut = true;
+                    },
                 },
-                new()
+                new LightlessNotificationAction
                 {
                     Id = "close",
                     Label = "Close",
                     Icon = FontAwesomeIcon.Times,
                     Color = UIColors.Get("DimRed"),
-                    OnClick = (n) =>
+                    OnClick = notification =>
                     {
-                        _logger.LogInformation("Broadcast expiration notification dismissed");
-                        n.IsDismissed = true;
-                        n.IsAnimatingOut = true;
-                    }
-                }
-            }
+                        notification.IsDismissed = true;
+                        notification.IsAnimatingOut = true;
+                    },
+                },
+            ],
         };
 
-        _mediator.Publish(new LightlessNotificationMessage(notification));
+        Mediator.Publish(new LightlessNotificationMessage(notification));
     }
+}
+
+internal sealed class LightFinderApiClient(ApiConnectionSession session)
+{
+    public Task SetBroadcastStatusAsync(
+        bool enabled,
+        GroupBroadcastRequestDto? group,
+        CancellationToken cancellationToken)
+        => session.InvokeAsync(
+            nameof(ApiController.SetBroadcastStatus),
+            [enabled, group],
+            cancellationToken);
+
+    public Task<BroadcastStatusInfoDto?> IsUserBroadcastingAsync(
+        string hashedCid,
+        CancellationToken cancellationToken)
+        => session.InvokeAsync<BroadcastStatusInfoDto?>(
+            nameof(ApiController.IsUserBroadcasting),
+            [hashedCid],
+            cancellationToken);
+
+    public Task<BroadcastStatusBatchDto?> AreUsersBroadcastingAsync(
+        List<string> hashedCids,
+        CancellationToken cancellationToken)
+        => session.InvokeAsync<BroadcastStatusBatchDto?>(
+            nameof(ApiController.AreUsersBroadcasting),
+            [hashedCids],
+            cancellationToken);
+
+    public Task<TimeSpan?> GetBroadcastTtlAsync(CancellationToken cancellationToken)
+        => session.InvokeAsync<TimeSpan?>(
+            nameof(ApiController.GetBroadcastTtl),
+            [],
+            cancellationToken);
+
+    public Task<GroupJoinInfoDto> GroupJoinHashedAsync(
+        GroupJoinHashedDto dto,
+        CancellationToken cancellationToken)
+        => session.InvokeAsync<GroupJoinInfoDto>(
+            nameof(ApiController.GroupJoinHashed),
+            [dto],
+            cancellationToken);
+
+    public Task<bool> GroupJoinFinalizeAsync(
+        GroupJoinDto dto,
+        CancellationToken cancellationToken)
+        => session.InvokeAsync<bool>(
+            nameof(ApiController.GroupJoinFinalize),
+            [dto],
+            cancellationToken);
+
+    public Task<List<GroupJoinDto>> GetBroadcastedGroupsAsync(
+        List<BroadcastStatusInfoDto> broadcasts,
+        CancellationToken cancellationToken)
+        => session.InvokeAsync<List<GroupJoinDto>>(
+            nameof(ApiController.GetBroadcastedGroups),
+            [broadcasts],
+            cancellationToken);
 }

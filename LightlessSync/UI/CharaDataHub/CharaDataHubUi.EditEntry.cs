@@ -87,7 +87,8 @@ internal sealed partial class CharaDataHubUi
                     }
                 }
 
-                if (!_charaDataManager.UploadTask?.IsCompleted ?? false)
+                var uploadTask = _charaDataManager.UploadTask;
+                if (uploadTask is { IsCompleted: false })
                 {
                     DisableUI(() =>
                     {
@@ -95,21 +96,21 @@ internal sealed partial class CharaDataHubUi
                         {
                             UiSharedService.ColorTextWrapped(_charaDataManager.UploadProgress.Value ?? string.Empty, UIColors.Get("LightlessYellow"));
                         }
-                        if ((!_charaDataManager.UploadTask?.IsCompleted ?? false) && _uiSharedService.IconTextButton(FontAwesomeIcon.Ban, "Cancel Upload"))
+                        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Ban, "Cancel Upload"))
                         {
                             _charaDataManager.CancelUpload();
                         }
-                        else if (_charaDataManager.UploadTask?.IsCompleted ?? false)
-                        {
-                            var color = UiSharedService.GetBoolColor(_charaDataManager.UploadTask.Result.Success);
-                            UiSharedService.ColorTextWrapped(_charaDataManager.UploadTask.Result.Output, color);
-                        }
                     });
                 }
-                else if (_charaDataManager.UploadTask?.IsCompleted ?? false)
+                else if (uploadTask is { IsCompletedSuccessfully: true })
                 {
-                    var color = UiSharedService.GetBoolColor(_charaDataManager.UploadTask.Result.Success);
-                    UiSharedService.ColorTextWrapped(_charaDataManager.UploadTask.Result.Output, color);
+                    var color = UiSharedService.GetBoolColor(uploadTask.Result.Success);
+                    UiSharedService.ColorTextWrapped(uploadTask.Result.Output, color);
+                }
+                else if (uploadTask is { IsCompleted: true })
+                {
+                    _ = uploadTask.Exception;
+                    UiSharedService.ColorTextWrapped("Failed to upload character data.", UIColors.Get("DimRed"));
                 }
             });
         }
@@ -230,7 +231,8 @@ internal sealed partial class CharaDataHubUi
         _uiSharedService.DrawHelpText("This will overwrite the appearance data currently stored in this Character Data entry with your current appearance.");
         ImGui.SameLine();
 
-        using (ImRaii.Disabled(dataDto.HasMissingFiles || !updateDto.IsAppearanceEqual || _charaDataManager.DataApplicationTask != null))
+        using (ImRaii.Disabled(dataDto.HasMissingFiles || !updateDto.IsAppearanceEqual
+            || _charaDataManager.DataApplicationTask is { IsCompleted: false }))
         using (SettingsActionButtonScope.PushAccent(UIColors.Get("LightlessGreen")))
         {
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.CheckCircle, "Preview Saved Apperance on Self"))

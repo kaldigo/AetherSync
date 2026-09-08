@@ -4,6 +4,32 @@ namespace LightlessSync.FileCache;
 
 internal static class FileCacheKey
 {
+    public static bool TryGetPenumbraScope(string? path, out string scope)
+    {
+        scope = string.Empty;
+        if (string.IsNullOrEmpty(path)
+            || !path.StartsWith(FileCacheManager.PenumbraPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var remainder = path.AsSpan(FileCacheManager.PenumbraPrefix.Length);
+        while (!remainder.IsEmpty && remainder[0] is '\\' or '/')
+        {
+            remainder = remainder[1..];
+        }
+        var separator = remainder.IndexOfAny('\\', '/');
+        var directory = separator < 0 ? remainder : remainder[..separator];
+        if (directory.IsEmpty)
+        {
+            scope = FileCacheManager.PenumbraPrefix;
+            return true;
+        }
+
+        scope = string.Concat(FileCacheManager.PenumbraPrefix, "\\", directory);
+        return true;
+    }
+
     public static string NormalizeHash(string? hash)
     {
         if (string.IsNullOrWhiteSpace(hash))
@@ -50,12 +76,35 @@ internal static class FileCacheKey
         return hash.ToString();
     }
 
+    public static bool TryNormalizeHash(string? hash, out string normalized)
+    {
+        if (!IsValidHash(hash.AsSpan().Trim()))
+        {
+            normalized = string.Empty;
+            return false;
+        }
+
+        normalized = NormalizeHash(hash);
+        return true;
+    }
+
     public static bool TryNormalizeHash(ReadOnlySpan<char> hash, out string normalized)
     {
         hash = hash.Trim();
-        if (hash.Length is not (40 or 64))
+        if (!IsValidHash(hash))
         {
             normalized = string.Empty;
+            return false;
+        }
+
+        normalized = NormalizeHash(hash);
+        return true;
+    }
+
+    private static bool IsValidHash(ReadOnlySpan<char> hash)
+    {
+        if (hash.Length is not (40 or 64))
+        {
             return false;
         }
 
@@ -63,12 +112,10 @@ internal static class FileCacheKey
         {
             if (!IsHexCharacter(hash[index]))
             {
-                normalized = string.Empty;
                 return false;
             }
         }
 
-        normalized = NormalizeHash(hash);
         return true;
     }
 

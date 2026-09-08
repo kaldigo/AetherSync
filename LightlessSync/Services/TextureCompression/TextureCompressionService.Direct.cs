@@ -1,5 +1,4 @@
 using LightlessSync.Interop.Ipc;
-using LightlessSync.Services.GpuProcessing;
 using Microsoft.Extensions.Logging;
 using OtterTex;
 using Penumbra.Api.Enums;
@@ -8,12 +7,6 @@ namespace LightlessSync.Services.TextureCompression;
 
 public sealed partial class TextureCompressionService
 {
-    private readonly record struct TextureWriteResult(
-        TextureTelemetryData Telemetry,
-        string Backend,
-        string Operation,
-        string? Note = null);
-
     private async Task<bool> TryRunDirectConversionAsync(
         TextureCompressionRequest request,
         TextureType targetType,
@@ -23,7 +16,6 @@ public sealed partial class TextureCompressionService
         IProgress<TextureConversionProgress>? progress,
         CancellationToken token,
         bool includeMipMaps,
-        bool allowGpuCompression,
         bool allowPenumbraMutation)
     {
         var primaryPath = request.PrimaryFilePath;
@@ -46,7 +38,6 @@ public sealed partial class TextureCompressionService
                 displayJob.OutputFile,
                 targetFormat,
                 includeMipMaps,
-                allowGpuCompression,
                 token,
                 allowPenumbraMutation).ConfigureAwait(false))
         {
@@ -64,7 +55,6 @@ public sealed partial class TextureCompressionService
         string outputPath,
         TextureCompressionTarget target,
         bool includeMipMaps,
-        bool allowGpuCompression,
         CancellationToken token,
         bool allowPenumbraMutation = false)
     {
@@ -78,7 +68,6 @@ public sealed partial class TextureCompressionService
                 outputPath,
                 targetFormat,
                 includeMipMaps,
-                allowGpuCompression,
                 token,
                 allowPenumbraMutation)
             .ConfigureAwait(false);
@@ -89,7 +78,6 @@ public sealed partial class TextureCompressionService
         string outputPath,
         DXGIFormat targetFormat,
         bool includeMipMaps,
-        bool allowGpuCompression,
         CancellationToken token,
         bool allowPenumbraMutation = false)
     {
@@ -114,21 +102,20 @@ public sealed partial class TextureCompressionService
 
         try
         {
-            var writeResult = await TryWriteCompressedTextureFileAsync(
+            var telemetry = await TryWriteCompressedTextureFileWithCpuAsync(
                     inputPath,
                     stagingPath,
                     targetFormat,
                     includeMipMaps,
-                    allowGpuCompression,
                     token)
                 .ConfigureAwait(false);
-            if (writeResult is null)
+            if (telemetry is null)
             {
                 return false;
             }
 
             await CommitStagedOutputAsync(stagingPath, outputPath, token).ConfigureAwait(false);
-            LogTextureWrite(writeResult.Value, outputPath);
+            TextureProcessingTelemetry.Log(_logger, LogLevel.Debug, "compress", telemetry.Value, outputPath);
             return true;
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -142,7 +129,7 @@ public sealed partial class TextureCompressionService
         }
         finally
         {
-            CleanupBackup(stagingPath);
+            CleanupStagingFile(stagingPath);
         }
     }
 
@@ -192,7 +179,7 @@ public sealed partial class TextureCompressionService
             }
 
             await CommitStagedOutputAsync(stagingPath, outputPath, token).ConfigureAwait(false);
-            TextureProcessingTelemetry.Log(_logger, LogLevel.Debug, "cpu", "save scratch", telemetry, outputPath);
+            TextureProcessingTelemetry.Log(_logger, LogLevel.Debug, "save scratch", telemetry, outputPath);
             return true;
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -206,45 +193,11 @@ public sealed partial class TextureCompressionService
         }
         finally
         {
-            CleanupBackup(stagingPath);
+            CleanupStagingFile(stagingPath);
         }
     }
 
-    private async Task<TextureWriteResult?> TryWriteCompressedTextureFileAsync(
-        string inputPath,
-        string stagingPath,
-        DXGIFormat targetFormat,
-        bool includeMipMaps,
-        bool allowGpuCompression,
-        CancellationToken token)
-    {
-        if (allowGpuCompression
-            && _performanceConfigService.Current.EnableGpuTextureProcessing
-            && IsGpuCompressionFormatSupported(targetFormat))
-        {
-            var gpuResult = await TryWriteCompressedTextureFileWithGpuAsync(
-                    inputPath,
-                    stagingPath,
-                    targetFormat,
-                    includeMipMaps,
-                    token)
-                .ConfigureAwait(false);
-            if (gpuResult is not null)
-            {
-                return gpuResult;
-            }
-        }
-
-        return await TryWriteCompressedTextureFileWithCpuAsync(
-                inputPath,
-                stagingPath,
-                targetFormat,
-                includeMipMaps,
-                token)
-            .ConfigureAwait(false);
-    }
-
-    private async Task<TextureWriteResult?> TryWriteCompressedTextureFileWithCpuAsync(
+    private async Task<TextureTelemetryData?> TryWriteCompressedTextureFileWithCpuAsync(
         string inputPath,
         string stagingPath,
         DXGIFormat targetFormat,
@@ -264,7 +217,7 @@ public sealed partial class TextureCompressionService
                 throw new InvalidOperationException($"CPU conversion produced no output for {stagingPath}.");
             }
 
-            return new TextureWriteResult(telemetry, "cpu", "compress");
+            return telemetry;
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
@@ -276,66 +229,6 @@ public sealed partial class TextureCompressionService
             return null;
         }
     }
-
-    private async Task<TextureWriteResult?> TryWriteCompressedTextureFileWithGpuAsync(
-        string inputPath,
-        string stagingPath,
-        DXGIFormat targetFormat,
-        bool includeMipMaps,
-        CancellationToken token)
-    {
-        var telemetry = default(TextureTelemetryData);
-        var succeeded = await TryRunGpuFallbackAsync(
-                async () =>
-                {
-                    var gpuJob = await TryCreateGpuJobContextAsync(_logger, token, GpuJobFlags.TextureProcessing).ConfigureAwait(false);
-                    if (gpuJob is null)
-                    {
-                        throw new InvalidOperationException("GPU job context is unavailable.");
-                    }
-
-                    using (gpuJob)
-                    {
-                        await Task.Run(
-                                () => telemetry = RunGpuTextureCompression(inputPath, stagingPath, targetFormat, gpuJob, includeMipMaps, token),
-                                token)
-                            .ConfigureAwait(false);
-                    }
-
-                    if (!IsValidConversionResult(stagingPath))
-                    {
-                        throw new InvalidOperationException($"GPU conversion produced no output for {stagingPath}.");
-                    }
-
-                    return true;
-                },
-                _logger,
-                token,
-                TextureGpuMessages.BuildTextureConversionFallback(inputPath),
-                LogLevel.Warning)
-            .ConfigureAwait(false);
-
-        if (!succeeded)
-        {
-            return null;
-        }
-
-        return new TextureWriteResult(
-            telemetry,
-            TextureGpuMessages.Backend,
-            TextureGpuMessages.OperationCompress,
-            TextureGpuMessages.NoteMergedStages);
-    }
-
-    private void LogTextureWrite(in TextureWriteResult result, string outputPath)
-        => TextureProcessingTelemetry.Log(
-            _logger,
-            LogLevel.Debug,
-            result.Backend,
-            result.Operation,
-            result.Telemetry,
-            outputPath,
-            result.Note);
 
     private static string CreateSiblingStagingPath(string filePath, string label)
     {

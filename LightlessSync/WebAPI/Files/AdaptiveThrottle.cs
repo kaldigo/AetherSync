@@ -6,16 +6,37 @@ namespace LightlessSync.WebAPI.Files;
 /// See: https://sre.google/sre-book/handling-overload/#eq2101
 ///
 /// p_reject = max(0, (requests - K*accepts) / (requests + 1)), K = 2.
+/// Here, requests are completed HTTP responses and accepts are responses that
+/// were not rate limited. In-flight requests must not be counted as failures.
 /// </summary>
 public sealed class AdaptiveThrottle
 {
     private const double _k = 2.0;
-    private double _requests;
-    private double _accepts;
+    private double _responses;
+    private double _rateLimitedResponses;
     private readonly Lock _gate = new();
 
-    public void RecordRequest() { lock (_gate) { Decay(); _requests += 1; } }
-    public void RecordAccept() { lock (_gate) { _accepts += 1; } }
+    public void RecordResponse(bool wasRateLimited)
+    {
+        lock (_gate)
+        {
+            Decay();
+            _responses += 1;
+            if (wasRateLimited)
+            {
+                _rateLimitedResponses += 1;
+            }
+        }
+    }
+
+    public void Reset()
+    {
+        lock (_gate)
+        {
+            _responses = 0;
+            _rateLimitedResponses = 0;
+        }
+    }
 
     public bool ShouldReject()
     {
@@ -23,14 +44,16 @@ public sealed class AdaptiveThrottle
         lock (_gate)
         {
             Decay();
-            p = Math.Max(0.0, (_requests - _k * _accepts) / (_requests + 1.0));
+            p = Math.Max(
+                0.0,
+                (_k * _rateLimitedResponses - (_k - 1.0) * _responses) / (_responses + 1.0));
         }
         return Random.Shared.NextDouble() < p;
     }
 
     private void Decay()
     {
-        _requests *= 0.99;
-        _accepts *= 0.99;
+        _responses *= 0.99;
+        _rateLimitedResponses *= 0.99;
     }
 }

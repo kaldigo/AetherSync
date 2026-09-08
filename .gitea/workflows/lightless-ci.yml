@@ -96,6 +96,7 @@ jobs:
           for entry in \
             LightlessSync.json \
             LightlessSync.dll \
+            Intoner.Api.dll \
             LightlessCompactorWorker.exe \
             LightlessCompactorWorker.dll \
             LightlessCompactorWorker.deps.json \
@@ -106,6 +107,11 @@ jobs:
               exit 1
             }
           done
+
+          if grep -q '^publish/' <<< "$package_entries"; then
+            echo "Package contains a nested publish output subtree" >&2
+            exit 1
+          fi
 
       - name: Upload plugin artifact
         uses: ChristopherHX/gitea-upload-artifact@v4

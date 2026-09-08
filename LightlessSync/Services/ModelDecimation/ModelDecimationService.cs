@@ -1,6 +1,5 @@
 using LightlessSync.FileCache;
 using LightlessSync.LightlessConfiguration;
-using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
@@ -248,6 +247,9 @@ public sealed class ModelDecimationService
     }
 
     public string GetPreferredPath(string hash, string originalPath)
+        => GetPreferredPathCore(hash, originalPath, null);
+
+    private string GetPreferredPathCore(string hash, string originalPath, Func<string, bool>? pathExists)
     {
         // force original path when pair requested original assets
         if (_suppressedHashes.ContainsKey(hash))
@@ -270,7 +272,7 @@ public sealed class ModelDecimationService
             return originalPath;
         }
 
-        return _decimatedPaths.GetPreferredPath(hash, originalPath, () => GetExistingDecimatedPath(hash));
+        return _decimatedPaths.GetPreferredPath(hash, originalPath, () => GetExistingDecimatedPath(hash), pathExists);
     }
 
     public string GetPreferredPath(string hash, string originalPath, string? gamePath)
@@ -280,7 +282,17 @@ public sealed class ModelDecimationService
             return originalPath;
         }
 
-        return GetPreferredPath(hash, originalPath);
+        return GetPreferredPathCore(hash, originalPath, null);
+    }
+
+    internal string GetPreferredPath(string hash, string originalPath, string? gamePath, Func<string, bool> pathExists)
+    {
+        if (!IsDecimationAllowed(gamePath))
+        {
+            return originalPath;
+        }
+
+        return GetPreferredPathCore(hash, originalPath, pathExists);
     }
 
     internal long GetOutputVersion(string hash)

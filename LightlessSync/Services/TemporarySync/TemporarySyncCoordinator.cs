@@ -1,458 +1,400 @@
 using LightlessSync.API.Data.Enum;
-using LightlessSync.API.Dto;
 using LightlessSync.API.Dto.User;
 using LightlessSync.Services.Mediator;
+using LightlessSync.WebAPI;
+using LightlessSync.WebAPI.SignalR;
+using LightlessSync.WebAPI.SignalR.Utils;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using System.Threading.Channels;
 
 namespace LightlessSync.Services.TemporarySync;
 
-public sealed class TemporarySyncCoordinator : MediatorSubscriberBase, IHostedService
+/// <summary>
+/// Coordinates temp sync reconcilers with actual API invocations.
+/// A current/desired reconciler loop, reconciling local temporary sync sources
+/// with claims held by the server for the current API session.
+/// </summary>
+internal sealed class TemporarySyncCoordinator : MediatorSubscriberBase, IHostedService
 {
-    private readonly Lock _stateLock = new();
-    private readonly ITemporarySyncTransport _transport;
-    private readonly ITemporarySyncPairSink _pairSink;
-    private readonly SourceRegistration[] _sources;
-    private readonly PendingOperation[] _pendingOperations;
+    private readonly ApiController _apiController;
+    private readonly SourceCapture[] _sourceCaptures;
+    private readonly TemporarySyncSourceReconciler[] _sourceReconcilers;
     private readonly TimeProvider _timeProvider;
+    private readonly Channel<Command> _commands = Channel.CreateUnbounded<Command>(
+        new UnboundedChannelOptions
+        {
+            SingleReader = true,
+            SingleWriter = false,
+            AllowSynchronousContinuations = false,
+        });
 
-    private CancellationToken _hostToken;
-    private CancellationTokenSource? _connectionCts;
-    private Task _worker = Task.CompletedTask;
-    private long _connectionGeneration;
-    private bool _connected;
-    private int _workerRunning;
+    private CancellationTokenSource? _hostCts;
+    private Task? _workerTask;
+    private int _captureResetRequested;
+
+    private ApiConnectionSession? _session; // owned by RunAsync
+    private DateTimeOffset? _nextWakeupAt; // owned by RunAsync
 
     public TemporarySyncCoordinator(
         ILogger<TemporarySyncCoordinator> logger,
         LightlessMediator mediator,
-        ITemporarySyncTransport transport,
-        ITemporarySyncPairSink pairSink,
+        ApiController apiController,
         IEnumerable<ITemporarySyncSource> sources)
-        : this(logger, mediator, transport, pairSink, sources, TimeProvider.System)
+        : this(logger, mediator, apiController, sources, TimeProvider.System)
     {
     }
 
-    internal TemporarySyncCoordinator(
+    private TemporarySyncCoordinator(
         ILogger<TemporarySyncCoordinator> logger,
         LightlessMediator mediator,
-        ITemporarySyncTransport transport,
-        ITemporarySyncPairSink pairSink,
+        ApiController apiController,
         IEnumerable<ITemporarySyncSource> sources,
-        TimeProvider timeProvider) : base(logger, mediator)
+        TimeProvider timeProvider)
+        : base(logger, mediator)
     {
-        _transport = transport;
-        _pairSink = pairSink;
+        _apiController = apiController;
         _timeProvider = timeProvider;
-        _sources = sources
-            .Select(static source => new SourceRegistration(source, new TemporarySyncSourceState(source.Source)))
+        _sourceCaptures = sources.Select(static source => new SourceCapture(source)).ToArray();
+        ValidateSources(_sourceCaptures);
+        _sourceReconcilers = _sourceCaptures
+            .Select(capture => new TemporarySyncSourceReconciler(
+                capture.Provider.Source,
+                Logger,
+                _timeProvider))
             .ToArray();
-        _pendingOperations = new PendingOperation[_sources.Length];
-
-        if (_sources.Select(static registration => registration.Source.Source).Distinct().Count() != _sources.Length)
-        {
-            throw new InvalidOperationException("Temporary sync sources must be unique");
-        }
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
-        _hostToken = cancellationToken;
-        foreach (SourceRegistration registration in _sources)
-        {
-            registration.Source.ObservationChanged += OnSourceObservationChanged;
-        }
+        var hostCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _hostCts = hostCts;
+        _workerTask = Task.Run(() => RunAsync(hostCts.Token), CancellationToken.None);
 
-        Mediator.Subscribe<ConnectedMessage>(this, message => SetConnected(message.Connection));
-        Mediator.Subscribe<DisconnectedMessage>(this, _ => SetDisconnected());
-        Mediator.Subscribe<DalamudLogoutMessage>(this, _ => SetDisconnected());
+        _apiController.SubscribeConnectionSession(QueueConnectionSession);
+        Mediator.Subscribe<DalamudLogoutMessage>(this, _ => ResetSourceInputs());
         Mediator.Subscribe<DelayedFrameworkUpdateMessage>(this, _ => CaptureSources());
-
-        if (_transport.IsConnected)
-        {
-            SetConnected(_transport.Capabilities);
-        }
-
         return Task.CompletedTask;
     }
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
-        foreach (SourceRegistration registration in _sources)
-        {
-            registration.Source.ObservationChanged -= OnSourceObservationChanged;
-        }
-
+        _apiController.UnsubscribeConnectionSession(QueueConnectionSession);
         UnsubscribeAll();
-        SetDisconnected();
+        _commands.Writer.TryComplete();
 
+        var hostCts = _hostCts;
+        _hostCts = null;
+        if (hostCts is not null)
+            await hostCts.CancelAsync().ConfigureAwait(false);
+
+        var workerTask = _workerTask;
+        _workerTask = null;
+        if (workerTask is not null)
+        {
+            try
+            {
+                await workerTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (
+                cancellationToken.IsCancellationRequested || hostCts?.IsCancellationRequested == true)
+            {
+            }
+        }
+
+        hostCts?.Dispose();
+    }
+
+    private abstract record Command;
+    private sealed record ConnectionSessionCommand(ApiConnectionSession? Session) : Command;
+    private sealed record SourceObservationCommand(
+        TemporarySyncSource Source,
+        TemporarySyncObservation Observation) : Command;
+    private sealed record ResetSourceInputsCommand : Command;
+
+    private void QueueConnectionSession(ApiConnectionSession? session)
+        => Enqueue(new ConnectionSessionCommand(session));
+
+    private void CaptureSources()
+    {
+        if (Interlocked.Exchange(ref _captureResetRequested, 0) != 0)
+        {
+            foreach (var capture in _sourceCaptures)
+                capture.Reset();
+        }
+
+        foreach (var capture in _sourceCaptures)
+        {
+            if (capture.TryCapture(Logger, out var observation))
+                Enqueue(new SourceObservationCommand(capture.Provider.Source, observation));
+        }
+    }
+
+    private void ResetSourceInputs()
+    {
+        Interlocked.Exchange(ref _captureResetRequested, 1);
+        Enqueue(new ResetSourceInputsCommand());
+    }
+
+    private void Enqueue(Command command)
+    {
+        if (!_commands.Writer.TryWrite(command))
+            Logger.LogDebug("Ignored temporary-sync input after shutdown: {Command}", command.GetType().Name);
+    }
+
+    /// <summary>
+    /// The reconcile loop. Waits for work, then drains and applies any pending commands
+    /// before reconciling any sources that need it.
+    /// </summary>
+    private async Task RunAsync(CancellationToken cancellationToken)
+    {
         try
         {
-            await _worker.WaitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            // host shutdown owns the cancellation deadline
-        }
-    }
-
-    private void SetConnected(ConnectionDto connection)
-        => SetConnected(connection.ServerCapabilities.TemporarySync);
-
-    private void SetConnected(TemporarySyncCapabilitiesDto capabilities)
-    {
-        CancellationTokenSource? previous;
-        lock (_stateLock)
-        {
-            previous = _connectionCts;
-            _connectionCts = CancellationTokenSource.CreateLinkedTokenSource(_hostToken);
-            _connected = true;
-            _connectionGeneration++;
-            foreach (SourceRegistration registration in _sources)
+            while (await WaitForWorkAsync(cancellationToken).ConfigureAwait(false))
             {
-                registration.Capability = capabilities.Supported
-                    ? capabilities.Sources.FirstOrDefault(capability =>
-                        capability.Source == registration.Source.Source
-                        && capability.MaxObservedPeers > 0
-                        && capability.ClaimTtlSeconds > 0)
-                    : null;
-                registration.CaptureFailureLogged = false;
-                registration.State.Reset();
-                registration.SessionResetPending = true;
+                _nextWakeupAt = null; // methods below will determine the next scheduled wakeup time
+
+                while (_commands.Reader.TryRead(out var command))
+                    Apply(command);
+
+                if (_session is { } session)
+                    await ReconcileAndScheduleAsync(session, cancellationToken).ConfigureAwait(false);
             }
         }
-
-        CancelAndDispose(previous);
-    }
-
-    internal void SetDisconnected()
-    {
-        CancellationTokenSource? previous;
-        lock (_stateLock)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            previous = _connectionCts;
-            _connectionCts = null;
-            _connected = false;
-            _connectionGeneration++;
-
-            foreach (SourceRegistration registration in _sources)
-            {
-                registration.Capability = null;
-                registration.CaptureFailureLogged = false;
-                registration.State.Reset();
-                registration.SessionResetPending = true;
-            }
         }
-
-        CancelAndDispose(previous);
-    }
-
-    internal void CaptureSources()
-    {
-        long generation;
-        lock (_stateLock)
+        catch (Exception ex)
         {
-            if (!_connected || _connectionCts == null)
-            {
-                return;
-            }
-
-            generation = _connectionGeneration;
-            bool hasWork = false;
-            foreach (SourceRegistration registration in _sources)
-            {
-                if (registration.SessionResetPending
-                    || registration.State.HasPendingWork
-                    || (registration.Capability != null && registration.Source.IsEnabled))
-                {
-                    hasWork = true;
-                    break;
-                }
-            }
-
-            if (!hasWork)
-            {
-                return;
-            }
-        }
-
-        if (Interlocked.Exchange(ref _workerRunning, 1) != 0)
-        {
-            return;
-        }
-
-        bool workerStarted = false;
-        try
-        {
-            int operationCount = 0;
-            foreach (SourceRegistration registration in _sources)
-            {
-                ITemporarySyncSource source = registration.Source;
-                bool sessionResetPending;
-                lock (_stateLock)
-                {
-                    if (!_connected || generation != _connectionGeneration)
-                    {
-                        return;
-                    }
-
-                    sessionResetPending = registration.SessionResetPending;
-                    registration.SessionResetPending = false;
-                }
-
-                try
-                {
-                    if (sessionResetPending)
-                    {
-                        source.ResetSession();
-                    }
-                }
-                catch (Exception ex)
-                {
-                    lock (_stateLock)
-                    {
-                        registration.SessionResetPending |= sessionResetPending;
-                    }
-
-                    if (!registration.CaptureFailureLogged)
-                    {
-                        Logger.LogWarning(ex, "Failed to prepare temporary sync source {source}", source.Source);
-                        registration.CaptureFailureLogged = true;
-                    }
-
-                    continue;
-                }
-
-                if (sessionResetPending)
-                {
-                    registration.CaptureFailureLogged = false;
-                }
-
-                bool enabled = source.IsEnabled;
-                TemporarySyncObservation observation = TemporarySyncObservation.Unavailable;
-                if (enabled && registration.Capability != null)
-                {
-                    try
-                    {
-                        observation = source.Capture();
-                        registration.CaptureFailureLogged = false;
-                    }
-                    catch (Exception ex)
-                    {
-                        if (!registration.CaptureFailureLogged)
-                        {
-                            Logger.LogWarning(ex, "Failed to read temporary sync source {source}", source.Source);
-                            registration.CaptureFailureLogged = true;
-                        }
-                    }
-                }
-
-                TemporarySyncOperation operation;
-                lock (_stateLock)
-                {
-                    if (!_connected || generation != _connectionGeneration)
-                    {
-                        return;
-                    }
-
-                    operation = registration.State.Plan(
-                        enabled,
-                        observation,
-                        registration.Capability,
-                        _timeProvider.GetUtcNow());
-                }
-
-                if (operation.Kind != TemporarySyncOperationKind.None)
-                {
-                    _pendingOperations[operationCount++] = new PendingOperation(registration, operation);
-                }
-            }
-
-            if (operationCount == 0)
-            {
-                return;
-            }
-
-            _worker = ProcessOperationsAsync(generation, operationCount);
-            workerStarted = true;
+            Logger.LogError(ex, "Temporary-sync reconciliation stopped unexpectedly");
         }
         finally
         {
-            if (!workerStarted)
-            {
-                Interlocked.Exchange(ref _workerRunning, 0);
-            }
+            _session = null;
+            _commands.Writer.TryComplete();
         }
     }
 
-    private async Task ProcessOperationsAsync(long generation, int operationCount)
+    private async ValueTask<bool> WaitForWorkAsync(CancellationToken cancellationToken)
     {
+        var deadline = _nextWakeupAt;
+        if (deadline is null)
+            return await _commands.Reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false);
+
+        var delay = deadline.Value - _timeProvider.GetUtcNow();
+        if (delay <= TimeSpan.Zero)
+            return true;
+
+        using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadlineCts.CancelAfter(delay);
         try
         {
-            for (int i = 0; i < operationCount; i++)
-            {
-                PendingOperation pending = _pendingOperations[i];
-                CancellationToken cancellationToken;
-                lock (_stateLock)
-                {
-                    if (!_connected || generation != _connectionGeneration || _connectionCts == null)
-                    {
-                        return;
-                    }
-
-                    cancellationToken = _connectionCts.Token;
-                }
-
-                try
-                {
-                    IReadOnlyList<TemporarySyncPairDto> pairs = pending.Operation.Kind == TemporarySyncOperationKind.Replace
-                        ? await _transport.ReplaceClaimsAsync(
-                            pending.Operation.Source,
-                            pending.Operation.Revision,
-                            pending.Operation.ObservedHashedCids,
-                            cancellationToken).ConfigureAwait(false)
-                        : await _transport.ClearClaimsAsync(
-                            pending.Operation.Source,
-                            cancellationToken).ConfigureAwait(false);
-
-                    bool applySnapshot;
-                    lock (_stateLock)
-                    {
-                        applySnapshot = _connected && generation == _connectionGeneration;
-                        if (applySnapshot)
-                        {
-                            applySnapshot = pending.Registration.State.Commit(
-                                pending.Operation,
-                                _timeProvider.GetUtcNow());
-                        }
-                    }
-
-                    if (applySnapshot)
-                    {
-                        _pairSink.Reconcile(pairs, () => IsCurrentGeneration(generation));
-                    }
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    return;
-                }
-                catch (Exception ex)
-                {
-                    lock (_stateLock)
-                    {
-                        if (_connected && generation == _connectionGeneration)
-                        {
-                            pending.Registration.State.RecordFailure(
-                                pending.Operation,
-                                _timeProvider.GetUtcNow());
-                        }
-                    }
-
-                    Logger.LogWarning(ex, "Failed to update temporary sync source {source}", pending.Operation.Source);
-                }
-            }
+            return await _commands.Reader.WaitToReadAsync(deadlineCts.Token).ConfigureAwait(false);
         }
-        finally
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            Array.Clear(_pendingOperations, 0, operationCount);
-            Interlocked.Exchange(ref _workerRunning, 0);
+            return true;
         }
     }
 
-    private bool IsCurrentGeneration(long generation)
+    private async Task ReconcileAndScheduleAsync(
+        ApiConnectionSession session,
+        CancellationToken cancellationToken)
     {
-        lock (_stateLock)
+        foreach (var source in _sourceReconcilers)
         {
-            return _connected && generation == _connectionGeneration;
-        }
-    }
-
-    private void OnSourceObservationChanged(ITemporarySyncSource source)
-    {
-        lock (_stateLock)
-        {
-            SourceRegistration registration = GetRegistration(source.Source);
-            registration.State.BeginTransition(
+            var nextWakeupAt = source.GetDueClaimOrNextWakeup(
                 _timeProvider.GetUtcNow(),
-                registration.Capability?.ClaimTtlSeconds ?? 0);
-        }
+                out var claim);
+            ScheduleWakeup(nextWakeupAt);
 
-        Logger.LogTrace("Changed temporary sync source observation {source}", source.Source);
-    }
-
-    private SourceRegistration GetRegistration(TemporarySyncSource source)
-    {
-        foreach (SourceRegistration registration in _sources)
-        {
-            if (registration.Source.Source == source)
+            while (claim is not null)
             {
-                return registration;
+                if (!await ReconcileAsync(session, source, claim, cancellationToken).ConfigureAwait(false))
+                    return; // false means the session has ended -- give up now, let the next session handle it
+
+                nextWakeupAt = source.GetDueClaimOrNextWakeup(
+                    _timeProvider.GetUtcNow(),
+                    out claim); // n.b. no source currently produces back-to-back claims like this. *shrug*
+                ScheduleWakeup(nextWakeupAt);
             }
         }
-
-        throw new InvalidOperationException($"Temporary sync source {source} is not registered");
     }
 
-    private static void CancelAndDispose(CancellationTokenSource? cancellationTokenSource)
+    private void ScheduleWakeup(DateTimeOffset? requested)
     {
-        if (cancellationTokenSource == null)
+        if (requested is null) return;
+        if (_nextWakeupAt is null || requested < _nextWakeupAt)
+            _nextWakeupAt = requested;
+    }
+
+    private void Apply(Command command)
+    {
+        switch (command)
         {
-            return;
+            case ConnectionSessionCommand connection:
+                ApplyConnectionSession(connection.Session);
+                break;
+            case SourceObservationCommand input:
+                GetSource(input.Source).SetObservation(input.Observation);
+                break;
+            case ResetSourceInputsCommand:
+                foreach (var source in _sourceReconcilers)
+                    source.SetObservation(TemporarySyncObservation.Disabled);
+                break;
+        }
+    }
+
+    private void ApplyConnectionSession(ApiConnectionSession? session)
+    {
+        _session = session;
+        var capabilities = session?.Connection.ServerCapabilities.TemporarySync;
+        foreach (var source in _sourceReconcilers)
+        {
+            var capability = capabilities is { Supported: true }
+                ? capabilities.Sources.FirstOrDefault(candidate =>
+                    candidate.Source == source.Source
+                    && candidate is { MaxObservedPeers: > 0, ClaimTtlSeconds: > 0 })
+                : null;
+            source.ResetForSession(capability);
+        }
+    }
+
+    private async Task<bool> ReconcileAsync(
+        ApiConnectionSession session,
+        TemporarySyncSourceReconciler source,
+        TemporarySyncClaimDto claim,
+        CancellationToken hostCancellationToken)
+    {
+        try
+        {
+            TemporarySyncClaimUpdateResultDto result = claim.ObservedHashedCids.Count == 0
+                ? await _apiController.TemporarySyncClearOrConfirmEmptyClaims(
+                    session,
+                    claim,
+                    hostCancellationToken).ConfigureAwait(false)
+                : await _apiController.TemporarySyncUpdateClaimsV2(
+                    session,
+                    claim,
+                    hostCancellationToken).ConfigureAwait(false);
+
+            if (result.Status == TemporarySyncClaimUpdateStatus.RateLimited)
+            {
+                var retryAfter = TimeSpan.FromMilliseconds(Math.Max(1, result.RetryAfterMilliseconds));
+                source.RecordRateLimit(_timeProvider.GetUtcNow() + retryAfter);
+                _apiController.ReconcileTemporarySyncPairs(session, result.Pairs);
+                Logger.LogDebug(
+                    "Temporary-sync {Source} claim update deferred for {RetryAfterMilliseconds} ms",
+                    claim.Source,
+                    result.RetryAfterMilliseconds);
+                return true;
+            }
+
+            if (result.Status != TemporarySyncClaimUpdateStatus.Accepted)
+            {
+                throw new InvalidOperationException(
+                    $"Temporary-sync {claim.Source} returned an invalid update status: {result.Status}");
+            }
+
+            source.RecordSuccess(claim, _timeProvider.GetUtcNow());
+            _apiController.ReconcileTemporarySyncPairs(session, result.Pairs);
+            Logger.LogTrace(
+                "Asserted {Count} temporary-sync {Source} claims",
+                claim.ObservedHashedCids.Count,
+                claim.Source);
+            return true;
+        }
+        catch (OperationCanceledException) when (hostCancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException) when (session.Lifetime.IsCancellationRequested)
+        {
+            return false;
+        }
+        catch (HubException ex) when (HubExceptionClassifier.IsMissingMethod(ex))
+        {
+            source.MarkUnsupportedForSession();
+            Logger.LogWarning(
+                "Temporary sync {Source} is disabled for this session because the server does not implement the required claim API",
+                claim.Source);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            source.RecordFailure(_timeProvider.GetUtcNow());
+            Logger.LogWarning(ex, "Failed to assert temporary-sync {Source} claims", claim.Source);
+            return true;
+        }
+    }
+
+    private TemporarySyncSourceReconciler GetSource(TemporarySyncSource source)
+    {
+        foreach (var candidate in _sourceReconcilers)
+        {
+            if (candidate.Source == source)
+                return candidate;
         }
 
-        cancellationTokenSource.Cancel();
-        cancellationTokenSource.Dispose();
+        throw new InvalidOperationException($"Temporary-sync source {source} is not registered");
     }
 
-    private sealed class SourceRegistration(ITemporarySyncSource source, TemporarySyncSourceState state)
+    private static void ValidateSources(IReadOnlyList<SourceCapture> sources)
     {
-        public ITemporarySyncSource Source { get; } = source;
-        public TemporarySyncSourceState State { get; } = state;
-        public TemporarySyncSourceCapabilitiesDto? Capability { get; set; }
-        public bool CaptureFailureLogged { get; set; }
-        public bool SessionResetPending { get; set; }
+        var identities = new HashSet<TemporarySyncSource>();
+        foreach (var capture in sources)
+        {
+            var source = capture.Provider.Source;
+            if (!identities.Add(source))
+                throw new InvalidOperationException($"Temporary-sync source {source} is registered more than once");
+        }
     }
 
-    private readonly record struct PendingOperation(
-        SourceRegistration Registration,
-        TemporarySyncOperation Operation);
-}
+    private sealed class SourceCapture(ITemporarySyncSource source)
+    {
+        private TemporarySyncObservation? _lastObservation;
+        private bool _failureLogged;
 
-/// <summary> provides observations for one temporary sync source </summary>
-public interface ITemporarySyncSource
-{
-    /// <summary> signals that the current observation must be captured again without immediately revoking committed claims </summary>
-    event Action<ITemporarySyncSource>? ObservationChanged;
+        public ITemporarySyncSource Provider { get; } = source;
 
-    /// <summary> gets the server source represented by this provider </summary>
-    TemporarySyncSource Source { get; }
+        public bool TryCapture(ILogger logger, out TemporarySyncObservation observation)
+        {
+            try
+            {
+                observation = Provider.Capture();
+                _failureLogged = false;
+            }
+            catch (Exception ex)
+            {
+                observation = TemporarySyncObservation.Unavailable;
+                if (!_failureLogged)
+                {
+                    _failureLogged = true;
+                    logger.LogWarning(ex, "Failed to read temporary-sync source {Source}", Provider.Source);
+                }
+            }
 
-    /// <summary> gets whether the local user enabled this source </summary>
-    bool IsEnabled { get; }
+            if (_lastObservation is { } previous && ObservationsEqual(previous, observation))
+                return false;
 
-    /// <summary> captures the current source observation on the framework thread </summary>
-    /// <returns>a stable, sorted peer snapshot, or unavailable when state cannot be read safely</returns>
-    TemporarySyncObservation Capture();
+            _lastObservation = observation;
+            return true;
+        }
 
-    /// <summary> resets source caches for a new server session </summary>
-    void ResetSession();
-}
+        public void Reset()
+        {
+            _lastObservation = null;
+            _failureLogged = false;
+        }
 
-/// <summary> describes whether a temporary sync source produced an authoritative observation </summary>
-public enum TemporarySyncObservationStatus : byte
-{
-    Unavailable,
-    Ready,
-}
-
-/// <summary> contains the hashed peers currently observed by a temporary sync source </summary>
-public readonly record struct TemporarySyncObservation(
-    TemporarySyncObservationStatus Status,
-    IReadOnlyList<string> ObservedHashedCids)
-{
-    public static TemporarySyncObservation Unavailable { get; } =
-        new(TemporarySyncObservationStatus.Unavailable, Array.Empty<string>());
-
-    public static TemporarySyncObservation Ready(IReadOnlyList<string> observedHashedCids)
-        => new(TemporarySyncObservationStatus.Ready, observedHashedCids);
+        private static bool ObservationsEqual(
+            TemporarySyncObservation left,
+            TemporarySyncObservation right)
+            => left.Status == right.Status
+               && (left.Status != TemporarySyncObservationStatus.Ready
+                   || left.ObservedHashedCids.SequenceEqual(
+                       right.ObservedHashedCids,
+                       StringComparer.Ordinal));
+    }
 }

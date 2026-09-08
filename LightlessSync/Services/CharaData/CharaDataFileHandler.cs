@@ -6,12 +6,14 @@ using LightlessSync.FileCache;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Factories;
 using LightlessSync.PlayerData.Handlers;
+using LightlessSync.PlayerData.Integrations;
 using LightlessSync.Services.CharaData;
 using LightlessSync.Services.CharaData.Models;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Models;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI.Files;
+using LightlessSync.WebAPI.Files.Models;
 using Microsoft.Extensions.Logging;
 using System.Buffers;
 
@@ -30,11 +32,12 @@ internal sealed class CharaDataFileHandler
     private readonly ILogger<CharaDataFileHandler> _logger;
     private readonly LightlessCharaFileDataFactory _lightlessCharaFileDataFactory;
     private readonly PlayerDataFactory _playerDataFactory;
+    private readonly CharacterSyncAlgebra _syncAlgebra;
     private readonly NotificationService _notificationService;
 
     internal CharaDataFileHandler(ILogger<CharaDataFileHandler> logger, FileDownloadManager fileDownloadManager, FileUploadManager fileUploadManager, FileCacheManager fileCacheManager,
         DalamudUtilService dalamudUtilService, GposeActorService gposeActors, GameObjectHandlerFactory gameObjectHandlerFactory,
-        PlayerDataFactory playerDataFactory, NotificationService notificationService)
+        PlayerDataFactory playerDataFactory, CharacterSyncAlgebra syncAlgebra, NotificationService notificationService)
     {
         _fileDownloadManager = fileDownloadManager;
         _logger = logger;
@@ -44,6 +47,7 @@ internal sealed class CharaDataFileHandler
         _gposeActors = gposeActors;
         _gameObjectHandlerFactory = gameObjectHandlerFactory;
         _playerDataFactory = playerDataFactory;
+        _syncAlgebra = syncAlgebra;
         _notificationService = notificationService;
         _lightlessCharaFileDataFactory = new(fileCacheManager);
     }
@@ -97,33 +101,53 @@ internal sealed class CharaDataFileHandler
 
         using var tempHandler = await _gameObjectHandlerFactory.CreateAsync(ObjectKind.Player,
             () => _gposeActors.ResolveAddress(actor.Value), isPlayerRelated: false).ConfigureAwait(false);
-        PlayerData.Data.CharacterData newCdata = new();
-        var fragment = await _playerDataFactory.BuildCharacterData(tempHandler, CancellationToken.None).ConfigureAwait(false);
-        newCdata.SetFragment(ObjectKind.Player, fragment);
-        if (newCdata.FileReplacements.TryGetValue(ObjectKind.Player, out var playerData) && playerData != null)
+        var capture = await _playerDataFactory.CapturePlayerAsync(tempHandler, CancellationToken.None).ConfigureAwait(false);
+        if (capture is null)
         {
-            foreach (var data in playerData.Select(g => g.GamePaths))
-            {
-                data.RemoveWhere(g => g.EndsWith(".pap", StringComparison.OrdinalIgnoreCase)
-                    || g.EndsWith(".tmb", StringComparison.OrdinalIgnoreCase)
-                    || g.EndsWith(".scd", StringComparison.OrdinalIgnoreCase)
-                    || (g.EndsWith(".avfx", StringComparison.OrdinalIgnoreCase)
-                        && !g.Contains("/weapon/", StringComparison.OrdinalIgnoreCase)
-                        && !g.Contains("/equipment/", StringComparison.OrdinalIgnoreCase))
-                    || (g.EndsWith(".atex", StringComparison.OrdinalIgnoreCase)
-                        && !g.Contains("/weapon/", StringComparison.OrdinalIgnoreCase)
-                        && !g.Contains("/equipment/", StringComparison.OrdinalIgnoreCase)));
-            }
-
-            playerData.RemoveWhere(g => g.GamePaths.Count == 0);
+            return null;
         }
 
-        return newCdata.ToAPI();
+        return ProjectPlayerData(_syncAlgebra, capture.Value);
+    }
+
+    internal static CharacterData ProjectPlayerData(CharacterSyncAlgebra syncAlgebra, LocalFullCaptureResult capture)
+    {
+        var data = syncAlgebra.ExportFull(capture.Snapshot);
+
+        data.PulsarData = null; // CharaData shouldn't save Pulsar playback data
+
+        if (data.FileReplacements.TryGetValue(ObjectKind.Player, out var playerData) && playerData is not null)
+        {
+            foreach (var replacement in playerData)
+            {
+                replacement.GamePaths = [.. replacement.GamePaths.Where(IsSupportedCharaDataGamePath)];
+            }
+
+            playerData.RemoveAll(static replacement => replacement.GamePaths.Length == 0);
+        }
+
+        return data;
+    }
+
+    private static bool IsSupportedCharaDataGamePath(string gamePath)
+    {
+        return !gamePath.EndsWith(".pap", StringComparison.OrdinalIgnoreCase) &&
+               !gamePath.EndsWith(".tmb", StringComparison.OrdinalIgnoreCase) &&
+               !AssetPathClassifier.IsSoundPath(gamePath) &&
+               (!(gamePath.EndsWith(".avfx", StringComparison.OrdinalIgnoreCase) ||
+                  gamePath.EndsWith(".atex", StringComparison.OrdinalIgnoreCase)) ||
+                gamePath.Contains("/weapon/", StringComparison.OrdinalIgnoreCase) ||
+                gamePath.Contains("/equipment/", StringComparison.OrdinalIgnoreCase));
     }
 
     public async Task DownloadFilesAsync(GameObjectHandler tempHandler, List<FileReplacementData> missingFiles, Dictionary<string, string> modPaths, CancellationToken token)
     {
-        await _fileDownloadManager.DownloadFiles(tempHandler, missingFiles, token).ConfigureAwait(false);
+        var result = await _fileDownloadManager.DownloadFiles(tempHandler, missingFiles, token).ConfigureAwait(false);
+        if (result.FailureKind == DownloadExecutionFailureKind.StorageUnavailable)
+        {
+            throw new IOException("Lightless storage does not have enough free space for the download.");
+        }
+
         token.ThrowIfCancellationRequested();
         foreach (var file in missingFiles.SelectMany(m => m.GamePaths, (FileEntry, GamePath) => (FileEntry.Hash, GamePath)))
         {

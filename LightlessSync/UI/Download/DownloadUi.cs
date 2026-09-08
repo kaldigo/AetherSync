@@ -66,12 +66,13 @@ internal partial class DownloadUi : WindowMediatorSubscriberBase
         ForceMainWindow = true;
         IsOpen = true;
 
-        Mediator.Subscribe<GposeStartMessage>(this, _ => IsOpen = false);
-        Mediator.Subscribe<GposeEndMessage>(this, _ => IsOpen = true);
     }
 
     public override bool DrawConditions()
     {
+        if (!base.DrawConditions())
+            return false;
+
         _downloadUiState.PruneInvalidTrackedActors();
 
         var drawTransferWindow = _configService.Current.ShowTransferWindow;

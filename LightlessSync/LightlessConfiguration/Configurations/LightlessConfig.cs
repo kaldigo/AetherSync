@@ -1,4 +1,5 @@
 using Dalamud.Game.Text;
+using LightlessSync.API.Data.Enum;
 using LightlessSync.UtilsEnum.Enum;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.UI;
@@ -61,10 +62,10 @@ public class LightlessConfig : ILightlessConfiguration
     public OnlinePairSortMode OnlinePairSortMode { get; set; } = OnlinePairSortMode.Alphabetical;
     public OfflinePairSortMode OfflinePairSortMode { get; set; } = OfflinePairSortMode.Alphabetical;
     public TextureFormatSortMode TextureFormatSortMode { get; set; } = TextureFormatSortMode.None;
-    public float ProfileDelay { get; set; } = 1.5f;
-    public bool ProfilePopoutRight { get; set; } = false;
+    public float QuickProfileHoverDelay { get; set; } = QuickProfileHoverSettings.DefaultDelaySeconds;
+    public bool QuickProfileOnRight { get; set; } = false;
     public bool ProfilesAllowNsfw { get; set; } = false;
-    public bool ProfilesShow { get; set; } = true;
+    public bool ShowQuickProfilesOnHover { get; set; } = true;
     public bool ShowSyncshellUsersInVisible { get; set; } = true;
     public bool ShowCharacterNameInsteadOfNotesForVisible { get; set; } = false;
     public bool ShowOfflineUsersSeparately { get; set; } = true;
@@ -78,6 +79,8 @@ public class LightlessConfig : ILightlessConfiguration
     public DateTime CommunityBoardLastSeenUtc { get; set; } = DateTime.MinValue;
     public bool ShowCommunityBoardBadge { get; set; } = true;
     public bool ShowCommunityBoardPreview { get; set; } = true;
+    public List<World> CommunityBoardWorldFilters { get; set; } = [];
+    public CommunityBoardNsfwFilter CommunityBoardNsfwFilter { get; set; } = CommunityBoardNsfwFilter.All;
     public bool ShowRecentSoundActivityInPairList { get; set; } = true;
     public GlobalModFilter GlobalModFilter { get; set; } = GlobalModFilter.None;
     public bool ShowOnlineNotifications { get; set; } = false;
@@ -164,6 +167,11 @@ public class LightlessConfig : ILightlessConfiguration
     public bool BroadcastEnabled { get; set; } = false;
     public bool LightfinderAutoEnableOnConnect { get; set; } = false;
     public bool LightfinderAutoRefresh { get; set; } = true;
+    public bool LightfinderPoppedOut { get; set; } = false;
+    public bool EnableAutomaticEstateBroadcasting { get; set; } = false;
+    public bool NotifyOnAutomaticEstateBroadcastStart { get; set; } = true;
+    public bool NotifyOnAutomaticEstateBroadcastStop { get; set; } = true;
+    public List<EstateBroadcastRegistration> EstateBroadcastRegistrations { get; set; } = [];
     public LightfinderLabelRenderer LightfinderLabelRenderer { get; set; } = LightfinderLabelRenderer.ImGuiOverlay;
     public short LightfinderLabelOffsetX { get; set; } = 0;
     public short LightfinderLabelOffsetY { get; set; } = 0;
@@ -175,7 +183,6 @@ public class LightlessConfig : ILightlessConfiguration
     public float LightfinderLabelScale { get; set; } = 1.0f;
     public bool LightfinderAutoAlign { get; set; } = true;
     public LabelAlignment LabelAlignment { get; set; } = LabelAlignment.Left;
-    public DateTime BroadcastTtl { get; set; } = DateTime.MinValue;
     public bool SyncshellFinderEnabled { get; set; } = false;
     public string? SelectedFinderSyncshell { get; set; } = null;
     public string LastSeenVersion { get; set; } = string.Empty;

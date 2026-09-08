@@ -1,7 +1,4 @@
-﻿using System.Collections.Concurrent;
-using System.Runtime.InteropServices;
-using Dalamud.Game.ClientState.Conditions;
-using Dalamud.Hooking;
+﻿using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
@@ -11,6 +8,8 @@ using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 using BattleNpcSubKind = FFXIVClientStructs.FFXIV.Client.Game.Object.BattleNpcSubKind;
 using DalamudObjectKind = Dalamud.Game.ClientState.Objects.Enums.ObjectKind;
 using LightlessObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
@@ -28,7 +27,12 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         bool IsInGpose,
         DalamudObjectKind ObjectKind,
         LightlessObjectKind? OwnedKind,
-        uint OwnerEntityId);
+        uint OwnerEntityId,
+        MinionOrMountIdentity? MinionOrMountIdentity = null,
+        ulong GameObjectId = 0,
+        ActorLifetimeHandle? Lifetime = null);
+
+    public readonly record struct MinionOrMountIdentity(DalamudObjectKind ObjectKind, uint DataId);
 
     public readonly record struct TrackingStats(
         int Active,
@@ -54,7 +58,6 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
     private readonly IFramework _framework;
     private readonly IGameInteropProvider _interop;
     private readonly IClientState _clientState;
-    private readonly ICondition _condition;
     private readonly LightlessMediator _mediator;
     private readonly DrawObjectTrackingService _drawObjectTracking;
     private readonly LightlessConfigService _configService;
@@ -86,7 +89,6 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         IFramework framework,
         IGameInteropProvider interop,
         IClientState clientState,
-        ICondition condition,
         LightlessMediator mediator,
         DrawObjectTrackingService drawObjectTracking,
         LightlessConfigService configService)
@@ -95,7 +97,6 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         _framework = framework;
         _interop = interop;
         _clientState = clientState;
-        _condition = condition;
         _mediator = mediator;
         _drawObjectTracking = drawObjectTracking;
         _configService = configService;
@@ -107,8 +108,6 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         _mediator.Subscribe<DrawObjectLinkedMessage>(this, HandleDrawObjectLinked);
         _mediator.Subscribe<DrawObjectUnlinkedMessage>(this, HandleDrawObjectUnlinked);
     }
-
-    private bool IsZoning => _condition[ConditionFlag.BetweenAreas] || _condition[ConditionFlag.BetweenAreas51];
 
     private ActorSnapshot Snapshot => Volatile.Read(ref _snapshot);
     private GposeSnapshot CurrentGposeSnapshot => Volatile.Read(ref _gposeSnapshot);
@@ -343,6 +342,22 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         return Snapshot.ByAddress.TryGetValue(address, out descriptor);
     }
 
+    public bool TryGetLocalMinionOrMount(out nint address, out MinionOrMountIdentity identity)
+    {
+        identity = default;
+        var snapshot = Snapshot;
+        address = snapshot.OwnedObjects.LocalMinionOrMount;
+        if (address == nint.Zero ||
+            !snapshot.ByAddress.TryGetValue(address, out var descriptor) ||
+            descriptor.MinionOrMountIdentity is not { } resolved)
+        {
+            return false;
+        }
+
+        identity = resolved;
+        return true;
+    }
+
     public bool TryGetOwnedActor(uint ownerEntityId, LightlessObjectKind? kindFilter, out ActorDescriptor descriptor)
     {
         descriptor = default;
@@ -531,35 +546,6 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
 
         var localOwnerEntityId = Volatile.Read(ref _ownedSlotState).Player.OwnerEntityId;
         return ActorEntityIdUtils.IsValid(localOwnerEntityId) && localOwnerEntityId == ownerEntityId;
-    }
-
-    public async Task<bool> WaitForFullyLoadedAsync(
-        nint address,
-        CancellationToken cancellationToken = default,
-        int timeOutMs = 30000)
-    {
-        if (address == nint.Zero)
-            throw new ArgumentException("Address cannot be zero.", nameof(address));
-
-        var timeoutAt = timeOutMs > 0 ? Environment.TickCount64 + timeOutMs : long.MaxValue;
-        while (true)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            var loadState = await _framework.RunOnFrameworkThread(() => GetObjectLoadState(address)).ConfigureAwait(false);
-            if (!loadState.IsValid)
-            {
-                return false;
-            }
-
-            if (!IsZoning && loadState.IsLoaded)
-                return true;
-
-            if (Environment.TickCount64 >= timeoutAt)
-                return false;
-
-            await Task.Delay(100, cancellationToken).ConfigureAwait(false);
-        }
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
@@ -859,7 +845,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
 
         var address = (nint)gameObject;
         var objectIndex = gameObject->ObjectIndex;
-        _ = _framework.RunOnFrameworkThread(() => TrackGameObject(address, objectIndex));
+        _ = _framework.RunOnFrameworkThread(() => TrackGameObject(address, objectIndex, true));
     }
 
     private void UntrackLifecycleAddress(nint address)
@@ -903,7 +889,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         TrackInitialDescriptors(descriptors);
     }
 
-    private unsafe void TrackGameObject(GameObject* gameObject)
+    private unsafe void TrackGameObject(GameObject* gameObject, bool beginsLifetime = false)
     {
         if (gameObject == null)
             return;
@@ -912,22 +898,24 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         if (!TryBuildTrackableDescriptor(gameObject, objectKind, out var descriptor))
             return;
 
-        TrackDescriptor(descriptor);
+        TrackDescriptor(descriptor, beginsLifetime);
     }
 
-    private unsafe void TrackGameObject(nint address, ushort objectIndex)
+    private unsafe void TrackGameObject(nint address, ushort objectIndex, bool beginsLifetime = false)
     {
         if (!NativeGameObjectUtils.TryGetGameObjectByIndex(objectIndex, address, out var gameObject))
             return;
 
-        TrackGameObject(gameObject);
+        TrackGameObject(gameObject, beginsLifetime);
     }
 
-    private void TrackDescriptor(ActorDescriptor descriptor)
+    private void TrackDescriptor(ActorDescriptor descriptor, bool beginsLifetime = false)
     {
+        var hadExisting = _trackedActors.TryGetValue(descriptor.Address, out var existingAtAddress);
+        descriptor = AssignLifetime(hadExisting ? existingAtAddress : null, descriptor, beginsLifetime);
         var plan = new MutationPlan();
 
-        if (_trackedActors.TryGetValue(descriptor.Address, out var existingAtAddress))
+        if (hadExisting)
         {
             if (!existingAtAddress.Equals(descriptor))
             {
@@ -959,6 +947,37 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         }
     }
 
+    internal static ActorDescriptor AssignLifetime(ActorDescriptor? existing, ActorDescriptor observed, bool beginsLifetime)
+    {
+        if (beginsLifetime)
+        {
+            return observed with { Lifetime = new ActorLifetimeHandle() };
+        }
+
+        if (observed.Lifetime is not null)
+        {
+            return observed;
+        }
+
+        if (existing is { Lifetime: not null } current && HasSameNativeIdentity(current, observed))
+        {
+            return observed with { Lifetime = current.Lifetime };
+        }
+
+        return observed with { Lifetime = new ActorLifetimeHandle() };
+    }
+
+    private static bool HasSameNativeIdentity(ActorDescriptor current, ActorDescriptor observed)
+    {
+        return current.Address == observed.Address &&
+               current.ObjectIndex == observed.ObjectIndex &&
+               current.GameObjectId == observed.GameObjectId &&
+               current.ObjectKind == observed.ObjectKind &&
+               current.OwnedKind == observed.OwnedKind &&
+               current.OwnerEntityId == observed.OwnerEntityId &&
+               current.MinionOrMountIdentity == observed.MinionOrMountIdentity;
+    }
+
     private void TrackInitialDescriptors(IReadOnlyList<ActorDescriptor> descriptors)
     {
         if (descriptors.Count == 0)
@@ -974,6 +993,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
 
             if (_trackedActors.TryGetValue(descriptor.Address, out var existingAtAddress))
             {
+                descriptor = AssignLifetime(existingAtAddress, descriptor, false);
                 if (!existingAtAddress.Equals(descriptor))
                 {
                     plan.Changed.Add((existingAtAddress, descriptor));
@@ -981,6 +1001,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             }
             else
             {
+                descriptor = AssignLifetime(null, descriptor, false);
                 plan.Added.Add(descriptor);
             }
 
@@ -1334,6 +1355,9 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         if (!TryBuildTrackableDescriptor(gameObject, objectKind, out descriptor))
             return false;
 
+        var hasExisting = Snapshot.ByAddress.TryGetValue(address, out var existing);
+        descriptor = AssignLifetime(hasExisting ? existing : null, descriptor, false);
+
         return true;
     }
 
@@ -1485,7 +1509,8 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
                         {
                             ownerOwnedSlots = ownerOwnedSlots with
                             {
-                                Player = new OwnedSlotEntry(descriptor.Address, descriptor.OwnerEntityId, descriptor.ObjectIndex, ownerIdent),
+                                Player = new OwnedSlotEntry(descriptor.Address, descriptor.OwnerEntityId,
+                                    descriptor.ObjectIndex, ownerIdent, descriptor.Lifetime)
                             };
                         }
                         break;
@@ -1494,7 +1519,8 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
                         {
                             ownerOwnedSlots = ownerOwnedSlots with
                             {
-                                Pet = new OwnedSlotEntry(descriptor.Address, descriptor.OwnerEntityId, descriptor.ObjectIndex, ownerIdent),
+                                Pet = new OwnedSlotEntry(descriptor.Address, descriptor.OwnerEntityId,
+                                    descriptor.ObjectIndex, ownerIdent, descriptor.Lifetime)
                             };
                         }
                         break;
@@ -1503,7 +1529,8 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
                         {
                             ownerOwnedSlots = ownerOwnedSlots with
                             {
-                                MinionOrMount = new OwnedSlotEntry(descriptor.Address, descriptor.OwnerEntityId, descriptor.ObjectIndex, ownerIdent),
+                                MinionOrMount = new OwnedSlotEntry(descriptor.Address, descriptor.OwnerEntityId,
+                                    descriptor.ObjectIndex, ownerIdent, descriptor.Lifetime)
                             };
                         }
                         break;
@@ -1512,7 +1539,8 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
                         {
                             ownerOwnedSlots = ownerOwnedSlots with
                             {
-                                Companion = new OwnedSlotEntry(descriptor.Address, descriptor.OwnerEntityId, descriptor.ObjectIndex, ownerIdent),
+                                Companion = new OwnedSlotEntry(descriptor.Address, descriptor.OwnerEntityId,
+                                    descriptor.ObjectIndex, ownerIdent, descriptor.Lifetime)
                             };
                         }
                         break;
@@ -1521,7 +1549,8 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
                         {
                             ownerOwnedSlots = ownerOwnedSlots with
                             {
-                                FashionAccessory = new OwnedSlotEntry(descriptor.Address, descriptor.OwnerEntityId, descriptor.ObjectIndex, ownerIdent),
+                                FashionAccessory = new OwnedSlotEntry(descriptor.Address, descriptor.OwnerEntityId,
+                                    descriptor.ObjectIndex, ownerIdent, descriptor.Lifetime)
                             };
                         }
                         break;
@@ -1684,9 +1713,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             previous.Address != nint.Zero ? previous.ObjectIndex : (ushort)0,
             current.Address != nint.Zero ? current.ObjectIndex : (ushort)0,
             previous.OwnerEntityId,
-            current.OwnerEntityId,
-            previous.OwnerIdent,
-            current.OwnerIdent);
+            current.OwnerEntityId, previous.OwnerIdent, current.OwnerIdent, previous.Lifetime, current.Lifetime);
         if (_framework.IsInFrameworkUpdateThread)
         {
             _mediator.Publish(message);
@@ -1873,21 +1900,29 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
 
     private void ClearGposeTrackingInternal()
     {
-        var staleDescriptors = _trackedActors
-            .SnapshotValues()
-            .Where(descriptor => descriptor.IsInGpose || descriptor.ObjectIndex >= GposeIndexUtils.GposeCameraIndex)
-            .ToArray();
-
-        if (staleDescriptors.Length == 0)
-            return;
-
-        var plan = new MutationPlan();
-        for (var i = 0; i < staleDescriptors.Length; i++)
+        try
         {
-            plan.Removed.Add(staleDescriptors[i]);
-        }
+            // The raw GPose-end event can arrive before this framework callback. Restore the
+            // world view first, remove any remaining GPose copies, and only then reopen apply.
+            CollectInitialTrackedActorsInternal();
+            var staleDescriptors = _trackedActors.SnapshotValues()
+                .Where(descriptor => descriptor.IsInGpose || descriptor.ObjectIndex >= GposeIndexUtils.GposeCameraIndex)
+                .ToArray();
+            if (staleDescriptors.Length > 0)
+            {
+                var plan = new MutationPlan();
+                for (var i = 0; i < staleDescriptors.Length; i++)
+                {
+                    plan.Removed.Add(staleDescriptors[i]);
+                }
 
-        CommitMutation(plan);
+                CommitMutation(plan);
+            }
+        }
+        finally
+        {
+            _mediator.Publish(new GposeTrackingReconciledMessage());
+        }
     }
 
     private unsafe bool TryGetGameObjectByAddress(nint address, out GameObject* gameObject)
@@ -2076,7 +2111,34 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             hashedCid = resolved;
         }
 
-        return new ActorDescriptor(name, hashedCid, address, objectIndex, isLocal, isInGpose, objectKind, ownedKind, ownerEntityId);
+        var minionOrMountIdentity = ResolveMinionOrMountIdentity(gameObject, objectKind, ownedKind, ownerEntityId,
+            localPlayerAddress, localEntityId);
+
+        return new ActorDescriptor(name, hashedCid, address, objectIndex, isLocal, isInGpose, objectKind, ownedKind,
+            ownerEntityId, minionOrMountIdentity, gameObject->GetGameObjectId().Id);
+    }
+
+    private static unsafe MinionOrMountIdentity? ResolveMinionOrMountIdentity(GameObject* gameObject,
+        DalamudObjectKind objectKind, LightlessObjectKind? ownedKind, uint ownerEntityId, nint localPlayerAddress,
+        uint localEntityId)
+    {
+        if (gameObject == null ||
+            ownedKind != LightlessObjectKind.MinionOrMount ||
+            !ActorEntityIdUtils.IsValid(localEntityId) ||
+            ownerEntityId != localEntityId)
+        {
+            return null;
+        }
+
+        var dataId = objectKind switch
+        {
+            DalamudObjectKind.Companion => gameObject->BaseId,
+            // Penumbra identifies a mount by its owner's active mount, not by the mount object's BaseId.
+            DalamudObjectKind.Mount when localPlayerAddress != nint.Zero => ((Character*)localPlayerAddress)->Mount.MountId,
+            _ => 0u
+        };
+
+        return dataId == 0 ? null : new MinionOrMountIdentity(objectKind, dataId);
     }
 
     private static unsafe (LightlessObjectKind? OwnedKind, uint OwnerEntityId) DetermineOwnedKind(
@@ -2254,14 +2316,6 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         return true;
     }
 
-    private unsafe LoadState GetObjectLoadState(nint address)
-    {
-        if (!TryGetObjectRuntimeStateInternal(address, out var state))
-            return LoadState.Invalid;
-
-        return new LoadState(true, state.IsReady);
-    }
-
     private void ExecuteOriginal(Action action, string errorMessage)
     {
         try
@@ -2275,10 +2329,6 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
     }
 
     [StructLayout(LayoutKind.Auto)]
-    private readonly record struct LoadState(bool IsValid, bool IsLoaded)
-    {
-        public static LoadState Invalid => new(false, false);
-    }
 
     private sealed class MutationPlan
     {
@@ -2295,9 +2345,14 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
     }
 
     [StructLayout(LayoutKind.Auto)]
-    private readonly record struct OwnedSlotEntry(nint Address, uint OwnerEntityId, ushort ObjectIndex, string? OwnerIdent)
+    private readonly record struct OwnedSlotEntry(
+        nint Address,
+        uint OwnerEntityId,
+        ushort ObjectIndex,
+        string? OwnerIdent,
+        ActorLifetimeHandle? Lifetime)
     {
-        public static OwnedSlotEntry Empty => new(nint.Zero, 0, ushort.MaxValue, null);
+        public static OwnedSlotEntry Empty => new(nint.Zero, 0, ushort.MaxValue, null, null);
     }
 
     private sealed record OwnedSlotState(

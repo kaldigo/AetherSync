@@ -35,7 +35,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
     private readonly CharaDataCharacterHandler _characterHandler;
     private readonly PairUiService _pairUiService;
     private readonly Dictionary<string, CharaDataFullExtendedDto> _ownCharaData = [];
-    private readonly Dictionary<string, Task> _sharedMetaInfoTimeoutTasks = [];
+    private readonly ConcurrentDictionary<string, Task> _sharedMetaInfoTimeoutTasks = [];
     private readonly Dictionary<UserData, List<CharaDataMetaInfoExtendedDto>> _sharedWithYouData = [];
     private readonly Dictionary<string, CharaDataExtendedUpdateDto> _updateDtos = [];
     private CancellationTokenSource _applicationCts = new();
@@ -63,34 +63,8 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
         _nearbyManager = charaDataNearbyManager;
         _characterHandler = charaDataCharacterHandler;
         _pairUiService = pairUiService;
-        lightlessMediator.Subscribe<ConnectedMessage>(this, (msg) =>
-        {
-            _connectCts?.Cancel();
-            _connectCts?.Dispose();
-            _connectCts = new();
-            _ownCharaData.Clear();
-            _metaInfoCache.Clear();
-            _sharedWithYouData.Clear();
-            _updateDtos.Clear();
-            Initialized = false;
-            MaxCreatableCharaData = string.IsNullOrEmpty(msg.Connection.User.Alias)
-                ? msg.Connection.ServerInfo.MaxCharaData
-                : msg.Connection.ServerInfo.MaxCharaDataVanity;
-            if (_configService.Current.DownloadMcdDataOnConnection)
-            {
-                var token = _connectCts.Token;
-                _ = GetAllData(token);
-                _ = GetAllSharedData(token);
-            }
-        });
-        lightlessMediator.Subscribe<DisconnectedMessage>(this, (msg) =>
-        {
-            _ownCharaData.Clear();
-            _metaInfoCache.Clear();
-            _sharedWithYouData.Clear();
-            _updateDtos.Clear();
-            Initialized = false;
-        });
+        lightlessMediator.Subscribe<ConnectedMessage>(this, HandleConnected);
+        lightlessMediator.Subscribe<DisconnectedMessage>(this, HandleDisconnected);
     }
 
     public Task? AttachingPoseTask { get; private set; }
@@ -110,12 +84,67 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
     public int MaxCreatableCharaData { get; private set; }
     public Task? McdfApplicationTask { get; private set; }
     public List<CharaDataMetaInfoExtendedDto> NearbyData => _nearbyData;
-    public IDictionary<string, CharaDataFullExtendedDto> OwnCharaData => _ownCharaData;
-    public IDictionary<UserData, List<CharaDataMetaInfoExtendedDto>> SharedWithYouData => _sharedWithYouData;
+    public IReadOnlyDictionary<string, CharaDataFullExtendedDto> OwnCharaData => _ownCharaData;
+    public IReadOnlyDictionary<UserData, List<CharaDataMetaInfoExtendedDto>> SharedWithYouData => _sharedWithYouData;
     public Task? UiBlockingComputation { get; private set; }
     public ValueProgress<string>? UploadProgress { get; private set; }
     public Task<(string Output, bool Success)>? UploadTask { get; set; }
     public bool BrioAvailable => _ipcManager.Brio.APIAvailable;
+
+    private void HandleConnected(ConnectedMessage message)
+    {
+        _connectCts.Cancel();
+        _connectCts.Dispose();
+        var connectionCts = new CancellationTokenSource();
+        _connectCts = connectionCts;
+        _ = _dalamudUtilService.RunOnFrameworkThread(() =>
+        {
+            if (!ReferenceEquals(_connectCts, connectionCts)
+                || connectionCts.IsCancellationRequested)
+            {
+                return;
+            }
+
+            ClearCharacterDataState();
+            MaxCreatableCharaData = string.IsNullOrEmpty(message.Connection.User.Alias)
+                ? message.Connection.ServerInfo.MaxCharaData
+                : message.Connection.ServerInfo.MaxCharaDataVanity;
+            if (!_configService.Current.DownloadMcdDataOnConnection
+                || connectionCts.IsCancellationRequested)
+            {
+                return;
+            }
+
+            _ = GetAllData(connectionCts.Token);
+            _ = GetAllSharedData(connectionCts.Token);
+        }, connectionCts.Token);
+    }
+
+    private void HandleDisconnected(DisconnectedMessage message)
+    {
+        var connectionCts = _connectCts;
+        connectionCts.Cancel();
+        _ = _dalamudUtilService.RunOnFrameworkThread(() =>
+        {
+            if (!ReferenceEquals(_connectCts, connectionCts)) return;
+            ClearCharacterDataState();
+        });
+    }
+
+    private void ClearCharacterDataState()
+    {
+        _ownCharaData.Clear();
+        _metaInfoCache.Clear();
+        _sharedMetaInfoTimeoutTasks.Clear();
+        _sharedWithYouData.Clear();
+        _updateDtos.Clear();
+        LastDownloadedMetaInfo = null;
+        DownloadMetaInfoTask = null;
+        DataGetTimeoutTask = null;
+        GetSharedWithYouTimeoutTask = null;
+        Initialized = false;
+        DistributeMetaInfo();
+    }
 
     public Task ApplyCharaData(CharaDataDownloadDto dataDownloadDto, ActorIdentity actor,
         bool spawnedByLightless = false)
@@ -279,153 +308,235 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
 
     public void CreateCharaDataEntry(CancellationToken cancelToken)
     {
+        var connectionToken = _connectCts.Token;
         UiBlockingComputation = DataCreationTask = Task.Run(async () =>
         {
-            var result = await _apiController.CharaDataCreate().ConfigureAwait(false);
-            _ = Task.Run(async () =>
+            try
             {
-                _charaDataCreateCts = _charaDataCreateCts.CancelRecreate();
-                using var ct = CancellationTokenSource.CreateLinkedTokenSource(_charaDataCreateCts.Token, cancelToken);
-                await Task.Delay(TimeSpan.FromSeconds(10), ct.Token).ConfigureAwait(false);
-                DataCreationTask = null;
-            });
+                var result = await _apiController.CharaDataCreate().ConfigureAwait(false);
+                connectionToken.ThrowIfCancellationRequested();
+                if (result == null)
+                    return ("Failed to create character data, see log for more information", false);
 
+                await AddOrUpdateDto(result, connectionToken).ConfigureAwait(false);
 
-            if (result == null)
+                return ("Created Character Data", true);
+            }
+            catch (OperationCanceledException) when (connectionToken.IsCancellationRequested)
+            {
+                return ("Character data creation was cancelled", false);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning(ex, "Failed to create character data");
                 return ("Failed to create character data, see log for more information", false);
-
-            await AddOrUpdateDto(result).ConfigureAwait(false);
-
-            return ("Created Character Data", true);
+            }
+            finally
+            {
+                _ = ClearDataCreationTaskAfterDelayAsync(cancelToken);
+            }
         });
+    }
+
+    private async Task ClearDataCreationTaskAfterDelayAsync(CancellationToken cancellationToken)
+    {
+        _charaDataCreateCts = _charaDataCreateCts.CancelRecreate();
+        using var delayCancellation = CancellationTokenSource.CreateLinkedTokenSource(
+            _charaDataCreateCts.Token,
+            cancellationToken);
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(10), delayCancellation.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (delayCancellation.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            DataCreationTask = null;
+        }
     }
 
     public async Task DeleteCharaData(CharaDataFullExtendedDto dto)
     {
-        var ret = await _apiController.CharaDataDelete(dto.Id).ConfigureAwait(false);
-        if (ret)
+        var connectionToken = _connectCts.Token;
+        try
         {
-            _ownCharaData.Remove(dto.Id);
-            _metaInfoCache.Remove(dto.FullId, out _);
+            var ret = await _apiController.CharaDataDelete(dto.Id).ConfigureAwait(false);
+            connectionToken.ThrowIfCancellationRequested();
+            if (!ret) return;
+
+            await _dalamudUtilService.RunOnFrameworkThread(
+                () => RemoveOwnData(dto.Id, dto.FullId), connectionToken).ConfigureAwait(false);
         }
-        DistributeMetaInfo();
+        catch (OperationCanceledException) when (connectionToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed to delete character data {Id}", dto.Id);
+        }
     }
 
-    public void DownloadMetaInfo(string importCode, bool store = true)
+    public void DownloadMetaInfo(string importCode)
     {
+        var connectionToken = _connectCts.Token;
+        LastDownloadedMetaInfo = null;
         DownloadMetaInfoTask = Task.Run(async () =>
         {
             try
             {
-                if (store)
-                {
-                    LastDownloadedMetaInfo = null;
-                }
                 var metaInfo = await _apiController.CharaDataGetMetainfo(importCode).ConfigureAwait(false);
+                connectionToken.ThrowIfCancellationRequested();
                 _sharedMetaInfoTimeoutTasks[importCode] = Task.Delay(TimeSpan.FromSeconds(10));
                 if (metaInfo == null)
                 {
-                    _metaInfoCache[importCode] = null;
+                    await _dalamudUtilService.RunOnFrameworkThread(
+                        () =>
+                        {
+                            _metaInfoCache[importCode] = null;
+                            DistributeMetaInfo();
+                        }, connectionToken).ConfigureAwait(false);
                     return ("Failed to download meta info for this code. Check if the code is valid and you have rights to access it.", false);
                 }
-                await CacheData(metaInfo).ConfigureAwait(false);
-                if (store)
-                {
-                    LastDownloadedMetaInfo = await CharaDataMetaInfoExtendedDto.Create(metaInfo, _dalamudUtilService).ConfigureAwait(false);
-                }
+                await CacheData(metaInfo, connectionToken, setAsLastDownloaded: true).ConfigureAwait(false);
                 return ("Ok", true);
             }
-            finally
+            catch (OperationCanceledException) when (connectionToken.IsCancellationRequested)
             {
-                if (!store)
-                    DownloadMetaInfoTask = null;
+                return ("Character data metadata download was cancelled", false);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning(ex, "Failed to download character data metadata for {ImportCode}", importCode);
+                return ("Failed to download character data metadata, see log for more information", false);
             }
         });
     }
 
     public async Task GetAllData(CancellationToken cancelToken)
     {
-        foreach (var data in _ownCharaData)
+        _getAllDataCts = _getAllDataCts.CancelRecreate();
+        var refreshToken = _getAllDataCts.Token;
+        var connectionToken = _connectCts.Token;
+        using var operationCts = CancellationTokenSource.CreateLinkedTokenSource(
+            cancelToken, refreshToken, connectionToken);
+        var operationToken = operationCts.Token;
+        var refreshTask = Task.Run(async () =>
         {
-            _metaInfoCache.Remove(data.Key, out _);
-        }
-        _ownCharaData.Clear();
-        UiBlockingComputation = GetAllDataTask = Task.Run(async () =>
-        {
-            _getAllDataCts = _getAllDataCts.CancelRecreate();
             var result = await _apiController.CharaDataGetOwn().ConfigureAwait(false);
-
-            Initialized = true;
+            operationToken.ThrowIfCancellationRequested();
 
             if (result.Any())
             {
-                DataGetTimeoutTask = Task.Run(async () =>
-                {
-                    using var ct = CancellationTokenSource.CreateLinkedTokenSource(_getAllDataCts.Token, cancelToken);
-#if !DEBUG
-                    await Task.Delay(TimeSpan.FromMinutes(1), ct.Token).ConfigureAwait(false);
-#else
-                    await Task.Delay(TimeSpan.FromSeconds(5), ct.Token).ConfigureAwait(false);
-#endif
-                });
+                DataGetTimeoutTask = CreateRefreshTimeoutTask(refreshToken, cancelToken, connectionToken);
             }
 
-            return result.OrderBy(u => u.CreatedDate).Select(k => new CharaDataFullExtendedDto(k)).ToList();
+            var extendedData = result.OrderBy(u => u.CreatedDate)
+                .Select(static data => new CharaDataFullExtendedDto(data))
+                .ToList();
+            List<(CharaDataFullExtendedDto Data, CharaDataMetaInfoExtendedDto MetaInfo)> stagedData = new(extendedData.Count);
+            foreach (var item in extendedData)
+            {
+                operationToken.ThrowIfCancellationRequested();
+                var metaInfo = await CreateMetaInfo(item).ConfigureAwait(false);
+                operationToken.ThrowIfCancellationRequested();
+                stagedData.Add((item, metaInfo));
+            }
+
+            await _dalamudUtilService.RunOnFrameworkThread(
+                () => CommitOwnDataRefresh(stagedData), operationToken).ConfigureAwait(false);
+
+            return extendedData;
         });
+        UiBlockingComputation = GetAllDataTask = refreshTask;
 
-        var result = await GetAllDataTask.ConfigureAwait(false);
-        foreach (var item in result)
+        try
         {
-            await AddOrUpdateDto(item).ConfigureAwait(false);
+            await refreshTask.ConfigureAwait(false);
         }
-
-        foreach (var id in _updateDtos.Keys.Where(r => !result.Exists(res => string.Equals(res.Id, r, StringComparison.Ordinal))).ToList())
+        catch (OperationCanceledException) when (cancelToken.IsCancellationRequested
+            || refreshToken.IsCancellationRequested
+            || connectionToken.IsCancellationRequested)
         {
-            _updateDtos.Remove(id);
+            Logger.LogDebug("Cancelled character data refresh");
         }
-        GetAllDataTask = null;
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed to refresh character data");
+        }
+        finally
+        {
+            if (ReferenceEquals(GetAllDataTask, refreshTask))
+            {
+                GetAllDataTask = null;
+            }
+        }
     }
 
     public async Task GetAllSharedData(CancellationToken token)
     {
         Logger.LogDebug("Getting Shared with You Data");
 
-        UiBlockingComputation = GetSharedWithYouTask = _apiController.CharaDataGetShared();
-        _sharedWithYouData.Clear();
-
-        GetSharedWithYouTimeoutTask = Task.Run(async () =>
+        _getSharedDataCts = _getSharedDataCts.CancelRecreate();
+        var refreshToken = _getSharedDataCts.Token;
+        var connectionToken = _connectCts.Token;
+        using var operationCts = CancellationTokenSource.CreateLinkedTokenSource(
+            token, refreshToken, connectionToken);
+        var operationToken = operationCts.Token;
+        var refreshTask = Task.Run(async () =>
         {
-            _getSharedDataCts = _getSharedDataCts.CancelRecreate();
-            using var ct = CancellationTokenSource.CreateLinkedTokenSource(_getSharedDataCts.Token, token);
-#if !DEBUG
-            await Task.Delay(TimeSpan.FromMinutes(1), ct.Token).ConfigureAwait(false);
-#else
-            await Task.Delay(TimeSpan.FromSeconds(5), ct.Token).ConfigureAwait(false);
-#endif
-            GetSharedWithYouTimeoutTask = null;
-            Logger.LogDebug("Finished Shared with You Data Timeout");
-        });
+            var result = await _apiController.CharaDataGetShared().ConfigureAwait(false);
+            operationToken.ThrowIfCancellationRequested();
 
-        var result = await GetSharedWithYouTask.ConfigureAwait(false);
-        var snapshot = _pairUiService.GetSnapshot();
-        foreach (var grouping in result.GroupBy(r => r.Uploader))
-        {
-            snapshot.PairsByUid.TryGetValue(grouping.Key.UID, out var pair);
-            if (pair?.IsPaused ?? false) continue;
-            List<CharaDataMetaInfoExtendedDto> newList = new();
-            foreach (var item in grouping)
+            var snapshot = _pairUiService.GetSnapshot();
+            Dictionary<UserData, List<CharaDataMetaInfoExtendedDto>> stagedData = [];
+            foreach (var grouping in result.GroupBy(static data => data.Uploader))
             {
-                var extended = await CharaDataMetaInfoExtendedDto.Create(item, _dalamudUtilService).ConfigureAwait(false);
-                newList.Add(extended);
-                CacheData(extended);
+                operationToken.ThrowIfCancellationRequested();
+                snapshot.PairsByUid.TryGetValue(grouping.Key.UID, out var pair);
+                if (pair?.IsPaused ?? false) continue;
+
+                List<CharaDataMetaInfoExtendedDto> newList = [];
+                foreach (var item in grouping)
+                {
+                    var extended = await CharaDataMetaInfoExtendedDto.Create(item, _dalamudUtilService).ConfigureAwait(false);
+                    operationToken.ThrowIfCancellationRequested();
+                    newList.Add(extended);
+                }
+                stagedData[grouping.Key] = newList;
             }
-            _sharedWithYouData[grouping.Key] = newList;
+
+            await _dalamudUtilService.RunOnFrameworkThread(
+                () => CommitSharedDataRefresh(stagedData), operationToken).ConfigureAwait(false);
+
+            return result;
+        });
+        UiBlockingComputation = GetSharedWithYouTask = refreshTask;
+        GetSharedWithYouTimeoutTask = CreateRefreshTimeoutTask(refreshToken, token, connectionToken);
+
+        try
+        {
+            await refreshTask.ConfigureAwait(false);
+            Logger.LogDebug("Finished getting Shared with You Data");
         }
-
-        DistributeMetaInfo();
-
-        Logger.LogDebug("Finished getting Shared with You Data");
-        GetSharedWithYouTask = null;
+        catch (OperationCanceledException) when (token.IsCancellationRequested
+            || refreshToken.IsCancellationRequested
+            || connectionToken.IsCancellationRequested)
+        {
+            Logger.LogDebug("Cancelled shared character data refresh");
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed to refresh shared character data");
+        }
+        finally
+        {
+            if (ReferenceEquals(GetSharedWithYouTask, refreshTask))
+            {
+                GetSharedWithYouTask = null;
+            }
+        }
     }
 
     public CharaDataExtendedUpdateDto? GetUpdateDto(string id)
@@ -438,7 +549,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
     public bool IsInTimeout(string key)
     {
         if (!_sharedMetaInfoTimeoutTasks.TryGetValue(key, out var task)) return false;
-        return !task?.IsCompleted ?? false;
+        return !task.IsCompleted;
     }
 
     public void LoadMcdf(string filePath)
@@ -448,16 +559,31 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
 
     public async Task McdfApplyToTargetAsync(nint address)
     {
+        var loadedMcdfHeader = LoadedMcdfHeader;
+        if (loadedMcdfHeader is not { IsCompletedSuccessfully: true })
+        {
+            return;
+        }
+
         var target = await _gposeActors.FindActorAsync(address).ConfigureAwait(false);
         if (target is { } actor)
-            await McdfApplyToTarget(actor).ConfigureAwait(false);
+            await McdfApplyToTarget(actor, loadedMcdfHeader.Result).ConfigureAwait(false);
     }
 
     private Task McdfApplyToTarget(ActorIdentity target, bool spawnedByLightless = false)
     {
-        if (LoadedMcdfHeader == null || !LoadedMcdfHeader.IsCompletedSuccessfully)
+        var loadedMcdfHeader = LoadedMcdfHeader;
+        if (loadedMcdfHeader is not { IsCompletedSuccessfully: true })
             return Task.CompletedTask;
 
+        return McdfApplyToTarget(target, loadedMcdfHeader.Result, spawnedByLightless);
+    }
+
+    private Task McdfApplyToTarget(
+        ActorIdentity target,
+        (LightlessCharaFileHeader LoadedFile, long ExpectedLength) loadedMcdfHeader,
+        bool spawnedByLightless = false)
+    {
         List<string> actuallyExtractedFiles = [];
 
         return UiBlockingComputation = McdfApplicationTask = Task.Run(async () =>
@@ -473,8 +599,8 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
                 }
                 bool isSelf = await IsLocalPlayerActor(target).ConfigureAwait(false);
 
-                long expectedExtractedSize = LoadedMcdfHeader.Result.ExpectedLength;
-                var charaFile = LoadedMcdfHeader.Result.LoadedFile;
+                long expectedExtractedSize = loadedMcdfHeader.ExpectedLength;
+                var charaFile = loadedMcdfHeader.LoadedFile;
                 DataApplicationProgress = "Extracting MCDF data";
 
                 var extractedFiles = _fileHandler.McdfExtractFiles(charaFile, expectedExtractedSize, actuallyExtractedFiles);
@@ -508,6 +634,16 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
                 }
             }
         });
+    }
+
+    public async Task LoadAndApplyMcdfToTargetAsync(string filePath, nint address)
+    {
+        var loadedMcdfHeader = await _fileHandler.LoadCharaFileHeader(filePath).ConfigureAwait(false);
+        var target = await _gposeActors.FindActorAsync(address).ConfigureAwait(false);
+        if (target is { } actor)
+        {
+            await McdfApplyToTarget(actor, loadedMcdfHeader).ConfigureAwait(false);
+        }
     }
 
     public async Task McdfApplyToGposeTarget()
@@ -569,7 +705,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
         return task;
     }
 
-    private async Task<CharaDataMetaInfoExtendedDto> CacheData(CharaDataFullExtendedDto ownCharaData)
+    private Task<CharaDataMetaInfoExtendedDto> CreateMetaInfo(CharaDataFullExtendedDto ownCharaData)
     {
         var metaInfo = new CharaDataMetaInfoDto(ownCharaData.Id, ownCharaData.Uploader)
         {
@@ -579,25 +715,109 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
             PoseData = ownCharaData.PoseData,
         };
 
-        var extended = await CharaDataMetaInfoExtendedDto.Create(metaInfo, _dalamudUtilService, isOwnData: true).ConfigureAwait(false);
-        _metaInfoCache[extended.FullId] = extended;
-        DistributeMetaInfo();
+        return CharaDataMetaInfoExtendedDto.Create(metaInfo, _dalamudUtilService, isOwnData: true);
+    }
+
+    private async Task<CharaDataMetaInfoExtendedDto> CacheData(
+        CharaDataMetaInfoDto metaInfo,
+        CancellationToken cancellationToken,
+        bool setAsLastDownloaded = false)
+    {
+        var extended = await CharaDataMetaInfoExtendedDto.Create(metaInfo, _dalamudUtilService).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        await _dalamudUtilService.RunOnFrameworkThread(() =>
+        {
+            _metaInfoCache[extended.FullId] = extended;
+            if (setAsLastDownloaded)
+            {
+                LastDownloadedMetaInfo = extended;
+            }
+            DistributeMetaInfo();
+        }, cancellationToken).ConfigureAwait(false);
 
         return extended;
     }
 
-    private async Task<CharaDataMetaInfoExtendedDto> CacheData(CharaDataMetaInfoDto metaInfo, bool isOwnData = false)
+    private void CommitOwnDataRefresh(
+        IReadOnlyList<(CharaDataFullExtendedDto Data, CharaDataMetaInfoExtendedDto MetaInfo)> stagedData)
     {
-        var extended = await CharaDataMetaInfoExtendedDto.Create(metaInfo, _dalamudUtilService, isOwnData).ConfigureAwait(false);
-        _metaInfoCache[extended.FullId] = extended;
-        DistributeMetaInfo();
+        foreach (var data in _ownCharaData.Values)
+        {
+            _metaInfoCache.Remove(data.FullId, out _);
+        }
 
-        return extended;
+        _ownCharaData.Clear();
+        _updateDtos.Clear();
+        foreach (var item in stagedData)
+        {
+            _ownCharaData[item.Data.Id] = item.Data;
+            _updateDtos[item.Data.Id] = new(new(item.Data.Id), item.Data);
+            _metaInfoCache[item.MetaInfo.FullId] = item.MetaInfo;
+        }
+
+        Initialized = true;
+        DistributeMetaInfo();
     }
 
-    private void CacheData(CharaDataMetaInfoExtendedDto charaData)
+    private void CommitOwnDataUpdate(
+        CharaDataFullExtendedDto data,
+        CharaDataMetaInfoExtendedDto metaInfo)
     {
-        _metaInfoCache[charaData.FullId] = charaData;
+        _getAllDataCts.Cancel();
+        _ownCharaData[data.Id] = data;
+        _updateDtos[data.Id] = new(new(data.Id), data);
+        _metaInfoCache[metaInfo.FullId] = metaInfo;
+        DistributeMetaInfo();
+    }
+
+    private void RemoveOwnData(string id, string fullId)
+    {
+        _getAllDataCts.Cancel();
+        _ownCharaData.Remove(id);
+        _updateDtos.Remove(id);
+        _metaInfoCache.Remove(fullId, out _);
+        DistributeMetaInfo();
+    }
+
+    private void CommitSharedDataRefresh(
+        IReadOnlyDictionary<UserData, List<CharaDataMetaInfoExtendedDto>> stagedData)
+    {
+        foreach (var data in _sharedWithYouData.Values.SelectMany(static entries => entries))
+        {
+            _metaInfoCache.Remove(data.FullId, out _);
+        }
+
+        _sharedWithYouData.Clear();
+        foreach (var group in stagedData)
+        {
+            _sharedWithYouData[group.Key] = group.Value;
+            foreach (var data in group.Value)
+            {
+                _metaInfoCache[data.FullId] = data;
+            }
+        }
+
+        DistributeMetaInfo();
+    }
+
+    private static async Task CreateRefreshTimeoutTask(
+        CancellationToken refreshToken,
+        CancellationToken callerToken,
+        CancellationToken connectionToken)
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(
+            refreshToken, callerToken, connectionToken);
+        try
+        {
+#if !DEBUG
+            await Task.Delay(TimeSpan.FromMinutes(1), timeoutCts.Token).ConfigureAwait(false);
+#else
+            await Task.Delay(TimeSpan.FromSeconds(5), timeoutCts.Token).ConfigureAwait(false);
+#endif
+        }
+        catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
+        {
+        }
     }
 
     private readonly Lock _distributionLock = new();
@@ -606,8 +826,9 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
     {
         lock (_distributionLock)
         {
-            _nearbyManager.UpdateSharedData(_metaInfoCache.ToDictionary());
-            _characterHandler.UpdateHandledData(_metaInfoCache.ToDictionary());
+            var snapshot = _metaInfoCache.ToDictionary();
+            _nearbyManager.UpdateSharedData(snapshot);
+            _characterHandler.UpdateHandledData(snapshot);
         }
     }
 
@@ -618,9 +839,10 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
 
     public void UploadAllCharaData()
     {
+        var pendingUpdates = _updateDtos.Values.Where(static update => update.HasChanges).ToList();
         UiBlockingComputation = Task.Run(async () =>
         {
-            foreach (var updateDto in _updateDtos.Values.Where(u => u.HasChanges))
+            foreach (var updateDto in pendingUpdates)
             {
                 CharaUpdateTask = CharaUpdateAsync(updateDto);
                 await CharaUpdateTask.ConfigureAwait(false);
@@ -646,25 +868,31 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
 
     private async Task<(string Output, bool Success)> RestoreThenUpload(CharaDataFullExtendedDto dto)
     {
+        var connectionToken = _connectCts.Token;
         var newDto = await _apiController.CharaDataAttemptRestore(dto.Id).ConfigureAwait(false);
+        connectionToken.ThrowIfCancellationRequested();
         if (newDto == null)
         {
-            _ownCharaData.Remove(dto.Id);
-            _metaInfoCache.Remove(dto.FullId, out _);
+            await _dalamudUtilService.RunOnFrameworkThread(
+                () => RemoveOwnData(dto.Id, dto.FullId), connectionToken).ConfigureAwait(false);
             UiBlockingComputation = null;
             return ("No such DTO found", false);
         }
 
-        await AddOrUpdateDto(newDto).ConfigureAwait(false);
-        _ = _ownCharaData.TryGetValue(dto.Id, out var extendedDto);
+        var extendedDto = await AddOrUpdateDto(newDto, connectionToken).ConfigureAwait(false);
+        if (extendedDto == null)
+        {
+            UiBlockingComputation = null;
+            return ("Failed to restore character data", false);
+        }
 
-        if (!extendedDto!.HasMissingFiles)
+        if (!extendedDto.HasMissingFiles)
         {
             UiBlockingComputation = null;
             return ("Restored successfully", true);
         }
 
-        var missingFileList = extendedDto!.MissingFiles.ToList();
+        var missingFileList = extendedDto.MissingFiles.ToList();
         var result = await UploadFiles(missingFileList, async () =>
         {
             var newFilePaths = CharaDataFileHandler.NormalizeFileGamePathEntries(dto.FileGamePaths.Concat(missingFileList));
@@ -672,8 +900,10 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
             {
                 FileGamePaths = newFilePaths
             };
+            connectionToken.ThrowIfCancellationRequested();
             var res = await _apiController.CharaDataUpdate(updateDto).ConfigureAwait(false);
-            await AddOrUpdateDto(res).ConfigureAwait(false);
+            connectionToken.ThrowIfCancellationRequested();
+            await AddOrUpdateDto(res, connectionToken).ConfigureAwait(false);
         }).ConfigureAwait(false);
 
         UiBlockingComputation = null;
@@ -807,20 +1037,25 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
         }
     }
 
-    private async Task AddOrUpdateDto(CharaDataFullDto? dto)
+    private async Task<CharaDataFullExtendedDto?> AddOrUpdateDto(
+        CharaDataFullDto? dto,
+        CancellationToken connectionToken)
     {
-        if (dto == null) return;
+        if (dto == null) return null;
 
-        _ownCharaData[dto.Id] = new(dto);
-        _updateDtos[dto.Id] = new(new(dto.Id), _ownCharaData[dto.Id]);
+        CharaDataFullExtendedDto extendedData = new(dto);
+        var metaInfo = await CreateMetaInfo(extendedData).ConfigureAwait(false);
+        connectionToken.ThrowIfCancellationRequested();
+        await _dalamudUtilService.RunOnFrameworkThread(
+            () => CommitOwnDataUpdate(extendedData, metaInfo), connectionToken).ConfigureAwait(false);
 
-        await CacheData(_ownCharaData[dto.Id]).ConfigureAwait(false);
+        return extendedData;
     }
 
     private async Task ApplyDataAsync(Guid applicationId, ActorIdentity actor, GameObjectHandler tempHandler,
         bool isSelf, bool autoRevert, bool spawnedByLightless,
         CharaDataMetaInfoExtendedDto metaInfo, Dictionary<string, string> modPaths, string? manipData, string? glamourerData, string? customizeData,
-        CancellationToken token, bool releasePenumbraCollectionAfterApply = false)
+        CancellationToken token, bool releasePenumbraCollectionAfterApply)
     {
         Guid? cPlusId = null;
         Guid penumbraCollection = Guid.Empty;
@@ -874,7 +1109,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
             if (releasePenumbraCollectionAfterApply)
             {
                 DataApplicationProgress = "Restoring actor Penumbra collection";
-                Logger.LogTrace("[{appId}] Releasing MCDF temporary collection", applicationId);
+                Logger.LogTrace("[{appId}] Releasing character data temporary collection", applicationId);
                 var removeResult = await _ipcManager.Penumbra
                     .RemoveTemporaryCollectionAsync(Logger, applicationId, penumbraCollection, token)
                     .ConfigureAwait(false);
@@ -885,7 +1120,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
                 else
                 {
                     Logger.LogWarning(
-                        "[{appId}] Could not release MCDF temporary collection after apply: {result}",
+                        "[{appId}] Could not release character data temporary collection after apply: {result}",
                         applicationId,
                         removeResult);
                 }
@@ -952,24 +1187,37 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
 
     private async Task CharaUpdateAsync(CharaDataExtendedUpdateDto updateDto)
     {
-        Logger.LogDebug("Uploading Chara Data to Server");
-        var baseUpdateDto = updateDto.BaseDto;
-        if (baseUpdateDto.FileGamePaths != null)
+        var connectionToken = _connectCts.Token;
+        try
         {
-            Logger.LogDebug("Detected file path changes, starting file upload");
-
-            UploadTask = UploadFiles(baseUpdateDto.FileGamePaths);
-            var result = await UploadTask.ConfigureAwait(false);
-            if (!result.Success)
+            Logger.LogDebug("Uploading Chara Data to Server");
+            var baseUpdateDto = updateDto.BaseDto;
+            if (baseUpdateDto.FileGamePaths != null)
             {
-                return;
+                Logger.LogDebug("Detected file path changes, starting file upload");
+
+                UploadTask = UploadFiles(baseUpdateDto.FileGamePaths);
+                var result = await UploadTask.ConfigureAwait(false);
+                if (!result.Success)
+                {
+                    return;
+                }
             }
+
+            connectionToken.ThrowIfCancellationRequested();
+            Logger.LogDebug("Pushing update dto to server: {data}", baseUpdateDto);
+
+            var res = await _apiController.CharaDataUpdate(baseUpdateDto).ConfigureAwait(false);
+            connectionToken.ThrowIfCancellationRequested();
+            await AddOrUpdateDto(res, connectionToken).ConfigureAwait(false);
         }
-
-        Logger.LogDebug("Pushing update dto to server: {data}", baseUpdateDto);
-
-        var res = await _apiController.CharaDataUpdate(baseUpdateDto).ConfigureAwait(false);
-        await AddOrUpdateDto(res).ConfigureAwait(false);
+        catch (OperationCanceledException) when (connectionToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed to update character data {Id}", updateDto.Id);
+        }
     }
 
     private async Task DownloadAndApplyDataAsync(ActorIdentity target, CharaDataDownloadDto charaDataDownloadDto,
@@ -1021,11 +1269,12 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
             await WaitForSpawnedActorAsync(tempHandler, applicationId, token).ConfigureAwait(false);
         }
 
-        var extendedMetaInfo = await CacheData(metaInfo).ConfigureAwait(false);
+        var extendedMetaInfo = await CacheData(metaInfo, token).ConfigureAwait(false);
 
         await ApplyDataAsync(applicationId, target, tempHandler, isSelf, autoRevert, spawnedByLightless,
             extendedMetaInfo, modPaths, charaDataDownloadDto.ManipulationData, charaDataDownloadDto.GlamourerData,
-            charaDataDownloadDto.CustomizeData, token).ConfigureAwait(false);
+            charaDataDownloadDto.CustomizeData, token,
+            !autoRevert && _configService.Current.ReleaseMcdoCollectionAfterApply).ConfigureAwait(false);
     }
 
     private Task<bool> WaitForSpawnedActorAsync(GameObjectHandler handler, Guid applicationId, CancellationToken token)

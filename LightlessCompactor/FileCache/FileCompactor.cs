@@ -194,12 +194,13 @@ public sealed class FileCompactor : IDisposable
                 }
                 catch (OperationCanceledException)
                 {
-                    workItem.Completion.TrySetCanceled(token);
+                    CancelWorkItem(workItem.FilePath, workItem, token);
                     return;
                 }
                 catch (Exception ex)
                 {
                     _logger.LogWarning(ex, "Error compacting file {file}", workItem.FilePath);
+                    FailWorkItem(workItem.FilePath, workItem, ex);
                 }
                 finally
                 {
@@ -220,12 +221,6 @@ public sealed class FileCompactor : IDisposable
         try
         {
             FileCompactionResult result = _compactionExecutor.Compact(filePath, token);
-            if (!result.Handled)
-            {
-                token.ThrowIfCancellationRequested();
-                result = _wofEngine.Compact(filePath);
-            }
-
             NotifySizeChange(filePath, result);
             return result;
         }
@@ -269,8 +264,20 @@ public sealed class FileCompactor : IDisposable
 
     private void CompleteWorkItem(string filePath, CompactionWorkItem workItem)
     {
-        _pendingCompactions.TryRemove(new KeyValuePair<string, CompactionWorkItem>(filePath, workItem));
-        workItem.Completion.TrySetResult();
+        if (_pendingCompactions.TryRemove(new KeyValuePair<string, CompactionWorkItem>(filePath, workItem)))
+            workItem.Completion.TrySetResult();
+    }
+
+    private void CancelWorkItem(string filePath, CompactionWorkItem workItem, CancellationToken token)
+    {
+        if (_pendingCompactions.TryRemove(new KeyValuePair<string, CompactionWorkItem>(filePath, workItem)))
+            workItem.Completion.TrySetCanceled(token);
+    }
+
+    private void FailWorkItem(string filePath, CompactionWorkItem workItem, Exception exception)
+    {
+        if (_pendingCompactions.TryRemove(new KeyValuePair<string, CompactionWorkItem>(filePath, workItem)))
+            workItem.Completion.TrySetException(exception);
     }
 
     private IAsyncDisposable? AcquireMutationLeaseForPath(string filePath, CancellationToken token)

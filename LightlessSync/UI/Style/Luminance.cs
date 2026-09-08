@@ -112,26 +112,25 @@ namespace LightlessSync.UI.Style
             return Vector4.Lerp(foreground, target, high);
         }
 
+        public static Vector4 MaximumContrastText(Vector4 background)
+        {
+            Vector4 black = new(0f, 0f, 0f, 1f);
+            Vector4 white = Vector4.One;
+            return ContrastRatio(black, background) >= ContrastRatio(white, background) ? black : white;
+        }
+
         public static float ContrastRatio(Vector4 first, Vector4 second)
         {
             if (second.W < 1f)
-                second = CompositeOver(second, new Vector4(0f, 0f, 0f, 1f));
+                second = ProfileColorMath.CompositeOver(second, new Vector4(0f, 0f, 0f, 1f));
             if (first.W < 1f)
-                first = CompositeOver(first, second);
+                first = ProfileColorMath.CompositeOver(first, second);
 
             float firstLuminance = RelativeLuminance(first);
             float secondLuminance = RelativeLuminance(second);
             float lighter = Math.Max(firstLuminance, secondLuminance);
             float darker = Math.Min(firstLuminance, secondLuminance);
             return (lighter + 0.05f) / (darker + 0.05f);
-        }
-
-        private static Vector4 CompositeOver(Vector4 foreground, Vector4 background)
-        {
-            float alpha = Math.Clamp(foreground.W, 0f, 1f);
-            return new Vector4(
-                Vector3.Lerp(new Vector3(background.X, background.Y, background.Z), new Vector3(foreground.X, foreground.Y, foreground.Z), alpha),
-                1f);
         }
 
         private static float RelativeLuminance(Vector4 color)

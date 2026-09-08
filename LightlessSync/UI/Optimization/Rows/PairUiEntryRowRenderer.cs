@@ -28,7 +28,7 @@ public sealed class PairUiEntryRowRenderer(
     }
 
     public void OpenProfile(PairUiEntry entry)
-        => mediator.Publish(new ProfileOpenStandaloneMessage(entry.DisplayEntry.Pair));
+        => mediator.Publish(new ProfileOpenRequestedMessage(entry.DisplayEntry.Pair));
 
     private void DrawStatus(PairUiEntry entry)
     {

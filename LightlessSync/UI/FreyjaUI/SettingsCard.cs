@@ -1,5 +1,4 @@
-using Dalamud.Bindings.ImGui;
-using Dalamud.Interface;
+﻿using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.Utility;
 using System;
@@ -13,24 +12,27 @@ internal readonly record struct SettingsCardStyle
     {
     }
 
-    public Vector4 BackgroundColor { get; init; } = new(0.09f, 0.09f, 0.12f, 0.97f);
-    public Vector4 HeaderBackgroundColor { get; init; } = new(0.16f, 0.12f, 0.22f, 0.98f);
+    public Vector4 BackgroundColor { get; init; } = new(0.09f, 0.09f, 0.105f, 0.97f);
+    public Vector4 DescriptionColor { get; init; } = new(0.78f, 0.78f, 0.83f, 0.96f);
     public Vector4? BorderColor { get; init; }
-    public Vector4? HeaderDividerColor { get; init; }
-    public float TopPadding { get; init; } = 12f;
-    public float BottomPadding { get; init; } = 14f;
-    public float HeaderGap { get; init; } = 12f;
-    public float TitleInsetX { get; init; } = 14f;
-    public float TitleInsetY { get; init; } = 9f;
-    public float ContentInsetX { get; init; } = 14f;
+    public float TopPadding { get; init; } = 11f;
+    public float BottomPadding { get; init; } = 11f;
+    public float HeaderGap { get; init; } = 7f;
+    public float ContentInsetX { get; init; } = 16f;
     public float NestedContentInsetX { get; init; } = 22f;
-    public float Rounding { get; init; } = 8f;
+    public float CardGap { get; init; } = 7f;
+    public float SectionGap { get; init; } = 7f;
+    public float AccentInsetY { get; init; } = 0f;
+    public float AccentOffsetX { get; init; } = 2f;
+    public float AccentWidth { get; init; } = 3f;
+    public float AccentFadeLength { get; init; } = 90f;
+    public float AccentFadeFraction { get; init; } = 0.4f;
+    public float Rounding { get; init; } = 7f;
     public float BorderSize { get; init; } = 1f;
-    public float BorderAlpha { get; init; } = 0.34f;
-    public float HeaderDividerAlpha { get; init; } = 0.20f;
-    public float HeaderMinHeight { get; init; } = 34f;
-    public float BodyThemeBlend { get; init; } = 0.35f;
-    public float HeaderThemeBlend { get; init; } = 0.35f;
+    public float BorderAlpha { get; init; } = 0.42f;
+    public float AccentAlpha { get; init; } = 0.88f;
+    public float BodyThemeBlend { get; init; } = 0.10f;
+    public float HoverBlend { get; init; } = 0.045f;
 }
 
 internal static class SettingsCard
@@ -39,8 +41,8 @@ internal static class SettingsCard
     {
         var style = ResolveStyle(styleOverride);
         var scale = ImGuiHelpers.GlobalScale;
-        var textHeight = ImGui.CalcTextSize(title).Y;
-        return ((style.TitleInsetY + style.HeaderGap) * scale) + textHeight;
+        var titleHeight = MathF.Max(ImGui.CalcTextSize(title).Y, ImGui.GetFrameHeight());
+        return ((style.TopPadding + style.HeaderGap) * scale) + titleHeight;
     }
 
     public static void Draw(
@@ -56,48 +58,39 @@ internal static class SettingsCard
         var rounding = style.Rounding * scale;
         var themedBodyColor = Vector4.Lerp(style.BackgroundColor, UIColors.Get("HeaderGradientTop"), style.BodyThemeBlend);
         themedBodyColor.W = style.BackgroundColor.W;
-        var themedHeaderColor = Vector4.Lerp(style.HeaderBackgroundColor, UIColors.Get("LightlessPurpleDefault"), style.HeaderThemeBlend);
-        themedHeaderColor.W = style.HeaderBackgroundColor.W;
-        var borderColor = (style.BorderColor ?? UIColors.Get("LightlessPurpleDefault")) with { W = style.BorderAlpha };
-        var dividerColor = (style.HeaderDividerColor ?? UIColors.Get("LightlessPurple")) with { W = style.HeaderDividerAlpha };
+        if (ImGui.IsMouseHoveringRect(min, max))
+        {
+            themedBodyColor = Vector4.Lerp(themedBodyColor, accentColor, style.HoverBlend);
+            themedBodyColor.W = style.BackgroundColor.W;
+        }
+
+        var borderColor = (style.BorderColor ?? new Vector4(0.34f, 0.34f, 0.40f, 1f)) with { W = style.BorderAlpha };
+        var railColor = accentColor with { W = style.AccentAlpha };
         var titleColor = ImGuiColors.DalamudWhite with { W = 0.98f };
-        var titleFont = ImGui.GetFont();
-        var titleFontSize = ImGui.GetFontSize();
         var titleTextSize = ImGui.CalcTextSize(title);
-        var headerHeight = MathF.Max(
-            style.HeaderMinHeight * scale,
-            titleTextSize.Y + ((style.TitleInsetY * 2f) * scale));
+        var titleRowHeight = MathF.Max(titleTextSize.Y, ImGui.GetFrameHeight());
         var titlePos = new Vector2(
-            min.X + (style.TitleInsetX * scale),
-            min.Y + ((headerHeight - titleTextSize.Y) * 0.5f));
-        var headerDividerY = min.Y + headerHeight;
+            min.X + (style.ContentInsetX * scale),
+            min.Y + (style.TopPadding * scale) + ((titleRowHeight - titleTextSize.Y) * 0.5f));
+        var railInset = MathF.Min(style.AccentInsetY * scale, MathF.Max(0f, (max.Y - min.Y) * 0.25f));
+        var railWidth = style.AccentWidth * scale;
+        var railX = min.X + (style.AccentOffsetX * scale);
 
         drawList.AddRectFilled(min, max, ImGui.GetColorU32(themedBodyColor), rounding);
-        drawList.AddRectFilled(
-            min,
-            new Vector2(max.X, min.Y + headerHeight),
-            ImGui.GetColorU32(themedHeaderColor),
-            rounding,
-            ImDrawFlags.RoundCornersTop);
         drawList.AddRect(min, max, ImGui.GetColorU32(borderColor), rounding, ImDrawFlags.None, style.BorderSize * scale);
-        drawList.AddLine(
-            new Vector2(min.X, headerDividerY),
-            new Vector2(max.X, headerDividerY),
-            ImGui.GetColorU32(dividerColor),
-            1f * scale);
 
-        drawList.AddText(
-            titleFont,
-            titleFontSize,
-            titlePos,
-            ImGui.GetColorU32(titleColor),
-            title);
-        drawList.AddText(
-            titleFont,
-            titleFontSize,
-            titlePos,
-            ImGui.GetColorU32(titleColor with { W = 0.68f }),
-            title);
+        var railTop = min.Y + railInset;
+        var railBottom = max.Y - railInset;
+        AccentRail.Draw(
+            drawList,
+            railX,
+            railWidth,
+            railTop,
+            railBottom,
+            railColor,
+            AccentRail.ResolveFadeLength(style.AccentFadeLength, style.AccentFadeFraction, railBottom - railTop, scale));
+
+        drawList.AddText(titlePos, ImGui.GetColorU32(titleColor), title);
     }
 
     private static SettingsCardStyle ResolveStyle(SettingsCardStyle? styleOverride)

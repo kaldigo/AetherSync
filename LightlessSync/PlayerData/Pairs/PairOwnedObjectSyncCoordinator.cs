@@ -1,212 +1,98 @@
 using LightlessSync.API.Data.Enum;
 using LightlessSync.Services.Mediator;
-using LightlessObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
 
 namespace LightlessSync.PlayerData.Pairs;
 
-/// <summary> routes owned object updates and binding events to the per kind handlers </summary>
-internal sealed class PairOwnedObjectSyncCoordinator(
-    IReadOnlyDictionary<LightlessObjectKind, PairOwnedObjectHandler> handlers,
-    Func<bool> isVisible,
-    Func<bool> isPaused,
-    Func<bool> hasPlayerAddress) : IDisposable
+/// <summary>Routes owned-object updates and binding events to each kind's handler.</summary>
+internal sealed class PairOwnedObjectSyncCoordinator(IReadOnlyDictionary<ObjectKind, PairOwnedObjectHandler> handlers,
+    Func<bool>? isDesiredPublicationBlocked = null)
+    : IDisposable
 {
     public void Dispose()
-        => ForEachHandler(static handler => handler.Dispose());
+    {
+        ForEachHandler(static handler => handler.Dispose());
+    }
+
+    public async Task CleanupCurrentBindingsAsync(string reason, CancellationToken cancellationToken)
+    {
+        foreach (var handler in handlers.Values)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            _ = await handler.CleanupCurrentBindingAsync(reason, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    public async Task RetireAsync(string reason, bool restoreExternalState, CancellationToken cancellationToken)
+    {
+        foreach (var handler in handlers.Values)
+        {
+            await handler.RetireAsync(reason, restoreExternalState, cancellationToken).ConfigureAwait(false);
+        }
+    }
 
     public void Reset()
-        => ForEachHandler(static handler => handler.Reset());
-
-    public void ClearRetainedState()
-        => ForEachHandler(static handler => handler.ClearRetainedState());
-
-    public Task StopOperationsAsync(CancellationToken token)
-        => Task.WhenAll(handlers.Values.Select(handler => handler.StopOperationsAsync(token)));
-
-    public void AppendCleanupKinds(HashSet<LightlessObjectKind> kinds)
-        => ForEachHandler(handler => handler.AppendCleanupKinds(kinds));
-
-    public List<Guid> SnapshotCustomizeIds()
     {
-        var customizeIds = new List<Guid>(handlers.Count);
-        ForEachHandler(handler => handler.TryAppendCustomizeId(customizeIds));
-        return customizeIds;
+        ForEachHandler(static handler => handler.Reset());
     }
 
-    public List<PairOwnedObjectCleanupSnapshot> SnapshotCleanupStates()
+    public void InvalidateRemoteBaseline()
     {
-        var snapshots = new List<PairOwnedObjectCleanupSnapshot>(handlers.Count);
+        ForEachHandler(static handler => handler.InvalidateRemoteBaseline());
+    }
+
+    public void UpdateParentState(PairOwnedObjectParentState state)
+    {
+        ForEachHandler(handler => handler.UpdateParentState(state));
+    }
+
+    public Task RedrawIfRenderedAsync(ObjectKind kind, Guid applicationId, CancellationToken token)
+    {
+        return handlers.TryGetValue(kind, out var handler)
+            ? handler.RedrawIfRenderedAsync(applicationId, token)
+            : Task.CompletedTask;
+    }
+
+    public async Task RedrawRenderedForStructuralCleanupAsync(Guid applicationId, CancellationToken cancellationToken)
+    {
         foreach (var handler in handlers.Values)
         {
-            var snapshot = handler.CaptureCleanupSnapshot();
-            if (snapshot.HasWork)
-            {
-                snapshots.Add(snapshot);
-            }
-        }
-
-        return snapshots;
-    }
-
-    public async Task<(bool Success, ushort ObjectIndex)> TryGetRenderedObjectIndexAsync(LightlessObjectKind kind)
-    {
-        if (TryGetHandler(kind, out var handler))
-        {
-            return await handler.TryGetRenderedObjectIndexAsync().ConfigureAwait(false);
-        }
-
-        return (false, 0);
-    }
-
-    public Task RevertCustomizationAsync(LightlessObjectKind kind, Guid applicationId, CancellationToken token)
-    {
-        if (TryGetHandler(kind, out var handler))
-        {
-            return handler.RevertCustomizationAsync(applicationId, token);
-        }
-
-        return Task.CompletedTask;
-    }
-
-    public Task RedrawIfRenderedAsync(LightlessObjectKind kind, Guid applicationId, CancellationToken token)
-    {
-        if (TryGetHandler(kind, out var handler))
-        {
-            return handler.RedrawIfRenderedAsync(applicationId, token);
-        }
-
-        return Task.CompletedTask;
-    }
-
-    public void ApplyInboundUpdate(PairInboundUpdate inboundUpdate)
-    {
-        List<(PairOwnedObjectHandler Handler, PairApplyObjectChanges Changes)>? changedHandlers = null;
-        if (inboundUpdate.CharacterData is not null)
-        {
-            foreach (var handler in handlers.Values)
-            {
-                TrackChangedHandler(handler, handler.ApplyInboundUpdate(inboundUpdate), ref changedHandlers);
-            }
-        }
-        else if (inboundUpdate.DeltaState is { IsEmpty: false } deltaState)
-        {
-            foreach (var objectKind in deltaState.GlamourerData.Keys)
-            {
-                TryApplyDeltaHandler(objectKind, deltaState, ref changedHandlers);
-            }
-
-            foreach (var objectKind in deltaState.CustomizePlusData.Keys)
-            {
-                TryApplyDeltaHandler(objectKind, deltaState, ref changedHandlers);
-            }
-        }
-
-        if (!CanNotify() || changedHandlers is null)
-        {
-            return;
-        }
-
-        foreach (var (handler, changedVisuals) in changedHandlers)
-        {
-            handler.RequestApplyIfRendered(changedVisuals.Has(PlayerChanges.Glamourer));
+            cancellationToken.ThrowIfCancellationRequested();
+            await handler.RedrawCurrentTargetForStructuralCleanupAsync(applicationId, cancellationToken)
+                .ConfigureAwait(false);
         }
     }
 
-    public void RequestReapply()
+    public void ApplyDesired(PairEffectiveDesiredState desired, bool forceReplay = false)
     {
-        if (!CanNotify())
+        if (isDesiredPublicationBlocked?.Invoke() == true)
         {
             return;
         }
 
         foreach (var handler in handlers.Values)
         {
-            handler.RequestReapply();
+            handler.ApplyDesiredPatch(desired.Patch, forceReplay);
         }
     }
 
-    public void RequestBindCurrentAddress()
+    public void RequestPluginReady(PairChangeType types)
     {
-        if (!CanNotify())
-        {
-            return;
-        }
-
-        foreach (var handler in handlers.Values)
-        {
-            handler.RequestBindCurrentAddress();
-        }
+        ForEachHandler(handler => handler.RequestPluginReady(types));
     }
 
     public void RequestBootstrap()
     {
-        if (!CanNotify())
-        {
-            return;
-        }
-
-        foreach (var handler in handlers.Values)
-        {
-            handler.RequestBootstrap();
-        }
+        ForEachHandler(static handler => handler.RequestBootstrap());
     }
 
     public void HandleOwnedSlotChanged(OwnedObjectSlotChangedMessage msg)
     {
-        if (!TryGetHandler(msg.OwnedKind, out var handler))
+        if (!handlers.TryGetValue(msg.OwnedKind, out var handler))
         {
             return;
         }
 
-        handler.HandleSlotChanged(
-            msg.PreviousAddress,
-            msg.PreviousObjectIndex,
-            msg.CurrentAddress,
-            msg.CurrentObjectIndex);
-    }
-
-    private bool CanNotify()
-        => isVisible() && !isPaused() && hasPlayerAddress();
-
-    private bool TryGetHandler(LightlessObjectKind kind, out PairOwnedObjectHandler handler)
-        => handlers.TryGetValue(kind, out handler!);
-
-    private void TryApplyDeltaHandler(
-        LightlessObjectKind kind,
-        PairInboundDeltaState deltaState,
-        ref List<(PairOwnedObjectHandler Handler, PairApplyObjectChanges Changes)>? changedHandlers)
-    {
-        if (!TryGetHandler(kind, out var handler))
-        {
-            return;
-        }
-
-        TrackChangedHandler(handler, handler.ApplyDelta(deltaState), ref changedHandlers);
-    }
-
-    private static void TrackChangedHandler(
-        PairOwnedObjectHandler handler,
-        PairApplyObjectChanges changedVisuals,
-        ref List<(PairOwnedObjectHandler Handler, PairApplyObjectChanges Changes)>? changedHandlers)
-    {
-        if (changedVisuals == PairApplyObjectChanges.None)
-        {
-            return;
-        }
-
-        changedHandlers ??= new List<(PairOwnedObjectHandler Handler, PairApplyObjectChanges Changes)>(4);
-        for (var i = 0; i < changedHandlers.Count; i++)
-        {
-            if (!ReferenceEquals(changedHandlers[i].Handler, handler))
-            {
-                continue;
-            }
-
-            changedHandlers[i] = (handler, changedHandlers[i].Changes | changedVisuals);
-            return;
-        }
-
-        changedHandlers.Add((handler, changedVisuals));
+        handler.HandleSlotChanged(msg);
     }
 
     private void ForEachHandler(Action<PairOwnedObjectHandler> action)

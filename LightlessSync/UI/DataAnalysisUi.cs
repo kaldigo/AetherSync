@@ -58,6 +58,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
     private readonly TextureCompressionService _textureCompressionService;
     private readonly TextureMetadataHelper _textureMetadataHelper;
     private readonly TextureProcessingQueue _processingQueue;
+    private readonly RuntimeScopeWorkTracker _shutdownWorkTracker = new();
 
     private readonly List<TextureRow> _textureRows = new();
     private readonly Dictionary<string, TextureCompressionTarget> _textureSelections = new(StringComparer.OrdinalIgnoreCase);
@@ -144,7 +145,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         PlayerPerformanceConfigService playerPerformanceConfig, TransientResourceManager transientResourceManager,
         TransientConfigService transientConfigService, ModelDecimationService modelDecimationService,
         TextureCompressionService textureCompressionService, TextureMetadataHelper textureMetadataHelper,
-        TextureProcessingQueue processingQueue)
+        TextureProcessingQueue processingQueue, ShutdownParticipants shutdownParticipants)
         : base(logger, mediator, "Lightless Character Data Analysis", performanceCollectorService)
     {
         _characterAnalyzer = characterAnalyzer;
@@ -168,6 +169,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             .Apply();
 
         _conversionProgress.ProgressChanged += ConversionProgress_ProgressChanged;
+        shutdownParticipants.Register(ShutdownAsync);
     }
 
     private sealed class ModelBatchEntrySnapshot
@@ -924,16 +926,18 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                     using var group = ImRaii.Group();
                     if (_uiSharedService.IconTextButton(FontAwesomeIcon.ArrowRight, "Resolve Game Paths to used File Paths"))
                     {
-                        _ = Task.Run(async () =>
+                        _shutdownWorkTracker.TryRun(async token =>
                         {
+                            token.ThrowIfCancellationRequested();
                             if (!_ipcManager.Penumbra.APIAvailable)
                             {
                                 return;
                             }
 
                             var paths = selectedList.ToArray();
-                            var (forward, _) = await _ipcManager.Penumbra.ResolvePathsAsync(paths, Array.Empty<string>()).ConfigureAwait(false);
-                            for (int i = 0; i < paths.Length && i < forward.Length; i++)
+                            var (forward, _) = await _ipcManager.Penumbra.ResolvePathsAsync(paths, []).ConfigureAwait(false);
+                            token.ThrowIfCancellationRequested();
+                            for (var i = 0; i < paths.Length && i < forward.Length; i++)
                             {
                                 var result = forward[i];
                                 if (string.IsNullOrEmpty(result))
@@ -946,7 +950,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                                     _filePathResolve[paths[i]] = result;
                                 }
                             }
-                        });
+                        }, out _);
                     }
                     ImGui.SameLine();
                     if (_uiSharedService.IconTextButton(FontAwesomeIcon.Eraser, "Clear Game Path File Resolves"))
@@ -1328,16 +1332,38 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
     protected override void Dispose(bool disposing)
     {
-        base.Dispose(disposing);
-        foreach (var preview in _texturePreviews.Values)
+        if (!disposing)
         {
-            preview.Texture?.Dispose();
+            base.Dispose(disposing);
+            return;
         }
-        _texturePreviews.Clear();
-        _textureRowsBuildCts?.Cancel();
-        _textureRowsBuildCts?.Dispose();
-        _conversionProgress.ProgressChanged -= ConversionProgress_ProgressChanged;
-        _modelDecimationCts.CancelDispose();
+
+        _transientRecordCts.Cancel();
+        try
+        {
+            _shutdownWorkTracker.Dispose();
+        }
+        finally
+        {
+            base.Dispose(disposing);
+            foreach (var preview in _texturePreviews.Values)
+            {
+                preview.Texture?.Dispose();
+            }
+
+            _texturePreviews.Clear();
+            _textureRowsBuildCts?.Dispose();
+            _conversionProgress.ProgressChanged -= ConversionProgress_ProgressChanged;
+            _conversionCancellationTokenSource.Dispose();
+            _modelDecimationCts.Dispose();
+            _transientRecordCts.Dispose();
+        }
+    }
+
+    public Task ShutdownAsync()
+    {
+        return ShutdownSequence.RunConcurrentlyAsync(_shutdownWorkTracker.ShutdownAsync,
+            () => _transientRecordCts.CancelAsync());
     }
 
     private void ConversionProgress_ProgressChanged(object? sender, TextureConversionProgress e)
@@ -1360,7 +1386,12 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             _textureRowsBuildCts?.Dispose();
             _textureRowsBuildCts = new();
             var snapshot = _cachedAnalysis;
-            _textureRowsBuildTask = Task.Run(() => BuildTextureRows(snapshot, _textureRowsBuildCts.Token), _textureRowsBuildCts.Token);
+            var buildToken = _textureRowsBuildCts.Token;
+            if (!_shutdownWorkTracker.TryRun(token => Task.FromResult(BuildTextureRows(snapshot, token)), buildToken,
+                    out _textureRowsBuildTask))
+            {
+                _textureRowsBuildTask = null;
+            }
         }
 
         if (_textureRowsBuildTask == null || !_textureRowsBuildTask.IsCompleted)
@@ -3771,15 +3802,20 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         _conversionFailed = false;
 
         var conversionToken = _conversionCancellationTokenSource.Token;
-        _conversionTask = _processingQueue.Enqueue(
-            queueToken => RunTextureConversionAsync(requests, queueToken),
-            conversionToken);
+        if (!_shutdownWorkTracker.TryRun(
+                token => _processingQueue.Enqueue(queueToken => RunTextureConversionAsync(requests, queueToken), token),
+                conversionToken, out _conversionTask))
+        {
+            _conversionTask = null;
+            return;
+        }
+
         _showModal = true;
     }
 
     private void StartModelDecimationBatch()
     {
-        if (_modelDecimationTask != null && !_modelDecimationTask.IsCompleted)
+        if (_modelDecimationTask is { IsCompleted: false })
         {
             return;
         }
@@ -3809,7 +3845,12 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         _modelBatchResultSummary = null;
 
         var settings = GetBatchDecimationSettings();
-        _modelDecimationTask = RunModelDecimationAsync(selectedEntries, settings, _modelDecimationCts.Token);
+        var decimationToken = _modelDecimationCts.Token;
+        if (!_shutdownWorkTracker.TryRun(token => RunModelDecimationAsync(selectedEntries, settings, token), decimationToken,
+                out _modelDecimationTask))
+        {
+            _modelDecimationTask = null;
+        }
     }
 
     private async Task RunTextureConversionAsync(List<TextureCompressionRequest> requests, CancellationToken token)
@@ -3936,7 +3977,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                     _hasUpdate = true;
                     try
                     {
-                        _ipcManager.Penumbra.RequestImmediateRedraw(0, RedrawType.Redraw);
+                        _ipcManager.Penumbra.TryRequestImmediateRedraw(0, RedrawType.Redraw);
                     }
                     catch (Exception redrawEx)
                     {
@@ -4314,20 +4355,34 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
         if (state.LoadTask == null)
         {
-            state.LoadTask = Task.Run(async () =>
+            if (!_shutdownWorkTracker.TryRun(async token =>
+                {
+                    try
+                    {
+                        var texture = await BuildPreviewAsync(row, token).ConfigureAwait(false);
+                        if (token.IsCancellationRequested)
+                        {
+                            texture?.Dispose();
+                            token.ThrowIfCancellationRequested();
+                        }
+
+                        state.Texture = texture;
+                        state.ErrorMessage = texture == null ? "Preview unavailable." : null;
+                    }
+                    catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "Failed to load preview for {File}", row.PrimaryFilePath);
+                        state.ErrorMessage = "Failed to load preview.";
+                    }
+                }, out var previewTask))
             {
-                try
-                {
-                    var texture = await BuildPreviewAsync(row, CancellationToken.None).ConfigureAwait(false);
-                    state.Texture = texture;
-                    state.ErrorMessage = texture == null ? "Preview unavailable." : null;
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Failed to load preview for {File}", row.PrimaryFilePath);
-                    state.ErrorMessage = "Failed to load preview.";
-                }
-            });
+                state.LoadTask = previewTask;
+            }
+            else
+            {
+                return (null, false, "Preview unavailable during shutdown.");
+            }
         }
 
         if (state.LoadTask.IsCompleted)

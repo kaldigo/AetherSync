@@ -5,6 +5,8 @@ namespace LightlessSync.Services.TextureCompression;
 
 internal static class TextureCompressionCapabilities
 {
+    private const int BlockSize = 4;
+
     private static readonly ImmutableDictionary<TextureCompressionTarget, TextureType> TexTargets =
         new Dictionary<TextureCompressionTarget, TextureType>
         {
@@ -37,6 +39,12 @@ internal static class TextureCompressionCapabilities
     public static TextureCompressionTarget DefaultTarget => TextureCompressionTarget.BC7;
 
     public static bool IsSelectable(TextureCompressionTarget target) => SelectableTargetSet.Contains(target);
+
+    public static bool SupportsBlockCompressedDimensions(int width, int height)
+        => width > 0
+            && height > 0
+            && width % BlockSize == 0
+            && height % BlockSize == 0;
 
     public static TextureCompressionTarget Normalize(TextureCompressionTarget? desired)
     {

@@ -2,9 +2,13 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
+using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto;
 using LightlessSync.API.Dto.Group;
+using LightlessSync.API.Dto.Intoner;
+using LightlessSync.Services;
+using LightlessSync.UI.FreyjaUI;
 using System.Numerics;
 
 namespace LightlessSync.UI.Components;
@@ -12,11 +16,16 @@ namespace LightlessSync.UI.Components;
 internal sealed record SyncshellJoinConfirmationRequest(
     GroupJoinInfoDto Info,
     DefaultPermissionsDto Permissions,
-    Func<DefaultPermissionsDto, Task<bool>> FinalizeAsync);
+    Func<DefaultPermissionsDto, bool, Task<bool>> FinalizeAsync);
 
-internal sealed class SyncshellJoinConfirmation(UiSharedService uiSharedService)
+internal sealed class SyncshellJoinConfirmation(
+    UiSharedService uiSharedService,
+    DalamudUtilService dalamudUtil)
 {
-    public void DrawDetails(GroupJoinInfoDto info, DefaultPermissionsDto permissions)
+    public void DrawDetails(
+        GroupJoinInfoDto info,
+        DefaultPermissionsDto permissions,
+        ref bool subscribeToIntonerLayout)
     {
         ImGui.TextUnformatted("Joining");
         ImGui.SameLine();
@@ -35,6 +44,113 @@ internal sealed class SyncshellJoinConfirmation(UiSharedService uiSharedService)
             DrawPermissionDifferences(info, permissions);
         else
             DrawPermissionMatchNote();
+
+        if (info.IntonerLayoutSummary is { } layout)
+        {
+            ImGuiHelpers.ScaledDummy(10f);
+            DrawIntonerLayoutSummary(
+                uiSharedService,
+                layout,
+                ref subscribeToIntonerLayout,
+                dalamudUtil.TerritoryData.Value);
+        }
+    }
+
+    internal static void DrawIntonerLayoutSummary(
+        UiSharedService uiSharedService,
+        IntonerLayoutSummaryDto layout,
+        ref bool subscribeToIntonerLayout,
+        IReadOnlyDictionary<uint, string> territoryNames)
+    {
+        SectionLabel("Published Intoner Layout");
+        var style = new SettingsCardStyle
+        {
+            TopPadding = 9f,
+            BottomPadding = 10f,
+            HeaderGap = 5f,
+            ContentInsetX = 12f,
+            CardGap = 0f,
+            AccentWidth = 2f,
+            Rounding = 4f,
+        };
+        var scale = ImGuiHelpers.GlobalScale;
+        var cardMin = ImGui.GetCursorScreenPos();
+        var cardWidth = ImGui.GetContentRegionAvail().X;
+        var inset = style.ContentInsetX * scale;
+        var contentWidth = MathF.Max(1f, cardWidth - (inset * 2f));
+
+        using var cards = SettingsCardScope.Push(uiSharedService.SettingsRowTitleFont);
+        ImGui.Dummy(new Vector2(0f, SettingsCard.CalcHeaderReserve(layout.Name, style)));
+        ImGui.Indent(inset);
+
+        if (!string.IsNullOrWhiteSpace(layout.Description))
+            DrawWrappedText(layout.Description, contentWidth);
+
+        using (ImRaii.PushColor(ImGuiCol.Text, ImGui.GetStyle().Colors[(int)ImGuiCol.TextDisabled]))
+        {
+            DrawWrappedText(
+                $"{layout.ObjectCount:N0} objects · {layout.ResourceCount:N0} resources · {UiSharedService.ByteToString(layout.TotalResourceBytes)}",
+                contentWidth);
+        }
+        var territories = IntonerLayoutUiText.FormatTerritories(layout, territoryNames);
+        using (ImRaii.PushColor(ImGuiCol.Text, ImGui.GetStyle().Colors[(int)ImGuiCol.TextDisabled]))
+            DrawWrappedText(
+                territories.Length > 0 ? territories : $"{layout.LocationCount:N0} locations",
+                contentWidth);
+
+        var canSubscribe = layout.Availability == IntonerLayoutPublicationAvailability.Available;
+        if (!canSubscribe)
+            subscribeToIntonerLayout = false;
+
+        ImGuiHelpers.ScaledDummy(3f);
+        ImGui.Separator();
+        ImGuiHelpers.ScaledDummy(3f);
+        using (ImRaii.Disabled(!canSubscribe))
+        {
+            ImGui.Checkbox("Subscribe", ref subscribeToIntonerLayout);
+        }
+
+        if (canSubscribe)
+        {
+            UiSharedService.AttachToolTip(
+                "If subscribed, Lightless will install this syncshell's published layout into Intoner, which will load user-placed furniture and objects in affected areas.");
+            using (ImRaii.PushColor(ImGuiCol.Text, ImGui.GetStyle().Colors[(int)ImGuiCol.TextDisabled]))
+                DrawWrappedText("Optional. You can change this later from the syncshell menu.", contentWidth);
+        }
+        else
+        {
+            var unavailableReason = GetIntonerLayoutUnavailableReason(layout);
+            UiSharedService.AttachToolTip(unavailableReason);
+            using (ImRaii.PushColor(ImGuiCol.Text, ImGui.GetStyle().Colors[(int)ImGuiCol.TextDisabled]))
+                DrawWrappedText(unavailableReason, contentWidth);
+        }
+
+        ImGui.Unindent(inset);
+        ImGui.Dummy(new Vector2(0f, style.BottomPadding * scale));
+        var cardMax = new Vector2(cardMin.X + cardWidth, ImGui.GetItemRectMax().Y);
+        SettingsCardScope.DrawBackgroundCard(
+            layout.Name,
+            UIColors.Get("LightlessPurple"),
+            cardMin,
+            cardMax,
+            style);
+    }
+
+    private static void DrawWrappedText(string text, float width)
+    {
+        ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + width);
+        ImGui.TextUnformatted(text);
+        ImGui.PopTextWrapPos();
+    }
+
+    private static string GetIntonerLayoutUnavailableReason(IntonerLayoutSummaryDto layout)
+    {
+        var status = layout.Availability == IntonerLayoutPublicationAvailability.Disabled
+            ? "This publication is disabled, so it cannot be subscribed to while joining."
+            : "The server has not confirmed that this publication is available, so it cannot be subscribed to while joining.";
+        return string.IsNullOrWhiteSpace(layout.AvailabilityDisplayReason)
+            ? status
+            : string.Concat(status, " ", layout.AvailabilityDisplayReason.Trim());
     }
 
     public bool DrawAction(string label)

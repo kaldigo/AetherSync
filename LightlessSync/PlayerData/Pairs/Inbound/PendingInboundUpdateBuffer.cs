@@ -1,4 +1,5 @@
 using LightlessSync.API.Data;
+using LightlessSync.PlayerData.Integrations;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.PlayerData.Pairs;
@@ -7,29 +8,32 @@ namespace LightlessSync.PlayerData.Pairs;
 internal sealed class PendingInboundUpdateBuffer
 {
     private readonly ILogger _logger;
+    private readonly CharacterSyncAlgebra _syncAlgebra;
+    private readonly InboundDesiredStateReducer _reducer;
     private readonly Lock _lock = new();
     private readonly Dictionary<string, Entry> _entries = new(StringComparer.Ordinal);
     private DateTimeOffset _nextPruneAt = DateTimeOffset.MinValue;
 
     private static readonly TimeSpan DefaultTtl = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan PruneCheckInterval = TimeSpan.FromMinutes(1);
-    private const int MaxUpdatesPerUser = 32;
 
-    private sealed class Entry
+    private sealed class Entry(UserData user, InboundDesiredState state)
     {
-        public readonly List<PairReceivedUpdate> Updates = new();
+        public UserData User = user;
+        public InboundDesiredState State = state;
         public DateTimeOffset LastTouchedAt = DateTimeOffset.UtcNow;
-        public int Dropped;
     }
 
-    public PendingInboundUpdateBuffer(ILogger logger)
+    public PendingInboundUpdateBuffer(ILogger logger, CharacterSyncAlgebra syncAlgebra)
     {
         _logger = logger;
+        _syncAlgebra = syncAlgebra;
+        _reducer = new InboundDesiredStateReducer(syncAlgebra);
     }
 
-    public void Buffer(UserData user, PairReceivedUpdate update, string reason)
+    public void Buffer(PairReceivedUpdate update)
     {
-        if (string.IsNullOrWhiteSpace(user.UID))
+        if (string.IsNullOrWhiteSpace(update.User.UID) || (!update.IsFull && update.Patch.IsEmpty))
         {
             return;
         }
@@ -42,108 +46,55 @@ internal sealed class PendingInboundUpdateBuffer
                 PruneExpiredLocked(now, DefaultTtl);
             }
 
-            if (!_entries.TryGetValue(user.UID, out var entry))
+            if (!_entries.TryGetValue(update.User.UID, out var entry))
             {
-                entry = new Entry();
-                _entries[user.UID] = entry;
+                entry = new Entry(update.User, _reducer.Clear());
+                _entries[update.User.UID] = entry;
             }
 
+            entry.User = update.User;
             entry.LastTouchedAt = now;
-            if (update.UpdateType == PairInboundUpdateType.Full)
-            {
-                // a full payload supersedes any older updates we were holding for this user
-                entry.Updates.Clear();
-                entry.Updates.Add(update);
-            }
-            else
-            {
-                entry.Updates.Add(update);
-            }
-
-            TrimLocked(entry);
+            entry.State = update.IsFull
+                ? _reducer.Replace(entry.State, update.Baseline!).State
+                : _reducer.Patch(entry.State, update.Patch).State;
 
             if (_logger.IsEnabled(LogLevel.Debug))
             {
-                _logger.LogDebug(
-                    "Buffered inbound {type} for unknown pair {uid} ({reason}); pending={count} dropped={dropped}",
-                    update.UpdateType,
-                    user.UID,
-                    reason,
-                    entry.Updates.Count,
-                    entry.Dropped);
+                _logger.LogDebug("Buffered inbound {type} for unknown pair {uid}", update.IsFull ? "full state" : "patch",
+                    update.User.UID);
             }
         }
     }
 
-    private static void TrimLocked(Entry entry)
+    public bool TryDrain(string uid, out PairReceivedUpdate update)
     {
-        if (entry.Updates.Count <= MaxUpdatesPerUser)
-        {
-            return;
-        }
-
-        // prefer keeping the newest full update and only the deltas that followed it
-        var lastFullIndex = -1;
-        for (var idx = entry.Updates.Count - 1; idx >= 0; idx--)
-        {
-            if (entry.Updates[idx].UpdateType == PairInboundUpdateType.Full)
-            {
-                lastFullIndex = idx;
-                break;
-            }
-        }
-
-        if (lastFullIndex > 0)
-        {
-            entry.Dropped += lastFullIndex;
-            entry.Updates.RemoveRange(0, lastFullIndex);
-        }
-
-        if (entry.Updates.Count <= MaxUpdatesPerUser)
-        {
-            return;
-        }
-
-        var droppedCount = entry.Updates.Count - MaxUpdatesPerUser;
-        entry.Dropped += droppedCount;
-        entry.Updates.RemoveRange(entry.Updates[0].UpdateType == PairInboundUpdateType.Full ? 1 : 0, droppedCount);
-    }
-
-    public bool TryDrain(string uid, out List<PairReceivedUpdate> updates)
-    {
-        static List<PairReceivedUpdate> CreateEmptyUpdates()
-            => [];
-
-        updates = null!;
+        update = default;
         if (string.IsNullOrWhiteSpace(uid))
         {
-            updates = CreateEmptyUpdates();
             return false;
         }
 
         lock (_lock)
         {
-            if (!_entries.Remove(uid, out var entry) || entry.Updates.Count == 0)
+            if (!_entries.Remove(uid, out var entry))
             {
-                updates = CreateEmptyUpdates();
                 return false;
             }
 
-            updates = entry.Updates;
-            return true;
-        }
-    }
+            if (entry.State.HasBaseline)
+            {
+                update = PairReceivedUpdate.Replace(entry.User,
+                    _syncAlgebra.ApplyPatch(CharacterSyncAlgebra.Empty, entry.State.Authority).Snapshot);
+                return true;
+            }
 
-    public void Remove(string uid)
-    {
-        if (string.IsNullOrWhiteSpace(uid))
-        {
-            return;
-        }
+            if (!entry.State.PendingBeforeBaseline.IsEmpty)
+            {
+                update = PairReceivedUpdate.ApplyPatch(entry.User, entry.State.PendingBeforeBaseline);
+                return true;
+            }
 
-        lock (_lock)
-        {
-            _entries.Remove(uid);
+            return false;
         }
     }
 
@@ -152,6 +103,7 @@ internal sealed class PendingInboundUpdateBuffer
         lock (_lock)
         {
             _entries.Clear();
+            _nextPruneAt = DateTimeOffset.MinValue;
         }
     }
 

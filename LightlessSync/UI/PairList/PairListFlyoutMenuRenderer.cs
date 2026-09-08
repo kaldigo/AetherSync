@@ -11,6 +11,7 @@ using LightlessSync.LightlessConfiguration;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.Intoner;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI.Components;
 using LightlessSync.UI.Handlers;
@@ -44,6 +45,7 @@ public sealed class PairListFlyoutMenuRenderer
     private readonly ServerConfigurationManager      _serverConfigurationManager;
     private readonly TagHandler                      _tagHandler;
     private readonly UiSharedService                 _uiSharedService;
+    private readonly IntonerLayoutUiService          _intonerLayouts;
 
     private readonly FolderIconPicker _folderIconPicker;
 
@@ -67,7 +69,8 @@ public sealed class PairListFlyoutMenuRenderer
         SelectTagForSyncshellUi selectTagForSyncshellUi,
         ServerConfigurationManager serverConfigurationManager,
         TagHandler tagHandler,
-        UiSharedService uiSharedService)
+        UiSharedService uiSharedService,
+        IntonerLayoutUiService intonerLayouts)
     {
         _apiController              = apiController;
         _blacklistService           = blacklistService;
@@ -85,6 +88,7 @@ public sealed class PairListFlyoutMenuRenderer
         _serverConfigurationManager = serverConfigurationManager;
         _tagHandler                 = tagHandler;
         _uiSharedService            = uiSharedService;
+        _intonerLayouts              = intonerLayouts;
         _folderIconPicker           = new FolderIconPicker(uiSharedService);
     }
 
@@ -319,6 +323,7 @@ public sealed class PairListFlyoutMenuRenderer
 
     public float DrawSyncshellGroupMenu(GroupFullInfoDto group, IReadOnlyList<PairUiEntry> drawEntries, IReadOnlyList<PairUiEntry> allEntries, float menuWidth, IReadOnlyList<string> visibleOrderKeys)
     {
+        _menuWidth = menuWidth;
         ImGui.TextUnformatted("Syncshell Menu (" + group.GroupAliasOrGID + ")");
         UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
         ImGui.TextUnformatted("General Syncshell Actions");
@@ -363,6 +368,7 @@ public sealed class PairListFlyoutMenuRenderer
         }
         DrawLeaveSyncshellTooltip(group);
 
+        DrawIntonerSyncshellAction(group);
         DrawSyncshellPermissionActions(group, menuWidth);
         DrawLocationSharingMenu(() => allEntries.Select(entry => entry.DisplayEntry.User.UID).ToList());
         DrawSyncshellAdminActions(group, menuWidth);
@@ -425,6 +431,8 @@ public sealed class PairListFlyoutMenuRenderer
             ImGui.CloseCurrentPopup();
         }
 
+        DrawAutoPauseSnoozeAction();
+
         if (_uiSharedService.IconTextButton(FontAwesomeIcon.Truck, "Blacklist Pair", _menuWidth, true))
         {
             _ = _blacklistService.BlockAsync(_pair.UserData.UID);
@@ -435,6 +443,43 @@ public sealed class PairListFlyoutMenuRenderer
         DrawOptimizationActions();
         DrawPermissionActions();
         DrawLocationSharingMenu();
+    }
+
+    private void DrawAutoPauseSnoozeAction()
+    {
+        var config = _performanceConfigService.Current;
+        var autoPauseEnabled = config.AutoPausePlayersExceedingThresholds
+            || config.AutoPausePlayersExceedingHeightThresholds;
+        var uid = _pair.UserData.UID;
+        var isSnoozed = config.AutoPauseSnoozedUntil.TryGetValue(uid, out var snoozedUntil)
+            && DateTime.UtcNow < snoozedUntil;
+
+        if (!autoPauseEnabled && !isSnoozed)
+        {
+            return;
+        }
+
+        if (isSnoozed)
+        {
+            var remaining = AutoPauseSnoozeDisplay.FormatRemaining(snoozedUntil - DateTime.UtcNow);
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.TimesCircle, $"End auto-pause snooze ({remaining})", _menuWidth, true))
+            {
+                config.AutoPauseSnoozedUntil.Remove(uid);
+                _performanceConfigService.Save();
+                ImGui.CloseCurrentPopup();
+            }
+            AttachTooltip("tt_snooze_clear", "Ends the temporary exemption early. This pair can be auto-paused again as soon as they exceed a threshold.", 62f);
+            return;
+        }
+
+        var duration = AutoPauseSnoozeDisplay.FormatDuration(config.AutoPauseSnoozeDurationMinutes);
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Clock, $"Allow for {duration}", _menuWidth, true))
+        {
+            _mediator.Publish(new SnoozeAutoPauseMessage(_pair.UserData));
+            ImGui.CloseCurrentPopup();
+        }
+        AttachTooltip("tt_snooze_allow", $"Unpauses this pair and exempts them from threshold auto-pause for {duration}." + Environment.NewLine +
+            "Unlike whitelisting, this expires on its own and can be revoked from here or the performance settings.", 62f);
     }
 
     private void DrawOptimizationActions()
@@ -605,6 +650,7 @@ public sealed class PairListFlyoutMenuRenderer
         using var idScope = ImRaii.PushId(_pair.UserData.UID);
 
         ImGui.TextUnformatted("Individual Pair Functions");
+        DrawIntonerPairAction();
         var display = _pair.UserData.AliasOrUID;
         if (_pair.IndividualPairStatus != IndividualPairStatus.None)
         {
@@ -656,6 +702,72 @@ public sealed class PairListFlyoutMenuRenderer
                 ImGui.EndMenu();
             }
         }
+    }
+
+    private void DrawIntonerPairAction()
+    {
+        var state = _entry.IntonerLayout;
+        if (state is null || state.Summary is null && !state.ReceiveIntent)
+            return;
+
+        var canChange = IntonerLayoutReceiveIntentUi.CanToggle(state);
+        var label = state.ReceiveIntent
+            ? "Unsubscribe from Intoner layout"
+            : "Subscribe to published Intoner layout";
+        using (ImRaii.Disabled(!canChange))
+        {
+            if (_uiSharedService.IconTextButton(
+                    state.ReceiveIntent ? FontAwesomeIcon.Unlink : FontAwesomeIcon.Cubes,
+                    label,
+                    _menuWidth,
+                    true))
+            {
+                _ = _intonerLayouts.SetReceiveIntentAsync(
+                    new(IntonerLayoutActivationKind.Pair, _pair.UserData.UID),
+                    !state.ReceiveIntent);
+                ImGui.CloseCurrentPopup();
+            }
+        }
+        AttachIntonerTooltip("tt_intoner_pair", state);
+    }
+
+    private void DrawIntonerSyncshellAction(GroupFullInfoDto group)
+    {
+        var state = _intonerLayouts.GetSyncshell(group.GID);
+        if (state is null || state.Summary is null && !state.ReceiveIntent)
+            return;
+
+        var canChange = IntonerLayoutReceiveIntentUi.CanToggle(state);
+        var label = state.ReceiveIntent
+            ? "Unsubscribe from Intoner layout"
+            : "Subscribe to Intoner layout";
+        using (ImRaii.Disabled(!canChange))
+        {
+            if (_uiSharedService.IconTextButton(
+                    state.ReceiveIntent ? FontAwesomeIcon.Unlink : FontAwesomeIcon.Cubes,
+                    label,
+                    _menuWidth,
+                    true))
+            {
+                _ = _intonerLayouts.SetReceiveIntentAsync(
+                    new(IntonerLayoutActivationKind.Syncshell, group.GID),
+                    !state.ReceiveIntent);
+                ImGui.CloseCurrentPopup();
+            }
+        }
+        AttachIntonerTooltip($"tt_intoner_syncshell_{group.GID}", state);
+    }
+
+    private void AttachIntonerTooltip(string id, IntonerLayoutUiState state)
+    {
+        var hovered = ImGui.IsItemHovered(
+            ImGuiHoveredFlags.AllowWhenDisabled | ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
+        if (!_uiSharedService.LightlessTooltipReady(id, hovered, delaySeconds: 0.05f))
+            return;
+
+        var action = IntonerLayoutReceiveIntentUi.FormatToggleAction(state, inputEnabled: true);
+        UiSharedService.DrawLightlessTooltip(
+            () => IntonerLayoutUiText.DrawTooltip(_uiSharedService, state, action));
     }
 
     private void DrawPairSyncshellModeration(GroupFullInfoDto group, bool selfIsOwner, bool selfIsModerator, bool userIsPinned, bool userIsModerator)

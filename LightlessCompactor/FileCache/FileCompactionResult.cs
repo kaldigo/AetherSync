@@ -25,9 +25,6 @@ public readonly record struct FileCompactionResult(
     public static FileCompactionResult Unavailable => new(FileCompactionStatus.Unavailable);
 
     [JsonIgnore]
-    public bool Handled => Status != FileCompactionStatus.Unavailable;
-
-    [JsonIgnore]
     public bool Succeeded => Status is
         FileCompactionStatus.BelowMinimumSize or
         FileCompactionStatus.AlreadyCompacted or

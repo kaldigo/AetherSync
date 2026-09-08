@@ -1,5 +1,6 @@
 ﻿using LightlessSync.Services.Mediator;
 using LightlessSync.WebAPI;
+using LightlessSync.WebAPI.SignalR;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Services
@@ -9,6 +10,7 @@ namespace LightlessSync.Services
         private readonly Lock _lock = new();
         private readonly Lazy<ApiController> _api;
         private readonly HashSet<string> _blacklistedUids = new(StringComparer.Ordinal);
+        private readonly SemaphoreSlim _mutationLock = new(1, 1);
         private int _connectionGeneration;
 
         public BlacklistService(
@@ -19,6 +21,7 @@ namespace LightlessSync.Services
         {
             _api = api;
 
+            Mediator.Subscribe<ActiveServerChangedMessage>(this, _ => ClearLocal());
             Mediator.Subscribe<ConnectedMessage>(this, _ => RefreshForConnection());
             Mediator.Subscribe<DisconnectedMessage>(this, _ => ClearLocal());
         }
@@ -37,25 +40,32 @@ namespace LightlessSync.Services
 
         public async Task RefreshFromServerAsync()
         {
-            ApiController api = _api.Value;
-            if (!api.IsConnected) return;
-
-            int generation;
-            lock (_lock) generation = _connectionGeneration;
-
+            await _mutationLock.WaitAsync().ConfigureAwait(false);
             try
             {
-                var list = await api.UserGetBlacklistedUsers().ConfigureAwait(false);
+                ApiController api = _api.Value;
+                ApiConnectionSession? session = api.ConnectionSession;
+                if (session is null)
+                    return;
+
+                int generation;
+                lock (_lock) generation = _connectionGeneration;
+
+                var list = await api.UserGetBlacklistedUsers(session, CancellationToken.None).ConfigureAwait(false);
 
                 var uids = list
-                    .Select(x => x.BlacklistedUser.UID) 
+                    .Select(x => x.BlacklistedUser.UID)
                     .Where(uid => !string.IsNullOrWhiteSpace(uid))
                     .Distinct(StringComparer.Ordinal)
                     .ToList();
 
                 lock (_lock)
                 {
-                    if (generation != _connectionGeneration || !api.IsConnected) return;
+                    if (generation != _connectionGeneration
+                        || !ReferenceEquals(session, api.ConnectionSession))
+                    {
+                        return;
+                    }
 
                     _blacklistedUids.Clear();
                     foreach (var uid in uids)
@@ -64,16 +74,18 @@ namespace LightlessSync.Services
 
                 Logger.LogInformation("Refreshed blacklist from server: {count} entries", uids.Count);
 
-                Mediator.Publish(new RefreshUiMessage());
-                Mediator.Publish(new VisibilityChange());
+                PublishChanged();
             }
-            catch (Exception ex) when (!api.IsConnected)
+            catch (OperationCanceledException)
             {
-                Logger.LogDebug(ex, "Blacklist refresh stopped because the connection closed.");
             }
             catch (Exception ex)
             {
                 Logger.LogError(ex, "Failed to refresh blacklist from server.");
+            }
+            finally
+            {
+                _mutationLock.Release();
             }
         }
 
@@ -81,64 +93,91 @@ namespace LightlessSync.Services
         {
             if (string.IsNullOrWhiteSpace(hashedCID)) return false;
 
+            ApiController api = _api.Value;
+            ApiConnectionSession? session = api.ConnectionSession;
+            if (session is null)
+                return false;
+
             try
             {
-                await _api.Value.TryUserBlacklistByHashedCid(hashedCID).ConfigureAwait(false);
-                Mediator.Publish(new RefreshUiMessage());
-                Mediator.Publish(new VisibilityChange());
+                await api.TryUserBlacklistByHashedCid(session, hashedCID, CancellationToken.None).ConfigureAwait(false);
+                if (!ReferenceEquals(session, api.ConnectionSession))
+                    return false;
+
+                PublishChanged();
                 return true;
+            }
+            catch (OperationCanceledException) when (session.Lifetime.IsCancellationRequested)
+            {
+                return false;
             }
             catch (Exception ex)
             {
-                lock (_lock) _blacklistedUids.Remove(hashedCID);
-                Logger.LogError(ex, "Failed to block {HashedCID} server-side.", hashedCID   );
+                Logger.LogError(ex, "Failed to block {HashedCID} server-side.", hashedCID);
                 return false;
             }
         }
 
-        public async Task<bool> BlockAsync(string uid)
+        public Task<bool> BlockAsync(string uid)
+            => SetBlacklistedAsync(uid, blacklisted: true);
+
+        public Task<bool> UnblockAsync(string uid)
+            => SetBlacklistedAsync(uid, blacklisted: false);
+
+        private async Task<bool> SetBlacklistedAsync(string uid, bool blacklisted)
         {
-            if (string.IsNullOrWhiteSpace(uid)) return false;
+            if (string.IsNullOrWhiteSpace(uid))
+                return false;
 
-            bool added;
-            lock (_lock) added = _blacklistedUids.Add(uid);
-            if (!added) return false;
-
+            await _mutationLock.WaitAsync().ConfigureAwait(false);
             try
             {
-                await _api.Value.UserBlacklist(uid).ConfigureAwait(false);
-                Mediator.Publish(new RefreshUiMessage());
-                Mediator.Publish(new VisibilityChange());
-                return true;
-            }
-            catch (Exception ex)
-            {
-                lock (_lock) _blacklistedUids.Remove(uid);
-                Logger.LogError(ex, "Failed to block {Uid} server-side.", uid);
-                return false;
-            }
-        }
+                ApiController api = _api.Value;
+                ApiConnectionSession? session = api.ConnectionSession;
+                if (session is null)
+                    return false;
 
-        public async Task<bool> UnblockAsync(string uid)
-        {
-            if (string.IsNullOrWhiteSpace(uid)) return false;
+                int generation;
+                bool changed;
+                lock (_lock)
+                {
+                    generation = _connectionGeneration;
+                    changed = blacklisted
+                        ? _blacklistedUids.Add(uid)
+                        : _blacklistedUids.Remove(uid);
+                }
 
-            bool removed;
-            lock (_lock) removed = _blacklistedUids.Remove(uid);
-            if (!removed) return false;
+                if (!changed)
+                    return false;
 
-            try
-            {
-                await _api.Value.UserUnblacklist(uid).ConfigureAwait(false);
-                Mediator.Publish(new RefreshUiMessage());
-                Mediator.Publish(new VisibilityChange());
-                return true;
+                try
+                {
+                    if (blacklisted)
+                        await api.UserBlacklist(session, uid, CancellationToken.None).ConfigureAwait(false);
+                    else
+                        await api.UserUnblacklist(session, uid, CancellationToken.None).ConfigureAwait(false);
+
+                    if (!IsCurrentOperation(api, session, generation))
+                        return false;
+
+                    PublishChanged();
+                    return true;
+                }
+                catch (OperationCanceledException) when (session.Lifetime.IsCancellationRequested)
+                {
+                    RestoreLocalState(uid, generation, !blacklisted);
+                    return false;
+                }
+                catch (Exception ex)
+                {
+                    RestoreLocalState(uid, generation, !blacklisted);
+                    Logger.LogError(ex, "Failed to {Action} {Uid} server-side.", blacklisted ? "block" : "unblock", uid);
+                    return false;
+                }
             }
-            catch (Exception ex)
+            finally
             {
-                lock (_lock) _blacklistedUids.Add(uid);
-                Logger.LogError(ex, "Failed to unblock {Uid} server-side.", uid);
-                return false;
+                _mutationLock.Release();
             }
         }
 
@@ -149,14 +188,46 @@ namespace LightlessSync.Services
                 _connectionGeneration++;
                 _blacklistedUids.Clear();
             }
-            Mediator.Publish(new RefreshUiMessage());
-            Mediator.Publish(new VisibilityChange());
+            PublishChanged();
         }
 
         private void RefreshForConnection()
         {
             lock (_lock) _connectionGeneration++;
             _ = RefreshFromServerAsync();
+        }
+
+        private bool IsCurrentOperation(
+            ApiController api,
+            ApiConnectionSession session,
+            int generation)
+        {
+            if (!ReferenceEquals(session, api.ConnectionSession))
+                return false;
+
+            lock (_lock)
+                return generation == _connectionGeneration;
+        }
+
+        private void RestoreLocalState(string uid, int generation, bool blacklisted)
+        {
+            lock (_lock)
+            {
+                if (generation != _connectionGeneration)
+                    return;
+
+                if (blacklisted)
+                    _blacklistedUids.Add(uid);
+                else
+                    _blacklistedUids.Remove(uid);
+            }
+        }
+
+        private void PublishChanged()
+        {
+            Mediator.Publish(new BlacklistChangedMessage());
+            Mediator.Publish(new RefreshUiMessage());
+            Mediator.Publish(new VisibilityChange());
         }
     }
 }

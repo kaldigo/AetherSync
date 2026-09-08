@@ -18,127 +18,151 @@ public readonly record struct PenumbraTemporaryCollectionState(
     string ManipulationData,
     bool UpdateState);
 
-public sealed class PenumbraCollections : PenumbraBase
+internal sealed class PenumbraTemporaryCollectionHandle(Guid collectionId, PenumbraRuntimeSession runtimeSession)
+{
+    public Guid CollectionId { get; } = collectionId;
+
+    public bool IsCurrent(PenumbraRuntimeLifetime lifetime)
+    {
+        return lifetime.IsCurrent(runtimeSession);
+    }
+
+    public bool BelongsTo(PenumbraRuntimeSession session)
+    {
+        return ReferenceEquals(runtimeSession, session);
+    }
+
+    public bool TryRun(Action operation)
+    {
+        return runtimeSession.TryRun(operation);
+    }
+
+    public PenumbraRuntimeResult<T> Execute<T>(PenumbraRuntimeLifetime lifetime, Func<T> operation)
+    {
+        return lifetime.Execute(runtimeSession, _ => operation());
+    }
+}
+
+public readonly record struct PenumbraTemporaryCollectionApplyResult(bool StateAcknowledged, bool AssignmentAcknowledged)
+{
+    public bool Succeeded => StateAcknowledged && AssignmentAcknowledged;
+}
+
+public sealed class PenumbraCollections(
+    ILogger logger,
+    IDalamudPluginInterface pluginInterface,
+    DalamudUtilService dalamudUtil,
+    LightlessMediator mediator) : PenumbraBase(logger, dalamudUtil, mediator)
 {
     private static readonly TimeSpan TemporaryModApplyWarningThreshold = TimeSpan.FromMilliseconds(16);
 
-    private readonly CreateTemporaryCollection _createNamedTemporaryCollection;
-    private readonly AssignTemporaryCollection _assignTemporaryCollection;
-    private readonly DeleteTemporaryCollection _removeTemporaryCollection;
-    private readonly AddTemporaryMod _addTemporaryMod;
-    private readonly GetCollectionForObject _getCollectionForObject;
+    private readonly CreateTemporaryCollection _createNamedTemporaryCollection = new(pluginInterface);
+    private readonly AssignTemporaryCollection _assignTemporaryCollection = new(pluginInterface);
+    private readonly DeleteTemporaryCollection _removeTemporaryCollection = new(pluginInterface);
+    private readonly AddTemporaryMod _addTemporaryMod = new(pluginInterface);
+    private readonly GetCollectionForObject _getCollectionForObject = new(pluginInterface);
 
-    public PenumbraCollections(
-        ILogger logger,
-        IDalamudPluginInterface pluginInterface,
-        DalamudUtilService dalamudUtil,
-        LightlessMediator mediator) : base(logger, pluginInterface, dalamudUtil, mediator)
+    public Task<Guid> CreateTemporaryCollectionAsync(ILogger logger, string uid)
     {
-        _createNamedTemporaryCollection = new CreateTemporaryCollection(pluginInterface);
-        _assignTemporaryCollection = new AssignTemporaryCollection(pluginInterface);
-        _removeTemporaryCollection = new DeleteTemporaryCollection(pluginInterface);
-        _addTemporaryMod = new AddTemporaryMod(pluginInterface);
-        _getCollectionForObject = new GetCollectionForObject(pluginInterface);
+        return DalamudUtil.RunOnFrameworkThread(() => CreateTemporaryCollectionOnFrameworkThread(logger, uid));
     }
 
-    public override string Name => "Penumbra.Collections";
-
-    public async Task<Guid> CreateTemporaryCollectionAsync(ILogger logger, string uid)
+    internal Guid CreateTemporaryCollectionOnFrameworkThread(ILogger logger, string uid)
     {
         if (!IsAvailable)
         {
             return Guid.Empty;
         }
 
-        var (collectionId, _) = await DalamudUtil.RunOnFrameworkThread(() =>
-        {
-            var name = $"Lightless_{uid}";
-            var createResult = _createNamedTemporaryCollection.Invoke(name, name, out var tempCollectionId);
-            logger.LogTrace("Creating Temp Collection {CollectionName}, GUID: {CollectionId}, Result: {Result}", name, tempCollectionId, createResult);
-            return (tempCollectionId, name);
-        }).ConfigureAwait(false);
-
+        var name = $"Lightless_{uid}";
+        var createResult = _createNamedTemporaryCollection.Invoke(name, name, out var collectionId);
+        logger.LogTrace("Creating Temp Collection {CollectionName}, GUID: {CollectionId}, Result: {Result}", name,
+            collectionId, createResult);
         return collectionId;
     }
 
     public async Task<PenumbraApiEc?> RemoveTemporaryCollectionAsync(
         ILogger logger,
-        Guid applicationId,
-        Guid collectionId,
-        CancellationToken cancellationToken = default)
+        Guid applicationId, Guid collectionId, CancellationToken cancellationToken = default)
     {
         if (!IsAvailable || collectionId == Guid.Empty)
         {
             return null;
         }
 
-        return await DalamudUtil.RunOnFrameworkThread(() =>
+        return await DalamudUtil
+            .RunOnFrameworkThread(() => RemoveTemporaryCollectionOnFrameworkThread(logger, applicationId, collectionId),
+                cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    internal PenumbraApiEc? RemoveTemporaryCollectionOnFrameworkThread(ILogger logger, Guid applicationId, Guid collectionId)
+    {
+        if (!IsAvailable || collectionId == Guid.Empty)
         {
-            logger.LogTrace("[{ApplicationId}] Removing temp collection for {CollectionId}", applicationId, collectionId);
-            var result = _removeTemporaryCollection.Invoke(collectionId);
-            logger.LogTrace("[{ApplicationId}] RemoveTemporaryCollection: {Result}", applicationId, result);
-            return result;
-        }, cancellationToken).ConfigureAwait(false);
+            return null;
+        }
+
+        logger.LogTrace("[{ApplicationId}] Removing temp collection for {CollectionId}", applicationId, collectionId);
+        var result = _removeTemporaryCollection.Invoke(collectionId);
+        logger.LogTrace("[{ApplicationId}] RemoveTemporaryCollection: {Result}", applicationId, result);
+        return result;
     }
 
     public async Task<bool> ApplyTemporaryCollectionStateAsync(
-        ILogger logger,
-        Guid applicationId,
-        PenumbraTemporaryCollectionState state,
-        CancellationToken cancellationToken = default)
+        ILogger logger, Guid applicationId, PenumbraTemporaryCollectionState state)
     {
         if (!IsAvailable || state.CollectionId == Guid.Empty)
         {
             return false;
         }
 
-        return await DalamudUtil.RunOnFrameworkThread(() =>
-        {
-            using var profile = LightlessProfiler.Measure(ProfileZone.PairPenumbraStateApply);
-            if (state.UpdateState)
-            {
-                using (OperationTimingProfile.MeasureCurrent("penumbra.ipc_state_inner"))
-                using (LightlessProfiler.Measure(ProfileZone.PairPenumbraStateUpdate))
-                {
-                    if (!ApplyTemporaryState(
-                        logger,
-                        applicationId,
-                        state.CollectionId,
-                        state.ModPaths,
-                        state.ManipulationData))
-                    {
-                        return false;
-                    }
-                }
-            }
-
-            if (state.AssignCollection)
-            {
-                PenumbraApiEc assignResult;
-                using (OperationTimingProfile.MeasureCurrent("penumbra.ipc_assign"))
-                using (LightlessProfiler.Measure(ProfileZone.PairPenumbraCollectionAssign))
-                {
-                    assignResult = _assignTemporaryCollection.Invoke(state.CollectionId, state.ObjectIndex, forceAssignment: true);
-                }
-
-                logger.Log(
-                    assignResult == PenumbraApiEc.Success ? LogLevel.Trace : LogLevel.Warning,
-                    "[{ApplicationId}] Assign collection {CollectionId} to {ObjectIndex}: {Result}",
-                    applicationId,
-                    state.CollectionId,
-                    state.ObjectIndex,
-                    assignResult);
-                if (assignResult != PenumbraApiEc.Success)
-                {
-                    return false;
-                }
-            }
-
-            return true;
-        }, cancellationToken).ConfigureAwait(false);
+        return await DalamudUtil
+            .RunOnFrameworkThread(() =>
+                ReconcileTemporaryCollectionStateOnFrameworkThread(logger, applicationId, state).Succeeded)
+            .ConfigureAwait(false);
     }
 
-    public async Task<(bool ObjectValid, bool IndividualSet, Guid CollectionId, string CollectionName)?> GetCollectionForObjectAsync(int objectIndex)
+    internal PenumbraTemporaryCollectionApplyResult ReconcileTemporaryCollectionStateOnFrameworkThread(ILogger logger,
+        Guid applicationId, PenumbraTemporaryCollectionState state)
+    {
+        using var profile = LightlessProfiler.Measure(ProfileZone.PairPenumbraStateApply);
+        if (!IsAvailable || state.CollectionId == Guid.Empty)
+        {
+            return default;
+        }
+
+        var stateAcknowledged = !state.UpdateState;
+        if (!stateAcknowledged)
+        {
+            using (OperationTimingProfile.MeasureCurrent("penumbra.ipc_state_inner"))
+            using (LightlessProfiler.Measure(ProfileZone.PairPenumbraStateUpdate))
+            {
+                stateAcknowledged = ApplyTemporaryState(logger, applicationId, state.CollectionId, state.ModPaths,
+                    state.ManipulationData);
+            }
+        }
+
+        if (!stateAcknowledged || !state.AssignCollection)
+        {
+            return new PenumbraTemporaryCollectionApplyResult(stateAcknowledged, !state.AssignCollection);
+        }
+
+        PenumbraApiEc assignResult;
+        using (OperationTimingProfile.MeasureCurrent("penumbra.ipc_assign"))
+        using (LightlessProfiler.Measure(ProfileZone.PairPenumbraCollectionAssign))
+        {
+            assignResult = _assignTemporaryCollection.Invoke(state.CollectionId, state.ObjectIndex, true);
+        }
+
+        logger.Log(assignResult == PenumbraApiEc.Success ? LogLevel.Trace : LogLevel.Warning,
+            "[{ApplicationId}] Assign collection {CollectionId} to {ObjectIndex}: {Result}", applicationId,
+            state.CollectionId, state.ObjectIndex, assignResult);
+        return new PenumbraTemporaryCollectionApplyResult(true, assignResult == PenumbraApiEc.Success);
+    }
+
+    public async Task<( bool ObjectValid, bool IndividualSet, Guid CollectionId, string CollectionName )?>
+        GetCollectionForObjectAsync(int objectIndex)
     {
         if (!IsAvailable)
         {
@@ -146,18 +170,18 @@ public sealed class PenumbraCollections : PenumbraBase
         }
 
         return await DalamudUtil.RunOnFrameworkThread(() =>
-        {
-            var result = _getCollectionForObject.Invoke(objectIndex);
-            return (result.ObjectValid, result.IndividualSet, result.EffectiveCollection.Id, result.EffectiveCollection.Name);
-        }).ConfigureAwait(false);
+            {
+                var result = _getCollectionForObject.Invoke(objectIndex);
+                return (result.ObjectValid, result.IndividualSet, result.EffectiveCollection.Id,
+                    result.EffectiveCollection.Name);
+            })
+            .ConfigureAwait(false);
     }
 
     private bool ApplyTemporaryState(
         ILogger logger,
         Guid applicationId,
-        Guid collectionId,
-        Dictionary<string, string> modPaths,
-        string manipulationData)
+        Guid collectionId, Dictionary<string, string> modPaths, string manipulationData)
     {
         var stopwatch = OperationTimingProfile.StartStopwatch();
         var result = _addTemporaryMod.Invoke("LightlessChara", collectionId, modPaths, manipulationData, 0);
@@ -170,13 +194,8 @@ public sealed class PenumbraCollections : PenumbraBase
             "[{ApplicationId}] Setting temp state for {CollectionId} took {ElapsedMs:0.###}ms for {PathCount} paths, Result: {Result}",
             applicationId,
             collectionId,
-            stopwatch.Elapsed.TotalMilliseconds,
-            modPaths.Count,
-            result);
+            stopwatch.Elapsed.TotalMilliseconds, modPaths.Count, result);
         return result == PenumbraApiEc.Success;
     }
 
-    protected override void HandleStateChange(IpcConnectionState previous, IpcConnectionState current)
-    {
-    }
 }

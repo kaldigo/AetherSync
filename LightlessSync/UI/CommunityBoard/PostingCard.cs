@@ -9,9 +9,31 @@ namespace LightlessSync.UI.CommunityBoard;
 
 internal static class PostingCard
 {
+    public const float ColumnGap = 10f;
+
     private const float CardHeight = 120f;
     private const float ImageSize = 96f;
+    private const float MinColumnWidth = 280f;
+    private const float BoardMinWidth = 900f;
+    private const float BoardColumnPadding = 14f;
     private static readonly IReadOnlyDictionary<int, ProfileTagDefinition> _lib = ProfileTagService.GetTagLibrary();
+
+    public static float ColumnWidth(float available)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        return MathF.Max(MinColumnWidth * scale, (available - (ColumnGap * scale)) / 2f);
+    }
+
+    public static float GuestColumnWidth()
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var style = ImGui.GetStyle();
+        var boardCards = BoardMinWidth
+            - (style.WindowPadding.X * 2f)
+            - (BoardColumnPadding * 2f * scale)
+            - style.ScrollbarSize;
+        return ColumnWidth(boardCards);
+    }
 
     public static bool Draw(string id, PostingDto posting, IDalamudTextureWrap? image, bool isOwn, float? widthOverride = null)
     {

@@ -20,7 +20,6 @@
         /// </summary>
         /// <param name="baseStream">The base stream.</param>
         /// <param name="bandwidthLimit">The maximum bytes per second that can be transferred through the base stream.</param>
-        /// <exception cref="ArgumentNullException">Thrown when <see cref="baseStream" /> is a null reference.</exception>
         /// <exception cref="ArgumentOutOfRangeException">Thrown when <see cref="BandwidthLimit" /> is a negative value.</exception>
         public ThrottledStream(Stream baseStream, long bandwidthLimit)
         {
@@ -30,7 +29,7 @@
                     bandwidthLimit, "The maximum number of bytes per second can't be negative.");
             }
 
-            _baseStream = baseStream ?? throw new ArgumentNullException(nameof(baseStream));
+            _baseStream = baseStream;
             BandwidthLimit = bandwidthLimit;
         }
 

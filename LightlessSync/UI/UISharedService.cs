@@ -134,6 +134,32 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
             }));
         });
 
+        string settingsRowTitleFontPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.Fonts),
+            "NotoSans-Bold.ttf");
+        IFontHandle CreateTitleFont(float sizePx) =>
+            _pluginInterface.UiBuilder.FontAtlas.NewDelegateFontHandle(e =>
+            {
+                e.OnPreBuild(tk =>
+                {
+                    SafeFontConfig config = new()
+                    {
+                        SizePx = sizePx,
+                    };
+
+                    if (File.Exists(settingsRowTitleFontPath))
+                    {
+                        tk.AddFontFromFile(settingsRowTitleFontPath, config);
+                        return;
+                    }
+
+                    tk.AddDalamudAssetFont(Dalamud.DalamudAsset.NotoSansCjkMedium, config);
+                });
+            });
+
+        SettingsRowTitleFont = CreateTitleFont(UiBuilder.DefaultFontSizePx);
+        TooltipTitleFont = CreateTitleFont(UiBuilder.DefaultFontSizePx + 2f);
+
         GameFont = _pluginInterface.UiBuilder.FontAtlas.NewGameFontHandle(new(GameFontFamilyAndSize.Axis12));
         IconFont = _pluginInterface.UiBuilder.IconFontFixedWidthHandle;
     }
@@ -154,6 +180,8 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
 
     public IFontHandle UidFont { get; init; }
     public IFontHandle MediumFont { get; init; }
+    public IFontHandle SettingsRowTitleFont { get; init; }
+    public IFontHandle TooltipTitleFont { get; init; }
 
     public Dictionary<ushort, string> WorldData => _dalamudUtil.WorldData.Value;
     public Dictionary<uint, string> DataCenterData => _dalamudUtil.DataCenterData.Value;
@@ -390,14 +418,12 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
 
         DrawLightlessTooltip(() =>
         {
-            if (wrapEms > 0)
-                ImGui.PushTextWrapPos(ImGui.GetFontSize() * wrapEms);
-
             using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, alpha))
-                ImGui.TextUnformatted(text);
-
-            if (wrapEms > 0)
-                ImGui.PopTextWrapPos();
+                RenderTooltipText(
+                    text,
+                    wrapEms,
+                    useColoredSeparator: true,
+                    separatorColor: UIColors.Get("LightlessPurple"));
         });
     }
 
@@ -995,7 +1021,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
     public static bool ToggleSwitch(string label, ref bool value, Vector4? accentColor = null)
     {
         var accent = accentColor ?? UIColors.Get("LightlessPurple");
-        return SegmentedToggle.Draw(label, ref value, accent);
+        return ToggleSwitchControl.Draw(label, ref value, accent);
     }
 
     public static bool SliderInt(string label, ref int value, int min, int max, string format = "%d", ImGuiSliderFlags flags = ImGuiSliderFlags.None)
@@ -1645,12 +1671,10 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
             ImGui.TextUnformatted("Scan is running");
             ImGui.TextUnformatted("Current Progress:");
             ImGui.SameLine();
-            ImGui.TextUnformatted(_cacheMonitor.TotalFiles == 1
+            ImGui.TextUnformatted(_cacheMonitor.TotalFiles == 0
                 ? "Collecting files"
-                : $"Processing {_cacheMonitor.CurrentFileProgress}/{_cacheMonitor.TotalFilesStorage} from storage ({_cacheMonitor.TotalFiles} scanned in)");
-            AttachToolTip("Note: it is possible to have more files in storage than scanned in, " +
-                "this is due to the scanner normally ignoring those files but the game loading them in and using them on your character, so they get " +
-                "added to the local storage.");
+                : $"Reconciling {_cacheMonitor.CurrentFileProgress}/{_cacheMonitor.TotalFiles} files ({_cacheMonitor.TotalFilesStorage} indexed)");
+            AttachToolTip("Compares files found on disk with the existing file cache index.");
         }
         else if (_cacheMonitor.HaltScanLocks.Any(f => f.Value > 0))
         {
@@ -1681,58 +1705,14 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
     {
         if (InfoCalloutScope.IsEnabled)
         {
-
             var helpStartY = ImGui.GetCursorScreenPos().Y;
-            var hasPendingCard = SettingsCardScope.TryConsumePendingCard(helpStartY, out var pendingCard);
             var sections = SplitTooltipSections(helpText);
-            if (sections.Length > 0)
+            if (SettingsCardScope.TryDrawPendingCardDescription(sections, helpStartY))
             {
-                var cardStyle = new SettingsCardStyle();
-                if (hasPendingCard)
-                {
-                    var contentInsetX = cardStyle.ContentInsetX * ImGuiHelpers.GlobalScale;
-                    ImGui.SetCursorScreenPos(new Vector2(
-                        pendingCard.Min.X + contentInsetX,
-                        helpStartY));
-                }
-
-                var infoAccent = hasPendingCard
-                    ? pendingCard.AccentColor
-                    : accentColor ?? UIColors.Get("LightlessPurpleActive");
-                InfoCalloutStyle? nestedCalloutStyle = hasPendingCard
-                    ? new InfoCalloutStyle
-                    {
-                        TopSpacing = 8f,
-                        BottomSpacing = 0f,
-                        PaddingX = 14f,
-                        PaddingY = 12f,
-                    }
-                    : null;
-                var calloutRect = InfoCallout.Draw(
-                    "INFO",
-                    sections,
-                    infoAccent,
-                    hasPendingCard
-                        ? pendingCard.Width - ((cardStyle.ContentInsetX * ImGuiHelpers.GlobalScale) * 2f)
-                        : null,
-                    nestedCalloutStyle);
-                if (hasPendingCard)
-                {
-                    var scale = ImGuiHelpers.GlobalScale;
-                    var bottomPadding = cardStyle.BottomPadding * scale;
-                    ImGui.Dummy(new Vector2(0f, bottomPadding));
-                    var cardMax = new Vector2(
-                        pendingCard.Min.X + pendingCard.Width,
-                        calloutRect.Max.Y + bottomPadding);
-                    SettingsCardScope.DrawBackgroundCard(
-                        pendingCard.Title,
-                        pendingCard.AccentColor,
-                        pendingCard.Min,
-                        cardMax,
-                        cardStyle);
-                }
+                return;
             }
 
+            InfoCallout.Draw(sections, accentColor ?? UIColors.Get("LightlessPurpleActive"));
             return;
         }
 
@@ -1988,21 +1968,21 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         }
 
         Logger.LogWarning("Could not parse OAuth token, deleting");
-        selectedServer.OAuthToken = null;
-        _serverConfigurationManager.Save();
+        _serverConfigurationManager.TryInvalidateOAuthSession(selectedServer, oauthToken);
         tokenExpiry = DateTime.MinValue;
         return false;
     }
 
     private void RefreshOAuthUids(ServerStorage selectedServer)
     {
-        if (string.IsNullOrEmpty(selectedServer.OAuthToken))
+        var oauthToken = selectedServer.OAuthToken;
+        if (string.IsNullOrEmpty(oauthToken))
             return;
 
         _oauthUidRefresh = new(
             selectedServer.ServerUri,
-            selectedServer.OAuthToken,
-            _serverConfigurationManager.GetOAuthUidsAsync(selectedServer));
+            oauthToken,
+            _serverConfigurationManager.GetOAuthUidsForTokenAsync(selectedServer, oauthToken));
     }
 
     private void DrawOAuthUidRefreshStatus(ServerStorage selectedServer, string linkedAccountLabel, float? contentStartX)
@@ -2060,7 +2040,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         if (_oauthUidRefresh == null
             || string.IsNullOrEmpty(selectedServer.OAuthToken)
             || !string.Equals(_oauthUidRefresh.ServerUri, selectedServer.ServerUri, StringComparison.OrdinalIgnoreCase)
-            || !string.Equals(_oauthUidRefresh.OAuthToken, selectedServer.OAuthToken, StringComparison.Ordinal))
+            || !ReferenceEquals(_oauthUidRefresh.OAuthToken, selectedServer.OAuthToken))
             return null;
 
         return _oauthUidRefresh;
@@ -2319,6 +2299,8 @@ private static void SetOptionalContentStart(float? contentStartX)
         UidFont.Dispose();
         GameFont.Dispose();
         MediumFont.Dispose();
+        SettingsRowTitleFont.Dispose();
+        TooltipTitleFont.Dispose();
     }
 
     private static void CenterWindow(float width, float height, ImGuiCond cond = ImGuiCond.None)

@@ -25,14 +25,22 @@ internal static class ProfileTagRenderer
         IReadOnlyList<ProfileTagDefinition> tags,
         Vector2 screenMin,
         float availableWidth,
-        in ProfileTagRenderContext context)
+        in ProfileTagRenderContext context,
+        int maxCount = int.MaxValue,
+        bool alignRight = false)
     {
         availableWidth = MathF.Max(1f, availableWidth);
+        if (alignRight)
+            return RenderWrappedRight(tags, screenMin, availableWidth, context, maxCount);
+
         float x = screenMin.X;
         float y = screenMin.Y;
         float rowHeight = 0f;
+        int rendered = 0;
         foreach (ProfileTagDefinition tag in tags)
         {
+            if (rendered >= maxCount)
+                break;
             if (!tag.HasContent)
                 continue;
 
@@ -47,9 +55,74 @@ internal static class ProfileTagRenderer
             RenderTag(tag, new Vector2(x, y), context);
             x += size.X + context.Style.ItemSpacing.X;
             rowHeight = MathF.Max(rowHeight, size.Y);
+            rendered++;
         }
 
         return new Vector2(availableWidth, (y - screenMin.Y) + rowHeight);
+    }
+
+    private static Vector2 RenderWrappedRight(
+        IReadOnlyList<ProfileTagDefinition> tags,
+        Vector2 screenMin,
+        float availableWidth,
+        in ProfileTagRenderContext context,
+        int maxCount)
+    {
+        float y = screenMin.Y;
+        int index = 0;
+        int rendered = 0;
+        float finalRowHeight = 0f;
+        while (index < tags.Count && rendered < maxCount)
+        {
+            int rowStart = index;
+            float rowWidth = 0f;
+            float rowHeight = 0f;
+            int rowCount = 0;
+            while (index < tags.Count && rendered + rowCount < maxCount)
+            {
+                ProfileTagDefinition tag = tags[index];
+                if (!tag.HasContent)
+                {
+                    index++;
+                    continue;
+                }
+
+                Vector2 size = MeasureTag(tag, context);
+                float nextWidth = rowCount == 0
+                    ? size.X
+                    : rowWidth + context.Style.ItemSpacing.X + size.X;
+                if (rowCount > 0 && nextWidth > availableWidth)
+                    break;
+
+                rowWidth = nextWidth;
+                rowHeight = MathF.Max(rowHeight, size.Y);
+                rowCount++;
+                index++;
+            }
+
+            if (rowCount == 0)
+                continue;
+
+            float x = screenMin.X + MathF.Max(0f, availableWidth - rowWidth);
+            int rowRendered = 0;
+            for (int i = rowStart; i < index && rowRendered < rowCount; i++)
+            {
+                ProfileTagDefinition tag = tags[i];
+                if (!tag.HasContent)
+                    continue;
+
+                Vector2 size = RenderTag(tag, new Vector2(x, y), context);
+                x += size.X + context.Style.ItemSpacing.X;
+                rowRendered++;
+            }
+
+            rendered += rowCount;
+            finalRowHeight = rowHeight;
+            if (index < tags.Count && rendered < maxCount)
+                y += rowHeight + context.Style.ItemSpacing.Y;
+        }
+
+        return new Vector2(availableWidth, (y - screenMin.Y) + finalRowHeight);
     }
 
     private static Vector2 RenderTagInternal(

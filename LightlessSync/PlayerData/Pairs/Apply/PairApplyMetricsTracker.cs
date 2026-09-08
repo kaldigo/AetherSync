@@ -1,5 +1,5 @@
+using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services.Diagnostics;
-using LightlessSync.UtilsEnum.Enum;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.PlayerData.Pairs;
@@ -8,19 +8,18 @@ public sealed record PairApplyStageMetricInfo(
     string Stage,
     long TotalDurationMs);
 
-public sealed record PairApplyLaneMetricInfo(
-    string Lane,
+public sealed record PairApplyMetricsInfo(
     long DispatchCount,
     long DropCount,
     long CancelCount,
     string? LastDropReason,
     string? LastCancelReason,
-    IReadOnlyList<PairApplyStageMetricInfo> StageDurations);
-
-public sealed record PairApplyMetricsInfo(
-    IReadOnlyList<PairApplyLaneMetricInfo> Lanes)
+    IReadOnlyList<PairApplyStageMetricInfo> StageDurations)
 {
-    public static PairApplyMetricsInfo Empty { get; } = new(Array.Empty<PairApplyLaneMetricInfo>());
+    public static PairApplyMetricsInfo Empty { get; } = new(0, 0, 0, null, null, []);
+
+    public bool HasData =>
+        DispatchCount != 0 || DropCount != 0 || CancelCount != 0 || StageDurations.Count != 0;
 }
 
 internal enum PairApplyMetricStage
@@ -30,196 +29,116 @@ internal enum PairApplyMetricStage
     Customization = 2,
     Commit = 3,
     Redraw = 4,
-    Other = 5,
 }
 
-/// <summary> tracks apply timings and cancel or drop reasons per lane </summary>
+/// <summary>Tracks aggregate apply timings and cancel or drop reasons.</summary>
 internal sealed class PairApplyMetricsTracker(
     ILogger logger,
-    Func<string> getLogIdentifier,
-    Func<bool> isProfileEnabled)
+    string logIdentifier,
+    LightlessConfigService configService)
 {
-    private sealed class LaneMetrics
-    {
-        public long DispatchCount;
-        public long DropCount;
-        public long CancelCount;
-        public string? LastDropReason;
-        public string? LastCancelReason;
-        public long DownloadDurationMs;
-        public long PenumbraDurationMs;
-        public long CustomizationDurationMs;
-        public long CommitDurationMs;
-        public long RedrawDurationMs;
-        public long OtherDurationMs;
+    private long _dispatchCount;
+    private long _dropCount;
+    private long _cancelCount;
+    private string? _lastDropReason;
+    private string? _lastCancelReason;
+    private long _downloadDurationMs;
+    private long _penumbraDurationMs;
+    private long _customizationDurationMs;
+    private long _commitDurationMs;
+    private long _redrawDurationMs;
 
-        public void RecordStageDuration(PairApplyMetricStage stage, long elapsedMs)
-        {
-            switch (stage)
-            {
-                case PairApplyMetricStage.Download:
-                    Interlocked.Add(ref DownloadDurationMs, elapsedMs);
-                    break;
-                case PairApplyMetricStage.Penumbra:
-                    Interlocked.Add(ref PenumbraDurationMs, elapsedMs);
-                    break;
-                case PairApplyMetricStage.Customization:
-                    Interlocked.Add(ref CustomizationDurationMs, elapsedMs);
-                    break;
-                case PairApplyMetricStage.Commit:
-                    Interlocked.Add(ref CommitDurationMs, elapsedMs);
-                    break;
-                case PairApplyMetricStage.Redraw:
-                    Interlocked.Add(ref RedrawDurationMs, elapsedMs);
-                    break;
-                default:
-                    Interlocked.Add(ref OtherDurationMs, elapsedMs);
-                    break;
-            }
-        }
+    public void RecordDispatchStart(Guid applicationId)
+    {
+        Interlocked.Increment(ref _dispatchCount);
+        logger.LogTrace("[{applicationId}] Dispatch start for {handler}", applicationId, logIdentifier);
     }
 
-    private readonly LaneMetrics _fullLane = new();
-    private readonly LaneMetrics _modsLane = new();
-    private readonly LaneMetrics _visualLane = new();
-
-    public void RecordDispatchStart(PairApplyLane lane, Guid applicationBase, PairInboundUpdateType type)
+    public void RecordDrop(string reason, Guid applicationId)
     {
-        var metrics = GetLaneMetrics(lane);
-        Interlocked.Increment(ref metrics.DispatchCount);
-        logger.LogTrace(
-            "[BASE-{appBase}] Dispatch start for {handler}: lane={lane}, inbound={type}",
-            applicationBase,
-            getLogIdentifier(),
-            lane,
-            type);
+        Interlocked.Increment(ref _dropCount);
+        Interlocked.Exchange(ref _lastDropReason, reason);
+        logger.LogDebug("[{applicationId}] Dispatch drop for {handler}: {reason}", applicationId, logIdentifier, reason);
     }
 
-    public void RecordDrop(PairApplyLane lane, string reason, Guid applicationBase)
+    public void RecordCancellation(string reason, Guid applicationId)
     {
-        var metrics = GetLaneMetrics(lane);
-        Interlocked.Increment(ref metrics.DropCount);
-        Interlocked.Exchange(ref metrics.LastDropReason, reason);
-        logger.LogDebug(
-            "[BASE-{appBase}] Dispatch drop for {handler}: lane={lane}, reason={reason}",
-            applicationBase,
-            getLogIdentifier(),
-            lane,
-            reason);
+        Interlocked.Increment(ref _cancelCount);
+        Interlocked.Exchange(ref _lastCancelReason, reason);
+        logger.LogDebug("[{applicationId}] Dispatch canceled for {handler}: {reason}", applicationId, logIdentifier, reason);
     }
 
-    public void RecordCancellation(PairApplyLane lane, string reason, Guid applicationBase)
+    public PairApplyMetricScope BeginStage(Guid applicationId, PairApplyMetricStage stage)
     {
-        var metrics = GetLaneMetrics(lane);
-        Interlocked.Increment(ref metrics.CancelCount);
-        Interlocked.Exchange(ref metrics.LastCancelReason, reason);
-        logger.LogDebug(
-            "[BASE-{appBase}] Dispatch canceled for {handler}: lane={lane}, reason={reason}",
-            applicationBase,
-            getLogIdentifier(),
-            lane,
-            reason);
+        return configService.Current.LogPerformance ? new PairApplyMetricScope(this, applicationId, stage) : default;
     }
 
-    public PairApplyMetricScope BeginStage(PairApplyLane lane, Guid applicationBase, PairApplyMetricStage stage)
+    public PairApplyProfileScope BeginProfile(Guid applicationId)
     {
-        if (!isProfileEnabled())
-            return default;
-
-        return new PairApplyMetricScope(this, lane, applicationBase, stage);
-    }
-
-    public PairApplyProfileScope BeginProfile(PairApplyLane lane, Guid applicationBase)
-    {
-        if (!isProfileEnabled())
-            return default;
-
-        var profile = new OperationTimingProfile("pair apply", applicationBase);
-        return new PairApplyProfileScope(this, lane, applicationBase, profile);
+        return configService.Current.LogPerformance
+            ? new PairApplyProfileScope(this, applicationId, new OperationTimingProfile("pair apply", applicationId))
+            : default;
     }
 
     public PairApplyMetricsInfo GetSnapshot()
     {
-        PairApplyLaneMetricInfo[] lanes =
-        [
-            CreateLaneSnapshot("Full", _fullLane),
-            CreateLaneSnapshot("Mods", _modsLane),
-            CreateLaneSnapshot("Visual", _visualLane),
-        ];
-
-        return new PairApplyMetricsInfo(lanes);
+        return new PairApplyMetricsInfo(Interlocked.Read(ref _dispatchCount), Interlocked.Read(ref _dropCount),
+            Interlocked.Read(ref _cancelCount), string.IsNullOrWhiteSpace(_lastDropReason) ? null : _lastDropReason,
+            string.IsNullOrWhiteSpace(_lastCancelReason) ? null : _lastCancelReason, CreateStageSnapshot());
     }
 
-    private LaneMetrics GetLaneMetrics(PairApplyLane lane)
+    private void RecordStageDuration(Guid applicationId, PairApplyMetricStage stage, long elapsedMs)
     {
-        return lane switch
+        switch (stage)
         {
-            PairApplyLane.Full => _fullLane,
-            PairApplyLane.Mods => _modsLane,
-            PairApplyLane.Visual => _visualLane,
-            _ => throw new ArgumentOutOfRangeException(nameof(lane), lane, "unsupported pair apply lane"),
-        };
-    }
-
-    private void RecordStageDuration(PairApplyLane lane, Guid applicationBase, PairApplyMetricStage stage, long elapsedMs)
-    {
-        var metrics = GetLaneMetrics(lane);
-        metrics.RecordStageDuration(stage, elapsedMs);
-        OperationTimingProfile.Current?.RecordMilliseconds($"stage.{GetStageLabel(stage)}", elapsedMs);
-        logger.LogTrace(
-            "[BASE-{appBase}] Dispatch stage complete for {handler}: lane={lane}, stage={stage}, elapsedMs={elapsed}",
-            applicationBase,
-            getLogIdentifier(),
-            lane,
-            GetStageLabel(stage),
-            elapsedMs);
-    }
-
-    private void LogProfile(PairApplyLane lane, Guid applicationBase, OperationTimingProfile profile)
-    {
-        logger.LogInformation(
-            "[BASE-{appBase}] Pair apply profile for {handler}: lane={lane}, total={totalMs:0.###}ms {summary}",
-            applicationBase,
-            getLogIdentifier(),
-            lane,
-            profile.ElapsedMs,
-            profile.FormatSummary());
-    }
-
-    private static PairApplyLaneMetricInfo CreateLaneSnapshot(string label, LaneMetrics metrics)
-    {
-        var stageDurations = CreateStageSnapshot(metrics);
-
-        return new PairApplyLaneMetricInfo(
-            label,
-            Interlocked.Read(ref metrics.DispatchCount),
-            Interlocked.Read(ref metrics.DropCount),
-            Interlocked.Read(ref metrics.CancelCount),
-            string.IsNullOrWhiteSpace(metrics.LastDropReason) ? null : metrics.LastDropReason,
-            string.IsNullOrWhiteSpace(metrics.LastCancelReason) ? null : metrics.LastCancelReason,
-            stageDurations);
-    }
-
-    private static PairApplyStageMetricInfo[] CreateStageSnapshot(LaneMetrics metrics)
-    {
-        var stageDurations = new List<PairApplyStageMetricInfo>(6);
-        AddStageMetric(stageDurations, "download", Interlocked.Read(ref metrics.DownloadDurationMs));
-        AddStageMetric(stageDurations, "penumbra", Interlocked.Read(ref metrics.PenumbraDurationMs));
-        AddStageMetric(stageDurations, "customization", Interlocked.Read(ref metrics.CustomizationDurationMs));
-        AddStageMetric(stageDurations, "commit", Interlocked.Read(ref metrics.CommitDurationMs));
-        AddStageMetric(stageDurations, "redraw", Interlocked.Read(ref metrics.RedrawDurationMs));
-        AddStageMetric(stageDurations, "other", Interlocked.Read(ref metrics.OtherDurationMs));
-        return [.. stageDurations];
-    }
-
-    private static void AddStageMetric(List<PairApplyStageMetricInfo> stageDurations, string label, long totalDurationMs)
-    {
-        if (totalDurationMs <= 0)
-        {
-            return;
+            case PairApplyMetricStage.Download:
+                Interlocked.Add(ref _downloadDurationMs, elapsedMs);
+                break;
+            case PairApplyMetricStage.Penumbra:
+                Interlocked.Add(ref _penumbraDurationMs, elapsedMs);
+                break;
+            case PairApplyMetricStage.Customization:
+                Interlocked.Add(ref _customizationDurationMs, elapsedMs);
+                break;
+            case PairApplyMetricStage.Commit:
+                Interlocked.Add(ref _commitDurationMs, elapsedMs);
+                break;
+            case PairApplyMetricStage.Redraw:
+                Interlocked.Add(ref _redrawDurationMs, elapsedMs);
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(stage), stage, null);
         }
 
-        stageDurations.Add(new PairApplyStageMetricInfo(label, totalDurationMs));
+        var label = GetStageLabel(stage);
+        OperationTimingProfile.Current?.RecordMilliseconds($"stage.{label}", elapsedMs);
+        logger.LogTrace("[{applicationId}] Dispatch stage complete for {handler}: stage={stage}, elapsedMs={elapsed}",
+            applicationId, logIdentifier, label, elapsedMs);
+    }
+
+    private void LogProfile(Guid applicationId, OperationTimingProfile profile)
+    {
+        logger.LogInformation("[{applicationId}] Pair apply profile for {handler}: total={totalMs:0.###}ms {summary}",
+            applicationId, logIdentifier, profile.ElapsedMs, profile.FormatSummary());
+    }
+
+    private PairApplyStageMetricInfo[] CreateStageSnapshot()
+    {
+        var stages = new List<PairApplyStageMetricInfo>(5);
+        AddStage(stages, PairApplyMetricStage.Download, Interlocked.Read(ref _downloadDurationMs));
+        AddStage(stages, PairApplyMetricStage.Penumbra, Interlocked.Read(ref _penumbraDurationMs));
+        AddStage(stages, PairApplyMetricStage.Customization, Interlocked.Read(ref _customizationDurationMs));
+        AddStage(stages, PairApplyMetricStage.Commit, Interlocked.Read(ref _commitDurationMs));
+        AddStage(stages, PairApplyMetricStage.Redraw, Interlocked.Read(ref _redrawDurationMs));
+        return [.. stages];
+    }
+
+    private static void AddStage(List<PairApplyStageMetricInfo> stages, PairApplyMetricStage stage, long totalDurationMs)
+    {
+        if (totalDurationMs > 0)
+        {
+            stages.Add(new PairApplyStageMetricInfo(GetStageLabel(stage), totalDurationMs));
+        }
     }
 
     private static string GetStageLabel(PairApplyMetricStage stage)
@@ -231,46 +150,42 @@ internal sealed class PairApplyMetricsTracker(
             PairApplyMetricStage.Customization => "customization",
             PairApplyMetricStage.Commit => "commit",
             PairApplyMetricStage.Redraw => "redraw",
-            _ => "other",
+            _ => throw new ArgumentOutOfRangeException(nameof(stage), stage, null)
         };
     }
 
     internal readonly struct PairApplyMetricScope : IDisposable
     {
         private readonly PairApplyMetricsTracker? _owner;
-        private readonly PairApplyLane _lane;
-        private readonly Guid _applicationBase;
+        private readonly Guid _applicationId;
         private readonly PairApplyMetricStage _stage;
         private readonly ValueStopwatch _stopwatch;
 
-        public PairApplyMetricScope(PairApplyMetricsTracker owner, PairApplyLane lane, Guid applicationBase, PairApplyMetricStage stage)
+        public PairApplyMetricScope(PairApplyMetricsTracker owner, Guid applicationId, PairApplyMetricStage stage)
         {
             _owner = owner;
-            _lane = lane;
-            _applicationBase = applicationBase;
+            _applicationId = applicationId;
             _stage = stage;
             _stopwatch = OperationTimingProfile.StartStopwatch();
         }
 
         public void Dispose()
         {
-            _owner?.RecordStageDuration(_lane, _applicationBase, _stage, _stopwatch.ElapsedMilliseconds);
+            _owner?.RecordStageDuration(_applicationId, _stage, _stopwatch.ElapsedMilliseconds);
         }
     }
 
     internal readonly struct PairApplyProfileScope : IDisposable
     {
         private readonly PairApplyMetricsTracker? _owner;
-        private readonly PairApplyLane _lane;
-        private readonly Guid _applicationBase;
+        private readonly Guid _applicationId;
         private readonly OperationTimingProfile? _profile;
         private readonly IDisposable? _activation;
 
-        public PairApplyProfileScope(PairApplyMetricsTracker owner, PairApplyLane lane, Guid applicationBase, OperationTimingProfile profile)
+        public PairApplyProfileScope(PairApplyMetricsTracker owner, Guid applicationId, OperationTimingProfile profile)
         {
             _owner = owner;
-            _lane = lane;
-            _applicationBase = applicationBase;
+            _applicationId = applicationId;
             _profile = profile;
             _activation = OperationTimingProfile.Activate(profile);
         }
@@ -279,7 +194,9 @@ internal sealed class PairApplyMetricsTracker(
         {
             _activation?.Dispose();
             if (_owner is not null && _profile is not null)
-                _owner.LogProfile(_lane, _applicationBase, _profile);
+            {
+                _owner.LogProfile(_applicationId, _profile);
+            }
         }
     }
 }

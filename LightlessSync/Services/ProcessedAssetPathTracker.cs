@@ -5,6 +5,8 @@ namespace LightlessSync.Services;
 /// <summary> tracks processed asset output paths and keeps stale entries cleaned </summary>
 internal sealed class ProcessedAssetPathTracker
 {
+    private static readonly Func<string, bool> DefaultPathExists = File.Exists;
+
     private readonly ConcurrentDictionary<string, string> _paths = new(StringComparer.OrdinalIgnoreCase);
     private readonly string _managedFolderMarker;
 
@@ -17,7 +19,7 @@ internal sealed class ProcessedAssetPathTracker
 
     public void Track(string hash, string path)
     {
-        if (string.IsNullOrWhiteSpace(hash) || !TryNormalizeManagedPath(path, requireFileExists: false, out var normalized))
+        if (string.IsNullOrWhiteSpace(hash) || !TryNormalizeManagedPath(path, out var normalized))
         {
             return;
         }
@@ -45,7 +47,7 @@ internal sealed class ProcessedAssetPathTracker
         _paths.TryRemove(hash, out _);
     }
 
-    public bool TryGetLiveTrackedPath(string hash, out string path)
+    public bool TryGetLiveTrackedPath(string hash, out string path, Func<string, bool>? pathExists = null)
     {
         path = string.Empty;
         if (string.IsNullOrWhiteSpace(hash))
@@ -53,10 +55,15 @@ internal sealed class ProcessedAssetPathTracker
             return false;
         }
 
-        if (!_paths.TryGetValue(hash, out var trackedPath)
-            || !TryNormalizeManagedPath(trackedPath, requireFileExists: true, out var normalized))
+        if (!_paths.TryGetValue(hash, out var trackedPath))
         {
-            _paths.TryRemove(hash, out _);
+            return false;
+        }
+
+        if (!TryNormalizeManagedPath(trackedPath, out var normalized)
+            || !(pathExists ?? DefaultPathExists)(normalized))
+        {
+            _paths.TryRemove(new KeyValuePair<string, string>(hash, trackedPath));
             return false;
         }
 
@@ -64,22 +71,36 @@ internal sealed class ProcessedAssetPathTracker
         return true;
     }
 
-    public string GetPreferredPath(string hash, string originalPath, Func<string?> discoverPath)
+    public string GetPreferredPath(
+        string hash,
+        string originalPath,
+        Func<string?> discoverPath,
+        Func<string, bool>? pathExists = null)
     {
-        if (TryGetLiveTrackedPath(hash, out var tracked))
+        pathExists ??= DefaultPathExists;
+        if (TryGetLiveTrackedPath(hash, out var tracked, pathExists))
         {
             return tracked;
         }
 
         var discovered = discoverPath();
-        if (!TryNormalizeManagedPath(discovered, requireFileExists: true, out var normalizedDiscovered))
+        if (!TryNormalizeManagedPath(discovered, out var normalizedDiscovered)
+            || !pathExists(normalizedDiscovered))
         {
             return originalPath;
         }
 
-        if (!string.IsNullOrWhiteSpace(hash))
+        if (string.IsNullOrWhiteSpace(hash))
         {
-            _paths[hash] = normalizedDiscovered;
+            return normalizedDiscovered;
+        }
+
+        while (!_paths.TryAdd(hash, normalizedDiscovered))
+        {
+            if (TryGetLiveTrackedPath(hash, out var concurrentPath, pathExists))
+            {
+                return concurrentPath;
+            }
         }
 
         return normalizedDiscovered;
@@ -94,7 +115,7 @@ internal sealed class ProcessedAssetPathTracker
 
         var hadTrackedPath = _paths.TryRemove(hash, out var trackedPath);
         var candidatePath = hadTrackedPath ? trackedPath : discoverPath();
-        if (!TryNormalizeManagedPath(candidatePath, requireFileExists: false, out var normalized))
+        if (!TryNormalizeManagedPath(candidatePath, out var normalized))
         {
             return false;
         }
@@ -107,7 +128,7 @@ internal sealed class ProcessedAssetPathTracker
         return true;
     }
 
-    private bool TryNormalizeManagedPath(string? path, bool requireFileExists, out string normalized)
+    private bool TryNormalizeManagedPath(string? path, out string normalized)
     {
         normalized = string.Empty;
         if (string.IsNullOrWhiteSpace(path) || string.IsNullOrEmpty(_managedFolderMarker))
@@ -117,11 +138,6 @@ internal sealed class ProcessedAssetPathTracker
 
         var normalizedPath = path.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
         if (!normalizedPath.Contains(_managedFolderMarker, StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        if (requireFileExists && !File.Exists(normalizedPath))
         {
             return false;
         }

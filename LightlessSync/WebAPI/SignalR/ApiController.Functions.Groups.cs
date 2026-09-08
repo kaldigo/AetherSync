@@ -10,7 +10,7 @@ public partial class ApiController
     public async Task GroupBanUser(GroupPairDto dto, string reason)
     {
         CheckConnection();
-        await _lightlessHub!.SendAsync(nameof(GroupBanUser), dto, reason).ConfigureAwait(false);
+        await _lightlessHub!.InvokeAsync(nameof(GroupBanUser), dto, reason).ConfigureAwait(false);
     }
 
     public async Task GroupChangeGroupPermissionState(GroupPermissionDto dto)
@@ -31,7 +31,7 @@ public partial class ApiController
     public async Task GroupChangeOwnership(GroupPairDto groupPair)
     {
         CheckConnection();
-        await _lightlessHub!.SendAsync(nameof(GroupChangeOwnership), groupPair).ConfigureAwait(false);
+        await _lightlessHub!.InvokeAsync(nameof(GroupChangeOwnership), groupPair).ConfigureAwait(false);
     }
 
     public async Task<bool> GroupChangePassword(GroupPasswordDto groupPassword)
@@ -43,12 +43,12 @@ public partial class ApiController
     public async Task GroupClear(GroupDto group)
     {
         CheckConnection();
-        await _lightlessHub!.SendAsync(nameof(GroupClear), group).ConfigureAwait(false);
+        await _lightlessHub!.InvokeAsync(nameof(GroupClear), group).ConfigureAwait(false);
     }
     public async Task GroupClearFinder(GroupDto group)
     {
         CheckConnection();
-        await _lightlessHub!.SendAsync(nameof(GroupClearFinder), group).ConfigureAwait(false);
+        await _lightlessHub!.InvokeAsync(nameof(GroupClearFinder), group).ConfigureAwait(false);
     }
 
     public async Task<GroupJoinDto> GroupCreate(bool useRandomPassword = true)
@@ -66,7 +66,7 @@ public partial class ApiController
     public async Task GroupDelete(GroupDto group)
     {
         CheckConnection();
-        await _lightlessHub!.SendAsync(nameof(GroupDelete), group).ConfigureAwait(false);
+        await _lightlessHub!.InvokeAsync(nameof(GroupDelete), group).ConfigureAwait(false);
     }
 
     public async Task<List<BannedGroupUserDto>> GroupGetBannedUsers(GroupDto group)
@@ -86,10 +86,11 @@ public partial class ApiController
         CheckConnection();
         return await _lightlessHub!.InvokeAsync<bool>(nameof(GroupJoinFinalize), passwordedGroup).ConfigureAwait(false);
     }
+
     public async Task<GroupJoinInfoDto> GroupJoinHashed(GroupJoinHashedDto dto)
     {
         CheckConnection();
-        return await _lightlessHub!.InvokeAsync<GroupJoinInfoDto>("GroupJoinHashed", dto).ConfigureAwait(false);
+        return await _lightlessHub!.InvokeAsync<GroupJoinInfoDto>(nameof(GroupJoinHashed), dto).ConfigureAwait(false);
     }
 
     public async Task GroupLeave(GroupDto group)
@@ -101,13 +102,13 @@ public partial class ApiController
     public async Task GroupRemoveUser(GroupPairDto groupPair)
     {
         CheckConnection();
-        await _lightlessHub!.SendAsync(nameof(GroupRemoveUser), groupPair).ConfigureAwait(false);
+        await _lightlessHub!.InvokeAsync(nameof(GroupRemoveUser), groupPair).ConfigureAwait(false);
     }
 
     public async Task GroupSetUserInfo(GroupPairUserInfoDto groupPair)
     {
         CheckConnection();
-        await _lightlessHub!.SendAsync(nameof(GroupSetUserInfo), groupPair).ConfigureAwait(false);
+        await _lightlessHub!.InvokeAsync(nameof(GroupSetUserInfo), groupPair).ConfigureAwait(false);
     }
 
     public async Task<int> GroupPrune(GroupDto group, int days, bool execute)
@@ -118,14 +119,18 @@ public partial class ApiController
     public async Task<GroupProfileDto> GroupGetProfile(GroupDto dto)
     {
         CheckConnection();
-        if (!IsConnected) return new GroupProfileDto(Group: dto.Group, Description: null, Tags: null, PictureBase64: null, IsNsfw: false, BannerBase64: null, IsDisabled: false);
         return await _lightlessHub!.InvokeAsync<GroupProfileDto>(nameof(GroupGetProfile), dto).ConfigureAwait(false);
     }
 
-    public async Task GroupSetProfile(GroupProfileDto dto)
+    public Task GroupSetProfile(GroupProfileDto dto)
+        => GroupSetProfile(dto, CancellationToken.None);
+
+    public async Task GroupSetProfile(GroupProfileDto dto, CancellationToken cancellationToken)
     {
         CheckConnection();
-        await _lightlessHub!.InvokeAsync(nameof(GroupSetProfile), dto).ConfigureAwait(false);
+        await _lightlessHub!
+            .InvokeAsync(nameof(GroupSetProfile), dto, cancellationToken)
+            .ConfigureAwait(false);
     }
     public async Task<List<GroupUserDto>> GroupGetUsers(GroupDto dto)
     {
@@ -141,7 +146,7 @@ public partial class ApiController
     public async Task GroupUnbanUser(GroupPairDto groupPair)
     {
         CheckConnection();
-        await _lightlessHub!.SendAsync(nameof(GroupUnbanUser), groupPair).ConfigureAwait(false);
+        await _lightlessHub!.InvokeAsync(nameof(GroupUnbanUser), groupPair).ConfigureAwait(false);
     }
     public async Task<bool> SetGroupBroadcastStatus(GroupBroadcastRequestDto dto)
     {

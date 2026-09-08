@@ -27,8 +27,6 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
 {
     // Fields
     private readonly ApiController _apiController;
-    private readonly bool _isModerator = false;
-    private readonly bool _isOwner = false;
     private readonly List<string> _oneTimeInvites = [];
     private readonly LightlessProfileManager _lightlessProfileManager;
     private readonly UiSharedService _uiSharedService;
@@ -40,10 +38,15 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
     private string _profileDescription = string.Empty;
     private int _multiInvites;
     private string _newPassword;
-    private bool _pwChangeSuccess;
+    private string? _passwordChangeError;
+    private Task<bool>? _passwordChangeTask;
+    private Task<List<string>>? _inviteCreationTask;
+    private bool _copyInviteOnCompletion;
+    private string? _inviteCreationError;
     private Task<int>? _pruneTestTask;
     private Task<int>? _pruneTask;
     private int _pruneDays = 14;
+    private int? _pruneTestDays;
 
     // Ban management fields
     private Task<List<BannedGroupUserDto>>? _bannedUsersTask;
@@ -53,26 +56,34 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
     // New ban entry fields
     private string _newBanUid = string.Empty;
     private string _newBanReason = string.Empty;
-    private Task? _newBanTask;
+    private Task<(bool Success, string? Error)>? _newBanTask;
     private string? _newBanError;
-    private DateTime _newBanBusyUntilUtc;
 
     // Ban editing fields
     private string? _editingBanUid;
     private readonly Dictionary<string, string> _banReasonEdits = new(StringComparer.Ordinal);
     private string? _banEditError;
+    private Task<(bool Success, string? Error)>? _banReasonSaveTask;
+    private Task? _unbanTask;
+    private string? _unbanError;
 
     // Prune settings fields
     private Task<GroupPruneSettingsDto>? _pruneSettingsTask;
     private bool _pruneSettingsLoaded;
     private bool _autoPruneEnabled;
     private int _autoPruneDays = 14;
+    private Task? _pruneSettingsSaveTask;
+    private string? _pruneSettingsSaveError;
 
     // Group user management fields
     private Task<List<GroupUserDto>>? _groupUsersTask;
     private bool _groupUsersLoaded;
     private string? _groupUsersLoadError;
     private List<GroupUserDto> _groupUsers = [];
+    private Task? _adminMutationTask;
+    private bool _refreshBansAfterAdminMutation;
+    private bool _closeAfterAdminMutation;
+    private string? _adminMutationError;
 
     // Cache for admin rows to avoid unnecessary allocations and sorting
     private List<UserRow> _adminRowsCache = [];
@@ -112,11 +123,8 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         _uiSharedService = uiSharedService;
         _lightlessProfileManager = lightlessProfileManager;
         _pairUiService = pairUiService;
-        _isOwner = string.Equals(GroupFullInfo.OwnerUID, _apiController.UID, StringComparison.Ordinal);
-        _isModerator = GroupFullInfo.GroupUserInfo.IsModerator();
         _newPassword = string.Empty;
         _multiInvites = 30;
-        _pwChangeSuccess = true;
         IsOpen = true;
         Mediator.Subscribe<ClearProfileGroupDataMessage>(this, (msg) =>
         {
@@ -131,10 +139,12 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
             MinimumSize = new(700, 500),
             MaximumSize = new(700, 2000),
         };
-        _pairUiService = pairUiService;
     }
 
     public GroupFullInfoDto GroupFullInfo { get; private set; }
+    private bool IsOwner => string.Equals(GroupFullInfo.OwnerUID, _apiController.UID, StringComparison.Ordinal);
+    private bool IsModerator => GroupFullInfo.GroupUserInfo.IsModerator();
+    private bool IsBanMutationActive => _newBanTask != null || _banReasonSaveTask != null || _unbanTask != null;
 
     private void RefreshGroupFullInfoFromCache()
     {
@@ -147,8 +157,13 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
 
     protected override void DrawInternal()
     {
+        CompleteAdminMutation();
+        CompleteBanReasonSave();
+        CompleteUnban();
+        if (!IsOpen) return;
+
         RefreshGroupFullInfoFromCache();
-        if (!_isModerator && !_isOwner) return;
+        if (!IsModerator && !IsOwner) return;
 
         _logger.LogTrace("Drawing Syncshell Admin UI for {group}", GroupFullInfo.GroupAliasOrGID);
         var snapshot = _pairUiService.GetSnapshot();
@@ -157,12 +172,16 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
             GroupFullInfo = updatedInfo;
         }
 
-        _profileData = _lightlessProfileManager.GetLightlessGroupProfile(GroupFullInfo.Group);
+        _profileData = _lightlessProfileManager.GetLightlessGroupProfile(GroupFullInfo.Group, allowNsfw: true);
         using var id = ImRaii.PushId("syncshell_admin_" + GroupFullInfo.GID);
 
         DrawAdminHeader();
 
         ImGui.Separator();
+        if (!string.IsNullOrWhiteSpace(_adminMutationError))
+        {
+            UiSharedService.ColorTextWrapped(_adminMutationError, UIColors.Get("DimRed"));
+        }
         var perm = GroupFullInfo.GroupPermissions;
 
         DrawAdminTopBar(perm);
@@ -235,7 +254,7 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         ImGui.TextUnformatted("Administrative Panel");
         ImGui.PopStyleColor();
 
-        string roleLabel = _isOwner ? "Owner" : (_isModerator ? "Moderator" : string.Empty);
+        string roleLabel = IsOwner ? "Owner" : (IsModerator ? "Moderator" : string.Empty);
         if (!string.IsNullOrEmpty(roleLabel))
         {
             float roleTextW = ImGui.CalcTextSize(roleLabel).X;
@@ -250,7 +269,7 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
                 subtitlePos.Y - pillPaddingY);
             var pillMax = new Vector2(pillMin.X + pillWidth, pillMin.Y + pillHeight);
 
-            var pillBg = _isOwner ? UIColors.Get("LightlessYellow") : UIColors.Get("LightlessOrange");
+            var pillBg = IsOwner ? UIColors.Get("LightlessYellow") : UIColors.Get("LightlessOrange");
             uint pillBgU = ImGui.ColorConvertFloat4ToU32(pillBg.WithAlpha(0.9f));
 
             drawList.AddRectFilled(pillMin, pillMax, pillBgU, 8f * scale);
@@ -357,11 +376,12 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         }
         permissionTab.Dispose();
 
-        if (_isOwner)
+        if (IsOwner)
         {
             var ownerTab = ImRaii.TabItem("Owner Settings");
             if (ownerTab)
             {
+                CompletePasswordChange();
                 bool isChatDisabled = perm.IsDisableChat();
                 ImGui.AlignTextToFramePadding();
                 ImGui.TextUnformatted("Syncshell Chat");
@@ -412,17 +432,22 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
                 var buttonSize = _uiSharedService.GetIconTextButtonSize(FontAwesomeIcon.Passport, applyLabel);
                 var textSize = ImGui.CalcTextSize("Password").X;
                 var spacing = ImGui.GetStyle().ItemSpacing.X;
+                var passwordChangePending = _passwordChangeTask is not null;
 
                 ImGui.SameLine();
                 ImGui.SetNextItemWidth(availableWidth - buttonSize - textSize - spacing * 2);
-                ImGui.InputTextWithHint("##changepw", "Type new password (min 10 chars), or leave blank to remove", ref _newPassword, 50);
+                using (ImRaii.Disabled(passwordChangePending))
+                {
+                    ImGui.InputTextWithHint("##changepw", "Type new password (min 10 chars), or leave blank to remove", ref _newPassword, 50);
+                }
                 ImGui.SameLine();
-                using (ImRaii.Disabled(!canApply))
+                using (ImRaii.Disabled(!canApply || passwordChangePending))
                 {
                     if (_uiSharedService.IconTextButton(FontAwesomeIcon.Passport, applyLabel))
                     {
-                        _pwChangeSuccess = _apiController.GroupChangePassword(new GroupPasswordDto(GroupFullInfo.Group, _newPassword)).Result;
-                        _newPassword = string.Empty;
+                        _passwordChangeError = null;
+                        _passwordChangeTask = _apiController.GroupChangePassword(
+                            new GroupPasswordDto(GroupFullInfo.Group, _newPassword));
                     }
                 }
                 UiSharedService.AttachToolTip(
@@ -430,17 +455,21 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
                     "• Leave the field blank and click to remove the password entirely.\n" +
                     "This action is irreversible.");
 
-                if (!_pwChangeSuccess)
+                if (!string.IsNullOrWhiteSpace(_passwordChangeError))
                 {
-                    UiSharedService.ColorTextWrapped(
-                        "Failed to update the password. A new password must be at least 10 characters long (or leave blank to remove).",
-                        ImGuiColors.DalamudYellow);
+                    UiSharedService.ColorTextWrapped(_passwordChangeError, UIColors.Get("DimRed"));
                 }
 
-                if (_uiSharedService.IconTextButton(FontAwesomeIcon.Trash, "Delete Syncshell") && UiSharedService.CtrlPressed() && UiSharedService.ShiftPressed())
+                using (ImRaii.Disabled(_adminMutationTask is { IsCompleted: false }
+                    || !UiSharedService.CtrlPressed()
+                    || !UiSharedService.ShiftPressed()))
                 {
-                    IsOpen = false;
-                    _ = _apiController.GroupDelete(new(GroupFullInfo.Group));
+                    if (_uiSharedService.IconTextButton(FontAwesomeIcon.Trash, "Delete Syncshell"))
+                    {
+                        StartAdminMutation(
+                            () => _apiController.GroupDelete(new(GroupFullInfo.Group)),
+                            closeAfterCompletion: true);
+                    }
                 }
                 UiSharedService.AttachToolTip("Hold CTRL and Shift and click to delete this Syncshell." + Environment.NewLine + "WARNING: this action is irreversible.");
             }
@@ -452,6 +481,7 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
     {
         ImGuiHelpers.ScaledDummy(2f);
         UiSharedService.TextWrapped("Automatic prune (server-side scheduled cleanup of inactive users).");
+        CompletePruneSettingsSave();
 
         _pruneSettingsTask ??= _apiController.GroupGetPruneSettings(new GroupDto(GroupFullInfo.Group));
 
@@ -465,7 +495,8 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
 
             if (_pruneSettingsTask.IsFaulted || _pruneSettingsTask.IsCanceled)
             {
-                UiSharedService.ColorTextWrapped("Failed to load auto-prune settings.", ImGuiColors.DalamudRed);
+                _ = _pruneSettingsTask.Exception;
+                UiSharedService.ColorTextWrapped("Failed to load auto-prune settings.", UIColors.Get("DimRed"));
                 _pruneSettingsTask = null;
                 _pruneSettingsLoaded = false;
                 return;
@@ -479,38 +510,43 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
             _pruneSettingsLoaded = true;
         }
 
-        bool enabled = _autoPruneEnabled;
-        if (ImGui.Checkbox("Enable automatic pruning", ref enabled))
+        using (ImRaii.Disabled(_pruneSettingsSaveTask is not null))
         {
-            _autoPruneEnabled = enabled;
-            SavePruneSettings();
-        }
-        UiSharedService.AttachToolTip("When enabled, inactive non-pinned, non-moderator users will be pruned automatically on the server.");
-
-
-        if (!_autoPruneEnabled)
-        {
-            ImGui.BeginDisabled();
-        }
-        ImGui.SameLine();
-        ImGui.SetNextItemWidth(150);
-        _uiSharedService.DrawCombo(
-            "Day(s) of inactivity (gets checked hourly)",
-            [0, 1, 3, 7, 14, 30, 90],
-            (count) => count == 0 ? "2 hours(s)" : count + " day(s)",
-            selected =>
+            bool enabled = _autoPruneEnabled;
+            if (ImGui.Checkbox("Enable automatic pruning", ref enabled))
             {
-                _autoPruneDays = selected;
+                _autoPruneEnabled = enabled;
                 SavePruneSettings();
-            },
-            _autoPruneDays);
+            }
+            UiSharedService.AttachToolTip("When enabled, inactive non-pinned, non-moderator users will be pruned automatically on the server.");
+
+            using (ImRaii.Disabled(!_autoPruneEnabled))
+            {
+                ImGui.SameLine();
+                ImGui.SetNextItemWidth(150);
+                _uiSharedService.DrawCombo(
+                    "Day(s) of inactivity (gets checked hourly)",
+                    [0, 1, 3, 7, 14, 30, 90],
+                    (count) => count == 0 ? "2 hours(s)" : count + " day(s)",
+                    selected =>
+                    {
+                        _autoPruneDays = selected;
+                        SavePruneSettings();
+                    },
+                    _autoPruneDays);
+            }
+        }
 
         if (!_autoPruneEnabled)
         {
-            ImGui.EndDisabled();
             UiSharedService.ColorTextWrapped(
                 "Automatic prune is currently disabled. Enable it and choose an inactivity threshold to let the server clean up inactive users automatically.",
                 ImGuiColors.DalamudGrey);
+        }
+
+        if (!string.IsNullOrWhiteSpace(_pruneSettingsSaveError))
+        {
+            UiSharedService.ColorTextWrapped(_pruneSettingsSaveError, UIColors.Get("DimRed"));
         }
     }
 
@@ -537,8 +573,12 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
 
             ImGuiHelpers.ScaledDummy(2f);
             ImGui.TextDisabled("Profile Flags");
-            ImGui.BulletText(_profileData.IsNsfw ? "Marked as NSFW" : "Marked as SFW");
-            ImGui.BulletText(_profileData.IsDisabled ? "Profile disabled for viewers" : "Profile active");
+            ImGui.BulletText(_profileData.IsNSFW ? "Marked as NSFW" : "Marked as SFW");
+            ImGui.BulletText(_profileData.IsModerationDisabled
+                ? "Profile disabled by moderation"
+                : _profileData.IsHidden
+                    ? "Profile hidden from viewers"
+                    : "Profile active");
 
             ImGuiHelpers.ScaledDummy(2f);
             UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
@@ -645,10 +685,10 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
 
         if (!string.IsNullOrWhiteSpace(_groupUsersLoadError))
         {
-            UiSharedService.ColorTextWrapped(_groupUsersLoadError!, ImGuiColors.DalamudRed);
+            UiSharedService.ColorTextWrapped(_groupUsersLoadError!, UIColors.Get("DimRed"));
 
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.Retweet, "Retry User List"))
-                QueueGroupUsersRefresh(force: true);
+                QueueGroupUsersRefresh();
 
             return;
         }
@@ -668,11 +708,12 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         UiSharedService.TextWrapped("Tools to bulk-clean inactive or unwanted users from this Syncshell.");
         ImGuiHelpers.ScaledDummy(3f);
 
-        using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
+        using (ImRaii.Disabled(!UiSharedService.CtrlPressed()
+            || _adminMutationTask is { IsCompleted: false }))
         {
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.Broom, "Clear Syncshell"))
             {
-                _ = _apiController.GroupClear(new(GroupFullInfo.Group));
+                StartAdminMutation(() => _apiController.GroupClear(new(GroupFullInfo.Group)));
             }
         }
         UiSharedService.AttachToolTip("This will remove all non-pinned, non-moderator users from the Syncshell."
@@ -680,11 +721,12 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
 
         ImGui.SameLine();
 
-        using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
+        using (ImRaii.Disabled(!UiSharedService.CtrlPressed()
+            || _adminMutationTask is { IsCompleted: false }))
         {
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.Brush, "Clear Lightfinder Users"))
             {
-                _ = _apiController.GroupClearFinder(new(GroupFullInfo.Group));
+                StartAdminMutation(() => _apiController.GroupClearFinder(new(GroupFullInfo.Group)));
             }
         }
         UiSharedService.AttachToolTip("This will remove all users that joined through Lightfinder from the Syncshell."
@@ -694,28 +736,36 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         UiSharedService.ColoredSeparator(UIColors.Get("DimRed"), 1.0f);
         ImGuiHelpers.ScaledDummy(2f);
 
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Unlink, "Check for Inactive Users"))
+        var pruneOperationRunning = _pruneTestTask is { IsCompleted: false }
+            || _pruneTask is { IsCompleted: false };
+        using (ImRaii.Disabled(pruneOperationRunning))
         {
-            _pruneTestTask = _apiController.GroupPrune(new(GroupFullInfo.Group), _pruneDays, execute: false);
-            _pruneTask = null;
-        }
-        UiSharedService.AttachToolTip($"This will start the prune process for this Syncshell of inactive Lightless users that have not logged in in the past {_pruneDays} day(s)."
-            + Environment.NewLine + "You will be able to review the amount of inactive users before executing the prune."
-            + UiSharedService.TooltipSeparator + "Note: this check excludes pinned users and moderators of this Syncshell.");
-
-        ImGui.SameLine();
-        ImGui.SetNextItemWidth(150);
-        _uiSharedService.DrawCombo(
-            "Day(s) of inactivity",
-            [0, 1, 3, 7, 14, 30, 90],
-            (count) => count == 0 ? "2 hours(s)" : count + " day(s)",
-            (selected) =>
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Unlink, "Check for Inactive Users"))
             {
-                _pruneDays = selected;
-                _pruneTestTask = null;
+                _pruneTestDays = _pruneDays;
+                _pruneTestTask = _apiController.GroupPrune(
+                    new(GroupFullInfo.Group), _pruneTestDays.Value, execute: false);
                 _pruneTask = null;
-            },
-            _pruneDays);
+            }
+            UiSharedService.AttachToolTip($"This will start the prune process for this Syncshell of inactive Lightless users that have not logged in in the past {_pruneDays} day(s)."
+                + Environment.NewLine + "You will be able to review the amount of inactive users before executing the prune."
+                + UiSharedService.TooltipSeparator + "Note: this check excludes pinned users and moderators of this Syncshell.");
+
+            ImGui.SameLine();
+            ImGui.SetNextItemWidth(150);
+            _uiSharedService.DrawCombo(
+                "Day(s) of inactivity",
+                [0, 1, 3, 7, 14, 30, 90],
+                (count) => count == 0 ? "2 hours(s)" : count + " day(s)",
+                (selected) =>
+                {
+                    _pruneDays = selected;
+                    _pruneTestTask = null;
+                    _pruneTask = null;
+                    _pruneTestDays = null;
+                },
+                _pruneDays);
+        }
 
         if (_pruneTestTask != null)
         {
@@ -723,21 +773,30 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
             {
                 UiSharedService.ColorTextWrapped("Calculating inactive users...", ImGuiColors.DalamudYellow);
             }
+            else if (!_pruneTestTask.IsCompletedSuccessfully)
+            {
+                _ = _pruneTestTask.Exception;
+                UiSharedService.ColorTextWrapped("Failed to calculate inactive users.", UIColors.Get("DimRed"));
+            }
             else
             {
+                var pruneCount = _pruneTestTask.Result;
+                var pruneTestDays = _pruneTestDays ?? _pruneDays;
                 ImGui.AlignTextToFramePadding();
-                UiSharedService.TextWrapped($"Found {_pruneTestTask.Result} user(s) that have not logged into Lightless in the past {_pruneDays} day(s).");
-                if (_pruneTestTask.Result > 0)
+                UiSharedService.TextWrapped($"Found {pruneCount} user(s) that have not logged into Lightless in the past {pruneTestDays} day(s).");
+                if (pruneCount > 0)
                 {
                     using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
                     {
                         if (_uiSharedService.IconTextButton(FontAwesomeIcon.Broom, "Prune Inactive Users"))
                         {
-                            _pruneTask = _apiController.GroupPrune(new(GroupFullInfo.Group), _pruneDays, execute: true);
+                            _pruneTask = _apiController.GroupPrune(
+                                new(GroupFullInfo.Group), pruneTestDays, execute: true);
                             _pruneTestTask = null;
+                            _pruneTestDays = null;
                         }
                     }
-                    UiSharedService.AttachToolTip($"Pruning will remove {_pruneTestTask?.Result ?? 0} inactive user(s)."
+                    UiSharedService.AttachToolTip($"Pruning will remove {pruneCount} inactive user(s)."
                         + UiSharedService.TooltipSeparator + "Hold CTRL to enable this button");
                 }
             }
@@ -748,6 +807,11 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
             if (!_pruneTask.IsCompleted)
             {
                 UiSharedService.ColorTextWrapped("Pruning Syncshell...", ImGuiColors.DalamudYellow);
+            }
+            else if (!_pruneTask.IsCompletedSuccessfully)
+            {
+                _ = _pruneTask.Exception;
+                UiSharedService.ColorTextWrapped("Failed to prune inactive users.", UIColors.Get("DimRed"));
             }
             else
             {
@@ -767,15 +831,23 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         _uiSharedService.MediumText("User Bans", UIColors.Get("LightlessYellow"));
         ImGuiHelpers.ScaledDummy(3f);
 
+        if (!string.IsNullOrWhiteSpace(_unbanError))
+        {
+            UiSharedService.ColorTextWrapped(_unbanError, UIColors.Get("DimRed"));
+        }
+
         EnsureBanListLoaded();
 
         DrawNewBanEntryRow();
 
         ImGuiHelpers.ScaledDummy(4f);
 
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Retweet, "Refresh Banlist"))
+        using (ImRaii.Disabled(IsBanMutationActive))
         {
-            QueueBanListRefresh(force: true);
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Retweet, "Refresh Banlist"))
+            {
+                QueueBanListRefresh();
+            }
         }
 
         ImGuiHelpers.ScaledDummy(2f);
@@ -788,7 +860,7 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
 
         if (!string.IsNullOrWhiteSpace(_bannedUsersLoadError))
         {
-            UiSharedService.ColorTextWrapped(_bannedUsersLoadError!, ImGuiColors.DalamudRed);
+            UiSharedService.ColorTextWrapped(_bannedUsersLoadError!, UIColors.Get("DimRed"));
             return;
         }
 
@@ -840,25 +912,21 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         float uidW = fullW * 0.35f;
         float reasonW = fullW * 0.50f;
         float btnW = fullW - uidW - reasonW - style.ItemSpacing.X * 2f;
+        bool busy = IsBanMutationActive;
 
-        // UID
-        ImGui.SetNextItemWidth(uidW);
-        ImGui.InputTextWithHint("##newBanUid", "UID...", ref _newBanUid, 128);
+        using (ImRaii.Disabled(busy))
+        {
+            ImGui.SetNextItemWidth(uidW);
+            ImGui.InputTextWithHint("##newBanUid", "UID...", ref _newBanUid, 128);
 
-        // Reason
-        ImGui.SameLine(0f, style.ItemSpacing.X);
-        ImGui.SetNextItemWidth(reasonW);
-        ImGui.InputTextWithHint("##newBanReason", "Reason (optional)...", ref _newBanReason, 256);
+            ImGui.SameLine(0f, style.ItemSpacing.X);
+            ImGui.SetNextItemWidth(reasonW);
+            ImGui.InputTextWithHint("##newBanReason", "Reason (optional)...", ref _newBanReason, 256);
+        }
 
-        // Ban button
         ImGui.SameLine(0f, style.ItemSpacing.X);
 
         var trimmedUid = (_newBanUid ?? string.Empty).Trim();
-        var now = DateTime.UtcNow;
-        bool taskRunning = _newBanTask != null && !_newBanTask.IsCompleted;
-        bool busyLatched = now < _newBanBusyUntilUtc;
-        bool busy = taskRunning || busyLatched;
-
         bool canBan = UiSharedService.CtrlPressed()
                       && !string.IsNullOrWhiteSpace(_newBanUid)
                       && !busy;
@@ -870,45 +938,55 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.UserSlash, "Ban"))
             {
                 _newBanError = null;
-
-                _newBanBusyUntilUtc = DateTime.UtcNow.AddMilliseconds(750);
-
                 _newBanTask = SubmitNewBanByUidAsync(trimmedUid, _newBanReason);
             }
         }
         UiSharedService.AttachToolTip("Hold CTRL to enable banning by UID.");
 
-        if (busy)
+        if (_newBanTask != null)
         {
             UiSharedService.ColorTextWrapped("Banning user...", ImGuiColors.DalamudGrey);
         }
 
-        if (_newBanTask != null && _newBanTask.IsCompleted && DateTime.UtcNow >= _newBanBusyUntilUtc)
+        if (_newBanTask is { IsCompleted: true })
         {
-            if (_newBanTask.IsFaulted)
+            if (_newBanTask.IsCompletedSuccessfully)
             {
-                var _ = _newBanTask.Exception;
-                _newBanError ??= "Ban failed (see log).";
+                var result = _newBanTask.Result;
+                _newBanError = result.Error;
+                if (result.Success)
+                {
+                    _newBanUid = string.Empty;
+                    _newBanReason = string.Empty;
+                    QueueBanListRefresh();
+                    QueueGroupUsersRefresh();
+                }
+            }
+            else
+            {
+                _ = _newBanTask.Exception;
+                _newBanError = "Ban failed (see log).";
             }
 
-            QueueBanListRefresh(force: true);
             _newBanTask = null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_newBanError))
+        {
+            UiSharedService.ColorTextWrapped(_newBanError, UIColors.Get("DimRed"));
         }
     }
 
-    private async Task SubmitNewBanByUidAsync(string uidOrAlias, string reason)
+    private async Task<(bool Success, string? Error)> SubmitNewBanByUidAsync(string uidOrAlias, string reason)
     {
         try
         {
-            await Task.Yield();
-
             uidOrAlias = (uidOrAlias ?? string.Empty).Trim();
             reason = (reason ?? string.Empty).Trim();
 
             if (string.IsNullOrWhiteSpace(uidOrAlias))
             {
-                _newBanError = "UID is empty.";
-                return;
+                return (false, "UID is empty.");
             }
 
             string targetUid = uidOrAlias;
@@ -931,21 +1009,16 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
                 .GroupBanUser(new GroupPairDto(GroupFullInfo.Group, userData), reason)
                 .ConfigureAwait(false);
 
-            _newBanUid = string.Empty;
-            _newBanReason = string.Empty;
-            _newBanError = null;
-
-            QueueBanListRefresh(force: true);
-            QueueGroupUsersRefresh(force: true);
+            return (true, null);
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failed to ban '{uidOrAlias}' in group {gid}", uidOrAlias, GroupFullInfo.Group.GID);
-            _newBanError = "Failed to ban user (see log).";
+            return (false, "Failed to ban user (see log).");
         }
     }
 
-    private async Task SaveBanReasonViaBanUserAsync(string uid)
+    private async Task<(bool Success, string? Error)> SaveBanReasonAsync(string uid)
     {
         try
         {
@@ -960,18 +1033,47 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
                 .GroupBanUser(new GroupPairDto(GroupFullInfo.Group, userData), newReason)
                 .ConfigureAwait(false);
 
-            _editingBanUid = null;
-            _banEditError = null;
-
-            await Task.Delay(450).ConfigureAwait(false);
-
-            QueueBanListRefresh(force: true);
+            return (true, null);
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failed to edit ban reason for {uid} in group {gid}", uid, GroupFullInfo.Group.GID);
-            _banEditError = "Failed to update reason (see log).";
+            return (false, "Failed to update reason (see log).");
         }
+    }
+
+    private void CompleteBanReasonSave()
+    {
+        if (_banReasonSaveTask is not { IsCompleted: true } task)
+        {
+            return;
+        }
+
+        _banReasonSaveTask = null;
+        var result = task.Result;
+        _banEditError = result.Error;
+        if (!result.Success) return;
+
+        _editingBanUid = null;
+        QueueBanListRefresh();
+    }
+
+    private void CompleteUnban()
+    {
+        if (_unbanTask is not { IsCompleted: true } task)
+        {
+            return;
+        }
+
+        _unbanTask = null;
+        if (!task.IsCompletedSuccessfully)
+        {
+            _unbanError = "Failed to unban the user. Please try again.";
+            _logger.LogWarning(task.Exception?.GetBaseException(),
+                "Failed to unban a user in {gid}", GroupFullInfo.Group.GID);
+        }
+
+        QueueBanListRefresh();
     }
 
     private void DrawBannedRow(BannedGroupUserDto bannedUser, int rowIndex, float colIdentity, float colMeta, float colActions)
@@ -1012,15 +1114,17 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
             editReason ??= StripAliasSuffix(fullReason);
 
             ImGui.SetCursorPosX(x0);
-            ImGui.PushStyleColor(ImGuiCol.Text, ImGuiColors.DalamudGrey);
-            ImGui.SetNextItemWidth(colIdentity);
-            ImGui.InputTextWithHint("##banReasonEdit", "Reason...", ref editReason, 255);
-            ImGui.PopStyleColor();
+            using (ImRaii.PushColor(ImGuiCol.Text, ImGuiColors.DalamudGrey))
+            using (ImRaii.Disabled(IsBanMutationActive))
+            {
+                ImGui.SetNextItemWidth(colIdentity);
+                ImGui.InputTextWithHint("##banReasonEdit", "Reason...", ref editReason, 255);
+            }
 
             _banReasonEdits[bannedUser.UID] = editReason;
 
             if (!string.IsNullOrWhiteSpace(_banEditError))
-                UiSharedService.ColorTextWrapped(_banEditError!, ImGuiColors.DalamudRed);
+                UiSharedService.ColorTextWrapped(_banEditError!, UIColors.Get("DimRed"));
         }
         else
         {
@@ -1062,10 +1166,14 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         float startX = actionsX0 + MathF.Max(0, colActions - totalW) - 36f;
         ImGui.SetCursorPosX(startX);
 
-        if (_uiSharedService.IconButton(FontAwesomeIcon.Check))
+        using (ImRaii.Disabled(IsBanMutationActive))
         {
-            _apiController.GroupUnbanUser(bannedUser);
-            _bannedUsers.RemoveAll(b => string.Equals(b.UID, bannedUser.UID, StringComparison.Ordinal));
+            if (_uiSharedService.IconButton(FontAwesomeIcon.Check))
+            {
+                _unbanError = null;
+                _unbanTask = _apiController.GroupUnbanUser(bannedUser);
+                _bannedUsers.RemoveAll(b => string.Equals(b.UID, bannedUser.UID, StringComparison.Ordinal));
+            }
         }
         UiSharedService.AttachToolTip("Unban");
 
@@ -1073,20 +1181,24 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
 
         if (!isEditing)
         {
-            if (_uiSharedService.IconButton(FontAwesomeIcon.Edit))
+            using (ImRaii.Disabled(IsBanMutationActive))
             {
-                _banEditError = null;
-                _editingBanUid = bannedUser.UID;
-                _banReasonEdits[bannedUser.UID] = StripAliasSuffix(bannedUser.Reason ?? string.Empty);
+                if (_uiSharedService.IconButton(FontAwesomeIcon.Edit))
+                {
+                    _banEditError = null;
+                    _editingBanUid = bannedUser.UID;
+                    _banReasonEdits[bannedUser.UID] = StripAliasSuffix(bannedUser.Reason ?? string.Empty);
+                }
             }
             UiSharedService.AttachToolTip("Edit reason");
         }
         else
         {
+            using var disabled = ImRaii.Disabled(IsBanMutationActive);
             if (_uiSharedService.IconButton(FontAwesomeIcon.Save))
             {
                 _banEditError = null;
-                _ = SaveBanReasonViaBanUserAsync(bannedUser.UID);
+                _banReasonSaveTask = SaveBanReasonAsync(bannedUser.UID);
             }
             UiSharedService.AttachToolTip("Save");
 
@@ -1106,6 +1218,7 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         var inviteTab = ImRaii.TabItem("Invites");
         if (inviteTab)
         {
+            CompleteInviteCreation();
             bool isInvitesDisabled = perm.IsDisableInvites();
 
             if (_uiSharedService.IconTextButton(isInvitesDisabled ? FontAwesomeIcon.Unlock : FontAwesomeIcon.Lock,
@@ -1118,19 +1231,27 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
             ImGuiHelpers.ScaledDummy(2f);
 
             UiSharedService.TextWrapped("One-time invites work as single-use passwords. Use those if you do not want to distribute your Syncshell password.");
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Envelope, "Single one-time invite"))
+            using (ImRaii.Disabled(_inviteCreationTask is not null))
             {
-                ImGui.SetClipboardText(_apiController.GroupCreateTempInvite(new(GroupFullInfo.Group), 1).Result.FirstOrDefault() ?? string.Empty);
+                if (_uiSharedService.IconTextButton(FontAwesomeIcon.Envelope, "Single one-time invite"))
+                {
+                    StartInviteCreation(1, copyToClipboard: true);
+                }
             }
             UiSharedService.AttachToolTip("Creates a single-use password for joining the syncshell which is valid for 24h and copies it to the clipboard.");
             ImGui.InputInt("##amountofinvites", ref _multiInvites);
             ImGui.SameLine();
-            using (ImRaii.Disabled(_multiInvites <= 1 || _multiInvites > 100))
+            using (ImRaii.Disabled(_multiInvites <= 1 || _multiInvites > 100 || _inviteCreationTask is not null))
             {
                 if (_uiSharedService.IconTextButton(FontAwesomeIcon.Envelope, "Generate " + _multiInvites + " one-time invites"))
                 {
-                    _oneTimeInvites.AddRange(_apiController.GroupCreateTempInvite(new(GroupFullInfo.Group), _multiInvites).Result);
+                    StartInviteCreation(_multiInvites, copyToClipboard: false);
                 }
+            }
+
+            if (!string.IsNullOrWhiteSpace(_inviteCreationError))
+            {
+                UiSharedService.ColorTextWrapped(_inviteCreationError, UIColors.Get("DimRed"));
             }
 
             if (_oneTimeInvites.Any())
@@ -1291,18 +1412,26 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
                 "Click to copy UID or Alias");
         }
 
-        DrawUserActions(row.User, row.User.AliasOrUID ?? row.Uid, userInfo, isUserOwner, baselineY, isUserOwner);
+        using (ImRaii.Disabled(_adminMutationTask is { IsCompleted: false }))
+        {
+            DrawUserActions(row.User, row.User.AliasOrUID ?? row.Uid, userInfo, isUserOwner, baselineY);
+        }
 
         ImGui.SetCursorPos(new Vector2(rowStart.X, rowStart.Y + rowHeight + style.ItemSpacing.Y));
     }
 
-    private void DrawUserActions(UserData targetUser, string displayName, GroupPairUserInfo userInfo, bool isUserOwner, float baselineY, bool userIsOwner)
+    private void DrawUserActions(
+        UserData targetUser,
+        string displayName,
+        GroupPairUserInfo userInfo,
+        bool isUserOwner,
+        float baselineY)
     {
         var style = ImGui.GetStyle();
         float frameH = ImGui.GetFrameHeight();
 
         int buttonCount = 0;
-        if (_isOwner)
+        if (IsOwner)
             buttonCount += 2; // Crown + Mod
 
         if (userInfo == GroupPairUserInfo.None || (!userInfo.IsModerator() && !isUserOwner))
@@ -1311,7 +1440,7 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         if (buttonCount == 0)
             return;
 
-        float totalWidth = _isOwner
+        float totalWidth = IsOwner
             ? buttonCount * frameH + buttonCount * style.ItemSpacing.X + 20f
             : buttonCount * frameH + buttonCount * style.ItemSpacing.X;
 
@@ -1323,16 +1452,19 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
 
         bool first = true;
 
-        if (!userIsOwner)
+        if (!isUserOwner)
         {
-            if (_isOwner)
+            if (IsOwner)
             {
                 using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow")))
                 using (ImRaii.Disabled(!UiSharedService.ShiftPressed()))
                 {
                     if (_uiSharedService.IconButton(FontAwesomeIcon.Crown))
                     {
-                        _ = ChangeOwnershipAndCloseAsync(targetUser);
+                        StartAdminMutation(
+                            () => _apiController.GroupChangeOwnership(
+                                new GroupPairDto(GroupFullInfo.Group, targetUser)),
+                            closeAfterCompletion: true);
                     }
                 }
 
@@ -1350,7 +1482,8 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
                     if (_uiSharedService.IconButton(FontAwesomeIcon.UserShield))
                     {
                         userInfo.SetModerator(!userInfo.IsModerator());
-                        _ = SetGroupUserInfoAndRefreshAsync(targetUser, userInfo);
+                        StartAdminMutation(() => _apiController.GroupSetUserInfo(
+                            new GroupPairUserInfoDto(GroupFullInfo.Group, targetUser, userInfo)));
                     }
                 }
 
@@ -1370,7 +1503,8 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
                     if (_uiSharedService.IconButton(FontAwesomeIcon.Thumbtack))
                     {
                         userInfo.SetPinned(!userInfo.IsPinned());
-                        _ = SetGroupUserInfoAndRefreshAsync(targetUser, userInfo);
+                        StartAdminMutation(() => _apiController.GroupSetUserInfo(
+                            new GroupPairUserInfoDto(GroupFullInfo.Group, targetUser, userInfo)));
                     }
                 }
 
@@ -1386,7 +1520,10 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
 
                     if (_uiSharedService.IconButton(FontAwesomeIcon.Trash))
                     {
-                        _ = RemoveUserAndRefreshAsync(targetUser);
+                        StartAdminMutation(
+                            () => _apiController.GroupRemoveUser(
+                                new GroupPairDto(GroupFullInfo.Group, targetUser)),
+                            refreshBansAfterCompletion: true);
                     }
                 }
 
@@ -1437,9 +1574,9 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
 
         UiSharedService.ColoredSeparator(UIColors.Get("LightlessYellow"), 1.0f);
     }
-    private void QueueGroupUsersRefresh(bool force = false)
+    private void QueueGroupUsersRefresh()
     {
-        if (!force && _groupUsersTask != null && !_groupUsersTask.IsCompleted)
+        if (_groupUsersTask is { IsCompleted: false })
             return;
 
         _groupUsersLoaded = false;
@@ -1459,6 +1596,7 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
 
         if (_groupUsersTask.IsFaulted || _groupUsersTask.IsCanceled)
         {
+            _ = _groupUsersTask.Exception;
             _groupUsers = [];
             _groupUsersLoadError = "Failed to load user list from server.";
             _groupUsersLoaded = true;
@@ -1559,70 +1697,61 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         }
     }
 
-    private async Task SetGroupUserInfoAndRefreshAsync(UserData user, GroupPairUserInfo userInfo)
+    private void StartAdminMutation(
+        Func<Task> operationFactory,
+        bool refreshBansAfterCompletion = false,
+        bool closeAfterCompletion = false)
     {
-        try
+        if (_adminMutationTask is { IsCompleted: false })
         {
-            await _apiController
-                .GroupSetUserInfo(new GroupPairUserInfoDto(GroupFullInfo.Group, user, userInfo))
-                .ConfigureAwait(false);
+            return;
         }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to update group user info for {uid} in {gid}", user.UID, GroupFullInfo.Group.GID);
-        }
-        finally
-        {
-            QueueGroupUsersRefresh(force: true);
-        }
+
+        _adminMutationError = null;
+        _refreshBansAfterAdminMutation = refreshBansAfterCompletion;
+        _closeAfterAdminMutation = closeAfterCompletion;
+        _adminMutationTask = operationFactory();
     }
 
-    private async Task RemoveUserAndRefreshAsync(UserData user)
+    private void CompleteAdminMutation()
     {
-        try
+        if (_adminMutationTask is not { IsCompleted: true } task)
         {
-            await _apiController
-                .GroupRemoveUser(new GroupPairDto(GroupFullInfo.Group, user))
-                .ConfigureAwait(false);
+            return;
         }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to remove {uid} from {gid}", user.UID, GroupFullInfo.Group.GID);
-        }
-        finally
-        {
-            QueueGroupUsersRefresh(force: true);
-            QueueBanListRefresh(force: true);
-        }
-    }
 
-    private async Task ChangeOwnershipAndCloseAsync(UserData user)
-    {
-        try
+        _adminMutationTask = null;
+        if (!task.IsCompletedSuccessfully)
         {
-            await _apiController
-                .GroupChangeOwnership(new GroupPairDto(GroupFullInfo.Group, user))
-                .ConfigureAwait(false);
+            _adminMutationError = "Failed to update the Syncshell. Please try again.";
+            _logger.LogWarning(task.Exception?.GetBaseException(),
+                "Failed to update group {gid}", GroupFullInfo.Group.GID);
+            _refreshBansAfterAdminMutation = false;
+            _closeAfterAdminMutation = false;
+            return;
+        }
 
+        if (_closeAfterAdminMutation)
+        {
             IsOpen = false;
         }
-        catch (Exception ex)
+        else
         {
-            _logger.LogWarning(ex, "Failed to transfer ownership to {uid} in {gid}", user.UID, GroupFullInfo.Group.GID);
+            QueueGroupUsersRefresh();
+            if (_refreshBansAfterAdminMutation)
+            {
+                QueueBanListRefresh();
+            }
         }
-        finally
-        {
-            QueueGroupUsersRefresh(force: true);
-        }
+
+        _refreshBansAfterAdminMutation = false;
+        _closeAfterAdminMutation = false;
     }
 
-    private void QueueBanListRefresh(bool force = false)
+    private void QueueBanListRefresh()
     {
-        if (!force)
-        {
-            if (_bannedUsersTask != null && !_bannedUsersTask.IsCompleted)
-                return;
-        }
+        if (_bannedUsersTask is { IsCompleted: false })
+            return;
 
         _bannedUsersLoaded = false;
         _bannedUsersLoadError = null;
@@ -1642,6 +1771,7 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
 
         if (_bannedUsersTask.IsFaulted || _bannedUsersTask.IsCanceled)
         {
+            _ = _bannedUsersTask.Exception;
             _bannedUsersLoadError = "Failed to load banlist from server.";
             _bannedUsers = [];
             _bannedUsersLoaded = true;
@@ -1660,16 +1790,87 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         }
 
         var dto = new GroupPruneSettingsDto(Group: GroupFullInfo.Group, AutoPruneEnabled: _autoPruneEnabled, AutoPruneDays: _autoPruneDays);
+        _pruneSettingsSaveError = null;
+        _pruneSettingsSaveTask = _apiController.GroupSetPruneSettings(dto);
+    }
 
-        try
+    private void CompletePasswordChange()
+    {
+        if (_passwordChangeTask is not { IsCompleted: true } task)
         {
-            _apiController.GroupSetPruneSettings(dto).GetAwaiter().GetResult();
+            return;
         }
-        catch (Exception ex)
+
+        _passwordChangeTask = null;
+        if (!task.IsCompletedSuccessfully)
         {
-            _logger.LogError(ex, "Failed to save auto prune settings for group {GID}", GroupFullInfo.Group.GID);
-            UiSharedService.ColorTextWrapped("Failed to save auto-prune settings.", ImGuiColors.DalamudRed);
+            _passwordChangeError = "Failed to update the password. Please try again.";
+            _logger.LogError(task.Exception?.GetBaseException(),
+                "Failed to update password for group {GID}", GroupFullInfo.Group.GID);
+            return;
         }
+
+        if (!task.Result)
+        {
+            _passwordChangeError =
+                "Failed to update the password. A new password must be at least 10 characters long, or blank to remove it.";
+            return;
+        }
+
+        _passwordChangeError = null;
+        _newPassword = string.Empty;
+    }
+
+    private void StartInviteCreation(int amount, bool copyToClipboard)
+    {
+        _inviteCreationError = null;
+        _copyInviteOnCompletion = copyToClipboard;
+        _inviteCreationTask = _apiController.GroupCreateTempInvite(new(GroupFullInfo.Group), amount);
+    }
+
+    private void CompleteInviteCreation()
+    {
+        if (_inviteCreationTask is not { IsCompleted: true } task)
+        {
+            return;
+        }
+
+        _inviteCreationTask = null;
+        if (!task.IsCompletedSuccessfully)
+        {
+            _inviteCreationError = "Failed to create one-time invites.";
+            _logger.LogError(task.Exception?.GetBaseException(),
+                "Failed to create one-time invites for group {GID}", GroupFullInfo.Group.GID);
+            return;
+        }
+
+        var invites = task.Result ?? [];
+        if (_copyInviteOnCompletion)
+        {
+            ImGui.SetClipboardText(invites.FirstOrDefault() ?? string.Empty);
+            return;
+        }
+
+        _oneTimeInvites.AddRange(invites);
+    }
+
+    private void CompletePruneSettingsSave()
+    {
+        if (_pruneSettingsSaveTask is not { IsCompleted: true } task)
+        {
+            return;
+        }
+
+        _pruneSettingsSaveTask = null;
+        if (task.IsCompletedSuccessfully)
+        {
+            _pruneSettingsSaveError = null;
+            return;
+        }
+
+        _pruneSettingsSaveError = "Failed to save auto-prune settings.";
+        _logger.LogError(task.Exception?.GetBaseException(),
+            "Failed to save auto prune settings for group {GID}", GroupFullInfo.Group.GID);
     }
 
     private static string StripAliasSuffix(string reason)
@@ -1695,13 +1896,43 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
     public override void OnOpen()
     {
         base.OnOpen();
-        QueueBanListRefresh(force: true);
-        QueueGroupUsersRefresh(force: true);
+        QueueBanListRefresh();
+        QueueGroupUsersRefresh();
     }
 
     public override void OnClose()
     {
+        ObservePendingTask(_passwordChangeTask, "password change");
+        ObservePendingTask(_inviteCreationTask, "invite creation");
+        ObservePendingTask(_pruneTestTask, "prune preview");
+        ObservePendingTask(_pruneTask, "prune execution");
+        ObservePendingTask(_bannedUsersTask, "ban list refresh");
+        ObservePendingTask(_newBanTask, "user ban");
+        ObservePendingTask(_banReasonSaveTask, "ban reason update");
+        ObservePendingTask(_unbanTask, "user unban");
+        ObservePendingTask(_pruneSettingsTask, "prune settings refresh");
+        ObservePendingTask(_pruneSettingsSaveTask, "prune settings update");
+        ObservePendingTask(_groupUsersTask, "group user refresh");
+        ObservePendingTask(_adminMutationTask, "Syncshell update");
         Mediator.Publish(new RemoveWindowMessage(this));
         _pfpTextureWrap?.Dispose();
+    }
+
+    private void ObservePendingTask(Task? task, string operation)
+    {
+        if (task == null) return;
+        _ = ObservePendingTaskAsync(task, operation);
+    }
+
+    private async Task ObservePendingTaskAsync(Task task, string operation)
+    {
+        try
+        {
+            await task.ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Syncshell admin {operation} failed after the window closed", operation);
+        }
     }
 }

@@ -4,19 +4,28 @@ namespace LightlessSync.Services.Animation;
 
 internal sealed class AnimationInflightOperation<T> : IDisposable
 {
-    public AnimationInflightOperation(Task<T> task, CancellationTokenSource cancellation)
+    private readonly Lazy<Task<T>> _task;
+
+    public AnimationInflightOperation(Func<CancellationToken, Task<T>> taskFactory, CancellationTokenSource cancellation)
     {
-        Task = task;
         Cancellation = cancellation;
+        _task = new Lazy<Task<T>>(
+            () => RunAsync(taskFactory, cancellation.Token),
+            LazyThreadSafetyMode.ExecutionAndPublication);
         WaiterCount = 1;
     }
 
-    public Task<T> Task { get; }
+    public Task<T> Task => _task.Value;
     public CancellationTokenSource Cancellation { get; }
     public int WaiterCount;
 
     public void Dispose()
         => Cancellation.Dispose();
+
+    private static async Task<T> RunAsync(
+        Func<CancellationToken, Task<T>> taskFactory,
+        CancellationToken cancellationToken)
+        => await taskFactory(cancellationToken).ConfigureAwait(false);
 }
 
 internal static class AnimationInflightUtility
@@ -96,24 +105,11 @@ internal static class AnimationInflightUtility
             }
 
             var operationCancellation = new CancellationTokenSource();
-            AnimationInflightOperation<T> created;
-            try
-            {
-                created = new AnimationInflightOperation<T>(taskFactory(operationCancellation.Token), operationCancellation);
-            }
-            catch
-            {
-                operationCancellation.Dispose();
-                throw;
-            }
+            var created = new AnimationInflightOperation<T>(taskFactory, operationCancellation);
 
             if (inflightOperations.TryAdd(cacheKey, created))
             {
-                _ = created.Task.ContinueWith(_ =>
-                {
-                    inflightOperations.TryRemove(new KeyValuePair<string, AnimationInflightOperation<T>>(cacheKey, created));
-                    created.Dispose();
-                }, TaskScheduler.Default);
+                _ = RemoveWhenCompletedAsync(inflightOperations, cacheKey, created);
 
                 try
                 {
@@ -126,6 +122,26 @@ internal static class AnimationInflightUtility
             }
 
             operationCancellation.Dispose();
+        }
+    }
+
+    private static async Task RemoveWhenCompletedAsync<T>(
+        ConcurrentDictionary<string, AnimationInflightOperation<T>> inflightOperations,
+        string cacheKey,
+        AnimationInflightOperation<T> operation)
+    {
+        try
+        {
+            await operation.Task.ConfigureAwait(false);
+        }
+        catch
+        {
+            // callers observe the operation result independently
+        }
+        finally
+        {
+            inflightOperations.TryRemove(new KeyValuePair<string, AnimationInflightOperation<T>>(cacheKey, operation));
+            operation.Dispose();
         }
     }
 

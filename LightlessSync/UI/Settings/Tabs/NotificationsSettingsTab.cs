@@ -29,14 +29,6 @@ public sealed class NotificationsSettingsTab
         "System Notifications",
     ];
 
-    private static readonly InfoCalloutStyle _settingsCardInfoCalloutStyle = new()
-    {
-        TopSpacing = 0f,
-        BottomSpacing = 0f,
-        PaddingX = 14f,
-        PaddingY = 12f,
-    };
-
     public NotificationsSettingsTab(SettingsContext ctx) => _ctx = ctx;
 
     internal static string GetSearchSectionKeywords(string sectionKey)
@@ -1167,22 +1159,11 @@ public sealed class NotificationsSettingsTab
     private static void DrawSettingsCardInfoCallout(float contentStartX, float contentWidth, params string[] sections)
     {
         AddSettingsCardSectionSpacing(contentStartX);
-        InfoCallout.Draw("INFO", sections, UIColors.Get("LightlessPurpleActive"), contentWidth, _settingsCardInfoCalloutStyle);
+        InfoCallout.Draw(sections, UIColors.Get("LightlessPurpleActive"), contentWidth, InfoCalloutStyle.InsideCard);
     }
 
     private static void DrawNestedToggleRow(float contentStartX, string id, string label, ref bool value, Action<bool> onChanged)
-    {
-        var scale = ImGuiHelpers.GlobalScale;
-        ImGui.SetCursorPosX(contentStartX);
-        if (UiSharedService.ToggleSwitch(id, ref value))
-        {
-            onChanged(value);
-        }
-
-        ImGui.SameLine(0f, 10f * scale);
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted(label);
-    }
+        => SettingsToggleRow.Draw(contentStartX, id, label, ref value, onChanged);
 
     private static NotificationLocation[] GetLightlessNotificationLocations()
     {

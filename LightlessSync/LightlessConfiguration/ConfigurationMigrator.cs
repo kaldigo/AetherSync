@@ -85,6 +85,28 @@ public class ConfigurationMigrator(ILogger<ConfigurationMigrator> logger, Transi
             transientConfigService.Save();
         }
 
+        if (transientConfigService.Current.Version == 3)
+        {
+            _logger.LogInformation("Migrating Transient Config V3 => V4");
+            var totalRemoved = 0;
+            var changedCount = 0;
+            foreach (var config in transientConfigService.Current.TransientConfigs.Values)
+            {
+                if (!config.RemovePetSnapshotResources(out var removed))
+                    continue;
+
+                changedCount++;
+                totalRemoved += removed;
+            }
+
+            _logger.LogInformation(
+                "Transient config repair: updated {updated} entries and removed {removed} stale pet skeleton paths",
+                changedCount,
+                totalRemoved);
+            transientConfigService.Current.Version = 4;
+            transientConfigService.Save();
+        }
+
         if (serverConfigService.Current.Version == 1)
         {
             _logger.LogInformation("Migrating Server Config V1 => V2");

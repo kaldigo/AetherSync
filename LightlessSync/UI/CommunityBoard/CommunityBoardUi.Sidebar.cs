@@ -3,6 +3,7 @@ using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.API.Data.Enum;
+using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.UI.Style;
 using System.Linq;
 using System.Numerics;
@@ -29,6 +30,8 @@ public partial class CommunityBoardUi
             ImGui.SameLine();
             DrawNsfwCombo();
             ImGui.SameLine();
+            DrawResetFiltersButton();
+            ImGui.SameLine();
             DrawRefreshButton();
 
             if (_apiController.IsModeratorOrAdmin)
@@ -50,6 +53,7 @@ public partial class CommunityBoardUi
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.UserShield, label))
             {
                 _adminView = !_adminView;
+                RecomputeEffectiveWorldFilters();
             }
         }
         if (ImGui.IsItemHovered())
@@ -64,20 +68,35 @@ public partial class CommunityBoardUi
     {
         var scale = ImGuiHelpers.GlobalScale;
         IReadOnlySet<World> visible = _manager.VisibleWorlds;
+        var unreachable = _worldFilters.Count - _effectiveWorldFilters.Count;
+        var inactive = _worldFilters.Count > 0 && _effectiveWorldFilters.Count == 0;
 
-        var preview = _worldFilters.Count switch
+        var preview = (_worldFilters.Count, inactive) switch
         {
-            0 => "All worlds",
-            1 => _worldFilters.First().ToString(),
+            (0, _) => "All worlds",
+            (_, true) => "All worlds (saved filter unavailable)",
+            (1, _) => _worldFilters.First().ToString(),
             _ => $"{_worldFilters.Count} worlds selected",
         };
 
         ImGui.SetNextItemWidth(220f * scale);
         if (!ImGui.BeginCombo("##posting_world_filter", preview))
+        {
+            if (unreachable > 0 && ImGui.IsItemHovered())
+            {
+                ImGui.SetTooltip(inactive
+                    ? "Your saved world filter is not reachable from this world, so every visible posting is shown. Open the list to clear it."
+                    : $"{unreachable} saved world(s) are not reachable from this world and are being ignored.");
+            }
+
             return;
+        }
 
         if (ImGui.Selectable("All worlds (clear)", _worldFilters.Count == 0))
+        {
             _worldFilters.Clear();
+            OnWorldFiltersChanged();
+        }
         ImGui.Separator();
 
         foreach (var (datacenter, dcWorlds) in FfxivTravelMap.WorldsByDatacenter)
@@ -97,12 +116,42 @@ public partial class CommunityBoardUi
                     {
                         if (selected) _worldFilters.Add(world);
                         else _worldFilters.Remove(world);
+                        OnWorldFiltersChanged();
                     }
                 }
             }
         }
 
+        DrawUnreachableWorldFilters(visible);
+
         ImGui.EndCombo();
+    }
+
+    private void DrawUnreachableWorldFilters(IReadOnlySet<World> visible)
+    {
+        if (visible.Count == 0 || (_adminView && _apiController.IsModeratorOrAdmin))
+            return;
+
+        var stale = _worldFilters.Where(w => !visible.Contains(w)).ToList();
+        if (stale.Count == 0)
+            return;
+
+        ImGui.Separator();
+        using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow")))
+            ImGui.TextUnformatted("Not reachable from this world");
+
+        using (ImRaii.PushIndent())
+        {
+            foreach (var world in stale)
+            {
+                var selected = true;
+                if (ImGui.Checkbox($"{world}##world_filter_stale_{world}", ref selected))
+                {
+                    _worldFilters.Remove(world);
+                    OnWorldFiltersChanged();
+                }
+            }
+        }
     }
 
     private void DrawDatacenterRow(Datacenter datacenter, IReadOnlyList<World> worldsHere)
@@ -126,6 +175,8 @@ public partial class CommunityBoardUi
                 {
                     foreach (var world in worldsHere) _worldFilters.Remove(world);
                 }
+
+                OnWorldFiltersChanged();
             }
         }
         if (ImGui.IsItemHovered())
@@ -149,7 +200,27 @@ public partial class CommunityBoardUi
         var idx = (int)_nsfwFilter;
         ImGui.SetNextItemWidth(130f * scale);
         if (ImGui.Combo("##posting_nsfw_filter", ref idx, NsfwLabels, NsfwLabels.Length))
-            _nsfwFilter = (NsfwFilter)idx;
+        {
+            _nsfwFilter = (CommunityBoardNsfwFilter)idx;
+            PersistFilters();
+        }
+    }
+
+    private void DrawResetFiltersButton()
+    {
+        var hasFilters = HasActiveFilters;
+        using (ImRaii.Disabled(!hasFilters))
+        {
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Eraser, "Reset"))
+                ResetFilters();
+        }
+
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+        {
+            ImGui.SetTooltip(hasFilters
+                ? "Clear the world, search and SFW/NSFW filters, and forget the saved defaults."
+                : "No filters are active.");
+        }
     }
 
     private void DrawRefreshButton()

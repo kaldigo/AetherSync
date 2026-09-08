@@ -102,15 +102,27 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
 
     private void UpdateExistingNotification(LightlessNotification existing, LightlessNotification updated)
     {
+        var revive = updated.IsActiveAlert && (existing.IsDismissed || existing.IsAnimatingOut);
+        existing.ProfileUser = updated.ProfileUser;
         existing.Message = updated.Message;
+        existing.Type = updated.Type;
+        existing.Duration = updated.Duration;
+        existing.Actions = updated.Actions;
+        existing.IsActiveAlert = updated.IsActiveAlert;
         existing.Progress = updated.Progress;
         existing.ShowProgress = updated.ShowProgress;
+        existing.SoundEffectId = updated.SoundEffectId;
         existing.Title = updated.Title;
-
-        // Reset the duration timer on every update for download notifications
-        if (updated.Type == NotificationType.Download)
+        if (updated.Type == NotificationType.Download || updated.IsActiveAlert)
         {
-            existing.CreatedAt = DateTime.UtcNow;
+            existing.CreatedAt = updated.CreatedAt;
+        }
+
+        if (revive)
+        {
+            existing.IsDismissed = false;
+            existing.IsAnimatingOut = false;
+            existing.IsAnimatingIn = true;
         }
 
         _logger.LogTrace("Updated existing notification: {Title}", updated.Title);
@@ -419,7 +431,7 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         }
 
         var profile = _lightlessProfileManager.GetLightlessUserProfile(notification.ProfileUser);
-        return profile.ProfileImage.IsEmpty ? null : _imageAssets.GetTexture(profile.ProfileImage);
+        return profile.AvatarImage.IsEmpty ? null : _imageAssets.GetTexture(profile.AvatarImage);
     }
 
     private Vector4 CalculateBackgroundColor(LightlessNotification notification, float alpha, bool isHovered, Vector4 accentColor)

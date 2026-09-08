@@ -14,6 +14,7 @@ public class LightlessNotification
     public TimeSpan Duration { get; set; } = TimeSpan.FromSeconds(5);
     public bool IsExpired => DateTime.UtcNow - CreatedAt > Duration;
     public bool IsDismissed { get; set; } = false;
+    public bool IsActiveAlert { get; set; } = false;
     public List<LightlessNotificationAction> Actions { get; set; } = new();
     public bool ShowProgress { get; set; } = false;
     public float Progress { get; set; } = 0f;

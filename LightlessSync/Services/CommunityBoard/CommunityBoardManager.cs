@@ -3,6 +3,7 @@ using LightlessSync.API.Dto.CommunityBoard;
 using LightlessSync.Services.Images;
 using LightlessSync.Services.Mediator;
 using LightlessSync.WebAPI;
+using LightlessSync.WebAPI.SignalR;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 
@@ -16,6 +17,7 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
     private readonly ImageAssetService _imageAssets;
     private readonly ConcurrentDictionary<PostingAssetKey, ImageAsset> _assets = new();
     private readonly SemaphoreSlim _refreshLock = new(1, 1);
+    private readonly Lock _stateLock = new();
     private readonly ImageAsset _defaultImage;
     private readonly ImageAsset _defaultBanner;
 
@@ -23,6 +25,7 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
     private IReadOnlySet<World> _visibleWorlds = new HashSet<World>();
     private World? _lastWorld;
     private DateTime _lastRefreshUtc = DateTime.MinValue;
+    private long _connectionGeneration;
     private int _version;
     private int _refreshPending;
 
@@ -42,27 +45,48 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
             "profile:banner",
             static () => Convert.FromBase64String(LightlessProfileManager._lightlessBanner));
 
-        Mediator.Subscribe<DisconnectedMessage>(this, _ =>
-        {
-            _postings = [];
-            _visibleWorlds = new HashSet<World>();
-            ClearAssets();
-            _lastWorld = null;
-            _lastRefreshUtc = DateTime.MinValue;
-            Interlocked.Increment(ref _version);
-            Mediator.Publish(new CommunityBoardUpdatedMessage());
-        });
+        Mediator.Subscribe<ActiveServerChangedMessage>(this, _ => ClearConnectionState());
+        Mediator.Subscribe<DisconnectedMessage>(this, _ => ClearConnectionState());
     }
 
-    public IReadOnlyList<PostingDto> Postings => _postings;
-    public IReadOnlySet<World> VisibleWorlds => _visibleWorlds;
-    public World? LastWorld => _lastWorld;
+    public IReadOnlyList<PostingDto> Postings
+    {
+        get
+        {
+            lock (_stateLock)
+                return _postings;
+        }
+    }
+
+    public IReadOnlySet<World> VisibleWorlds
+    {
+        get
+        {
+            lock (_stateLock)
+                return _visibleWorlds;
+        }
+    }
+
+    public World? LastWorld
+    {
+        get
+        {
+            lock (_stateLock)
+                return _lastWorld;
+        }
+    }
+
     public int Version => Volatile.Read(ref _version);
 
     public void RequestRefresh(World world)
     {
-        if ((_lastWorld == world && TimeUntilNextRefresh() > TimeSpan.Zero)
-            || Interlocked.Exchange(ref _refreshPending, 1) != 0)
+        lock (_stateLock)
+        {
+            if (_lastWorld == world && TimeUntilNextRefreshLocked() > TimeSpan.Zero)
+                return;
+        }
+
+        if (Interlocked.Exchange(ref _refreshPending, 1) != 0)
             return;
 
         _ = RefreshRequestedAsync(world);
@@ -70,7 +94,15 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
 
     public TimeSpan TimeUntilNextRefresh()
     {
-        if (_lastRefreshUtc == DateTime.MinValue) return TimeSpan.Zero;
+        lock (_stateLock)
+            return TimeUntilNextRefreshLocked();
+    }
+
+    private TimeSpan TimeUntilNextRefreshLocked()
+    {
+        if (_lastRefreshUtc == DateTime.MinValue)
+            return TimeSpan.Zero;
+
         var remaining = TimeSpan.FromSeconds(RefreshCooldownSeconds) - (DateTime.UtcNow - _lastRefreshUtc);
         return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
     }
@@ -81,32 +113,63 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
         {
             var uid = _apiController.UID;
             if (string.IsNullOrEmpty(uid)) return null;
-            return _postings.FirstOrDefault(p => string.Equals(p.UserUID, uid, StringComparison.Ordinal));
+
+            lock (_stateLock)
+                return _postings.FirstOrDefault(p => string.Equals(p.UserUID, uid, StringComparison.Ordinal));
         }
     }
 
     public async Task RefreshAsync(World callerWorld, bool force = false)
     {
-        if (!force && _lastWorld == callerWorld && TimeUntilNextRefresh() > TimeSpan.Zero)
-            return;
+        lock (_stateLock)
+        {
+            if (!force && _lastWorld == callerWorld && TimeUntilNextRefreshLocked() > TimeSpan.Zero)
+                return;
+        }
 
         if (!await _refreshLock.WaitAsync(0).ConfigureAwait(false))
             return;
 
+        ApiConnectionSession? session = null;
         try
         {
-            if (_lastWorld != callerWorld)
+            session = _apiController.ConnectionSession;
+            if (session is null)
+                return;
+
+            long generation;
+            lock (_stateLock)
             {
-                _lastWorld = callerWorld;
-                _visibleWorlds = FfxivTravelMap.GetVisibleWorlds(callerWorld).ToHashSet();
+                if (!force && _lastWorld == callerWorld && TimeUntilNextRefreshLocked() > TimeSpan.Zero)
+                    return;
+
+                generation = _connectionGeneration;
             }
 
-            _lastRefreshUtc = DateTime.UtcNow;
-            var list = await _apiController.CommunityBoardGetPostings(callerWorld).ConfigureAwait(false);
-            _postings = list ?? [];
-            PruneAssets();
+            var list = await _apiController
+                .CommunityBoardGetPostings(session, callerWorld, CancellationToken.None)
+                .ConfigureAwait(false);
+            IReadOnlyList<PostingDto> postings = list ?? [];
+            lock (_stateLock)
+            {
+                if (generation != _connectionGeneration
+                    || !ReferenceEquals(session, _apiController.ConnectionSession))
+                {
+                    return;
+                }
+
+                _lastWorld = callerWorld;
+                _visibleWorlds = FfxivTravelMap.GetVisibleWorlds(callerWorld).ToHashSet();
+                _lastRefreshUtc = DateTime.UtcNow;
+                _postings = postings;
+            }
+
+            PruneAssets(postings);
             Interlocked.Increment(ref _version);
             Mediator.Publish(new CommunityBoardUpdatedMessage());
+        }
+        catch (OperationCanceledException) when (session?.Lifetime.IsCancellationRequested == true)
+        {
         }
         catch (Exception ex)
         {
@@ -151,6 +214,22 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
         }
     }
 
+    private void ClearConnectionState()
+    {
+        lock (_stateLock)
+        {
+            _connectionGeneration++;
+            _postings = [];
+            _visibleWorlds = new HashSet<World>();
+            _lastWorld = null;
+            _lastRefreshUtc = DateTime.MinValue;
+        }
+
+        ClearAssets();
+        Interlocked.Increment(ref _version);
+        Mediator.Publish(new CommunityBoardUpdatedMessage());
+    }
+
     private void ClearAssets()
     {
         foreach (ImageAsset asset in _assets.Values)
@@ -159,10 +238,10 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
         _assets.Clear();
     }
 
-    private void PruneAssets()
+    private void PruneAssets(IReadOnlyList<PostingDto> postings)
     {
-        var active = new HashSet<PostingAssetKey>(_postings.Count * 2);
-        foreach (PostingDto posting in _postings)
+        var active = new HashSet<PostingAssetKey>(postings.Count * 2);
+        foreach (PostingDto posting in postings)
         {
             AddAssetKey(active, posting, "image", posting.ImageUrl, posting.ImageETag);
             AddAssetKey(active, posting, "banner", posting.BannerImageUrl, posting.BannerImageETag);
@@ -210,7 +289,10 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
     }
 
     public PostingDto? FindByGuid(Guid postingGuid)
-        => _postings.FirstOrDefault(p => p.Guid == postingGuid);
+    {
+        lock (_stateLock)
+            return _postings.FirstOrDefault(p => p.Guid == postingGuid);
+    }
 
     protected override void Dispose(bool disposing)
     {

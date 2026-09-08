@@ -1,3 +1,5 @@
+using LightlessSync.API.Data.Enum;
+
 namespace LightlessSync.PlayerData.Pairs;
 
 /// <summary>
@@ -5,9 +7,5 @@ namespace LightlessSync.PlayerData.Pairs;
 /// </summary>
 public record OptionalPluginWarning
 {
-    public bool ShownHeelsWarning { get; set; } = false;
-    public bool ShownCustomizePlusWarning { get; set; } = false;
-    public bool ShownHonorificWarning { get; set; } = false;
-    public bool ShownMoodlesWarning { get; set; } = false;
-    public bool ShowPetNicknamesWarning { get; set; } = false;
+    public PairChangeType ShownWarnings { get; set; }
 }

@@ -1,7 +1,5 @@
 using LightlessSync.FileCache;
 using LightlessSync.Interop.Ipc;
-using LightlessSync.LightlessConfiguration;
-using LightlessSync.Services.GpuProcessing;
 using Microsoft.Extensions.Logging;
 
 // 
@@ -18,9 +16,7 @@ public sealed partial class TextureCompressionService : IDisposable
     private readonly ILogger<TextureCompressionService> _logger;
     private readonly IpcManager _ipcManager;
     private readonly FileCacheManager _fileCacheManager;
-    private readonly PlayerPerformanceConfigService _performanceConfigService;
-    private readonly GpuProcessingService _gpuProcessingService;
-    private readonly IBc7CpuEncoderBackend[] _bc7CpuEncoderBackends;
+    private readonly Bc7FEncoder _bc7fEncoder;
 
     public IReadOnlyList<TextureCompressionTarget> SelectableTargets => TextureCompressionCapabilities.SelectableTargets;
     public TextureCompressionTarget DefaultTarget => TextureCompressionCapabilities.DefaultTarget;
@@ -28,16 +24,12 @@ public sealed partial class TextureCompressionService : IDisposable
     public TextureCompressionService(
         ILogger<TextureCompressionService> logger,
         IpcManager ipcManager,
-        FileCacheManager fileCacheManager,
-        PlayerPerformanceConfigService performanceConfigService,
-        GpuProcessingService gpuProcessingService)
+        FileCacheManager fileCacheManager)
     {
         _logger = logger;
         _ipcManager = ipcManager;
         _fileCacheManager = fileCacheManager;
-        _performanceConfigService = performanceConfigService;
-        _gpuProcessingService = gpuProcessingService;
-        _bc7CpuEncoderBackends = CreateBc7CpuEncoderBackends();
+        _bc7fEncoder = new Bc7FEncoder(_logger);
     }
 
     public bool IsTargetSelectable(TextureCompressionTarget target)

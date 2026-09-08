@@ -1,4 +1,5 @@
 using LightlessSync.Services.ServerConfiguration;
+using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.SignalR;
 using SixLabors.ImageSharp;
 using System.Buffers;
@@ -11,13 +12,15 @@ namespace LightlessSync.Services.Images;
 internal sealed class ImageAssetLoader(
     HttpClient httpClient,
     TokenProvider tokenProvider,
-    ServerConfigurationManager serverManager)
+    ServerConfigurationManager serverManager,
+    ApiController apiController)
 {
     private static readonly TimeSpan DownloadNoProgressTimeout = TimeSpan.FromSeconds(30);
 
-    public (Uri Uri, bool Authenticate) ResolveUri(string imageUrl)
+    public (Uri Uri, ApiConnectionSession? Session) ResolveUri(string imageUrl)
     {
-        if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(serverManager.CurrentApiUrl, out Uri baseUri))
+        var server = serverManager.CurrentServer;
+        if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(server.ServerUri, out Uri baseUri))
             throw new InvalidOperationException("Current server URI is invalid");
 
         Uri uri = Uri.TryCreate(imageUrl, UriKind.Absolute, out Uri? absoluteUri)
@@ -29,8 +32,15 @@ internal sealed class ImageAssetLoader(
             throw new InvalidOperationException("Image URI must use HTTP or HTTPS");
         }
 
-        bool authenticate = IsSameOrigin(uri, baseUri);
-        return (uri, authenticate);
+        ApiConnectionSession? session = null;
+        if (IsSameOrigin(uri, baseUri))
+        {
+            session = apiController.ConnectionSession;
+            if (session is null || !ReferenceEquals(session.Server, server))
+                throw new InvalidOperationException("Image authentication is unavailable");
+        }
+
+        return (uri, session);
     }
 
     internal static bool IsSameOrigin(Uri uri, Uri baseUri)
@@ -41,18 +51,29 @@ internal sealed class ImageAssetLoader(
     public async Task<byte[]> DownloadAsync(ImageAssetSource source, CancellationToken cancellationToken)
     {
         Uri uri = source.Uri ?? throw new InvalidOperationException("Remote image source has no URI");
+        ApiConnectionSession? session = source.Session;
+        using CancellationTokenSource? requestCts = session is null
+            ? null
+            : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, session.Lifetime);
+        CancellationToken requestToken = requestCts?.Token ?? cancellationToken;
         using var request = new HttpRequestMessage(HttpMethod.Get, uri);
-        if (source.Authenticate)
+        if (session is not null)
         {
-            string? token = await tokenProvider.GetOrUpdateToken(cancellationToken).ConfigureAwait(false);
-            if (!string.IsNullOrEmpty(token))
-                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            EnsureCurrent(session);
+            var token = await tokenProvider
+                .GetOrUpdateToken(session.Identifier, requestToken)
+                .ConfigureAwait(false);
+            EnsureCurrent(session);
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         }
 
         using HttpResponseMessage response = await httpClient.SendAsync(
             request,
             HttpCompletionOption.ResponseHeadersRead,
-            cancellationToken).ConfigureAwait(false);
+            requestToken).ConfigureAwait(false);
+        if (session is not null)
+            EnsureCurrent(session);
+
         response.EnsureSuccessStatusCode();
 
         if (response.Content.Headers.ContentLength is long contentLength
@@ -69,8 +90,20 @@ internal sealed class ImageAssetLoader(
             throw new InvalidDataException($"Unsupported image content type {mediaType}");
         }
 
-        await using Stream stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        return await ReadBoundedAsync(stream, source.Limits.MaxBytes, cancellationToken).ConfigureAwait(false);
+        await using Stream stream = await response.Content.ReadAsStreamAsync(requestToken).ConfigureAwait(false);
+        byte[] bytes = await ReadBoundedAsync(stream, source.Limits.MaxBytes, requestToken).ConfigureAwait(false);
+        if (session is not null)
+            EnsureCurrent(session);
+
+        return bytes;
+    }
+
+    private void EnsureCurrent(ApiConnectionSession session)
+    {
+        if (!apiController.IsCurrentConnectionSession(session))
+        {
+            throw new InvalidOperationException("The active Lightless service changed during image download");
+        }
     }
 
     internal static Task<byte[]> ReadBoundedAsync(

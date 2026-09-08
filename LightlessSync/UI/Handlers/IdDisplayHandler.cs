@@ -33,12 +33,10 @@ public class IdDisplayHandler
     private readonly UiFormattedTextCache _formattedTextCache = new();
     private readonly UiPerformanceTextCache _compactPerformanceTextCache = new();
     private readonly UiTextClipCache _compactPerformanceClipCache = new();
+    private readonly QuickProfileHoverTracker _quickProfileHover = new();
     private string _editComment = string.Empty;
     private string _editEntry = string.Empty;
     private bool _editIsUid = false;
-    private string _lastMouseOverUid = string.Empty;
-    private bool _popupShown = false;
-    private DateTime? _popupTime;
 
     private Vector4 _currentBg = new(0.15f, 0.15f, 0.15f, 1f);
     private float _highlightBoost;
@@ -57,23 +55,34 @@ public class IdDisplayHandler
         _uiSharedService = uiSharedService;
     }
 
+    public void BeginQuickProfileHoverFrame()
+        => _quickProfileHover.BeginFrame();
+
+    public void EndQuickProfileHoverFrame()
+        => HideQuickProfile(_quickProfileHover.EndFrame());
+
+    public void CancelQuickProfileHover()
+        => HideQuickProfile(_quickProfileHover.Cancel());
+
     public bool DrawGroupText(GroupFullInfoDto group, float textPosX, float editBoxWidth)
     {
         (bool textIsUid, string playerText) = GetGroupText(group);
-        return DrawGroupText(group, textIsUid, playerText, textPosX, editBoxWidth);
+        return DrawGroupText(group, textIsUid, playerText, textPosX, editBoxWidth, out _);
     }
 
-    public bool DrawGroupText(
+    internal bool DrawGroupText(
         GroupFullInfoDto group,
         bool textIsUid,
         string playerText,
         float textPosX,
         float editBoxWidth,
+        out bool ownsInput,
         Vector4? textColor = null,
         bool allowInput = true)
     {
         ImGui.SameLine(textPosX);
         bool rightClickHandled = false;
+        ownsInput = false;
         if (!string.Equals(_editEntry, group.GID, StringComparison.Ordinal))
         {
             using (ImRaii.PushFont(UiBuilder.MonoFont, textIsUid))
@@ -84,6 +93,7 @@ public class IdDisplayHandler
             }
 
             var groupHovered = allowInput && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+            ownsInput = groupHovered;
             _uiSharedService.AttachLightlessTextTooltip(GroupTextTooltipId, groupHovered, GroupTextTooltip, delaySeconds: 0.05f, wrapEms: 42f);
 
             if (allowInput && ImGui.IsItemClicked(ImGuiMouseButton.Left))
@@ -145,6 +155,7 @@ public class IdDisplayHandler
             }
 
             var saveHover = allowInput && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+            ownsInput = saveHover;
             _uiSharedService.AttachLightlessTextTooltip(GroupEditTooltipId, saveHover, "Hit ENTER to save\nRight click to cancel", delaySeconds: 0.05f, wrapEms: 42f);
         }
 
@@ -255,12 +266,18 @@ public class IdDisplayHandler
 
             if (hoveredName)
             {
-                if (!string.Equals(_lastMouseOverUid, id, StringComparison.Ordinal))
-                    _popupTime = DateTime.UtcNow.AddSeconds(config.ProfileDelay);
+                long delayMilliseconds = (long)Math.Max(0d, config.QuickProfileHoverDelay * 1000d);
+                QuickProfileHoverChange hoverChange = _quickProfileHover.Observe(
+                    id,
+                    pair.UserData.UID,
+                    Environment.TickCount64,
+                    delayMilliseconds,
+                    config.ShowQuickProfilesOnHover);
+                HideQuickProfile(hoverChange.HideUid);
+                if (hoverChange.Show)
+                    _mediator.Publish(new ShowQuickProfileOnHoverMessage(pair));
 
-                _lastMouseOverUid = id;
-
-                if (_popupTime > DateTime.UtcNow || !config.ProfilesShow)
+                if (hoverChange.Waiting || !config.ShowQuickProfilesOnHover)
                 {
                     var help =
                         "Left click to switch between UID display and nick"
@@ -270,20 +287,6 @@ public class IdDisplayHandler
                         + "Middle mouse button to open their profile in a separate window";
 
                     ToolTip(PairNameTooltipId, hoveredName, help, wrapEms: 78f, delay: 0.03f);
-                }
-                else if (_popupTime < DateTime.UtcNow && !_popupShown)
-                {
-                    _popupShown = true;
-                    _mediator.Publish(new ProfilePopoutToggle(pair));
-                }
-            }
-            else
-            {
-                if (string.Equals(_lastMouseOverUid, id, StringComparison.Ordinal))
-                {
-                    _mediator.Publish(new ProfilePopoutToggle(Pair: null));
-                    _lastMouseOverUid = string.Empty;
-                    _popupShown = false;
                 }
             }
 
@@ -310,7 +313,7 @@ public class IdDisplayHandler
             }
 
             if (allowInput && ImGui.IsItemClicked(ImGuiMouseButton.Middle))
-                _mediator.Publish(new ProfileOpenStandaloneMessage(pair));
+                _mediator.Publish(new ProfileOpenRequestedMessage(pair));
 
             if (TryGetCompactPerformanceMetrics(entry, out var metrics)
                 && _compactPerformanceTextCache.TryResolve(pair.UserData.UID, metrics, out var compactPerformanceText))
@@ -384,6 +387,12 @@ public class IdDisplayHandler
             ToolTip(PairEditTooltipId, hoveredEdit, editTip, wrapEms: 44f, delay: 0.02f);
             return rightClickHandled;
         }
+    }
+
+    private void HideQuickProfile(string? uid)
+    {
+        if (!string.IsNullOrEmpty(uid))
+            _mediator.Publish(new HideQuickProfileOnHoverMessage(uid));
     }
 
     public (bool isGid, string text) GetGroupText(GroupFullInfoDto group)
@@ -505,7 +514,7 @@ public class IdDisplayHandler
 
     internal void OpenProfile(Pair entry)
     {
-        _mediator.Publish(new ProfileOpenStandaloneMessage(entry));
+        _mediator.Publish(new ProfileOpenRequestedMessage(entry));
     }
 
     private bool ShowGidInsteadOfName(GroupFullInfoDto group)

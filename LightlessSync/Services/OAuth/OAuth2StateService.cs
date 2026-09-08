@@ -125,8 +125,10 @@ public sealed class OAuth2StateService : DisposableMediatorSubscriberBase
     {
         try
         {
-            await _tokenProvider.TryUpdateOAuth2LoginTokenAsync(server, forced: true).ConfigureAwait(false);
-            await _apiController.Value.CreateConnectionsAsync().ConfigureAwait(false);
+            if (await _tokenProvider.TryUpdateOAuth2LoginTokenAsync(server, true).ConfigureAwait(false))
+            {
+                await _apiController.Value.CreateConnectionsAsync().ConfigureAwait(false);
+            }
         }
         finally
         {
@@ -136,12 +138,11 @@ public sealed class OAuth2StateService : DisposableMediatorSubscriberBase
 
     public void Unlink(ServerStorage server)
     {
-        server.OAuthToken = null;
         _capability.OnUnlink(server);
         _signIn.OnUnlink(server);
         _token.OnUnlink(server);
         _uid.OnUnlink(server);
-        _serverConfigurationManager.Save();
+        _serverConfigurationManager.InvalidateOAuthSession(server);
         StateChanged?.Invoke(server);
     }
 

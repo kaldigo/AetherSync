@@ -1,9 +1,9 @@
 using LightlessSync.API.Data;
 using LightlessSync.LightlessConfiguration.Configurations;
+using LightlessSync.PlayerData.Integrations;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.ModelDecimation;
 using LightlessSync.Services.TextureCompression;
-using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Threading.Channels;
@@ -488,13 +488,8 @@ public sealed class PairOptimizationService : IDisposable
 
     private void TryRemoveAccumulatorEntry(PairUniqueIdentifier pairIdent, PairOptimizationAccumulator accumulator)
     {
-        if (!_pendingOptimizationWork.TryGetValue(pairIdent, out var existingAccumulator)
-            || !ReferenceEquals(existingAccumulator, accumulator))
-        {
-            return;
-        }
-
-        _pendingOptimizationWork.TryRemove(pairIdent, out _);
+        _pendingOptimizationWork.TryRemove(
+            new KeyValuePair<PairUniqueIdentifier, PairOptimizationAccumulator>(pairIdent, accumulator));
     }
 
     public void RestorePairOriginalAssets(
@@ -605,14 +600,11 @@ public sealed class PairOptimizationService : IDisposable
             return;
         }
 
-        var lastReceivedData = pair.LastReceivedCharacterData;
-        if (lastReceivedData is null)
-        {
-            pair.ApplyLastReceivedData(forced: true);
-            return;
-        }
+        ReapplyPair(pair);
+    }
 
-        pair.LoadCachedCharacterData(lastReceivedData.DeepClone());
+    internal static void ReapplyPair(Pair pair)
+    {
         pair.ApplyLastReceivedData(forced: true);
     }
 

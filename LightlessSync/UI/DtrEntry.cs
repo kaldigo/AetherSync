@@ -220,7 +220,7 @@ public sealed class DtrEntry : IDisposable, IHostedService
 
         if (interactionEvent.ClickType.Equals(MouseClickType.Left))
         {
-            _ = _broadcastService.ToggleBroadcastAsync();
+            _broadcastService.ToggleBroadcast();
         }
     }
 

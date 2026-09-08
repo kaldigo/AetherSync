@@ -39,7 +39,6 @@ public class PlayerPerformanceConfig : ILightlessConfiguration
     public int TextureDownscaleMaxDimension { get; set; } = TextureOptimizationDefaults.TextureDownscaleMaxDimension;
     public bool OnlyDownscaleUncompressedTextures { get; set; } = TextureOptimizationDefaults.OnlyDownscaleUncompressedTextures;
     public bool EnableUncompressedTextureCompression { get; set; } = TextureOptimizationDefaults.EnableUncompressedTextureCompression;
-    public bool EnableGpuTextureProcessing { get; set; } = TextureOptimizationDefaults.EnableGpuTextureProcessing;
     public bool SkipUncompressedTextureCompressionMipMaps { get; set; } = TextureOptimizationDefaults.SkipUncompressedTextureCompressionMipMaps;
     public bool KeepOriginalTextureFiles { get; set; } = TextureOptimizationDefaults.KeepOriginalTextureFiles;
     public bool SkipTextureDownscaleForPreferredPairs { get; set; } = TextureOptimizationDefaults.SkipPreferredPairs;
@@ -68,4 +67,6 @@ public class PlayerPerformanceConfig : ILightlessConfiguration
     public int AutoPauseGracePeriodMinutes { get; set; } = 0;
     public Dictionary<string, DateTime> AutoPausedPlayers { get; set; } = new(StringComparer.Ordinal);
     public List<AutoPauseHistoryEntry> AutoPauseHistory { get; set; } = [];
+    public int AutoPauseSnoozeDurationMinutes { get; set; } = 30;
+    public Dictionary<string, DateTime> AutoPauseSnoozedUntil { get; set; } = new(StringComparer.Ordinal);
 }

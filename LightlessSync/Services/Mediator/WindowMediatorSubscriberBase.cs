@@ -36,6 +36,10 @@ public abstract class WindowMediatorSubscriberBase : Window, IMediatorSubscriber
     }
 
     public LightlessMediator Mediator { get; }
+    internal bool IsTemporarilyHidden { get; set; }
+
+    public override bool DrawConditions()
+        => !IsTemporarilyHidden && base.DrawConditions();
 
     public void Dispose()
     {

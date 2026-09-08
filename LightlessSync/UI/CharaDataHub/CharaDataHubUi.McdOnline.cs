@@ -38,7 +38,7 @@ internal sealed partial class CharaDataHubUi
             + "Be mindful that when you share your Character Data with other people there is a chance that, with the help of unsanctioned 3rd party plugins, your appearance could be stolen irreversibly, just like when using MCDF.");
 
         ImGuiHelpers.ScaledDummy(5);
-        using (ImRaii.Disabled((!_charaDataManager.GetAllDataTask?.IsCompleted ?? false)
+        using (ImRaii.Disabled(_charaDataManager.GetAllDataTask != null
             || (_charaDataManager.DataGetTimeoutTask != null && !_charaDataManager.DataGetTimeoutTask.IsCompleted)))
         {
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.ArrowCircleDown, "Download your Character Data from Server"))
@@ -214,14 +214,20 @@ internal sealed partial class CharaDataHubUi
             }
         }
 
-        if (_charaDataManager.DataCreationTask != null && !_charaDataManager.DataCreationTask.IsCompleted)
+        var dataCreationTask = _charaDataManager.DataCreationTask;
+        if (dataCreationTask is { IsCompleted: false })
         {
             UiSharedService.ColorTextWrapped("Creating new character data entry on server...", UIColors.Get("LightlessYellow"));
         }
-        else if (_charaDataManager.DataCreationTask != null && _charaDataManager.DataCreationTask.IsCompleted)
+        else if (dataCreationTask is { IsCompletedSuccessfully: true })
         {
-            var color = _charaDataManager.DataCreationTask.Result.Success ? UIColors.Get("LightlessBlue") : ImGuiColors.DalamudRed;
-            UiSharedService.ColorTextWrapped(_charaDataManager.DataCreationTask.Result.Output, color);
+            var color = dataCreationTask.Result.Success ? UIColors.Get("LightlessBlue") : UIColors.Get("DimRed");
+            UiSharedService.ColorTextWrapped(dataCreationTask.Result.Output, color);
+        }
+        else if (dataCreationTask is { IsCompleted: true })
+        {
+            _ = dataCreationTask.Exception;
+            UiSharedService.ColorTextWrapped("Failed to create character data.", UIColors.Get("DimRed"));
         }
 
         // Autoselect a freshly created entry and pop open its editor window.

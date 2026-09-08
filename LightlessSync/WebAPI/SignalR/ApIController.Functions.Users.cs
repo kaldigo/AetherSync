@@ -4,8 +4,11 @@ using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto;
 using LightlessSync.API.Dto.Chat;
 using LightlessSync.API.Dto.Group;
+using LightlessSync.API.Dto.Profile;
 using LightlessSync.API.Dto.User;
+using LightlessSync.WebAPI.SignalR;
 using LightlessSync.WebAPI.SignalR.Utils;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.Logging;
 using System.Text;
@@ -15,6 +18,41 @@ namespace LightlessSync.WebAPI;
 #pragma warning disable MA0040
 public partial class ApiController
 {
+    internal Task<bool> TryPushSelectedCharacterData(CharacterData data, List<UserData> recipients)
+    {
+        return PushCharacterData(data, recipients);
+    }
+
+    internal Task<bool> TryPushSelectedVisualBatch(PairOutboundDto<PairVisualDeltaDto> dto)
+    {
+        return TryPairPushVisualDelta(dto);
+    }
+
+    internal Task<bool> TryPushSelectedMods(UserModDataMessageDto dto)
+    {
+        return TryPairPushModDelta(dto);
+    }
+
+    internal Task<bool> TryPushSelectedCharacterData(ApiConnectionSession session, CharacterData data,
+        List<UserData> recipients, CancellationToken cancellationToken)
+    {
+        return TryPushSelectedCharacterDataExactAsync(session, data, recipients, cancellationToken);
+    }
+
+    internal Task<bool> TryPushSelectedVisualBatch(ApiConnectionSession session, PairOutboundDto<PairVisualDeltaDto> dto,
+        CancellationToken cancellationToken)
+    {
+        return TryPushPairSyncPayloadExactAsync(session, nameof(PairPushVisualDelta), dto.Recipients, dto, cancellationToken,
+            "visual delta");
+    }
+
+    internal Task<bool> TryPushSelectedMods(ApiConnectionSession session, UserModDataMessageDto dto,
+        CancellationToken cancellationToken)
+    {
+        return TryPushPairSyncPayloadExactAsync(session, nameof(PairPushModDelta), dto.Recipients, dto, cancellationToken,
+            "mod delta");
+    }
+
     public async Task<bool> PushCharacterData(
         CharacterData data,
         List<UserData> visibleCharacters)
@@ -64,7 +102,7 @@ public partial class ApiController
 
     public async Task ReportChatMessage(ChatReportSubmitDto request)
     {
-        if (!IsConnected || _lightlessHub is null) return;
+        if(!IsConnected || _lightlessHub is null) return;
         await _lightlessHub.InvokeAsync(nameof(ReportChatMessage), request).ConfigureAwait(false);
     }
 
@@ -97,11 +135,28 @@ public partial class ApiController
         return await _lightlessHub!.InvokeAsync<IReadOnlyList<UserBlacklistDto>>(nameof(UserGetBlacklistedUsers)).ConfigureAwait(false);
     }
 
+    internal Task<IReadOnlyList<UserBlacklistDto>> UserGetBlacklistedUsers(
+        ApiConnectionSession session,
+        CancellationToken cancellationToken)
+        => session.InvokeAsync<IReadOnlyList<UserBlacklistDto>>(
+            nameof(UserGetBlacklistedUsers),
+            [],
+            cancellationToken);
+
     public async Task TryUserBlacklistByHashedCid(string targetHashedCid)
     {
         if (!IsConnected || _lightlessHub is null) return;
         await _lightlessHub!.InvokeAsync(nameof(TryUserBlacklistByHashedCid), targetHashedCid).ConfigureAwait(false);
     }
+
+    internal Task TryUserBlacklistByHashedCid(
+        ApiConnectionSession session,
+        string targetHashedCid,
+        CancellationToken cancellationToken)
+        => session.InvokeAsync(
+            nameof(TryUserBlacklistByHashedCid),
+            [targetHashedCid],
+            cancellationToken);
 
     public async Task UserBlacklist(string targetUid)
     {
@@ -109,11 +164,23 @@ public partial class ApiController
         await _lightlessHub!.InvokeAsync(nameof(UserBlacklist), targetUid).ConfigureAwait(false);
     }
 
+    internal Task UserBlacklist(
+        ApiConnectionSession session,
+        string targetUid,
+        CancellationToken cancellationToken)
+        => session.InvokeAsync(nameof(UserBlacklist), [targetUid], cancellationToken);
+
     public async Task UserUnblacklist(string targetUid)
     {
-        if(!IsConnected || _lightlessHub is null) return;
+        if (!IsConnected || _lightlessHub is null) return;
         await _lightlessHub!.InvokeAsync(nameof(UserUnblacklist), targetUid).ConfigureAwait(false);
     }
+
+    internal Task UserUnblacklist(
+        ApiConnectionSession session,
+        string targetUid,
+        CancellationToken cancellationToken)
+        => session.InvokeAsync(nameof(UserUnblacklist), [targetUid], cancellationToken);
 
     public async Task<TimeSpan?> GetBroadcastTtl()
     {
@@ -139,38 +206,86 @@ public partial class ApiController
     }
 
     public Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncUpdateClaims(TemporarySyncClaimDto dto)
-        => TemporarySyncUpdateClaims(dto, CancellationToken.None);
-
-    public async Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncUpdateClaims(
-        TemporarySyncClaimDto dto,
-        CancellationToken cancellationToken)
     {
-        CheckConnection();
-        return await _lightlessHub!.InvokeAsync<IReadOnlyList<TemporarySyncPairDto>>(
-            nameof(TemporarySyncUpdateClaims), dto, cancellationToken).ConfigureAwait(false);
+        var session = ConnectionSession
+            ?? throw new InvalidOperationException("No connected API session is available.");
+        return TemporarySyncUpdateClaims(session, dto, CancellationToken.None);
     }
 
-    public Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncClearClaims(TemporarySyncSource source)
-        => TemporarySyncClearClaims(source, CancellationToken.None);
+    internal Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncUpdateClaims(
+        ApiConnectionSession session,
+        TemporarySyncClaimDto dto,
+        CancellationToken cancellationToken)
+        => session.InvokeAsync<IReadOnlyList<TemporarySyncPairDto>>(
+            nameof(TemporarySyncUpdateClaims), [dto], cancellationToken);
 
-    public async Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncClearClaims(
+    public Task<TemporarySyncClaimUpdateResultDto> TemporarySyncUpdateClaimsV2(TemporarySyncClaimDto dto)
+    {
+        var session = ConnectionSession
+            ?? throw new InvalidOperationException("No connected API session is available.");
+        return TemporarySyncUpdateClaimsV2(session, dto, CancellationToken.None);
+    }
+
+    internal Task<TemporarySyncClaimUpdateResultDto> TemporarySyncUpdateClaimsV2(
+        ApiConnectionSession session,
+        TemporarySyncClaimDto dto,
+        CancellationToken cancellationToken)
+        => session.InvokeAsync<TemporarySyncClaimUpdateResultDto>(
+            nameof(TemporarySyncUpdateClaimsV2), [dto], cancellationToken);
+
+    public Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncClearClaims(TemporarySyncSource source)
+    {
+        var session = ConnectionSession
+            ?? throw new InvalidOperationException("No connected API session is available.");
+        return TemporarySyncClearClaims(session, source, CancellationToken.None);
+    }
+
+    internal Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncClearClaims(
+        ApiConnectionSession session,
         TemporarySyncSource source,
         CancellationToken cancellationToken)
+        => session.InvokeAsync<IReadOnlyList<TemporarySyncPairDto>>(
+            nameof(TemporarySyncClearClaims), [source], cancellationToken);
+
+    internal async Task<TemporarySyncClaimUpdateResultDto> TemporarySyncClearOrConfirmEmptyClaims(
+        ApiConnectionSession session,
+        TemporarySyncClaimDto emptyClaim,
+        CancellationToken cancellationToken)
     {
-        CheckConnection();
-        return await _lightlessHub!.InvokeAsync<IReadOnlyList<TemporarySyncPairDto>>(
-            nameof(TemporarySyncClearClaims), source, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            IReadOnlyList<TemporarySyncPairDto> pairs = await TemporarySyncClearClaims(
+                session,
+                emptyClaim.Source,
+                cancellationToken).ConfigureAwait(false);
+            return new TemporarySyncClaimUpdateResultDto
+            {
+                Status = TemporarySyncClaimUpdateStatus.Accepted,
+                Pairs = [.. pairs],
+            };
+        }
+        catch (HubException) when (!session.Lifetime.IsCancellationRequested)
+        {
+            // Clear is intentionally not rate limited, but the server rejects
+            // it when the claim already expired or never committed. A
+            // revisioned empty replacement confirms the desired state and
+            // returns the repair snapshot in that ambiguous case.
+            return await TemporarySyncUpdateClaimsV2(
+                session,
+                emptyClaim,
+                cancellationToken).ConfigureAwait(false);
+        }
     }
 
     public async Task<UserProfileDto> UserGetProfile(UserDto dto)
     {
-        if (!IsConnected) return new UserProfileDto(dto.User, Disabled: false, IsNSFW: null, ProfilePictureBase64: null, Description: null, BannerPictureBase64: null, Tags: null);
+        CheckConnection();
         return await _lightlessHub!.InvokeAsync<UserProfileDto>(nameof(UserGetProfile), dto).ConfigureAwait(false);
     }
 
     public async Task<UserProfileDto?> UserGetLightfinderProfile(string hashedCid)
     {
-        if (!IsConnected) return null;
+        CheckConnection();
         return await _lightlessHub!.InvokeAsync<UserProfileDto?>(nameof(UserGetLightfinderProfile), hashedCid).ConfigureAwait(false);
     }
 
@@ -213,7 +328,7 @@ public partial class ApiController
 
             return true;
         }
-        catch (Exception ex) when (IsMissingHubRoute(ex))
+        catch (Exception ex) when (HubExceptionClassifier.IsMissingMethod(ex))
         {
             Logger.LogDebug("PairPushVisualSingle route unavailable on server, falling back to visual batch or full push");
             return false;
@@ -240,7 +355,7 @@ public partial class ApiController
                 dto.Recipients.Count);
             return true;
         }
-        catch (Exception ex) when (IsMissingHubRoute(ex))
+        catch (Exception ex) when (HubExceptionClassifier.IsMissingMethod(ex))
         {
             Logger.LogDebug("PairPushVisualDelta route unavailable on server, falling back to full push");
             return false;
@@ -275,7 +390,7 @@ public partial class ApiController
                 dto.HasManipulationUpdate);
             return true;
         }
-        catch (Exception ex) when (IsMissingHubRoute(ex))
+        catch (Exception ex) when (HubExceptionClassifier.IsMissingMethod(ex))
         {
             Logger.LogDebug("PairPushModDelta route unavailable on server, falling back to full push");
             return false;
@@ -343,6 +458,48 @@ public partial class ApiController
         }, new(StringComparer.Ordinal)));
     }
 
+    private async Task<bool> TryUserSetPairPermissionsAsync(ApiConnectionSession session, UserPermissionsDto userPermissions,
+        CancellationToken cancellationToken)
+    {
+        List<string> trackedPauseRequestUids = [];
+        try
+        {
+            if (!ReferenceEquals(session, ConnectionSession))
+            {
+                return false;
+            }
+
+            var dto = new BulkPermissionsDto(
+                new Dictionary<string, UserPermissions>(StringComparer.Ordinal)
+                {
+                    { userPermissions.User.UID, userPermissions.Permissions }
+                }, new Dictionary<string, GroupUserPreferredPermissions>(StringComparer.Ordinal));
+            trackedPauseRequestUids = TrackBulkPauseRequests(dto);
+            await session.InvokeAsync(nameof(SetBulkPermissions), [dto], cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException ex)
+        {
+            CancelTrackedPauseRequests(trackedPauseRequestUids);
+            if (IsExpectedConnectionCancellation())
+            {
+                Logger.LogDebug(ex, "Set permissions cancelled during connection shutdown");
+            }
+            else
+            {
+                Logger.LogWarning(ex, "Set permissions cancelled");
+            }
+
+            return false;
+        }
+        catch (Exception ex)
+        {
+            CancelTrackedPauseRequests(trackedPauseRequestUids);
+            Logger.LogWarning(ex, "Failed to set permissions");
+            return false;
+        }
+    }
+
     private List<string> TrackBulkPauseRequests(BulkPermissionsDto dto)
     {
         var trackedUids = new HashSet<string>(StringComparer.Ordinal);
@@ -394,19 +551,24 @@ public partial class ApiController
     }
 
     private bool IsExpectedConnectionCancellation()
-        => _connectionCancellationTokenSource.IsCancellationRequested
+        => ConnectionSession?.Lifetime.IsCancellationRequested != false
             || (_serverManager.CurrentServer?.FullPause ?? false)
             || ServerState is ServerState.Disconnecting or ServerState.Disconnected or ServerState.Offline;
 
-    public async Task UserSetProfile(UserProfileDto userDescription)
+    public Task UserSetProfile(UserProfileDto userDescription)
+        => UserSetProfile(userDescription, CancellationToken.None);
+
+    public async Task UserSetProfile(UserProfileDto userDescription, CancellationToken cancellationToken)
     {
-        if (!IsConnected) return;
-        await _lightlessHub!.InvokeAsync(nameof(UserSetProfile), userDescription).ConfigureAwait(false);
+        CheckConnection();
+        await _lightlessHub!
+            .InvokeAsync(nameof(UserSetProfile), userDescription, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     public async Task UserUpdateVanityColors(UserVanityColorsDto dto)
     {
-        if (!IsConnected) return;
+        CheckConnection();
         await _lightlessHub!.InvokeAsync(nameof(UserUpdateVanityColors), dto).ConfigureAwait(false);
     }
 
@@ -443,6 +605,52 @@ public partial class ApiController
         return await TryUserPushDataAsync(new UserCharaDataMessageDto(visibleCharacters, character, censusDto)).ConfigureAwait(false);
     }
 
+    private async Task<bool> TryPushSelectedCharacterDataExactAsync(ApiConnectionSession session, CharacterData character,
+        List<UserData> recipients, CancellationToken cancellationToken)
+    {
+        if (recipients.Count == 0)
+        {
+            return false;
+        }
+
+        CensusDataDto? censusDto = null;
+        if (_serverManager.SendCensusData && _lastCensus != null)
+        {
+            censusDto = new CensusDataDto((ushort)_dalamudUtil.GetWorldId(), _lastCensus.RaceId, _lastCensus.TribeId,
+                _lastCensus.Gender);
+        }
+
+        Logger.LogInformation("Pushing character data for {hash} to {charas}", character.DataHash.Value,
+            string.Join(", ", recipients.Select(static recipient => recipient.AliasOrUID)));
+        return await TryPushPairSyncPayloadExactAsync(session, nameof(UserPushData), recipients,
+                new UserCharaDataMessageDto(recipients, character, censusDto), cancellationToken, "full character data")
+            .ConfigureAwait(false);
+    }
+
+    private async Task<bool> TryPushPairSyncPayloadExactAsync<T>(ApiConnectionSession session, string method,
+        List<UserData> recipients, T payload, CancellationToken cancellationToken, string description) where T : notnull
+    {
+        if (recipients.Count == 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            await session.InvokeAsync(method, [payload], cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception exception) when (HubExceptionClassifier.IsMissingMethod(exception))
+        {
+            Logger.LogDebug("Pair {description} route unavailable on server", description);
+            return false;
+        }
+    }
+
     private async Task<bool> TryUserPushDataAsync(UserCharaDataMessageDto dto)
     {
         try
@@ -468,9 +676,6 @@ public partial class ApiController
         return true;
     }
 
-    private static bool IsMissingHubRoute(Exception ex)
-        => ex.Message.Contains("does not exist", StringComparison.OrdinalIgnoreCase);
-    
     public async Task UpdateLocation(LocationDto locationDto, bool offline = false)
     {
         if (!IsConnected) return;

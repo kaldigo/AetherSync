@@ -5,6 +5,7 @@ using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.ServerConfiguration;
+using LightlessSync.Services.Intoner;
 using LightlessSync.UI.Models;
 using Microsoft.Extensions.Logging;
 
@@ -17,19 +18,22 @@ public sealed class PairUiEntryFactory
     private readonly PlayerPerformanceConfigService _playerPerformanceConfigService;
     private readonly PlayerPerformanceService _playerPerformanceService;
     private readonly ServerConfigurationManager _serverConfigurationManager;
+    private readonly IntonerLayoutUiService _intonerLayouts;
 
     internal PairUiEntryFactory(
         ILogger<PairUiEntryFactory> logger,
         LocationShareService locationShareService,
         PlayerPerformanceConfigService playerPerformanceConfigService,
         PlayerPerformanceService playerPerformanceService,
-        ServerConfigurationManager serverConfigurationManager)
+        ServerConfigurationManager serverConfigurationManager,
+        IntonerLayoutUiService intonerLayouts)
     {
         _logger = logger;
         _locationShareService = locationShareService;
         _playerPerformanceConfigService = playerPerformanceConfigService;
         _playerPerformanceService = playerPerformanceService;
         _serverConfigurationManager = serverConfigurationManager;
+        _intonerLayouts = intonerLayouts;
     }
 
     internal IReadOnlyList<PairUiEntry> GetEntries(
@@ -147,7 +151,8 @@ public sealed class PairUiEntryFactory
             runtimeState.RecentSoundActivity is { } soundActivity
                 ? PairUiSoundActivity.From(soundActivity, uid, alias)
                 : null,
-            location);
+            location,
+            _intonerLayouts.GetPair(uid));
     }
 
     private PairUiThresholdWarning? CreateThresholdWarning(

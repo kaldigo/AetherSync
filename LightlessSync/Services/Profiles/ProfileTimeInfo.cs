@@ -20,4 +20,14 @@ public readonly record struct ProfileTimeInfo(
 
     public static bool IsValidTime(int minutes) => minutes >= 0 && minutes <= MaxTimeMinutes;
     public static byte NormalizeDaysMask(byte mask) => (byte)(mask & AllDaysMask);
+
+    public static byte ToggleAvailableDay(byte mask, int dayIndex)
+    {
+        if (dayIndex is < 0 or >= 7)
+            throw new ArgumentOutOfRangeException(nameof(dayIndex));
+
+        byte normalizedMask = NormalizeDaysMask(mask);
+        byte updatedMask = (byte)(normalizedMask ^ (1 << dayIndex));
+        return updatedMask == 0 ? normalizedMask : updatedMask;
+    }
 }

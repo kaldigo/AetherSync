@@ -3,14 +3,18 @@ using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Data.Extensions;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
+using LightlessSync.PlayerData.Integrations;
 using LightlessSync.Services.ActorTracking;
+using LightlessSync.Utils;
 using DalamudObjectKind = Dalamud.Game.ClientState.Objects.Enums.ObjectKind;
 using LightlessObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
 
 namespace LightlessSync.PlayerData.Pairs;
 
-/// <summary> applies pair permissions and receiver local filters to inbound character data </summary>
-internal sealed class PairInboundFilterPolicy
+/// <summary>Removes incoming fields and files blocked by pair permissions or local filters.</summary>
+internal sealed class PairInboundFilterPolicy(
+    LightlessConfigService configService,
+    ActorObjectService actorObjectService)
 {
     [Flags]
     private enum FileFilter
@@ -28,60 +32,61 @@ internal sealed class PairInboundFilterPolicy
         Mount,
     }
 
-    private readonly LightlessConfigService _configService;
-    private readonly ActorObjectService      _actorObjectService;
-
-    public PairInboundFilterPolicy(LightlessConfigService configService, ActorObjectService actorObjectService)
-    {
-        _configService      = configService;
-        _actorObjectService = actorObjectService;
-    }
-
     public bool RequiresMinionOrMountReevaluation
     {
         get
         {
-            var filters = _configService.Current.GlobalModFilter;
-            return filters.HasFlag(GlobalModFilter.Mounts)
-                != filters.HasFlag(GlobalModFilter.Minions);
+            var filters = configService.Current.GlobalModFilter;
+            return filters.HasFlag(GlobalModFilter.Mounts) != filters.HasFlag(GlobalModFilter.Minions);
         }
     }
 
-    public void Apply(CharacterData data, UserPermissions pairPermissions, uint ownerEntityId)
+    public CharacterSyncPatch Project(CharacterSyncPatch patch, UserPermissions pairPermissions, uint ownerEntityId)
     {
-        var globalFilters = _configService.Current.GlobalModFilter;
-        ApplyOwnedObjectFilters(data.GlamourerData, data.CustomizePlusData, data.FileReplacements, globalFilters, ownerEntityId);
-        ApplyFileFilters(data.FileReplacements, GetFileFilters(pairPermissions, globalFilters));
+        var globalFilters = configService.Current.GlobalModFilter;
+        var projected = IsSoundSyncEnabled(pairPermissions, globalFilters)
+            ? patch
+            : CharacterSyncAlgebra.ClearPatchFields(patch, [PairChangeType.Pulsar]);
+        projected = CharacterSyncAlgebra.RemovePatchObjectKinds(projected,
+            GetFilteredObjectKinds(globalFilters, ownerEntityId));
+
+        var fileFilters = GetFileFilters(pairPermissions, globalFilters);
+        return fileFilters == FileFilter.None
+            ? projected
+            : CharacterSyncAlgebra.TransformPatchFileReplacements(projected, replacements =>
+            {
+                var filtered = replacements.ToList();
+                ApplyFileFilters(filtered, fileFilters);
+                return filtered;
+            });
     }
 
-    public void Apply(PairInboundDeltaState deltaState, UserPermissions pairPermissions, uint ownerEntityId)
+    internal bool IsSoundSyncEnabled(UserPermissions permissions)
     {
-        var globalFilters = _configService.Current.GlobalModFilter;
-        ApplyOwnedObjectFilters(deltaState.GlamourerData, deltaState.CustomizePlusData, deltaState.FileReplacements, globalFilters, ownerEntityId);
-        ApplyFileFilters(deltaState.FileReplacements, GetFileFilters(pairPermissions, globalFilters));
+        return IsSoundSyncEnabled(permissions, configService.Current.GlobalModFilter);
     }
 
-    private void ApplyOwnedObjectFilters(
-        Dictionary<LightlessObjectKind, string> glamourerData,
-        Dictionary<LightlessObjectKind, string> customizePlusData,
-        Dictionary<LightlessObjectKind, List<FileReplacementData>> fileReplacements,
-        GlobalModFilter filters,
-        uint ownerEntityId)
+    private static bool IsSoundSyncEnabled(UserPermissions permissions, GlobalModFilter globalFilters)
+    {
+        return !permissions.IsDisableSounds() && !globalFilters.HasFlag(GlobalModFilter.Sound);
+    }
+
+    private IEnumerable<LightlessObjectKind> GetFilteredObjectKinds(GlobalModFilter filters, uint ownerEntityId)
     {
         if (filters.HasFlag(GlobalModFilter.Pets))
         {
-            RemoveObjectData(LightlessObjectKind.Pet, glamourerData, customizePlusData, fileReplacements);
-            RemoveObjectData(LightlessObjectKind.Companion, glamourerData, customizePlusData, fileReplacements);
+            yield return LightlessObjectKind.Pet;
+            yield return LightlessObjectKind.Companion;
         }
 
         if (filters.HasFlag(GlobalModFilter.FashionAccessories))
         {
-            RemoveObjectData(LightlessObjectKind.FashionAccessory, glamourerData, customizePlusData, fileReplacements);
+            yield return LightlessObjectKind.FashionAccessory;
         }
 
         if (ShouldFilterMinionOrMount(filters, ownerEntityId))
         {
-            RemoveObjectData(LightlessObjectKind.MinionOrMount, glamourerData, customizePlusData, fileReplacements);
+            yield return LightlessObjectKind.MinionOrMount;
         }
     }
 
@@ -103,8 +108,9 @@ internal sealed class PairInboundFilterPolicy
 
     private MinionOrMountKind ResolveMinionOrMountKind(uint ownerEntityId)
     {
-        if (!_actorObjectService.TryGetOwnedObject(ownerEntityId, LightlessObjectKind.MinionOrMount, out var address, out _)
-            || !_actorObjectService.TryResolveDescriptorByAddress(address, out var descriptor))
+        if (!actorObjectService.TryGetOwnedObject(ownerEntityId, LightlessObjectKind.MinionOrMount, out var address,
+                out _) ||
+            !actorObjectService.TryResolveDescriptorByAddress(address, out var descriptor))
         {
             return MinionOrMountKind.Unknown;
         }
@@ -115,17 +121,6 @@ internal sealed class PairInboundFilterPolicy
             DalamudObjectKind.Companion => MinionOrMountKind.Minion,
             _ => MinionOrMountKind.Unknown,
         };
-    }
-
-    private static void RemoveObjectData(
-        LightlessObjectKind objectKind,
-        Dictionary<LightlessObjectKind, string> glamourerData,
-        Dictionary<LightlessObjectKind, string> customizePlusData,
-        Dictionary<LightlessObjectKind, List<FileReplacementData>> fileReplacements)
-    {
-        glamourerData.Remove(objectKind);
-        customizePlusData.Remove(objectKind);
-        fileReplacements.Remove(objectKind);
     }
 
     private static FileFilter GetFileFilters(UserPermissions permissions, GlobalModFilter globalFilters)
@@ -140,50 +135,27 @@ internal sealed class PairInboundFilterPolicy
         return filters;
     }
 
-    private static void ApplyFileFilters(
-        Dictionary<LightlessObjectKind, List<FileReplacementData>> fileReplacements,
-        FileFilter filters)
+    private static void ApplyFileFilters(List<FileReplacementData> replacements, FileFilter filters)
     {
         if (filters == FileFilter.None)
             return;
 
-        foreach (var replacements in fileReplacements.Values)
+        foreach (var replacement in replacements)
         {
-            for (var replacementIndex = replacements.Count - 1; replacementIndex >= 0; replacementIndex--)
-            {
-                var replacement = replacements[replacementIndex];
-                var retainedPaths = FilterPaths(replacement.GamePaths, filters);
-                if (retainedPaths.Length == 0)
-                    replacements.RemoveAt(replacementIndex);
-                else if (retainedPaths.Length != replacement.GamePaths.Length)
-                    replacement.GamePaths = retainedPaths;
-            }
-        }
-    }
-
-    private static string[] FilterPaths(string[] paths, FileFilter filters)
-    {
-        List<string>? retainedPaths = null;
-        for (var pathIndex = 0; pathIndex < paths.Length; pathIndex++)
-        {
-            if (!ShouldFilterPath(paths[pathIndex], filters))
-            {
-                retainedPaths?.Add(paths[pathIndex]);
-                continue;
-            }
-
-            retainedPaths ??= new List<string>(paths.Length - 1);
-            for (var retainedIndex = 0; retainedIndex < pathIndex; retainedIndex++)
-                retainedPaths.Add(paths[retainedIndex]);
+            replacement.GamePaths = replacement.GamePaths.Where(path => !ShouldFilterPath(path, filters)).ToArray();
         }
 
-        return retainedPaths?.ToArray() ?? paths;
+        replacements.RemoveAll(static replacement => replacement.GamePaths.Length == 0);
     }
 
     private static bool ShouldFilterPath(string path, FileFilter filters)
-        => filters.HasFlag(FileFilter.Sound) && path.EndsWith(".scd", StringComparison.OrdinalIgnoreCase)
-        || filters.HasFlag(FileFilter.Animations)
-            && (path.EndsWith(".tmb", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".pap", StringComparison.OrdinalIgnoreCase))
-        || filters.HasFlag(FileFilter.Vfx)
-            && (path.EndsWith(".atex", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".avfx", StringComparison.OrdinalIgnoreCase));
+    {
+        return (filters.HasFlag(FileFilter.Sound) && AssetPathClassifier.IsSoundPath(path)) ||
+               (filters.HasFlag(FileFilter.Animations) &&
+                (path.EndsWith(".tmb", StringComparison.OrdinalIgnoreCase) ||
+                 path.EndsWith(".pap", StringComparison.OrdinalIgnoreCase))) ||
+               (filters.HasFlag(FileFilter.Vfx) &&
+                (path.EndsWith(".atex", StringComparison.OrdinalIgnoreCase) ||
+                 path.EndsWith(".avfx", StringComparison.OrdinalIgnoreCase)));
+    }
 }

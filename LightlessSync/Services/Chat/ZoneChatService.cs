@@ -4,6 +4,7 @@ using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.WebAPI;
+using LightlessSync.WebAPI.SignalR;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using LightlessSync.UI.Services;
@@ -390,10 +391,7 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
         Mediator.Subscribe<DalamudLogoutMessage>(this, _ => HandleLogout());
         Mediator.Subscribe<ZoneSwitchEndMessage>(this, _ => ScheduleZonePresenceUpdate());
         Mediator.Subscribe<WorldChangedMessage>(this, _ => ScheduleZonePresenceUpdate(force: true));
-        Mediator.Subscribe<ConnectedMessage>(this, _ => HandleConnected());
-        Mediator.Subscribe<HubReconnectedMessage>(this, _ => HandleConnected());
-        Mediator.Subscribe<HubReconnectingMessage>(this, _ => HandleReconnecting());
-        Mediator.Subscribe<DisconnectedMessage>(this, _ => HandleReconnecting());
+        _apiController.SubscribeConnectionSession(HandleConnectionSession);
         Mediator.Subscribe<GroupCollectionChangedMessage>(this, _ => RefreshGroupsFromPairManager());
         Mediator.Subscribe<BroadcastStatusChangedMessage>(this, _ => ScheduleZonePresenceUpdate(force: true));
 
@@ -415,6 +413,7 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
 
     public Task StopAsync(CancellationToken cancellationToken)
     {
+        _apiController.UnsubscribeConnectionSession(HandleConnectionSession);
         UnregisterChatHandler();
         UnsubscribeAll();
         return Task.CompletedTask;
@@ -424,6 +423,7 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
     {
         if (disposing)
         {
+            _apiController.UnsubscribeConnectionSession(HandleConnectionSession);
             UnregisterChatHandler();
             UnsubscribeAll();
         }
@@ -448,6 +448,14 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
         {
             ScheduleZonePresenceUpdate(force: true);
         }
+    }
+
+    private void HandleConnectionSession(ApiConnectionSession? session)
+    {
+        if (session is null)
+            HandleReconnecting();
+        else
+            HandleConnected();
     }
 
     private void HandleConnected()
@@ -517,16 +525,30 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
 
     private async Task RefreshChatChannelDefinitionsAsync()
     {
-        if (!_chatEnabled)
+        ApiConnectionSession? session = _apiController.ConnectionSession;
+        if (!_chatEnabled || session is null)
             return;
 
         try
         {
-            var zones = await _apiController.GetZoneChatChannelsAsync().ConfigureAwait(false);
-            var groups = await _apiController.GetGroupChatChannelsAsync().ConfigureAwait(false);
+            Task<IReadOnlyList<ZoneChatChannelInfoDto>> zonesTask = _apiController.GetZoneChatChannelsAsync(
+                session,
+                CancellationToken.None);
+            Task<IReadOnlyList<GroupChatChannelInfoDto>> groupsTask = _apiController.GetGroupChatChannelsAsync(
+                session,
+                CancellationToken.None);
+            await Task.WhenAll(zonesTask, groupsTask).ConfigureAwait(false);
+            if (session.Lifetime.IsCancellationRequested
+                || !ReferenceEquals(session, _apiController.ConnectionSession))
+            {
+                return;
+            }
 
-            ApplyZoneDefinitions(zones);
-            ApplyGroupDefinitions(groups);
+            ApplyZoneDefinitions(zonesTask.Result);
+            ApplyGroupDefinitions(groupsTask.Result);
+        }
+        catch (OperationCanceledException) when (session.Lifetime.IsCancellationRequested)
+        {
         }
         catch (Exception ex)
         {

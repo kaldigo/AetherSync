@@ -355,8 +355,24 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     public bool IsLoggedIn { get; private set; }
     public bool IsOnFrameworkThread => _framework.IsInFrameworkUpdateThread;
     public bool IsZoning => _condition[ConditionFlag.BetweenAreas] || _condition[ConditionFlag.BetweenAreas51];
-    public bool ShouldBlockPairApplyDuringLoadScreen
-        => IsZoning || Environment.TickCount64 < Volatile.Read(ref _pairApplyBlockedUntilTick);
+
+    /// <summary>Null while zoning, zero when open, or the remaining post-zone cooldown.</summary>
+    internal TimeSpan? PairApplyBlockRemaining
+    {
+        get
+        {
+            if (IsZoning)
+            {
+                return null;
+            }
+
+            var remainingMilliseconds = Volatile.Read(ref _pairApplyBlockedUntilTick) - Environment.TickCount64;
+            return remainingMilliseconds > 0 ? TimeSpan.FromMilliseconds(remainingMilliseconds) : TimeSpan.Zero;
+        }
+    }
+
+    public bool ShouldBlockPairApplyDuringLoadScreen =>
+        PairApplyBlockRemaining is not { } remaining || remaining > TimeSpan.Zero;
     public bool IsInCombat { get; private set; } = false;
     public bool IsPerforming { get; private set; } = false;
     public bool IsInInstance { get; private set; } = false;
@@ -1083,6 +1099,46 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         }).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Runs <paramref name="action"/> on the framework thread. Yielding is forced so that awaiting on this
+    /// method doesn't inadvertently run the continuation on the framework thread too.
+    /// </summary>
+    public Task RunOnFrameworkAsync(System.Action action, CancellationToken cancellationToken = default,
+        [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "",
+        [CallerLineNumber] int callerLineNumber = 0)
+    {
+        return RunOnFrameworkAsync<object?>(() =>
+        {
+            action();
+            return null;
+        }, cancellationToken, callerMember, callerFilePath, callerLineNumber);
+    }
+
+    /// <summary>
+    /// Runs <paramref name="func"/> on the framework thread. Yielding is forced so that awaiting on this
+    /// method doesn't inadvertently run the continuation on the framework thread too.
+    /// </summary>
+    public Task<T> RunOnFrameworkAsync<T>(Func<T> func, CancellationToken cancellationToken = default,
+        [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "",
+        [CallerLineNumber] int callerLineNumber = 0)
+    {
+        var fileName = Path.GetFileNameWithoutExtension(callerFilePath);
+        var queuedAt = OperationTimingProfile.GetTimestamp();
+        return _performanceCollector.LogPerformanceAsync(this,
+            $"FrameworkRun:Func<{typeof(T)}>/{fileName}>{callerMember}:{callerLineNumber}", async () =>
+                await _framework.Run(() =>
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        OperationTimingProfile.Current?.RecordElapsed("framework.queue", queuedAt);
+                        using (OperationTimingProfile.MeasureCurrent("framework.work"))
+                        {
+                            return _performanceCollector.LogPerformance(this,
+                                $"FrameworkWork:Func<{typeof(T)}>/{fileName}>{callerMember}:{callerLineNumber}", func);
+                        }
+                    }, cancellationToken)
+                    .ConfigureAwait(ConfigureAwaitOptions.ForceYielding));
+    }
+
     public Task WaitForFrameworkFramesAsync(int frameCount, CancellationToken token = default)
     {
         if (frameCount <= 0)
@@ -1131,24 +1187,35 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         if (IsLoggedIn)
             return;
 
-        _ = RunOnFrameworkThread(InitializeClientLogin);
+        _ = RunOnFrameworkThread(InitializeClientLoginFromCurrentPlayer);
     }
 
-    private unsafe void InitializeClientLogin()
+    private unsafe void InitializeClientLoginFromCurrentPlayer()
     {
-        if (IsLoggedIn)
+        if (!NativeGameObjectUtils.TryGetLocalPlayer(out var localPlayer))
             return;
 
-        IsLoggedIn = true;
-        _lastZone = _clientState.TerritoryType;
-        if (NativeGameObjectUtils.TryGetLocalPlayer(out var localPlayer))
+        InitializeClientLogin(localPlayer);
+    }
+
+    private unsafe void InitializeClientLogin(Character* localPlayer)
+    {
+        if (IsLoggedIn
+            || !_clientState.IsLoggedIn
+            || localPlayer == null
+            || !_playerState.IsLoaded
+            || _playerState.ContentId == 0)
         {
-            _lastWorldId = localPlayer->CurrentWorld;
-            _classJobId = localPlayer->CharacterData.ClassJob;
-            Utils.PtrGuard.CalibrateFromPlayerAddress((nint)localPlayer, IsWine);
+            return;
         }
 
+        _lastZone = _clientState.TerritoryType;
+        _lastWorldId = localPlayer->CurrentWorld;
+        _classJobId = localPlayer->CharacterData.ClassJob;
+        Utils.PtrGuard.CalibrateFromPlayerAddress((nint)localPlayer, IsWine);
+
         RefreshCachedCid();
+        IsLoggedIn = true;
         Mediator.Publish(new DalamudLoginMessage());
     }
 
@@ -1241,9 +1308,13 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
             ? localPlayerCandidate
             : null;
         var clientLoggedIn = _clientState.IsLoggedIn;
-        if (clientLoggedIn && !IsLoggedIn)
+        if (clientLoggedIn
+            && !IsLoggedIn
+            && localPlayer != null
+            && _playerState.IsLoaded
+            && _playerState.ContentId != 0)
         {
-            InitializeClientLogin();
+            InitializeClientLogin(localPlayer);
         }
 
         if (localPlayer != null && ((GameObject*)localPlayer)->IsDead() && _condition[ConditionFlag.BoundByDuty])
@@ -1294,7 +1365,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         // Checks on conditions
         var performanceConfig = _playerPerformanceConfigService.Current;
         var shouldBeInGpose = _clientState.IsGPosing;
-        var shouldBeInCombat = _condition[ConditionFlag.InCombat] && !IsInInstance && performanceConfig.PauseInCombat;
+        var shouldBeInCombat = _condition[ConditionFlag.InCombat] && performanceConfig.PauseInCombat;
         var shouldBePerforming = _condition[ConditionFlag.Performing] && performanceConfig.PauseWhilePerforming;
         var shouldBeInInstance = _condition[ConditionFlag.BoundByDuty] && performanceConfig.PauseInInstanceDuty;
         var shouldBeInCutscene = _condition[ConditionFlag.OccupiedInCutSceneEvent]

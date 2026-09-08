@@ -1,4 +1,5 @@
 using Dalamud.Plugin;
+using Dalamud.Plugin.Ipc;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
 
@@ -15,42 +16,34 @@ public enum IpcConnectionState
     Error = 6,
 }
 
-public sealed record IpcServiceDescriptor(string InternalName, string DisplayName, Version MinimumVersion)
+internal sealed class OptionalPluginUnavailableForCaptureException(
+    string pluginName,
+    IpcConnectionState state,
+    Exception? innerException = null)
+    : InvalidOperationException($"{pluginName} is unavailable for capture ({state}); preserve its last value.",
+        innerException)
 {
-    public override string ToString()
-        => $"{DisplayName} (>= {MinimumVersion})";
+    public IpcConnectionState State { get; } = state;
 }
+
+public sealed record IpcServiceDescriptor(string InternalName, string DisplayName, Version MinimumVersion);
 
 public interface IIpcService : IDisposable
 {
     IpcServiceDescriptor Descriptor { get; }
     IpcConnectionState State { get; }
-    IDalamudPluginInterface PluginInterface { get; }
     bool APIAvailable { get; }
     void CheckAPI();
     void CheckPluginState();
 }
 
-public interface IIpcInterop : IDisposable
+public abstract class IpcInteropBase(ILogger logger) : IDisposable
 {
-    string Name { get; }
-    void OnConnectionStateChanged(IpcConnectionState state);
-}
-
-public abstract class IpcInteropBase : IIpcInterop
-{
-    protected IpcInteropBase(ILogger logger)
-    {
-        Logger = logger;
-    }
-
-    protected ILogger Logger { get; }
+    protected ILogger Logger { get; } = logger;
 
     protected IpcConnectionState State { get; private set; } = IpcConnectionState.Unknown;
 
     protected bool IsAvailable => State == IpcConnectionState.Available;
-
-    public abstract string Name { get; }
 
     public void OnConnectionStateChanged(IpcConnectionState state)
     {
@@ -66,41 +59,80 @@ public abstract class IpcInteropBase : IIpcInterop
 
     protected abstract void HandleStateChange(IpcConnectionState previous, IpcConnectionState current);
 
-    public virtual void Dispose()
-    {
-    }
+    public virtual void Dispose() { }
 }
 
-public abstract class IpcServiceBase : DisposableMediatorSubscriberBase, IIpcService
+public abstract class IpcServiceBase(
+    ILogger logger,
+    LightlessMediator mediator,
+    IDalamudPluginInterface pluginInterface,
+    IpcServiceDescriptor descriptor) : DisposableMediatorSubscriberBase(logger, mediator), IIpcService
 {
-    private readonly List<IIpcInterop> _interops = new();
+    private readonly List<IpcInteropBase> _interops = new();
+    private readonly List<Action> _disposeActions = new();
 
-    protected IpcServiceBase(
-        ILogger logger,
-        LightlessMediator mediator,
-        IDalamudPluginInterface pluginInterface,
-        IpcServiceDescriptor descriptor) : base(logger, mediator)
-    {
-        PluginInterface = pluginInterface;
-        Descriptor = descriptor;
-    }
-
-    protected IDalamudPluginInterface PluginInterface { get; }
-
-    IDalamudPluginInterface IIpcService.PluginInterface => PluginInterface;
-
-    protected IpcServiceDescriptor Descriptor { get; }
-
-    IpcServiceDescriptor IIpcService.Descriptor => Descriptor;
+    public IpcServiceDescriptor Descriptor { get; } = descriptor;
 
     public IpcConnectionState State { get; private set; } = IpcConnectionState.Unknown;
 
     public bool APIAvailable => State == IpcConnectionState.Available;
 
+    private void EnsureCaptureAvailable()
+    {
+        var state = State;
+        if (state == IpcConnectionState.Available)
+        {
+            return;
+        }
+
+        throw new OptionalPluginUnavailableForCaptureException(Descriptor.DisplayName, state);
+    }
+
+    protected T CaptureAuthoritative<T>(Func<T> capture)
+    {
+        EnsureCaptureAvailable();
+        try
+        {
+            return capture();
+        }
+        catch (Exception exception)
+        {
+            ThrowIfCaptureBecameUnavailable(exception);
+            throw;
+        }
+    }
+
+    protected async Task<T> CaptureAuthoritativeAsync<T>(Func<Task<T>> capture)
+    {
+        EnsureCaptureAvailable();
+        try
+        {
+            return await capture().ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            ThrowIfCaptureBecameUnavailable(exception);
+            throw;
+        }
+    }
+
+    private void ThrowIfCaptureBecameUnavailable(Exception captureFailure)
+    {
+        if (captureFailure is OperationCanceledException or OptionalPluginUnavailableForCaptureException)
+        {
+            return;
+        }
+
+        CheckAPI();
+        if (State != IpcConnectionState.Available)
+        {
+            throw new OptionalPluginUnavailableForCaptureException(Descriptor.DisplayName, State, captureFailure);
+        }
+    }
+
     public virtual void CheckAPI()
     {
-        var newState = EvaluateState();
-        UpdateState(newState);
+        UpdateState(EvaluateState());
     }
 
     public virtual void CheckPluginState()
@@ -109,10 +141,8 @@ public abstract class IpcServiceBase : DisposableMediatorSubscriberBase, IIpcSer
         if (pluginState != IpcConnectionState.Available)
         {
             UpdateState(pluginState);
-            return;
         }
-
-        if (State != IpcConnectionState.Available)
+        else if (State != IpcConnectionState.Available)
         {
             CheckAPI();
         }
@@ -120,45 +150,44 @@ public abstract class IpcServiceBase : DisposableMediatorSubscriberBase, IIpcSer
 
     protected virtual IpcConnectionState EvaluateState()
     {
-        var pluginState = EvaluatePluginState();
-        if (pluginState != IpcConnectionState.Available)
+        return EvaluatePluginState();
+    }
+
+    protected IpcConnectionState EvaluateAvailableState(Func<IpcConnectionState> evaluatePluginApi)
+    {
+        var state = EvaluatePluginState();
+        if (state != IpcConnectionState.Available)
         {
-            return pluginState;
+            return state;
         }
 
-        if (!IsPluginReady())
+        try
         {
-            return IpcConnectionState.NotReady;
+            return evaluatePluginApi();
         }
-
-        return IpcConnectionState.Available;
+        catch (Exception exception)
+        {
+            Logger.LogDebug(exception, "Failed to query {Service} IPC API state", Descriptor.DisplayName);
+            return IpcConnectionState.Error;
+        }
     }
 
     protected virtual IpcConnectionState EvaluatePluginState()
     {
         try
         {
-            var plugin = PluginInterface.InstalledPlugins
-                .Where(p => string.Equals(p.InternalName, Descriptor.InternalName, StringComparison.OrdinalIgnoreCase))
+            var plugin = pluginInterface.InstalledPlugins.Where(p =>
+                    string.Equals(p.InternalName, Descriptor.InternalName, StringComparison.OrdinalIgnoreCase))
                 .OrderByDescending(p => p.IsLoaded)
                 .FirstOrDefault();
 
-            if (plugin == null)
+            return plugin switch
             {
-                return IpcConnectionState.MissingPlugin;
-            }
-
-            if (plugin.Version < Descriptor.MinimumVersion)
-            {
-                return IpcConnectionState.VersionMismatch;
-            }
-
-            if (!IsPluginEnabled(plugin))
-            {
-                return IpcConnectionState.PluginDisabled;
-            }
-
-            return IpcConnectionState.Available;
+                null => IpcConnectionState.MissingPlugin,
+                _ when plugin.Version < Descriptor.MinimumVersion => IpcConnectionState.VersionMismatch,
+                { IsLoaded: false } => IpcConnectionState.PluginDisabled,
+                _ => IpcConnectionState.Available
+            };
         }
         catch (Exception ex)
         {
@@ -167,14 +196,51 @@ public abstract class IpcServiceBase : DisposableMediatorSubscriberBase, IIpcSer
         }
     }
 
-    protected virtual bool IsPluginEnabled(IExposedPlugin plugin)
-        => plugin.IsLoaded;
+    protected T CallIpcOr<T>(Func<T> call, T fallback, string failureMessage, params object?[] messageArguments)
+    {
+        if (!APIAvailable)
+        {
+            return fallback;
+        }
 
-    protected virtual bool IsPluginReady()
-        => true;
+        try
+        {
+            return call();
+        }
+        catch (Exception exception)
+        {
+            Logger.LogWarning(exception, failureMessage, messageArguments);
+            return fallback;
+        }
+    }
 
-    protected TInterop RegisterInterop<TInterop>(TInterop interop)
-        where TInterop : IIpcInterop
+    protected void SubscribeIpc<TResult>(ICallGateSubscriber<TResult> subscriber, Action handler)
+    {
+        SubscribeIpc(() => subscriber.Subscribe(handler), () => subscriber.Unsubscribe(handler));
+    }
+
+    protected void SubscribeIpc<T, TResult>(ICallGateSubscriber<T, TResult> subscriber, Action<T> handler)
+    {
+        SubscribeIpc(() => subscriber.Subscribe(handler), () => subscriber.Unsubscribe(handler));
+    }
+
+    protected void SubscribeIpc<T1, T2, TResult>(ICallGateSubscriber<T1, T2, TResult> subscriber, Action<T1, T2> handler)
+    {
+        SubscribeIpc(() => subscriber.Subscribe(handler), () => subscriber.Unsubscribe(handler));
+    }
+
+    private void SubscribeIpc(Action subscribe, Action unsubscribe)
+    {
+        subscribe();
+        DisposeWithService(unsubscribe);
+    }
+
+    protected void DisposeWithService(Action dispose)
+    {
+        _disposeActions.Add(dispose);
+    }
+
+    protected TInterop RegisterInterop<TInterop>(TInterop interop) where TInterop : IpcInteropBase
     {
         _interops.Add(interop);
         interop.OnConnectionStateChanged(State);
@@ -182,7 +248,9 @@ public abstract class IpcServiceBase : DisposableMediatorSubscriberBase, IIpcSer
     }
 
     protected void SetConnectionState(IpcConnectionState newState)
-        => UpdateState(newState);
+    {
+        UpdateState(newState);
+    }
 
     private void UpdateState(IpcConnectionState newState)
     {
@@ -203,7 +271,8 @@ public abstract class IpcServiceBase : DisposableMediatorSubscriberBase, IIpcSer
 
     protected virtual void OnConnectionStateChanged(IpcConnectionState previous, IpcConnectionState current)
     {
-        Logger.LogTrace("{Service} IPC state transitioned from {Previous} to {Current}", Descriptor.DisplayName, previous, current);
+        Logger.LogTrace("{Service} IPC state transitioned from {Previous} to {Current}", Descriptor.DisplayName, previous,
+            current);
     }
 
     protected override void Dispose(bool disposing)
@@ -221,5 +290,11 @@ public abstract class IpcServiceBase : DisposableMediatorSubscriberBase, IIpcSer
         }
 
         _interops.Clear();
+        foreach (var dispose in _disposeActions)
+        {
+            dispose();
+        }
+
+        _disposeActions.Clear();
     }
 }

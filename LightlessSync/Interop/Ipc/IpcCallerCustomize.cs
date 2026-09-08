@@ -1,177 +1,242 @@
-﻿using Dalamud.Plugin;
+﻿using System.Text;
+using Dalamud.Plugin;
 using Dalamud.Plugin.Ipc;
-using Dalamud.Utility;
+using LightlessSync.API.Data.Enum;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
-using System.Text;
 
 namespace LightlessSync.Interop.Ipc;
 
-public sealed class IpcCallerCustomize : IpcServiceBase
+internal enum CustomizePlusMutationDisposition
 {
-    private static readonly IpcServiceDescriptor CustomizeDescriptor = new("CustomizePlus", "Customize+", new Version(0, 0, 0, 0));
+    Applied,
+    Unavailable,
+    Rejected
+}
 
+internal readonly record struct CustomizePlusMutationResult(
+    CustomizePlusMutationDisposition Disposition,
+    Guid? ProfileId,
+    IpcConnectionState ConnectionState)
+{
+    public static CustomizePlusMutationResult Applied(Guid? profileId)
+    {
+        return new CustomizePlusMutationResult(CustomizePlusMutationDisposition.Applied, profileId,
+            IpcConnectionState.Available);
+    }
+
+    public static CustomizePlusMutationResult Unavailable(IpcConnectionState state)
+    {
+        return new CustomizePlusMutationResult(CustomizePlusMutationDisposition.Unavailable, null, state);
+    }
+
+    public static CustomizePlusMutationResult Rejected()
+    {
+        return new CustomizePlusMutationResult(CustomizePlusMutationDisposition.Rejected, null,
+            IpcConnectionState.Available);
+    }
+}
+
+public sealed class IpcCallerCustomize : IpcServiceBase, ICustomizePlusCharacterIpc
+{
     private readonly ICallGateSubscriber<(int, int)> _customizePlusApiVersion;
     private readonly ICallGateSubscriber<ushort, (int, Guid?)> _customizePlusGetActiveProfile;
     private readonly ICallGateSubscriber<Guid, (int, string?)> _customizePlusGetProfileById;
-    private readonly ICallGateSubscriber<ushort, Guid, object> _customizePlusOnScaleUpdate;
-    private readonly ICallGateSubscriber<ushort, int> _customizePlusRevertCharacter;
     private readonly ICallGateSubscriber<ushort, string, (int, Guid?)> _customizePlusSetBodyScaleToCharacter;
     private readonly ICallGateSubscriber<Guid, int> _customizePlusDeleteByUniqueId;
-    private readonly ILogger<IpcCallerCustomize> _logger;
     private readonly DalamudUtilService _dalamudUtil;
-    private readonly LightlessMediator _lightlessMediator;
 
     public IpcCallerCustomize(ILogger<IpcCallerCustomize> logger, IDalamudPluginInterface dalamudPluginInterface,
-        DalamudUtilService dalamudUtil, LightlessMediator lightlessMediator) : base(logger, lightlessMediator, dalamudPluginInterface, CustomizeDescriptor)
+        DalamudUtilService dalamudUtil, LightlessMediator lightlessMediator) : base(logger, lightlessMediator,
+        dalamudPluginInterface, new IpcServiceDescriptor("CustomizePlus", "Customize+", new Version(0, 0, 0, 0)))
     {
-        _customizePlusApiVersion = dalamudPluginInterface.GetIpcSubscriber<(int, int)>("CustomizePlus.General.GetApiVersion");
-        _customizePlusGetActiveProfile = dalamudPluginInterface.GetIpcSubscriber<ushort, (int, Guid?)>("CustomizePlus.Profile.GetActiveProfileIdOnCharacter");
-        _customizePlusGetProfileById = dalamudPluginInterface.GetIpcSubscriber<Guid, (int, string?)>("CustomizePlus.Profile.GetByUniqueId");
-        _customizePlusRevertCharacter = dalamudPluginInterface.GetIpcSubscriber<ushort, int>("CustomizePlus.Profile.DeleteTemporaryProfileOnCharacter");
-        _customizePlusSetBodyScaleToCharacter = dalamudPluginInterface.GetIpcSubscriber<ushort, string, (int, Guid?)>("CustomizePlus.Profile.SetTemporaryProfileOnCharacter");
-        _customizePlusOnScaleUpdate = dalamudPluginInterface.GetIpcSubscriber<ushort, Guid, object>("CustomizePlus.Profile.OnUpdate");
-        _customizePlusDeleteByUniqueId = dalamudPluginInterface.GetIpcSubscriber<Guid, int>("CustomizePlus.Profile.DeleteTemporaryProfileByUniqueId");
-
-        _customizePlusOnScaleUpdate.Subscribe(OnCustomizePlusScaleChange);
-        _logger = logger;
+        _customizePlusApiVersion =
+            dalamudPluginInterface.GetIpcSubscriber<(int, int)>("CustomizePlus.General.GetApiVersion");
+        _customizePlusGetActiveProfile = dalamudPluginInterface.GetIpcSubscriber<ushort, (int, Guid?)>(
+            "CustomizePlus.Profile.GetActiveProfileIdOnCharacter");
+        _customizePlusGetProfileById =
+            dalamudPluginInterface.GetIpcSubscriber<Guid, (int, string?)>("CustomizePlus.Profile.GetByUniqueId");
+        _customizePlusSetBodyScaleToCharacter = dalamudPluginInterface.GetIpcSubscriber<ushort, string, (int, Guid?)>(
+            "CustomizePlus.Profile.SetTemporaryProfileOnCharacter");
+        _customizePlusDeleteByUniqueId = dalamudPluginInterface.GetIpcSubscriber<Guid, int>(
+            "CustomizePlus.Profile.DeleteTemporaryProfileByUniqueId");
         _dalamudUtil = dalamudUtil;
-        _lightlessMediator = lightlessMediator;
+
+        SubscribeIpc(dalamudPluginInterface.GetIpcSubscriber<ushort, Guid, object>("CustomizePlus.Profile.OnUpdate"),
+            OnCustomizePlusScaleChange);
 
         CheckAPI();
     }
 
-    public async Task RevertAsync(nint character, CancellationToken cancellationToken = default)
+    public Task<Guid?> SetBodyScaleAsync(nint character, string scale)
     {
-        if (!APIAvailable) return;
-        await _dalamudUtil.RunOnFrameworkThread(
-            () => RevertOnFrameworkThread(character),
-            cancellationToken).ConfigureAwait(false);
+        return APIAvailable
+            ? _dalamudUtil.RunOnFrameworkThread(() => SetBodyScaleOnFrameworkThread(character, scale))
+            : Task.FromResult<Guid?>(null);
     }
 
-    public async Task<Guid?> SetBodyScaleAsync(nint character, string scale, CancellationToken cancellationToken = default)
+    public Task RevertByIdAsync(Guid? profileId, CancellationToken cancellationToken = default)
     {
-        if (!APIAvailable) return null;
-        return await _dalamudUtil.RunOnFrameworkThread(
-            () => SetBodyScaleOnFrameworkThread(character, scale),
-            cancellationToken).ConfigureAwait(false);
+        return TryRevertByIdAsync(profileId, cancellationToken);
     }
 
-    public async Task RevertByIdAsync(Guid? profileId, CancellationToken cancellationToken = default)
+    private Task<bool> TryRevertByIdAsync(Guid? profileId, CancellationToken cancellationToken = default)
     {
-        if (!APIAvailable || profileId == null) return;
-
-        await _dalamudUtil.RunOnFrameworkThread(
-            () => RevertByIdOnFrameworkThread(profileId.Value),
-            cancellationToken).ConfigureAwait(false);
+        return APIAvailable && profileId is { } id
+            ? _dalamudUtil.RunOnFrameworkThread(() => TryRevertByIdOnFrameworkThread(id), cancellationToken)
+            : Task.FromResult(false);
     }
 
-    internal Guid? ApplyOrRevertOnFrameworkThread(nint character, string? scale, Guid? currentProfileId)
+    CustomizePlusMutationResult ICustomizePlusCharacterIpc.ReconcileOnFrameworkThread(int objectIndex, string scale,
+        Guid? currentProfileId)
     {
-        if (!APIAvailable) return null;
-
-        if (!string.IsNullOrEmpty(scale))
-            return SetBodyScaleOnFrameworkThread(character, scale);
-
-        if (currentProfileId.HasValue)
-            RevertByIdOnFrameworkThread(currentProfileId.Value);
-
-        return null;
-    }
-
-    internal void RevertOnFrameworkThread(nint character)
-    {
-        if (!APIAvailable) return;
-
-        if (!IpcTargetResolver.TryGetCharacter(_dalamudUtil, character, out var chara))
-            return;
-
-        _logger.LogTrace("CustomizePlus reverting for {chara}", chara.Address.ToString("X"));
-        _customizePlusRevertCharacter!.InvokeFunc(chara.ObjectIndex);
-    }
-
-    internal Guid? SetBodyScaleOnFrameworkThread(nint character, string scale)
-    {
-        if (!APIAvailable) return null;
-
-        if (!IpcTargetResolver.TryGetCharacter(_dalamudUtil, character, out var chara))
-            return null;
-
-        string decodedScale = Encoding.UTF8.GetString(Convert.FromBase64String(scale));
-        _logger.LogTrace("CustomizePlus applying for {chara}", chara.Address.ToString("X"));
-        if (scale.IsNullOrEmpty())
+        var connectionState = State;
+        if (connectionState != IpcConnectionState.Available)
         {
-            _customizePlusRevertCharacter!.InvokeFunc(chara.ObjectIndex);
-            return null;
-        }
-
-        var result = _customizePlusSetBodyScaleToCharacter!.InvokeFunc(chara.ObjectIndex, decodedScale);
-        return result.Item2;
-    }
-
-    internal void RevertByIdOnFrameworkThread(Guid profileId)
-    {
-        if (!APIAvailable) return;
-
-        _dalamudUtil.EnsureIsOnFramework();
-        _ = _customizePlusDeleteByUniqueId.InvokeFunc(profileId);
-    }
-
-    public async Task<string?> GetScaleAsync(nint character)
-    {
-        if (!APIAvailable) return null;
-        var scale = await _dalamudUtil.RunOnFrameworkThread(() =>
-        {
-            if (!IpcTargetResolver.TryGetCharacter(_dalamudUtil, character, out var chara))
-                return string.Empty;
-
-            var res = _customizePlusGetActiveProfile.InvokeFunc(chara.ObjectIndex);
-            _logger.LogTrace("CustomizePlus GetActiveProfile returned {err}", res.Item1);
-            if (res.Item1 != 0 || res.Item2 == null) return string.Empty;
-            return _customizePlusGetProfileById.InvokeFunc(res.Item2.Value).Item2;
-        }).ConfigureAwait(false);
-        if (string.IsNullOrEmpty(scale)) return string.Empty;
-        return Convert.ToBase64String(Encoding.UTF8.GetBytes(scale));
-    }
-
-    protected override IpcConnectionState EvaluateState()
-    {
-        var state = base.EvaluateState();
-        if (state != IpcConnectionState.Available)
-        {
-            return state;
+            return CustomizePlusMutationResult.Unavailable(connectionState);
         }
 
         try
         {
-            var version = _customizePlusApiVersion.InvokeFunc();
-            return version.Item1 == 6 && version.Item2 >= 0
-                ? IpcConnectionState.Available
-                : IpcConnectionState.VersionMismatch;
+            if (!string.IsNullOrEmpty(scale))
+            {
+                return TrySetBodyScaleForObjectIndexOnFrameworkThread(objectIndex, scale);
+            }
+
+            if (currentProfileId.HasValue && !TryRevertByIdOnFrameworkThread(currentProfileId.Value))
+            {
+                return CustomizePlusMutationResult.Rejected();
+            }
+
+            return CustomizePlusMutationResult.Applied(null);
         }
         catch (Exception ex)
         {
-            Logger.LogDebug(ex, "Failed to query Customize+ API version");
-            return IpcConnectionState.Error;
+            Logger.LogWarning(ex, "Customize+ rejected temporary profile reconciliation");
+            return CustomizePlusMutationResult.Rejected();
         }
     }
 
-    private void OnCustomizePlusScaleChange(ushort c, Guid g)
+    private Guid? SetBodyScaleOnFrameworkThread(nint character, string scale)
     {
-        _lightlessMediator.Publish(new CustomizePlusMessage(
-            _dalamudUtil.TryGetCharacterAddressByObjectIndex(c, out var address) ? address : null));
-    }
-
-    protected override void Dispose(bool disposing)
-    {
-        base.Dispose(disposing);
-        if (!disposing)
+        if (!APIAvailable || !IpcTargetResolver.TryGetCharacter(_dalamudUtil, character, out var chara))
         {
-            return;
+            return null;
         }
 
-        _customizePlusOnScaleUpdate.Unsubscribe(OnCustomizePlusScaleChange);
+        var result = TrySetBodyScaleForObjectIndexOnFrameworkThread(chara.ObjectIndex, scale);
+        return result.Disposition == CustomizePlusMutationDisposition.Applied ? result.ProfileId : null;
+    }
+
+    private CustomizePlusMutationResult TrySetBodyScaleForObjectIndexOnFrameworkThread(int objectIndex, string scale)
+    {
+        _dalamudUtil.EnsureIsOnFramework();
+        var decodedScale = Encoding.UTF8.GetString(Convert.FromBase64String(scale));
+        Logger.LogTrace("CustomizePlus applying for object index {objectIndex}", objectIndex);
+        var result = _customizePlusSetBodyScaleToCharacter.InvokeFunc((ushort)objectIndex, decodedScale);
+        if (result.Item1 != (int)CustomizePlusIpcError.Success || result.Item2 is null)
+        {
+            Logger.LogWarning(
+                "Customize+ rejected temporary profile apply for object index {objectIndex}: error {error}, profile ID present: {hasProfileId}",
+                objectIndex, result.Item1, result.Item2.HasValue);
+            return CustomizePlusMutationResult.Rejected();
+        }
+
+        return CustomizePlusMutationResult.Applied(result.Item2.Value);
+    }
+
+    private bool TryRevertByIdOnFrameworkThread(Guid profileId)
+    {
+        if (!APIAvailable)
+        {
+            return false;
+        }
+
+        _dalamudUtil.EnsureIsOnFramework();
+        var result = _customizePlusDeleteByUniqueId.InvokeFunc(profileId);
+        return result is (int)CustomizePlusIpcError.Success or (int)CustomizePlusIpcError.ProfileNotFound;
+    }
+
+    ValueTask<string> ICustomizePlusCharacterIpc.CaptureScaleAsync(nint character, CancellationToken cancellationToken)
+    {
+        return new ValueTask<string>(CaptureAuthoritativeAsync(async () =>
+            {
+                var scale = await _dalamudUtil.RunOnFrameworkThread(() =>
+                    {
+                        if (!IpcTargetResolver.TryGetCharacter(_dalamudUtil, character, out var chara))
+                        {
+                            throw new InvalidOperationException("Customize+ capture target is no longer available.");
+                        }
+
+                        var res = _customizePlusGetActiveProfile.InvokeFunc(chara.ObjectIndex);
+                        Logger.LogTrace("CustomizePlus GetActiveProfile returned {err}", res.Item1);
+                        if (res.Item1 == (int)CustomizePlusIpcError.ProfileNotFound)
+                        {
+                            return string.Empty;
+                        }
+
+                        if (res.Item1 != (int)CustomizePlusIpcError.Success || res.Item2 is null)
+                        {
+                            throw new InvalidOperationException(
+                                $"Customize+ could not capture object index {chara.ObjectIndex}: error {res.Item1}.");
+                        }
+
+                        var profile = _customizePlusGetProfileById.InvokeFunc(res.Item2.Value);
+                        return profile.Item1 switch
+                        {
+                            (int)CustomizePlusIpcError.Success when profile.Item2 is { Length: > 0 } data => data,
+                            (int)CustomizePlusIpcError.Success => throw new InvalidOperationException(
+                                $"Customize+ returned no data for active profile {res.Item2.Value}."),
+                            _ => throw new InvalidOperationException(
+                                $"Customize+ could not read active profile {res.Item2.Value}: error {profile.Item1}.")
+                        };
+                    })
+                    .ConfigureAwait(false);
+
+                return Convert.ToBase64String(Encoding.UTF8.GetBytes(scale));
+            })
+            .WaitAsync(cancellationToken));
+    }
+
+    private enum CustomizePlusIpcError
+    {
+        Success = 0,
+        ProfileNotFound = 3
+    }
+
+    protected override IpcConnectionState EvaluateState()
+    {
+        return EvaluateAvailableState(() =>
+        {
+            var version = _customizePlusApiVersion.InvokeFunc();
+            return version is { Item1: 6, Item2: >= 0 } ? IpcConnectionState.Available : IpcConnectionState.VersionMismatch;
+        });
+    }
+
+    protected override void OnConnectionStateChanged(IpcConnectionState previous, IpcConnectionState current)
+    {
+        base.OnConnectionStateChanged(previous, current);
+        if (current == IpcConnectionState.Available)
+        {
+            Mediator.Publish(new CharacterIntegrationReadyMessage(PairChangeType.CustomizePlus));
+        }
+        else if (CharacterIntegrationIpcState.IsMissingOrDisabled(current))
+        {
+            Mediator.Publish(new CharacterIntegrationDisabledMessage(PairChangeType.CustomizePlus));
+        }
+    }
+
+    private void OnCustomizePlusScaleChange(ushort c, Guid _)
+    {
+        Mediator.Publish(new CustomizePlusMessage(_dalamudUtil.TryGetCharacterAddressByObjectIndex(c, out var address)
+            ? address
+            : null));
+    }
+
+    ValueTask<bool> ICustomizePlusCharacterIpc.TryRevertByIdAsync(Guid profileId)
+    {
+        return new ValueTask<bool>(TryRevertByIdAsync(profileId));
     }
 }

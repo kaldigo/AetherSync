@@ -58,7 +58,7 @@ public sealed class LightFinderSyncshellCardRenderer
         Vector2 bodyMin = new(min.X, min.Y + (34f * scale));
         ImDrawListPtr draw = ImGui.GetWindowDrawList();
         SyncshellCardData card = _cache.Get(entry.Shell.Group);
-        IDalamudTextureWrap? profileTexture = _imageAssets.GetTexture(card.Source.ProfileImage);
+        IDalamudTextureWrap? profileTexture = _imageAssets.GetTexture(card.Source.AvatarImage);
         IDalamudTextureWrap? bannerTexture = _imageAssets.GetTexture(card.Source.BannerImage);
         SyncshellCardPalette palette = card.GetPalette(GetPaletteTheme());
         Vector4 background = card.Background with { W = 0.90f };

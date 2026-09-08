@@ -21,6 +21,7 @@ using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Services;
 using LightlessSync.UI.Style;
 using LightlessSync.UI.Tags;
+using LightlessSync.UI.Components;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI;
 using Microsoft.Extensions.Logging;
@@ -37,16 +38,25 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
     private readonly CommunityBoardManager _manager;
     private readonly ImageAssetService _imageAssets;
     private readonly PairUiService _pairUiService;
+    private readonly DalamudUtilService _dalamudUtilService;
     private readonly IpcCallerLifestream _lifestreamIpc;
     private readonly AnimatedHeader _animatedHeader = new();
 
+    private readonly bool _isPreview;
+
     private PostingDto _posting;
+    private ImageAsset? _imageOverride;
+    private ImageAsset? _bannerOverride;
     private string _passwordInput = string.Empty;
     private string _joinError = string.Empty;
+    private string _pendingJoinPassword = string.Empty;
+    private GroupJoinInfoDto? _pendingJoinInfo;
     private bool _isJoining;
     private bool _isDeleting;
     private bool _confirmDeleteOpen;
     private bool _passwordPromptOpen;
+    private bool _shouldOpenJoinPrompt;
+    private bool _subscribeToIntonerLayout;
 
     private string? _pendingLinkUrl;
     private bool _linkPromptOpen;
@@ -71,12 +81,14 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         CommunityBoardManager manager,
         ImageAssetService imageAssets,
         PairUiService pairUiService,
+        DalamudUtilService dalamudUtilService,
         IpcCallerLifestream lifestreamIpc,
         PostingDto posting,
+        bool isPreview,
+        ImageAsset? imageOverride,
+        ImageAsset? bannerOverride,
         PerformanceCollectorService performanceCollectorService)
-        : base(logger, mediator,
-            $"Posting: {TrimTitle(posting.Title)}##LightlessSyncPostingDetail{posting.Guid:N}",
-            performanceCollectorService)
+        : base(logger, mediator, BuildWindowName(posting, isPreview), performanceCollectorService)
     {
         _apiController = apiController;
         _uiSharedService = uiSharedService;
@@ -84,8 +96,12 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         _manager = manager;
         _imageAssets = imageAssets;
         _pairUiService = pairUiService;
+        _dalamudUtilService = dalamudUtilService;
         _lifestreamIpc = lifestreamIpc;
         _posting = posting;
+        _isPreview = isPreview;
+        _imageOverride = imageOverride;
+        _bannerOverride = bannerOverride;
 
         _animatedHeader.Height = 90f;
         _animatedHeader.EnableBottomGradient = true;
@@ -102,18 +118,38 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         Mediator.Subscribe<DisconnectedMessage>(this, _ => IsOpen = false);
         Mediator.Subscribe<CommunityBoardUpdatedMessage>(this, _ =>
         {
+            if (_isPreview)
+                return;
+
             var updated = _manager.FindByGuid(_posting.Guid);
             if (updated != null)
                 _posting = updated;
         });
         Mediator.Subscribe<ClosePostingDetailMessage>(this, msg =>
         {
-            if (msg.PostingGuid == _posting.Guid)
+            if (msg.PostingGuid == _posting.Guid && msg.Preview == _isPreview)
                 IsOpen = false;
         });
     }
 
     public Guid PostingGuid => _posting.Guid;
+
+    public bool IsPreview => _isPreview;
+
+    public void UpdatePreview(PostingDto posting, ImageAsset? imageOverride, ImageAsset? bannerOverride)
+    {
+        if (!_isPreview)
+            return;
+
+        _posting = posting;
+        _imageOverride = imageOverride;
+        _bannerOverride = bannerOverride;
+    }
+
+    private static string BuildWindowName(PostingDto posting, bool isPreview)
+        => isPreview
+            ? $"Posting preview##LightlessSyncPostingPreview{posting.Guid:N}"
+            : $"Posting: {TrimTitle(posting.Title)}##LightlessSyncPostingDetail{posting.Guid:N}";
 
     public override void OnClose()
     {
@@ -127,8 +163,8 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
 
     protected override void DrawInternal()
     {
-        IDalamudTextureWrap? texture = _imageAssets.GetTexture(_manager.GetImage(_posting));
-        IDalamudTextureWrap? bannerTexture = _imageAssets.GetTexture(_manager.GetBanner(_posting));
+        IDalamudTextureWrap? texture = _imageAssets.GetTexture(_imageOverride ?? _manager.GetImage(_posting));
+        IDalamudTextureWrap? bannerTexture = _imageAssets.GetTexture(_bannerOverride ?? _manager.GetBanner(_posting));
 
         var contentWidth = ImGui.GetContentRegionAvail().X;
         if (bannerTexture != null)
@@ -201,6 +237,13 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
             _shouldOpenTeleportWarn = false;
             _teleportWarnOpen = true;
             ImGui.OpenPopup("##posting_teleport_warn");
+        }
+
+        if (_shouldOpenJoinPrompt)
+        {
+            _shouldOpenJoinPrompt = false;
+            _passwordPromptOpen = true;
+            ImGui.OpenPopup("##posting_join_pw");
         }
 
         DrawDeleteConfirmPopup();
@@ -460,7 +503,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
 
     private bool CanTeleport(PostingLocationDto loc)
     {
-        if (!_lifestreamIpc.APIAvailable) return false;
+        if (_isPreview || !_lifestreamIpc.APIAvailable) return false;
         return loc.Type switch
         {
             0 => BuildHousingAddress(loc) != null,
@@ -753,7 +796,11 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
             ImGui.Separator();
             ImGuiHelpers.ScaledDummy(12f);
 
-            if (IsOwn)
+            if (_isPreview)
+            {
+                DrawPreviewNotice();
+            }
+            else if (IsOwn)
             {
                 DrawOwnerActions();
             }
@@ -765,6 +812,17 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         finally
         {
             ImGui.Unindent(inset);
+        }
+    }
+
+    private static void DrawPreviewNotice()
+    {
+        const string notice = "Preview of your posting as others will open it. Actions are hidden while previewing.";
+        using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, 0.55f))
+        {
+            var size = ImGui.CalcTextSize(notice);
+            ImGui.SetCursorPosX(MathF.Max(0f, ImGui.GetCursorPosX() + ((ImGui.GetContentRegionAvail().X - size.X) * 0.5f)));
+            ImGui.TextUnformatted(notice);
         }
     }
 
@@ -961,6 +1019,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
                     {
                         _joinError = string.Empty;
                         _passwordInput = string.Empty;
+                        ClearPendingJoin();
                         if (_posting.GroupHasPassword)
                         {
                             _passwordPromptOpen = true;
@@ -1041,11 +1100,27 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
             ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoTitleBar);
         if (!popup) return;
 
-        ImGui.TextUnformatted(_posting.HasTempGroup
-            ? "This posting uses a temporary syncshell."
-            : "Enter the syncshell password to join.");
-        ImGui.SetNextItemWidth(280f * ImGuiHelpers.GlobalScale);
-        ImGui.InputTextWithHint("##posting_pw", "Leave empty if none", ref _passwordInput, 64, ImGuiInputTextFlags.Password);
+        if (_pendingJoinInfo?.IntonerLayoutSummary is { } layout)
+        {
+            SyncshellJoinConfirmation.DrawIntonerLayoutSummary(
+                _uiSharedService,
+                layout,
+                ref _subscribeToIntonerLayout,
+                _dalamudUtilService.TerritoryData.Value);
+        }
+        else
+        {
+            ImGui.TextUnformatted(_posting.HasTempGroup
+                ? "This posting uses a temporary syncshell."
+                : "Enter the syncshell password to continue.");
+            ImGui.SetNextItemWidth(280f * ImGuiHelpers.GlobalScale);
+            ImGui.InputTextWithHint(
+                "##posting_pw",
+                "Leave empty if none",
+                ref _passwordInput,
+                64,
+                ImGuiInputTextFlags.Password);
+        }
 
         if (!string.IsNullOrEmpty(_joinError))
         {
@@ -1057,9 +1132,12 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
 
         using (ImRaii.Disabled(_isJoining))
         {
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.SignInAlt, _isJoining ? "Joining…" : "Join"))
+            var action = _pendingJoinInfo is null ? "Continue" : "Join";
+            if (_uiSharedService.IconTextButton(
+                    FontAwesomeIcon.SignInAlt,
+                    _isJoining ? "Joining…" : action))
             {
-                _ = ExecuteJoinAsync(_passwordInput);
+                _ = ExecuteJoinAsync(_pendingJoinInfo is null ? _passwordInput : _pendingJoinPassword);
             }
         }
         ImGui.SameLine();
@@ -1067,6 +1145,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         {
             ImGui.CloseCurrentPopup();
             _passwordPromptOpen = false;
+            ClearPendingJoin();
         }
     }
 
@@ -1118,13 +1197,26 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
                 return;
             }
 
-            var info = await _apiController.GroupJoin(
-                new GroupPasswordDto(new GroupData(_posting.GroupGID), password)).ConfigureAwait(false);
-
-            if (info is not { Success: true })
+            var info = _pendingJoinInfo;
+            if (info is null)
             {
-                _joinError = "Could not join. Check the password and try again.";
-                return;
+                info = await _apiController.GroupJoin(
+                    new GroupPasswordDto(new GroupData(_posting.GroupGID), password)).ConfigureAwait(false);
+
+                if (info is not { Success: true })
+                {
+                    _joinError = "Could not join. Check the password and try again.";
+                    return;
+                }
+
+                if (info.IntonerLayoutSummary is not null)
+                {
+                    _pendingJoinInfo = info;
+                    _pendingJoinPassword = password;
+                    _subscribeToIntonerLayout = false;
+                    _shouldOpenJoinPrompt = true;
+                    return;
+                }
             }
 
             var defaults = _apiController.DefaultPermissions!;
@@ -1133,9 +1225,20 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
             perms.SetDisableAnimations(defaults.DisableGroupAnimations);
             perms.SetDisableVFX(defaults.DisableGroupVFX);
 
-            await _apiController.GroupJoinFinalize(new GroupJoinDto(info.Group, password, perms)).ConfigureAwait(false);
+            var joined = await _apiController.GroupJoinFinalize(
+                new GroupJoinDto(info.Group, password, perms)
+                {
+                    SubscribeToIntonerLayout = _subscribeToIntonerLayout,
+                }).ConfigureAwait(false);
+            if (!joined)
+            {
+                _joinError = "The syncshell changed before the join completed. Please try again.";
+                ClearPendingJoin();
+                return;
+            }
 
             _passwordPromptOpen = false;
+            ClearPendingJoin();
             ImGui.CloseCurrentPopup();
 
             var label = string.IsNullOrEmpty(info.Group.AliasOrGID) ? "the syncshell" : info.Group.AliasOrGID;
@@ -1149,10 +1252,18 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         {
             _logger.LogError(ex, "Failed joining group from posting {guid}", _posting.Guid);
             _joinError = "Something went wrong. Please try again.";
+            ClearPendingJoin();
         }
         finally
         {
             _isJoining = false;
         }
+    }
+
+    private void ClearPendingJoin()
+    {
+        _pendingJoinInfo = null;
+        _pendingJoinPassword = string.Empty;
+        _subscribeToIntonerLayout = false;
     }
 }

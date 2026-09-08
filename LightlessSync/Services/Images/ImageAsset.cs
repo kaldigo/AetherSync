@@ -1,3 +1,6 @@
+using LightlessSync.API.Dto.Profile;
+using LightlessSync.WebAPI.SignalR;
+
 namespace LightlessSync.Services.Images;
 
 /// <summary> identifies an image managed by <see cref="ImageAssetService"/> </summary>
@@ -13,6 +16,17 @@ public readonly record struct ImageAssetLimits(int MaxBytes, int MaxWidth, int M
     public static ImageAssetLimits Default { get; } = new(2 * 1024 * 1024, 2048, 2048);
     public static ImageAssetLimits Thumbnail { get; } = new(2 * 1024 * 1024, 512, 512);
     public static ImageAssetLimits Banner { get; } = new(2 * 1024 * 1024, 840, 260);
+    public static ImageAssetLimits Portrait { get; } = new(2000 * 1024, 512, 768);
+    public static ImageAssetLimits PortraitFrame { get; } = new(2000 * 1024, 512, 768);
+    public static ImageAssetLimits QuickProfileFrame { get; } = new(2000 * 1024, 784, 1184);
+
+    public static ImageAssetLimits ForProfileFrame(ProfileFrameKind kind)
+        => kind switch
+        {
+            ProfileFrameKind.Portrait => PortraitFrame,
+            ProfileFrameKind.QuickProfile => QuickProfileFrame,
+            _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "Unsupported profile frame kind"),
+        };
 
     internal void Validate()
     {
@@ -23,19 +37,22 @@ public readonly record struct ImageAssetLimits(int MaxBytes, int MaxWidth, int M
 
 internal sealed record ImageAssetSource(
     Uri? Uri,
-    bool Authenticate,
+    ApiConnectionSession? Session,
     ImageAsset Fallback,
     ImageAssetLimits Limits,
     Func<byte[]>? LoadBytes,
     bool IsPinned)
 {
     public static ImageAssetSource Embedded(Func<byte[]> loadBytes)
-        => new(null, false, ImageAsset.Empty, ImageAssetLimits.Default, loadBytes, true);
+        => new(null, null, ImageAsset.Empty, ImageAssetLimits.Default, loadBytes, true);
+
+    public static ImageAssetSource InMemory(Func<byte[]> loadBytes, ImageAssetLimits limits)
+        => new(null, null, ImageAsset.Empty, limits, loadBytes, false);
 
     public static ImageAssetSource Remote(
         Uri uri,
-        bool authenticate,
+        ApiConnectionSession? session,
         ImageAsset fallback,
         ImageAssetLimits limits)
-        => new(uri, authenticate, fallback, limits, null, false);
+        => new(uri, session, fallback, limits, null, false);
 }

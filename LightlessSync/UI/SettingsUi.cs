@@ -14,6 +14,7 @@ using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Events;
+using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.PairProcessing;
 using LightlessSync.Services.ServerConfiguration;
@@ -196,6 +197,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
 
     private bool _wasOpen = false;
 
+    private readonly RuntimeScopeWorkTracker _workTracker = new();
     private readonly SettingsContext _settingsContext;
     private readonly GeneralSettingsTab _generalTab;
     private readonly NotificationsSettingsTab _notificationsTab;
@@ -227,11 +229,13 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         IpcManager ipcManager, CacheMonitor cacheMonitor,
         ITextureProvider textureProvider,
         DalamudUtilService dalamudUtilService, HttpClient httpClient,
+        EstateBroadcastCoordinator estateBroadcastCoordinator,
+        LightFinderSyncshellService lightFinderSyncshellService,
         NameplateService nameplateService,
         ActorObjectService actorObjectService,
-        ILocalCharacterDataSnapshotProvider localCharacterDataSnapshotProvider,
-        XivDataAnalyzer xivDataAnalyzer,
-        OAuth2StatusPanel oauthStatusPanel) : base(logger, mediator, "Lightless Settings",
+        ILocalCharacterDataSnapshotProvider localCharacterDataSnapshotProvider, XivDataAnalyzer xivDataAnalyzer,
+        OAuth2StatusPanel oauthStatusPanel, ShutdownParticipants shutdownParticipants) : base(logger, mediator,
+        "Lightless Settings",
         performanceCollector)
     {
         _configService = configService;
@@ -270,6 +274,8 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
             PluginInterface = pluginInterface,
             CacheMonitor = cacheMonitor,
             DalamudUtilService = dalamudUtilService,
+            EstateBroadcastCoordinator = estateBroadcastCoordinator,
+            LightFinderSyncshellService = lightFinderSyncshellService,
             HttpClient = httpClient,
             NameplateService = nameplateService,
             ActorObjectService = actorObjectService,
@@ -282,9 +288,9 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
 
         _generalTab = new GeneralSettingsTab(_settingsContext);
         _notificationsTab = new NotificationsSettingsTab(_settingsContext);
-        _storageTab = new StorageSettingsTab(_settingsContext);
+        _storageTab = new StorageSettingsTab(_settingsContext, _workTracker);
         _transfersTab = new TransfersSettingsTab(_settingsContext);
-        _diagnosticsTab = new DiagnosticsSettingsTab(_settingsContext);
+        _diagnosticsTab = new DiagnosticsSettingsTab(_settingsContext, _workTracker);
         _debugTab = new DebugSettingsTab(_settingsContext);
         _performanceTab = new PerformanceSettingsTab(_settingsContext);
         _serviceTab = new ServiceSettingsTab(_settingsContext, oauthStatusPanel);
@@ -293,7 +299,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         WindowBuilder.For(this)
             .AllowPinning(true)
             .AllowClickthrough(false)
-            .SetSizeConstraints(new Vector2(1520f, 900f), new Vector2(1800f, 1200f))
+            .SetSizeConstraints(new Vector2(1200f, 800f), new Vector2(1800f, 1200f))
             .AddTitleBarButton(FontAwesomeIcon.FileAlt, "View Update Notes", () => Mediator.Publish(new UiToggleMessage(typeof(UpdateNotesUi))))
             .Apply();
 
@@ -339,13 +345,13 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
 
             _currentDownloads.TryRemove(msg.DownloadKey, out _);
         });
+        shutdownParticipants.Register(_workTracker.ShutdownAsync);
     }
 
     public override void OnOpen()
     {
         _uiShared.ResetOAuthTasksState();
         _transfersTab.OnOpen();
-        _diagnosticsTab.OnOpen();
     }
 
     public override void OnClose()
@@ -627,7 +633,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
             {
                 using var infoCalloutScope = InfoCalloutScope.Push();
                 using var settingsPageChromeScope = SettingsPageChromeScope.Push();
-                using var settingsCardScope = SettingsCardScope.Push();
+                using var settingsCardScope = SettingsCardScope.Push(_uiShared.SettingsRowTitleFont);
                 using var settingsActionButtonScope = SettingsActionButtonScope.Push();
                 using var settingsComboScope = SettingsComboScope.Push();
                 using var settingsSliderScope = SettingsSliderScope.Push();
@@ -872,15 +878,20 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         ];
 
     private SettingsPluginStatus[] BuildOptionalPluginStatuses()
-        =>
+    {
+        var intoner = _ipcManager.FindService("Intoner");
+        return
         [
             new("SimpleHeels", _ipcManager.Heels.APIAvailable, BuildPluginTooltip("SimpleHeels", _ipcManager.Heels.APIAvailable, _ipcManager.Heels.State.ToString())),
             new("Customize+", _ipcManager.CustomizePlus.APIAvailable, BuildPluginTooltip("Customize+", _ipcManager.CustomizePlus.APIAvailable, _ipcManager.CustomizePlus.State.ToString())),
             new("Honorific", _ipcManager.Honorific.APIAvailable, BuildPluginTooltip("Honorific", _ipcManager.Honorific.APIAvailable, _ipcManager.Honorific.State.ToString())),
             new("Moodles", _ipcManager.Moodles.APIAvailable, BuildPluginTooltip("Moodles", _ipcManager.Moodles.APIAvailable, _ipcManager.Moodles.State.ToString())),
             new("PetNicknames", _ipcManager.PetNames.APIAvailable, BuildPluginTooltip("PetNicknames", _ipcManager.PetNames.APIAvailable, _ipcManager.PetNames.State.ToString())),
+            new("Pulsar", _ipcManager.Pulsar.APIAvailable, BuildPluginTooltip("Pulsar", _ipcManager.Pulsar.APIAvailable, _ipcManager.Pulsar.State.ToString())),
             new("Brio", _ipcManager.Brio.APIAvailable, BuildPluginTooltip("Brio", _ipcManager.Brio.APIAvailable, _ipcManager.Brio.State.ToString())),
+            new("Intoner", intoner?.APIAvailable == true, BuildPluginTooltip("Intoner", intoner?.APIAvailable == true, intoner?.State.ToString() ?? "Not registered")),
         ];
+    }
 
     private static string BuildPluginTooltip(string pluginName, bool isAvailable, string ipcState)
     {
@@ -1156,14 +1167,26 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing)
+        if (!disposing)
         {
+            base.Dispose(disposing);
+            return;
+        }
+
+        try
+        {
+            _workTracker.Dispose();
+        }
+        finally
+        {
+            _storageTab.Dispose();
+            _diagnosticsTab.Dispose();
             _sidebarDotBackdropRenderer.Dispose();
             _infoColumnDotBackdropRenderer.Dispose();
             _settingsMainDotBackdropRenderer.Dispose();
             _optimizationSettingsPanel.Dispose();
+            base.Dispose(disposing);
         }
-        base.Dispose(disposing);
     }
 
     private void UiSharedService_GposeEnd()

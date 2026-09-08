@@ -5,6 +5,8 @@ using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.FileCache;
 using LightlessSync.UI.FreyjaUI;
+using LightlessSync.Utils;
+using LightlessSync.WebAPI.Files;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 using System.Globalization;
@@ -14,7 +16,7 @@ using System.Text.Json;
 
 namespace LightlessSync.UI.Settings.Tabs;
 
-public sealed class DiagnosticsSettingsTab
+internal sealed class DiagnosticsSettingsTab : IDisposable
 {
     private static readonly string[] _sectionOrder =
     [
@@ -24,22 +26,15 @@ public sealed class DiagnosticsSettingsTab
         "Network Operations",
     ];
 
-    private static readonly InfoCalloutStyle _settingsCardInfoCalloutStyle = new()
-    {
-        TopSpacing = 0f,
-        BottomSpacing = 0f,
-        PaddingX = 14f,
-        PaddingY = 12f,
-    };
-
     private readonly SettingsContext _ctx;
     private readonly IProgress<(int, int, FileCacheEntity)> _diagValidationProgress;
+    private readonly RuntimeScopeWorkTracker _workTracker;
 
     private CancellationTokenSource? _diagValidationCts;
     private Task<List<FileCacheManager.ValidationFailure>>? _diagValidationTask;
     private (int, int, FileCacheEntity) _diagCurrentProgress;
     private bool _diagReadClearCache = false;
-    private Task<List<string>?>? _diagDownloadServersTask = null;
+    private Task<FileTransferServerList?>? _diagDownloadServersTask = null;
     private Task<List<string>?>? _diagSpeedTestTask = null;
     private CancellationTokenSource? _diagSpeedTestCts;
     private Task<string?>? _diagnosticsReportTask = null;
@@ -48,9 +43,10 @@ public sealed class DiagnosticsSettingsTab
     private string? _doctorResult = null;
     private string? _doctorStatus = null;
 
-    public DiagnosticsSettingsTab(SettingsContext ctx)
+    public DiagnosticsSettingsTab(SettingsContext ctx, RuntimeScopeWorkTracker workTracker)
     {
         _ctx = ctx;
+        _workTracker = workTracker;
         _diagValidationProgress = new Progress<(int, int, FileCacheEntity)>(v => _diagCurrentProgress = v);
     }
 
@@ -114,18 +110,16 @@ public sealed class DiagnosticsSettingsTab
     }
 
 
-    public void OnOpen()
-    {
-        _diagSpeedTestCts = new();
-    }
-
     public void OnClose()
     {
         _diagDownloadServersTask = null;
-        _diagSpeedTestTask = null;
         _diagSpeedTestCts?.Cancel();
-        _diagSpeedTestCts?.Dispose();
-        _diagSpeedTestCts = null;
+    }
+
+    public void Dispose()
+    {
+        Interlocked.Exchange(ref _diagValidationCts, null)?.Dispose();
+        Interlocked.Exchange(ref _diagSpeedTestCts, null)?.Dispose();
     }
 
     public void Draw(ref string lastTab, string? unifiedSection = null)
@@ -192,12 +186,12 @@ public sealed class DiagnosticsSettingsTab
         var accent = UIColors.Get("LightlessPurple");
 
         var reportLayout = BeginSettingsCard("Diagnostics Report");
-        DrawDiagnosticsReport(reportLayout.ContentStartX);
+        DrawDiagnosticsReport(reportLayout.ContentStartX, reportLayout.ContentWidth);
         EndSettingsCard("Diagnostics Report", accent, reportLayout);
 
         var doctorLayout = BeginSettingsCard("Doctor Diag");
         SetCardContentStart(doctorLayout.ContentStartX);
-        DrawDoctorDiag(doctorLayout.ContentStartX);
+        DrawDoctorDiag(doctorLayout.ContentStartX, doctorLayout.ContentWidth);
         EndSettingsCard("Doctor Diag", accent, doctorLayout);
     }
 
@@ -208,9 +202,8 @@ public sealed class DiagnosticsSettingsTab
         var validationStyle = new SettingsCardStyle
         {
             BackgroundColor = new Vector4(0.12f, 0.11f, 0.06f, 0.97f),
-            HeaderBackgroundColor = new Vector4(0.38f, 0.32f, 0.10f, 0.98f),
             BorderColor = new Vector4(0.92f, 0.85f, 0.35f, 1.0f),
-            HeaderDividerColor = new Vector4(0.72f, 0.65f, 0.25f, 1.0f),
+            BodyThemeBlend = 0f,
         };
         var vLayout = BeginSettingsCard(validationTitle, validationStyle);
         SetCardContentStart(vLayout.ContentStartX);
@@ -222,13 +215,9 @@ public sealed class DiagnosticsSettingsTab
         var clearingStyle = new SettingsCardStyle
         {
             BackgroundColor = new Vector4(0.13f, 0.07f, 0.08f, 0.97f),
-            HeaderBackgroundColor = new Vector4(0.42f, 0.10f, 0.13f, 0.98f),
             BorderColor = new Vector4(0.92f, 0.31f, 0.34f, 1.0f),
-            HeaderDividerColor = new Vector4(0.76f, 0.24f, 0.26f, 1.0f),
             BodyThemeBlend = 0f,
-            HeaderThemeBlend = 0f,
             BorderAlpha = 0.52f,
-            HeaderDividerAlpha = 0.36f,
         };
         var cLayout = BeginSettingsCard(clearingTitle, clearingStyle);
         SetCardContentStart(cLayout.ContentStartX);
@@ -243,9 +232,8 @@ public sealed class DiagnosticsSettingsTab
         var style = new SettingsCardStyle
         {
             BackgroundColor = new Vector4(0.07f, 0.13f, 0.08f, 0.97f),
-            HeaderBackgroundColor = new Vector4(0.10f, 0.38f, 0.15f, 0.98f),
             BorderColor = new Vector4(0.35f, 0.92f, 0.45f, 1.0f),
-            HeaderDividerColor = new Vector4(0.25f, 0.72f, 0.35f, 1.0f),
+            BodyThemeBlend = 0f,
         };
         var layout = BeginSettingsCard(title, style);
 
@@ -375,10 +363,14 @@ public sealed class DiagnosticsSettingsTab
             SetCardContentStart(contentStartX);
             if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Check, "Start File Storage Validation"))
             {
-                _diagValidationCts?.Cancel();
-                _diagValidationCts?.Dispose();
-                _diagValidationCts = new CancellationTokenSource();
-                _diagValidationTask = Task.Run(() => _ctx.FileCacheManager.ValidateLocalIntegrity(_diagValidationProgress, _diagValidationCts.Token));
+                _diagValidationCts = _diagValidationCts.CancelRecreate();
+                var validationToken = _diagValidationCts.Token;
+                if (!_workTracker.TryRun(
+                        token => _ctx.FileCacheManager.ValidateLocalIntegrity(_diagValidationProgress, token),
+                        validationToken, out _diagValidationTask))
+                {
+                    _diagValidationTask = null;
+                }
             }
         }
 
@@ -442,21 +434,25 @@ public sealed class DiagnosticsSettingsTab
             SetCardContentStart(contentStartX);
             if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Trash, "Clear local storage") && UiSharedService.CtrlPressed())
             {
-                _ = Task.Run(() =>
+                _workTracker.TryRun(token =>
                 {
                     foreach (var file in Directory.GetFiles(_ctx.ConfigService.Current.CacheFolder))
                     {
+                        token.ThrowIfCancellationRequested();
                         try { File.Delete(file); }
-                        catch (IOException) {}
+                        catch (IOException) { }
                     }
 
                     foreach (var directory in Directory.GetDirectories(_ctx.ConfigService.Current.CacheFolder))
                     {
-                        try { Directory.Delete(directory, recursive: true); }
-                        catch (IOException) {}
-                        catch (UnauthorizedAccessException) {}
+                        token.ThrowIfCancellationRequested();
+                        try { Directory.Delete(directory, true); }
+                        catch (IOException) { }
+                        catch (UnauthorizedAccessException) { }
                     }
-                });
+
+                    return Task.CompletedTask;
+                }, out _);
             }
         }
 
@@ -475,13 +471,14 @@ public sealed class DiagnosticsSettingsTab
             return;
         }
 
-        var available = _diagnosticsReportTask == null || _diagnosticsReportTask.IsCompleted;
-        using (ImRaii.Disabled(!available))
+        var canRefreshServers = (_diagDownloadServersTask == null || _diagDownloadServersTask.IsCompleted)
+                                && (_diagSpeedTestTask == null || _diagSpeedTestTask.IsCompleted);
+        using (ImRaii.Disabled(!canRefreshServers))
         {
             SetCardContentStart(contentStartX);
             if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Sync, "Update Download Server List"))
             {
-                _diagDownloadServersTask = GetDownloadServerList();
+                _workTracker.TryRun(GetDownloadServerList, out _diagDownloadServersTask);
             }
         }
 
@@ -497,8 +494,9 @@ public sealed class DiagnosticsSettingsTab
                 SetCardContentStart(contentStartX);
                 if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.ArrowRight, "Start Speed Test##diag"))
                 {
-                    _diagSpeedTestTask = RunSpeedTest(_diagDownloadServersTask.Result!,
-                        _diagSpeedTestCts?.Token ?? CancellationToken.None);
+                    _diagSpeedTestCts = _diagSpeedTestCts.CancelRecreate();
+                    _workTracker.TryRun(token => RunSpeedTest(_diagDownloadServersTask.Result!, token),
+                        _diagSpeedTestCts.Token, out _diagSpeedTestTask);
                 }
             }
             else if (!_diagSpeedTestTask.IsCompleted)
@@ -509,8 +507,6 @@ public sealed class DiagnosticsSettingsTab
                 if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Ban, "Cancel Speed Test##diag"))
                 {
                     _diagSpeedTestCts?.Cancel();
-                    _diagSpeedTestCts?.Dispose();
-                    _diagSpeedTestCts = new();
                 }
             }
 
@@ -531,12 +527,13 @@ public sealed class DiagnosticsSettingsTab
         }
     }
 
-    private void DrawDiagnosticsReport(float contentStartX)
+    private void DrawDiagnosticsReport(float contentStartX, float contentWidth)
     {
+        var wrapPos = contentStartX + contentWidth;
         SetCardContentStart(contentStartX);
         UiSharedService.TextWrapped(
             "Generates a comprehensive diagnostics report including plugin settings, configuration, " +
-            "performance metrics, and trace logs from today. The report is saved as a zip file.");
+            "performance metrics, and trace logs from today. The report is saved as a zip file.", wrapPos);
         ImGuiHelpers.ScaledDummy(5);
 
         using (ImRaii.Disabled(_diagnosticsReportTask != null && !_diagnosticsReportTask.IsCompleted))
@@ -545,14 +542,15 @@ public sealed class DiagnosticsSettingsTab
             if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.FileArchive, "Generate Diagnostics Report"))
             {
                 _diagnosticsReportResult = null;
-                _diagnosticsReportTask = GenerateDiagnosticsReportAsync();
+                _workTracker.TryRun(_ => GenerateDiagnosticsReportAsync(), out _diagnosticsReportTask);
             }
         }
 
         if (_diagnosticsReportTask != null && !_diagnosticsReportTask.IsCompleted)
         {
             ImGuiHelpers.ScaledDummy(5);
-            UiSharedService.ColorText("Generating report...", UIColors.Get("LightlessYellow"));
+            SetCardContentStart(contentStartX);
+            UiSharedService.ColorTextWrapped("Generating report...", UIColors.Get("LightlessYellow"), wrapPos);
         }
 
         if (_diagnosticsReportTask != null && _diagnosticsReportTask.IsCompleted)
@@ -560,13 +558,14 @@ public sealed class DiagnosticsSettingsTab
             _diagnosticsReportResult ??= _diagnosticsReportTask.Result;
             if (_diagnosticsReportResult != null)
             {
+                SetCardContentStart(contentStartX);
                 if (_diagnosticsReportResult.StartsWith("Error", StringComparison.OrdinalIgnoreCase))
                 {
-                    UiSharedService.ColorTextWrapped(_diagnosticsReportResult, UIColors.Get("DimRed"));
+                    UiSharedService.ColorTextWrapped(_diagnosticsReportResult, UIColors.Get("DimRed"), wrapPos);
                 }
                 else
                 {
-                    UiSharedService.ColorTextWrapped(_diagnosticsReportResult, UIColors.Get("LightlessGreen"));
+                    UiSharedService.ColorTextWrapped(_diagnosticsReportResult, UIColors.Get("LightlessGreen"), wrapPos);
                     SetCardContentStart(contentStartX);
                     if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.FolderOpen, "Open Location"))
                     {
@@ -583,12 +582,13 @@ public sealed class DiagnosticsSettingsTab
         }
     }
 
-    private void DrawDoctorDiag(float contentStartX)
+    private void DrawDoctorDiag(float contentStartX, float contentWidth)
     {
+        var wrapPos = contentStartX + contentWidth;
         SetCardContentStart(contentStartX);
         UiSharedService.TextWrapped(
             "Runs storage validation and speed test automatically, then generates a full diagnostics report " +
-            "with the results included.");
+            "with the results included.", wrapPos);
         ImGuiHelpers.ScaledDummy(5);
 
         ImGuiHelpers.ScaledDummy(5);
@@ -600,14 +600,15 @@ public sealed class DiagnosticsSettingsTab
             {
                 _doctorResult = null;
                 _doctorStatus = null;
-                _doctorTask = RunDoctorAsync();
+                _workTracker.TryRun(RunDoctorAsync, out _doctorTask);
             }
         }
 
         if (_doctorTask != null && !_doctorTask.IsCompleted)
         {
             ImGuiHelpers.ScaledDummy(5);
-            UiSharedService.ColorText(_doctorStatus ?? "Starting doctor...", UIColors.Get("LightlessYellow"));
+            SetCardContentStart(contentStartX);
+            UiSharedService.ColorTextWrapped(_doctorStatus ?? "Starting doctor...", UIColors.Get("LightlessYellow"), wrapPos);
         }
 
         if (_doctorTask != null && _doctorTask.IsCompleted)
@@ -615,13 +616,14 @@ public sealed class DiagnosticsSettingsTab
             _doctorResult ??= _doctorTask.Result;
             if (_doctorResult != null)
             {
+                SetCardContentStart(contentStartX);
                 if (_doctorResult.StartsWith("Error", StringComparison.OrdinalIgnoreCase))
                 {
-                    UiSharedService.ColorTextWrapped(_doctorResult, UIColors.Get("DimRed"));
+                    UiSharedService.ColorTextWrapped(_doctorResult, UIColors.Get("DimRed"), wrapPos);
                 }
                 else
                 {
-                    UiSharedService.ColorTextWrapped(_doctorResult, UIColors.Get("LightlessGreen"));
+                    UiSharedService.ColorTextWrapped(_doctorResult, UIColors.Get("LightlessGreen"), wrapPos);
                     SetCardContentStart(contentStartX);
                     if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.FolderOpen, "Open Location##doctor"))
                     {
@@ -638,16 +640,16 @@ public sealed class DiagnosticsSettingsTab
         }
     }
 
-    private async Task<List<string>?> RunSpeedTest(List<string> servers, CancellationToken token)
+    private async Task<List<string>?> RunSpeedTest(FileTransferServerList serverList, CancellationToken token)
     {
         List<string> speedTestResults = [];
-        foreach (var server in servers)
+        foreach (var server in serverList.Servers)
         {
             HttpResponseMessage? result = null;
             Stopwatch? st = null;
             try
             {
-                result = await _ctx.FileTransferOrchestrator.SendRequestAsync(HttpMethod.Get,
+                result = await _ctx.FileTransferOrchestrator.SendRequestAsync(serverList.Connection, HttpMethod.Get,
                         new Uri(new Uri(server), "speedtest/run"), token, HttpCompletionOption.ResponseHeadersRead)
                     .ConfigureAwait(false);
                 result.EnsureSuccessStatusCode();
@@ -699,23 +701,27 @@ public sealed class DiagnosticsSettingsTab
             finally
             {
                 st?.Stop();
+                result?.Dispose();
             }
         }
 
         return speedTestResults;
     }
 
-    private async Task<List<string>?> GetDownloadServerList()
+    private async Task<FileTransferServerList?> GetDownloadServerList(CancellationToken token)
     {
         try
         {
-            var result = await _ctx.FileTransferOrchestrator.SendRequestAsync(HttpMethod.Get,
-                    new Uri(_ctx.FileTransferOrchestrator.FilesCdnUri!, "files/downloadServers"), CancellationToken.None)
+            FileTransferConnection connection = _ctx.FileTransferOrchestrator.GetConnection();
+            using var result = await _ctx.FileTransferOrchestrator.SendRequestAsync(connection, HttpMethod.Get,
+                    new Uri(connection.FilesCdnUri, "files/downloadServers"), token)
                 .ConfigureAwait(false);
             result.EnsureSuccessStatusCode();
-            return await JsonSerializer
-                .DeserializeAsync<List<string>>(await result.Content.ReadAsStreamAsync().ConfigureAwait(false))
+            var servers = await JsonSerializer
+                .DeserializeAsync<List<string>>(await result.Content.ReadAsStreamAsync(token).ConfigureAwait(false),
+                    cancellationToken: token)
                 .ConfigureAwait(false);
+            return servers is null ? null : new FileTransferServerList(connection, servers);
         }
         catch (Exception)
         {
@@ -817,6 +823,11 @@ public sealed class DiagnosticsSettingsTab
                     ["totalFiles"] = _ctx.CacheMonitor.TotalFilesStorage,
                     ["cacheEntryCount"] = _ctx.FileCacheManager.FileCacheEntryCount,
                     ["driveFreeBytes"] = _ctx.CacheMonitor.FileCacheDriveFree,
+                    ["capacityState"] = _ctx.CacheMonitor.StorageCapacity.State.ToString(),
+                    ["capacitySafetyReserveBytes"] = _ctx.CacheMonitor.StorageCapacity.SafetyReserveBytes,
+                    ["capacityReservedBytes"] = _ctx.CacheMonitor.StorageCapacity.ReservedBytes,
+                    ["capacityBlockedRequestBytes"] = _ctx.CacheMonitor.StorageCapacity.BlockedRequestBytes,
+                    ["capacityRequiredFreeBytes"] = _ctx.CacheMonitor.StorageCapacity.RequiredFreeBytes,
                     ["isScanRunning"] = _ctx.CacheMonitor.IsScanRunning,
                     ["haltScanLocks"] = _ctx.CacheMonitor.HaltScanLocks
                         .Where(kvp => kvp.Value > 0)
@@ -1017,7 +1028,7 @@ public sealed class DiagnosticsSettingsTab
         }
     }
 
-    private async Task<string?> RunDoctorAsync()
+    private async Task<string?> RunDoctorAsync(CancellationToken cancellationToken)
     {
         try
         {
@@ -1027,7 +1038,7 @@ public sealed class DiagnosticsSettingsTab
             var sb = new StringBuilder();
 
             sb.AppendLine("========================================");
-            sb.AppendLine("LIGHTLESS SYNC - DOCTOR DIAG");
+            sb.AppendLine("LIGHTLESS - DOCTOR DIAG");
             sb.AppendLine($"Generated: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             sb.AppendLine("========================================");
             sb.AppendLine();
@@ -1036,13 +1047,13 @@ public sealed class DiagnosticsSettingsTab
             sb.AppendLine("=== STORAGE VALIDATION ===");
             try
             {
-                using var validationCts = new CancellationTokenSource();
                 var validationProgress = new Progress<(int current, int total, FileCacheEntity entity)>(p =>
                 {
                     _doctorStatus = $"[1/4] Validating storage: {p.current}/{p.total} files...";
                 });
                 var validationResult = await Task.Run(() =>
-                    _ctx.FileCacheManager.ValidateLocalIntegrity(validationProgress, validationCts.Token)).ConfigureAwait(false);
+                        _ctx.FileCacheManager.ValidateLocalIntegrity(validationProgress, cancellationToken))
+                    .ConfigureAwait(false);
 
                 if (validationResult.Count > 0)
                 {
@@ -1061,6 +1072,7 @@ public sealed class DiagnosticsSettingsTab
             sb.AppendLine();
 
             _doctorStatus = "[2/4] Rebuilding file cache index...";
+            cancellationToken.ThrowIfCancellationRequested();
             sb.AppendLine("=== FILE CACHE INDEX REBUILD ===");
             try
             {
@@ -1098,11 +1110,12 @@ public sealed class DiagnosticsSettingsTab
                 if (_ctx.ApiController.IsConnected)
                 {
                     _doctorStatus = "[3/4] Fetching server list...";
-                    var servers = await GetDownloadServerList().ConfigureAwait(false);
-                    if (servers != null && servers.Count > 0)
+                    var servers = await GetDownloadServerList(cancellationToken).ConfigureAwait(false);
+                    if (servers is { Servers.Count: > 0 })
                     {
-                        _doctorStatus = $"[3/4] Running speed test on {servers.Count} servers...";
-                        using var speedTestCts = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+                        _doctorStatus = $"[3/4] Running speed test on {servers.Servers.Count} servers...";
+                        using var speedTestCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                        speedTestCts.CancelAfter(TimeSpan.FromMinutes(5));
                         var speedResults = await RunSpeedTest(servers, speedTestCts.Token).ConfigureAwait(false);
                         if (speedResults != null && speedResults.Count > 0)
                         {
@@ -1137,6 +1150,7 @@ public sealed class DiagnosticsSettingsTab
             sb.AppendLine("========================================");
 
             _doctorStatus = "[4/4] Generating diagnostics report...";
+            cancellationToken.ThrowIfCancellationRequested();
             await File.WriteAllTextAsync(doctorResultsPath, sb.ToString()).ConfigureAwait(false);
 
             _doctorStatus = "[4/4] Packaging report with logs...";
@@ -1201,6 +1215,6 @@ public sealed class DiagnosticsSettingsTab
     private static void DrawSettingsCardInfoCallout(float contentStartX, float contentWidth, params string[] sections)
     {
         AddSettingsCardSectionSpacing(contentStartX);
-        InfoCallout.Draw("INFO", sections, UIColors.Get("LightlessPurpleActive"), contentWidth, _settingsCardInfoCalloutStyle);
+        InfoCallout.Draw(sections, UIColors.Get("LightlessPurpleActive"), contentWidth, InfoCalloutStyle.InsideCard);
     }
 }
