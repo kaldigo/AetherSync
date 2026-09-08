@@ -9,8 +9,16 @@ namespace LightlessSync.PlayerData.Pairs;
 
 internal static class PlayerReconciliationSchedule
 {
+    private static readonly TimeSpan ZoningRecheckDelay = TimeSpan.FromMilliseconds(250);
+
     public static DateTimeOffset? RetryAtForRuntimeBlock(TimeSpan? remaining, DateTimeOffset observedAt)
     {
+        if (remaining is null)
+        {
+            // If we're in tue middle of zoning, check back in a bit.
+            return observedAt + ZoningRecheckDelay;
+        }
+
         return remaining is { } delay && delay > TimeSpan.Zero ? observedAt + delay : null;
     }
 }
@@ -400,11 +408,6 @@ internal sealed partial class PairHandler
             active = null!;
             retryAt = null;
 
-            if (!_host.CanStartPlayerReconciliation(out retryAt))
-            {
-                return false;
-            }
-
             lock (_gate)
             {
                 if (_active is not null || _desired is null)
@@ -420,6 +423,11 @@ internal sealed partial class PairHandler
                         .Select(static item => item.NotBefore!.Value)
                         .ToArray();
                     retryAt = deadlines.Length == 0 ? null : deadlines.Min();
+                    return false;
+                }
+
+                if (!_host.CanStartPlayerReconciliation(out retryAt))
+                {
                     return false;
                 }
 

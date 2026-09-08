@@ -13,10 +13,37 @@ namespace LightlessSync.Tests
         {
             var observedAt = new DateTimeOffset(2026, 8, 17, 10, 39, 44, TimeSpan.Zero);
 
-            Assert.Null(PlayerReconciliationSchedule.RetryAtForRuntimeBlock(null, observedAt));
             Assert.Null(PlayerReconciliationSchedule.RetryAtForRuntimeBlock(TimeSpan.Zero, observedAt));
             Assert.Equal(observedAt + TimeSpan.FromSeconds(2.5),
                 PlayerReconciliationSchedule.RetryAtForRuntimeBlock(TimeSpan.FromSeconds(2.5), observedAt));
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void Zoning_without_a_wake_keeps_rechecking_until_the_live_block_clears(bool hasPostZoneCooldown)
+        {
+            var now = new DateTimeOffset(2026, 9, 7, 6, 59, 40, TimeSpan.Zero);
+
+            // Advance only by scheduled deadlines: no zone-end or incoming-data signal arrives.
+            for (var recheck = 0; recheck < 4; recheck++)
+            {
+                var retryAt = Assert.IsType<DateTimeOffset>(
+                    PlayerReconciliationSchedule.RetryAtForRuntimeBlock(null, now));
+                Assert.InRange(retryAt - now, TimeSpan.FromMilliseconds(1), TimeSpan.FromSeconds(1));
+                now = retryAt;
+            }
+
+            if (hasPostZoneCooldown)
+            {
+                var cooldown = TimeSpan.FromSeconds(2.5);
+                var retryAt = Assert.IsType<DateTimeOffset>(
+                    PlayerReconciliationSchedule.RetryAtForRuntimeBlock(cooldown, now));
+                Assert.Equal(now + cooldown, retryAt);
+                now = retryAt;
+            }
+
+            Assert.Null(PlayerReconciliationSchedule.RetryAtForRuntimeBlock(TimeSpan.Zero, now));
         }
 
         [Fact]
