@@ -658,9 +658,11 @@ public sealed class IntonerLayoutCoordinatorScenarioTests
         const string localPath = @"C:\LightlessCache\resource.avfx";
         const string changedPath = @"C:\LightlessCache\changed-resource.avfx";
         var source = OwnedSourceWithLocalFile(localPath);
+        var retryDelay = TimeSpan.FromMilliseconds(50);
+        var time = new FakeTimeProvider();
         await using var harness = await CoordinatorHarness.CreateAsync(
             initialOwnedSources: [source],
-            retryDelay: TimeSpan.FromMilliseconds(50));
+            retryDelay: retryDelay, timeProvider: time);
         await EventuallyAsync(() => harness.RecoveryLeases.IsPathLeased(localPath));
         harness.Submit(
             ActivationKey,
@@ -682,7 +684,9 @@ public sealed class IntonerLayoutCoordinatorScenarioTests
             [OwnedSourceWithLocalFile(changedPath) with { Revision = source.Revision + 1 }]);
         var attemptsBeforeFailedReload = harness.RecoveryLeases.AttemptCount;
         harness.Intoner.PublishAvailability(Ready(host));
-        await EventuallyAsync(() => harness.RecoveryLeases.AttemptCount > attemptsBeforeFailedReload);
+        // Lease acquisition starts before the coordinator publishes the reload result.
+        await harness.Coordinator.DrainForTestsAsync().WaitAsync(TestTimeout);
+        Assert.Equal(attemptsBeforeFailedReload + 1, harness.RecoveryLeases.AttemptCount);
         var failedReload = harness.GetActivation(ActivationKey);
         Assert.Equal(IntonerLayoutActivationPhase.Unknown, failedReload.Phase);
         Assert.Contains("could not be pinned", failedReload.Message, StringComparison.Ordinal);
@@ -693,12 +697,12 @@ public sealed class IntonerLayoutCoordinatorScenarioTests
         Assert.Empty(harness.Intoner.RemovedSources);
 
         harness.RecoveryLeases.FailAcquisition = false;
-        await EventuallyAsync(() =>
-            !harness.RecoveryLeases.IsPathLeased(localPath)
-            && harness.RecoveryLeases.IsPathLeased(changedPath));
+        time.Advance(retryDelay);
+        await harness.Coordinator.DrainForTestsAsync().WaitAsync(TestTimeout);
         Assert.False(harness.RecoveryLeases.IsPathLeased(localPath));
         Assert.True(harness.RecoveryLeases.IsPathLeased(changedPath));
-        Assert.True(harness.RecoveryLeases.AttemptCount >= 3);
+        Assert.Equal(attemptsBeforeFailedReload + 2, harness.RecoveryLeases.AttemptCount);
+        Assert.Empty(harness.GetActivation(ActivationKey).Message);
     }
 
     [Fact]
