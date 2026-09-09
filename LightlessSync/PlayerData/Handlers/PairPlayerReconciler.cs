@@ -115,11 +115,6 @@ internal sealed partial class PairHandler
         }
     }
 
-    private readonly record struct PairPlayerApplySettlement(
-        PairChangeType AppliedTypes,
-        PairChangeType DeferredTypes,
-        PairChangeType RetryTypes);
-
     private readonly record struct PairPostApplyOptimizationWork(
         Guid ApplicationBase,
         CharacterSyncSnapshot AppliedSnapshot,

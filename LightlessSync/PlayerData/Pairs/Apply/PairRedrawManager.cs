@@ -90,7 +90,7 @@ internal sealed class PairRedrawManager(
     {
         lock (_lock)
         {
-            if (!_playerState.TryPrepareCompletion(false, out _))
+            if (!_playerState.TryPrepareCompletion(false, PairChangeType.None, out _))
             {
                 return;
             }
@@ -142,7 +142,7 @@ internal sealed class PairRedrawManager(
             {
                 if (redraw.ObjectKind == ObjectKind.Player)
                 {
-                    _playerState.QueueModChange(redraw.Decision, redraw.Changes);
+                    _playerState.QueuePlannedRedraw(redraw.Decision, redraw.Causes, redraw.Changes);
                 }
                 else
                 {
@@ -157,9 +157,10 @@ internal sealed class PairRedrawManager(
         PairOwnedObjectSyncCoordinator ownedObjectSyncCoordinator,
         Guid applicationId,
         bool applyCompletedSuccessfully,
+        PairChangeType appliedTypes,
         CancellationToken token)
     {
-        if (!TryPrepareQueuedRedraws(applyCompletedSuccessfully, out var redraws))
+        if (!TryPrepareQueuedRedraws(applyCompletedSuccessfully, appliedTypes, out var redraws))
         {
             return PairRedrawDecision.None;
         }
@@ -207,11 +208,12 @@ internal sealed class PairRedrawManager(
         }
     }
 
-    private bool TryPrepareQueuedRedraws(bool applyCompletedSuccessfully, out QueuedRedraws redraws)
+    private bool TryPrepareQueuedRedraws(bool applyCompletedSuccessfully, PairChangeType appliedTypes,
+        out QueuedRedraws redraws)
     {
         lock (_lock)
         {
-            if (!_playerState.TryPrepareCompletion(applyCompletedSuccessfully, out var playerDecision))
+            if (!_playerState.TryPrepareCompletion(applyCompletedSuccessfully, appliedTypes, out var playerDecision))
             {
                 redraws = default;
                 return false;

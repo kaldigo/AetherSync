@@ -8,6 +8,7 @@ namespace LightlessSync.PlayerData.Pairs
     internal readonly record struct PairPlannedRedraw(
         ObjectKind ObjectKind,
         PairChangeType Changes,
+        PairChangeType Causes,
         PairRedrawDecision Decision);
 
     /// <summary>Redraws required by one player apply plan.</summary>
@@ -20,7 +21,7 @@ namespace LightlessSync.PlayerData.Pairs
             {
                 if (entry.ObjectKind == objectKind && entry.Decision != PairRedrawDecision.None)
                 {
-                    changes |= entry.Changes & (PairChangeType.ModdedPaths | PairChangeType.Manipulation);
+                    changes |= entry.Causes;
                 }
             }
 
@@ -33,19 +34,19 @@ namespace LightlessSync.PlayerData.Pairs
             List<PairPlannedRedraw> entries = [];
             foreach (var (objectKind, changes) in changeSet)
             {
-                var decision = changes.Has(PairChangeType.ModdedPaths)
-                    ? ResolveModRedrawDecision(acknowledged, desired, objectKind)
-                    : PairRedrawDecision.None;
-                if (objectKind == ObjectKind.Player &&
-                    decision != PairRedrawDecision.HardRedraw &&
-                    changes.Has(PairChangeType.Manipulation))
+                if (changes.Has(PairChangeType.ModdedPaths))
                 {
-                    decision = PairRedrawDecision.HardRedraw;
+                    var decision = ResolveModRedrawDecision(acknowledged, desired, objectKind);
+                    if (decision != PairRedrawDecision.None)
+                    {
+                        entries.Add(new PairPlannedRedraw(objectKind, changes, PairChangeType.ModdedPaths, decision));
+                    }
                 }
 
-                if (decision != PairRedrawDecision.None)
+                if (objectKind == ObjectKind.Player && changes.Has(PairChangeType.Manipulation))
                 {
-                    entries.Add(new PairPlannedRedraw(objectKind, changes, decision));
+                    entries.Add(new PairPlannedRedraw(objectKind, changes, PairChangeType.Manipulation,
+                        PairRedrawDecision.HardRedraw));
                 }
             }
 

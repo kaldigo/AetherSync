@@ -524,45 +524,6 @@ internal sealed partial class PairHandler
             return builder.Build();
         }
 
-        private static PairPlayerApplySettlement ClassifyPlayerApplyReport(PlayerRealizationPlan plan,
-            IReadOnlyList<PairIntegrationApplyStepReport> steps, bool redrawSucceeded)
-        {
-            var selectedPlayerTypes = plan.ChangeSet.Get(ObjectKind.Player);
-            var plannedRedrawTypes = plan.RedrawPlan.GetChangesRequiringRedraw(ObjectKind.Player);
-            var appliedTypes = PairChangeType.None;
-            var deferredTypes = PairChangeType.None;
-            var retryTypes = PairChangeType.None;
-
-            foreach (var step in steps)
-            {
-                var playerTypes = step.Types & selectedPlayerTypes;
-                if (playerTypes == PairChangeType.None)
-                {
-                    continue;
-                }
-
-                if (step.Result.Disposition == IntegrationApplyDisposition.DeferredOptional)
-                {
-                    deferredTypes |= playerTypes;
-                    continue;
-                }
-
-                if (step.Result.Disposition == IntegrationApplyDisposition.Applied &&
-                    (!step.RequiresSuccessfulRedraw(plannedRedrawTypes) || redrawSucceeded))
-                {
-                    appliedTypes |= playerTypes;
-                }
-                else
-                {
-                    retryTypes |= playerTypes;
-                }
-            }
-
-            deferredTypes &= ~retryTypes;
-            appliedTypes &= ~(retryTypes | deferredTypes);
-            return new PairPlayerApplySettlement(appliedTypes, deferredTypes, retryTypes);
-        }
-
         private async Task ApplyPreparedPlayerStateAsync(ActivePlayerRealization active, PlayerRealizationPlan plan,
             PreparedPlayerState prepared, GameObjectHandler handlerForApply,
             PairPlayerRealizationResult realizationResult, CancellationToken token)
@@ -782,13 +743,14 @@ internal sealed partial class PairHandler
             IReadOnlyList<PairIntegrationApplyStepReport> outcomes, bool applyCompletedSuccessfully,
             PairPlayerRealizationResult realizationResult, CancellationToken token)
         {
+            var appliedTypes = PairPlayerApplySettlement.GetAppliedRedrawTypes(plan, outcomes);
             var redrawSucceeded = await CompletePlayerRedrawAsync(
-                    plan, handlerForApply, targetContext, applyCompletedSuccessfully, token)
+                    plan, handlerForApply, targetContext, applyCompletedSuccessfully, appliedTypes, token)
                 .ConfigureAwait(false);
 
             try
             {
-                var settlement = ClassifyPlayerApplyReport(plan, outcomes, redrawSucceeded);
+                var settlement = PairPlayerApplySettlement.Classify(plan, outcomes, redrawSucceeded);
                 realizationResult.Merge(settlement);
                 if (settlement.AppliedTypes != PairChangeType.None)
                 {
@@ -825,7 +787,8 @@ internal sealed partial class PairHandler
         }
 
         private async Task<bool> CompletePlayerRedrawAsync(PlayerRealizationPlan plan, GameObjectHandler handlerForApply,
-            PairApplyTargetContext? targetContext, bool applyCompletedSuccessfully, CancellationToken token)
+            PairApplyTargetContext? targetContext, bool applyCompletedSuccessfully, PairChangeType appliedTypes,
+            CancellationToken token)
         {
             var redrawSucceeded = false;
             try
@@ -837,7 +800,8 @@ internal sealed partial class PairHandler
                 {
                     var redrawDecision = await host._pairRedrawManager.CompletePlayerScopeAsync(handlerForApply,
                             targetContext, host._ownedObjectSyncCoordinator, plan.ApplicationBase,
-                            applyCompletedSuccessfully, applyCompletedSuccessfully ? token : CancellationToken.None)
+                            applyCompletedSuccessfully, appliedTypes,
+                            applyCompletedSuccessfully ? token : CancellationToken.None)
                         .ConfigureAwait(false);
                     redrawSucceeded = applyCompletedSuccessfully;
 

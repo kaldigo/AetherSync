@@ -13,19 +13,23 @@ internal enum PairHardRedrawBaselinePhase
 /// <summary>Tracks pending and completed player redraws across apply attempts.</summary>
 internal sealed class PairPlayerRedrawState
 {
+    private readonly List<PlannedRedraw> _plannedRedraws = [];
+
     private bool _scopeActive;
     private long _nextApplyVersion;
     private long _consumedNextApplyVersion;
     private PairRedrawDecision _nextApply = PairRedrawDecision.None;
     private PairRedrawDecision _nextGlamourer = PairRedrawDecision.None;
     private PairRedrawDecision _queued = PairRedrawDecision.None;
+    private PairRedrawDecision _queuedPendingGlamourer = PairRedrawDecision.None;
     private PairRedrawDecision _queuedNextGlamourer = PairRedrawDecision.None;
     private PairHardRedrawBaselinePhase _hardRedrawBaselinePhase;
+    private PairChangeType _preparedAppliedTypes;
     private bool _consumeNextApply;
     private bool _consumeNextGlamourer;
     private bool _completionPrepared;
 
-    public bool HasQueuedRedraw => _queued != PairRedrawDecision.None;
+    public bool HasQueuedRedraw => GetQueuedDecision() != PairRedrawDecision.None;
 
     public void BeginScope()
     {
@@ -74,11 +78,25 @@ internal sealed class PairPlayerRedrawState
         if (changes.Has(PairChangeType.Glamourer) && _nextGlamourer != PairRedrawDecision.None)
         {
             decision = Max(decision, _nextGlamourer);
+            _queuedPendingGlamourer = _nextGlamourer;
             _consumeNextGlamourer = true;
+            QueueHardRedrawBaseline(_nextGlamourer, PairChangeType.Glamourer);
         }
 
-        QueueCurrent(decision, changes);
+        QueueCurrent(_nextApply, changes);
         return decision;
+    }
+
+    public void QueuePlannedRedraw(PairRedrawDecision decision, PairChangeType causes,
+        PairChangeType applicationChanges)
+    {
+        if (decision == PairRedrawDecision.None || causes == PairChangeType.None)
+        {
+            return;
+        }
+
+        _plannedRedraws.Add(new PlannedRedraw(decision, causes));
+        QueueHardRedrawBaseline(decision, applicationChanges);
     }
 
     public void QueueModChange(PairRedrawDecision decision, PairChangeType changes)
@@ -94,10 +112,10 @@ internal sealed class PairPlayerRedrawState
 
     public bool ShouldCaptureBaseline(PairHardRedrawBaselinePhase phase)
     {
-        return _queued == PairRedrawDecision.HardRedraw && _hardRedrawBaselinePhase == phase;
+        return GetQueuedDecision() == PairRedrawDecision.HardRedraw && _hardRedrawBaselinePhase == phase;
     }
 
-    public bool TryPrepareCompletion(bool succeeded, out PairRedrawDecision decision)
+    public bool TryPrepareCompletion(bool succeeded, PairChangeType appliedTypes, out PairRedrawDecision decision)
     {
         decision = PairRedrawDecision.None;
         if (!_scopeActive)
@@ -113,7 +131,8 @@ internal sealed class PairPlayerRedrawState
         }
 
         _completionPrepared = true;
-        decision = _queued;
+        _preparedAppliedTypes = appliedTypes;
+        decision = GetQueuedDecision(appliedTypes);
         return true;
     }
 
@@ -129,12 +148,24 @@ internal sealed class PairPlayerRedrawState
             _nextApply = PairRedrawDecision.None;
         }
 
-        if (_consumeNextGlamourer)
+        if (_consumeNextGlamourer && _preparedAppliedTypes.Has(PairChangeType.Glamourer))
         {
             _nextGlamourer = PairRedrawDecision.None;
         }
 
-        _nextGlamourer = Max(_nextGlamourer, _queuedNextGlamourer);
+        if (!_preparedAppliedTypes.Has(PairChangeType.Glamourer))
+        {
+            _nextGlamourer = Max(_nextGlamourer, _queuedNextGlamourer);
+            foreach (var redraw in _plannedRedraws)
+            {
+                if ((redraw.Causes & _preparedAppliedTypes) != PairChangeType.None &&
+                    HasPenumbraChanges(redraw.Causes))
+                {
+                    _nextGlamourer = Max(_nextGlamourer, redraw.Decision);
+                }
+            }
+        }
+
         ClearScope();
     }
 
@@ -146,6 +177,11 @@ internal sealed class PairPlayerRedrawState
     private void QueueCurrent(PairRedrawDecision decision, PairChangeType changes)
     {
         _queued = Max(_queued, decision);
+        QueueHardRedrawBaseline(decision, changes);
+    }
+
+    private void QueueHardRedrawBaseline(PairRedrawDecision decision, PairChangeType changes)
+    {
         if (decision != PairRedrawDecision.HardRedraw)
         {
             return;
@@ -160,13 +196,35 @@ internal sealed class PairPlayerRedrawState
 
     private void ClearScope()
     {
+        _plannedRedraws.Clear();
         _scopeActive = false;
         _queued = PairRedrawDecision.None;
+        _queuedPendingGlamourer = PairRedrawDecision.None;
         _queuedNextGlamourer = PairRedrawDecision.None;
         _hardRedrawBaselinePhase = PairHardRedrawBaselinePhase.None;
+        _preparedAppliedTypes = PairChangeType.None;
         _consumeNextApply = false;
         _consumeNextGlamourer = false;
         _completionPrepared = false;
+    }
+
+    private PairRedrawDecision GetQueuedDecision(PairChangeType? appliedTypes = null)
+    {
+        var decision = _queued;
+        if (appliedTypes is null || appliedTypes.Value.Has(PairChangeType.Glamourer))
+        {
+            decision = Max(decision, _queuedPendingGlamourer);
+        }
+
+        foreach (var redraw in _plannedRedraws)
+        {
+            if (appliedTypes is null || (redraw.Causes & appliedTypes.Value) != PairChangeType.None)
+            {
+                decision = Max(decision, redraw.Decision);
+            }
+        }
+
+        return decision;
     }
 
     private static bool HasPenumbraChanges(PairChangeType changes)
@@ -198,4 +256,6 @@ internal sealed class PairPlayerRedrawState
     {
         return left >= right ? left : right;
     }
+
+    private readonly record struct PlannedRedraw(PairRedrawDecision Decision, PairChangeType Causes);
 }
