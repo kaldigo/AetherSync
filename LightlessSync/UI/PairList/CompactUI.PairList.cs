@@ -1632,7 +1632,8 @@ public partial class CompactUi
             builder.Append("You are directly Paired");
         }
 
-        AppendCompactPairModInfo(builder, pair);
+        AppendCompactPairModInfo(builder, pair.IsPaired,
+            pair.GetDisplayRuntimeState(includePerformanceMetrics: true, includeSoundActivity: false));
 
         var wroteGroupLine = false;
         foreach (var group in entry.Groups)
@@ -1647,38 +1648,43 @@ public partial class CompactUi
         return builder.ToString();
     }
 
-    private static void AppendCompactPairModInfo(StringBuilder builder, Pair pair)
+    internal static void AppendCompactPairModInfo(StringBuilder builder, bool isPaired, PairDisplayRuntimeState metrics)
     {
-        if (pair.LastAppliedDataBytes < 0)
+        if (metrics.LastAppliedDataBytes < 0
+            && metrics.LastAppliedApproximateVramBytes < 0 && metrics.LastAppliedApproximateEffectiveVramBytes < 0
+            && metrics.LastAppliedDataTris < 0 && metrics.LastAppliedApproximateEffectiveTris < 0)
         {
             return;
         }
 
         builder.Append(UiSharedService.TooltipSeparator);
-        if (!pair.IsPaired)
+        if (!isPaired)
         {
             builder.Append("(Last) ");
         }
 
         builder.Append("Mods Info");
-        AppendCompactPairTooltipMetric(builder, "Files Size", UiSharedService.ByteToString(pair.LastAppliedDataBytes, true));
+        if (metrics.LastAppliedDataBytes >= 0)
+        {
+            AppendCompactPairTooltipMetric(builder, "Files Size", UiSharedService.ByteToString(metrics.LastAppliedDataBytes, true));
+        }
 
-        if (pair.LastAppliedApproximateVRAMBytes >= 0)
+        if (metrics.LastAppliedApproximateVramBytes >= 0 || metrics.LastAppliedApproximateEffectiveVramBytes >= 0)
         {
             AppendCompactPairTooltipMetric(
                 builder,
                 "Approx. VRAM Usage",
-                UiSharedService.ByteToString(pair.LastAppliedApproximateVRAMBytes, true),
-                pair.LastAppliedApproximateEffectiveVRAMBytes >= 0 ? UiSharedService.ByteToString(pair.LastAppliedApproximateEffectiveVRAMBytes, true) : null);
+                metrics.LastAppliedApproximateVramBytes >= 0 ? UiSharedService.ByteToString(metrics.LastAppliedApproximateVramBytes, true) : "n/a",
+                metrics.LastAppliedApproximateEffectiveVramBytes >= 0 ? UiSharedService.ByteToString(metrics.LastAppliedApproximateEffectiveVramBytes, true) : null);
         }
 
-        if (pair.LastAppliedDataTris >= 0)
+        if (metrics.LastAppliedDataTris >= 0 || metrics.LastAppliedApproximateEffectiveTris >= 0)
         {
             AppendCompactPairTooltipMetric(
                 builder,
                 "Approx. Triangle Count (excl. Vanilla)",
-                FormatCompactPairTooltipTriangles(pair.LastAppliedDataTris),
-                pair.LastAppliedApproximateEffectiveTris >= 0 ? FormatCompactPairTooltipTriangles(pair.LastAppliedApproximateEffectiveTris) : null);
+                metrics.LastAppliedDataTris >= 0 ? FormatCompactPairTooltipTriangles(metrics.LastAppliedDataTris) : "n/a",
+                metrics.LastAppliedApproximateEffectiveTris >= 0 ? FormatCompactPairTooltipTriangles(metrics.LastAppliedApproximateEffectiveTris) : null);
         }
     }
 

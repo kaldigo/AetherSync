@@ -53,7 +53,7 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
             }
         }
 
-        return await ApplyCollectionStateAsync(context, collectionName, withoutPap, -1,
+        return await ApplyCollectionStateAsync(context, collectionName, withoutPap,
             moddedPaths.Keys.Select(static key => key.Hash)
                 .Where(static hash => FileCacheKey.TryNormalizeHash(hash, out _)).Select(static hash => hash!))
             .ConfigureAwait(false);
@@ -61,11 +61,11 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
 
     public Task<IntegrationApplyResult> ApplyManipulationAsync(PairApplyTargetContext context, string collectionName)
     {
-        return ApplyCollectionStateAsync(context, collectionName, null, null);
+        return ApplyCollectionStateAsync(context, collectionName, null);
     }
 
     private async Task<IntegrationApplyResult> ApplyCollectionStateAsync(PairApplyTargetContext context,
-        string collectionName, Dictionary<string, string>? modPaths, long? diagnosticBytes,
+        string collectionName, Dictionary<string, string>? modPaths,
         IEnumerable<string>? cacheHashes = null)
     {
         if (context.PenumbraSession is not { } session)
@@ -79,9 +79,9 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
             return IntegrationApplyResult.Retry("Penumbra collection preparation failed");
         }
 
+        var replaceModPaths = modPaths is not null;
         modPaths ??= snapshot.ModPaths.ToDictionary(static entry => entry.Key, static entry => entry.Value,
             StringComparer.Ordinal);
-        diagnosticBytes ??= snapshot.DiagnosticBytes;
         var manipulation = context.DesiredSnapshot.GetString(PairChangeType.Manipulation, ObjectKind.Player);
         var updateState = snapshot.IsQuiesced || !snapshot.Matches(modPaths, manipulation);
         var assignmentCurrent = snapshot.IsAssignedTo(context.Target);
@@ -99,6 +99,9 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
             await cacheLeases.AcquireAsync(cacheHashes, context.CancellationToken).ConfigureAwait(false));
         try
         {
+            var diagnosticBytes = replaceModPaths
+                ? MeasureAppliedFileBytes(modPaths, context.CancellationToken)
+                : snapshot.DiagnosticBytes;
             await realization.RunFrameworkTransactionAsync(() =>
                 {
                     targetExecution = context.ExecuteOnValidatedTarget(target =>
@@ -107,7 +110,7 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
                             snapshot.Handle, context.ApplicationId, state);
                         return runtimeResult.Completed &&
                                RecordTargetMutation(session, snapshot, target, state, ref preparedModState,
-                                   diagnosticBytes.Value,
+                                   diagnosticBytes,
                                    runtimeResult.Value);
                     });
                 })
@@ -135,6 +138,38 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
             !runtimeResult.Value.AssignmentAcknowledged ? "Penumbra rejected the temporary collection assignment" :
             !acknowledged ? "Penumbra acknowledgement could not be recorded" : null;
         return failure is null ? IntegrationApplyResult.Applied() : IntegrationApplyResult.Retry(failure);
+    }
+
+    private static long MeasureAppliedFileBytes(IReadOnlyDictionary<string, string> modPaths,
+        CancellationToken cancellationToken)
+    {
+        long total = 0;
+        var any = false;
+        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var filePath in modPaths.Values)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!Path.IsPathFullyQualified(filePath) || !seenPaths.Add(filePath))
+            {
+                continue;
+            }
+
+            try
+            {
+                var file = new FileInfo(filePath);
+                if (file.Exists)
+                {
+                    total += file.Length;
+                    any = true;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // unavailable file sizes must not block collection application
+            }
+        }
+
+        return any ? total : -1;
     }
 
     public void ActivateRuntimeSession(PairPenumbraSession session, PenumbraRuntimeSession runtimeSession)
