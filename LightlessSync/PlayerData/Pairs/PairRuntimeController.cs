@@ -270,10 +270,10 @@ internal sealed class PairRuntimeController(
         {
             var retirementStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var retirementBoundary = runtimeDisposalService.ScheduleAsync(owner.RuntimeUid, slot.Handler.Ident,
-                async retirementToken =>
+                async (retirementToken, appearanceRelease) =>
                 {
                     await retirementStarted.Task.ConfigureAwait(false);
-                    await RetireSlotAsync(slot, reason, retirementToken).ConfigureAwait(false);
+                    await RetireSlotAsync(slot, reason, appearanceRelease, retirementToken).ConfigureAwait(false);
                 }, cancellationToken);
 
             _currentSlot = null;
@@ -290,7 +290,7 @@ internal sealed class PairRuntimeController(
         return _retirementBoundary;
     }
 
-    private async Task RetireSlotAsync(PairRuntimeSlot slot, string reason, CancellationToken cancellationToken)
+    private async Task RetireSlotAsync(PairRuntimeSlot slot, string reason, Task appearanceRelease, CancellationToken cancellationToken)
     {
         // Wait for callers already using this handler before disposing it.
         // The cancellation token only limits cleanup after those callers finish.
@@ -299,7 +299,7 @@ internal sealed class PairRuntimeController(
         await slot.LifecycleGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            await slot.Handler.RetireAsync(reason, cancellationToken).ConfigureAwait(false);
+            await slot.Handler.RetireAsync(reason, cancellationToken, appearanceRelease).ConfigureAwait(false);
         }
         finally
         {

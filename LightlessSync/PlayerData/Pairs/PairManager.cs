@@ -178,9 +178,17 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
         Mediator.Subscribe<CutsceneEndMessage>(this,
             _ => RouteActivePairHandlers(static handler => handler.RouteTemporaryApplyGateOpened()));
         Mediator.Subscribe<GposeStartMessage>(this,
-            _ => RouteActivePairHandlers(static handler => handler.RouteTemporaryApplyGateClosed()));
+            _ =>
+            {
+                _runtimeDisposalService.BeginGpose();
+                RouteActivePairHandlers(static handler => handler.RouteTemporaryApplyGateClosed());
+            });
         Mediator.Subscribe<GposeTrackingReconciledMessage>(this,
-            _ => RouteActivePairHandlers(static handler => handler.RouteTemporaryApplyGateOpened()));
+            _ =>
+            {
+                _runtimeDisposalService.EndGpose();
+                RouteActivePairHandlers(static handler => handler.RouteTemporaryApplyGateOpened());
+            });
         Mediator.Subscribe<CharacterIntegrationReadyMessage>(this, message => RoutePluginReady(message.Type));
         Mediator.Subscribe<PenumbraInitializedMessage>(this,
             message => RouteActivePairHandlers(handler => handler.RoutePenumbraInitialized(message.Session)));

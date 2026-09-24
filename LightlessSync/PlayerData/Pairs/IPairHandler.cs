@@ -50,6 +50,8 @@ public interface IPairHandler : IPairPerformanceSubject
         return RetireAsync(reason);
     }
 
+    Task RetireAsync(string reason, CancellationToken cancellationToken, Task appearanceRelease);
+
     void SetUploading(bool uploading);
     Task SetPaused(bool paused);
     PairVisibilityDebugInfo GetVisibilityDebugInfo();

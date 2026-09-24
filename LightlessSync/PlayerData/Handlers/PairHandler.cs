@@ -102,6 +102,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private int _terminalDisposalStarted;
     private string _retirementReason = "dispose";
     private CancellationToken _retirementCancellationToken;
+    private Task _retirementAppearanceRelease = Task.CompletedTask;
 
     private readonly TaskCompletionSource _terminalDisposalCompletion = new(
         TaskCreationOptions.RunContinuationsAsynchronously);
@@ -638,7 +639,11 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     }
 
     public Task RetireAsync(string reason, CancellationToken cancellationToken)
+        => RetireAsync(reason, cancellationToken, Task.CompletedTask);
+
+    public Task RetireAsync(string reason, CancellationToken cancellationToken, Task appearanceRelease)
     {
+        _retirementAppearanceRelease = appearanceRelease;
         ScheduledForDeletion = true;
         _retirementReason = reason;
         _retirementCancellationToken = cancellationToken;

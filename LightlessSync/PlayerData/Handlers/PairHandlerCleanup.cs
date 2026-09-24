@@ -62,6 +62,7 @@ internal sealed partial class PairHandler
 
         try
         {
+            await _retirementAppearanceRelease.WaitAsync(cancellationToken).ConfigureAwait(false);
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             cts.CancelAfter(TerminalCleanupTimeout);
             await _ownedObjectSyncCoordinator.RetireAsync(reason, true, cts.Token).ConfigureAwait(false);
