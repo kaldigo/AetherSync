@@ -196,6 +196,7 @@ internal class LightlessPlugin(
     private void DalamudUtilOnLogOut()
     {
         Logger.LogDebug("Client logout");
+        pairRuntimeDisposalService.EndGpose();
         _ = ObserveRuntimeShutdownAsync(BeginRuntimeShutdown(false));
     }
 
@@ -380,6 +381,7 @@ internal class LightlessPlugin(
 
     private Task BeginTerminalShutdown(PluginShutdownMode shutdownMode, CancellationToken cancellationToken)
     {
+        pairRuntimeDisposalService.CloseAppearanceRetention();
         var runtimeActivationShutdown = pairManager.CloseRuntimeActivationAdmissionAsync();
         var runtimeShutdown = BeginRuntimeShutdown(true);
         // Stop services in dependency order, but still run later cleanup if an earlier step fails.
