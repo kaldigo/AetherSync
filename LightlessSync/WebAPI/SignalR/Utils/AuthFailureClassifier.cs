@@ -39,6 +39,9 @@ public sealed record AuthFailure(AuthFailureKind Kind, HttpStatusCode? Status, s
 /// </summary>
 public static class AuthFailureClassifier
 {
+    private const string LegacyDuplicateSessionResponse =
+        "Already logged in to this Lightless account. Reconnect in 60 seconds. If you keep seeing this issue, restart your game.";
+
     public static AuthFailure FromException(Exception? ex, string? bodyHint = null,
         AuthFailureContext context = AuthFailureContext.AuthenticationEndpoint)
     {
@@ -55,6 +58,13 @@ public static class AuthFailureClassifier
         var code = (int)status;
         if (code >= 200 && code < 300)
             return new(AuthFailureKind.None, status, body);
+
+        if (context == AuthFailureContext.AuthenticationEndpoint
+            && status == HttpStatusCode.Unauthorized
+            && string.Equals(body?.Trim(), LegacyDuplicateSessionResponse, StringComparison.Ordinal))
+        {
+            return new(AuthFailureKind.Transient, status, body) { RetryAfter = TimeSpan.FromSeconds(60) };
+        }
 
         return (status, context) switch
         {

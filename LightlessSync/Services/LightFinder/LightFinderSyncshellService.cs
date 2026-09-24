@@ -351,7 +351,7 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
         InvalidateSnapshot();
     }
 
-    private static bool CanBroadcastSyncshell(GroupFullInfoDto syncshell, string uid)
+    internal static bool CanBroadcastSyncshell(GroupFullInfoDto syncshell, string uid)
         => string.Equals(syncshell.OwnerUID, uid, StringComparison.Ordinal)
             || syncshell.GroupUserInfo.IsModerator();
 

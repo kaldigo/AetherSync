@@ -116,7 +116,6 @@ public sealed class TopTabMenu : IDisposable
         None,
         Individual,
         Syncshell,
-        GlobalModFilter,
         UserConfig,
         Settings
     }
@@ -431,14 +430,6 @@ public sealed class TopTabMenu : IDisposable
             "Syncshell Menu");
         DrawSidebarSeparator();
 
-        DrawSidebarPopupButton(
-            "global_mod_filter",
-            SelectedTab.GlobalModFilter,
-            FontAwesomeIcon.Filter,
-            "Global Mod Filter",
-            persistentlyActive: _globalModFilterUi.IsActive);
-        DrawSidebarSeparator();
-
         bool lightfinderOpen = _isCompactLightfinderOpen();
         if (DrawSidebarButton(
             "lightfinder",
@@ -570,9 +561,6 @@ public sealed class TopTabMenu : IDisposable
                     DrawUserConfig(availableWidth, spacingX);
                     break;
 
-                case SelectedTab.GlobalModFilter:
-                    _globalModFilterUi.Draw();
-                    break;
             }
 
             ImGui.EndPopup();
@@ -585,8 +573,6 @@ public sealed class TopTabMenu : IDisposable
         var popupPaddingX = 10f * scale;
         if (tab is SelectedTab.Syncshell or SelectedTab.Individual)
             return MathF.Max(350f * scale, ImGui.CalcTextSize("Animations").X * 4f + 66f * scale);
-        if (tab == SelectedTab.GlobalModFilter)
-            return _globalModFilterUi.GetPopupWindowWidth(popupPaddingX);
 
         var minWindowWidth = 270f * scale;
         var maxWindowWidth = 520f * scale;
@@ -654,11 +640,11 @@ public sealed class TopTabMenu : IDisposable
         SelectedTab tab,
         FontAwesomeIcon icon,
         string tooltip,
-        int badgeCount = 0,
-        bool persistentlyActive = false)
+        int badgeCount = 0)
     {
-        var isActive = persistentlyActive || TabSelection == tab && ImGui.IsPopupOpen(CompactSidebarPopupId);
-        if (!DrawSidebarButton(id, icon, tooltip, isActive, badgeCount))
+        var isActive = TabSelection == tab && ImGui.IsPopupOpen(CompactSidebarPopupId);
+        var clicked = DrawSidebarButton(id, icon, tooltip, isActive, badgeCount);
+        if (!clicked)
         {
             return;
         }
@@ -1044,6 +1030,7 @@ public sealed class TopTabMenu : IDisposable
 
     private void DrawFilter(float availableWidth, float spacingX)
     {
+        _globalModFilterUi.DrawStatusRow(availableWidth);
         var style = ImGui.GetStyle();
         var paddingX = MathF.Max(style.FramePadding.X, ImGui.GetFontSize() * 0.55f);
         using var framePadding = ImRaii.PushStyle(ImGuiStyleVar.FramePadding, new Vector2(paddingX, style.FramePadding.Y + (2f * ImGuiHelpers.GlobalScale)));

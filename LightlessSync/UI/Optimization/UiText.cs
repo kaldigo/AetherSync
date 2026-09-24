@@ -1,5 +1,4 @@
 using Dalamud.Bindings.ImGui;
-using LightlessSync.UI.Style;
 using LightlessSync.Utils;
 using System.Globalization;
 using System.Numerics;
@@ -169,8 +168,7 @@ internal readonly record struct UiFormattedText(
     Vector4? TextColor,
     Vector4? GlowColor,
     string Text,
-    DalamudSeString? SeString,
-    float HighlightBoost)
+    DalamudSeString? SeString)
 {
     public bool HasColor => TextColor is not null || GlowColor is not null;
 }
@@ -198,8 +196,7 @@ internal sealed class UiFormattedTextCache
             text,
             textColor is null && glowColor is null
                 ? null
-                : SeStringUtils.BuildFormattedPlayerName(text, textColor, glowColor),
-            Luminance.ComputeHighlight(textColor, glowColor));
+                : SeStringUtils.BuildFormattedPlayerName(text, textColor, glowColor));
 
         _entries[key] = new Entry(cacheKey, value);
         return value;

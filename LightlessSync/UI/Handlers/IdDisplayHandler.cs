@@ -1,6 +1,5 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
-using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.LightlessConfiguration;
@@ -10,7 +9,6 @@ using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI.Models;
 using LightlessSync.UI.Optimization;
 using LightlessSync.UI.PairList;
-using LightlessSync.UI.Style;
 using LightlessSync.UI.Tooltips;
 using System.Numerics;
 
@@ -38,9 +36,6 @@ public class IdDisplayHandler
     private string _editComment = string.Empty;
     private string _editEntry = string.Empty;
     private bool _editIsUid = false;
-
-    private Vector4 _currentBg = new(0.15f, 0.15f, 0.15f, 1f);
-    private float _highlightBoost;
 
     public IdDisplayHandler(
         LightlessMediator mediator,
@@ -203,65 +198,9 @@ public class IdDisplayHandler
                     pair.UserData.TextColorHex,
                     pair.UserData.TextGlowColorHex);
 
-                var drawList = ImGui.GetWindowDrawList();
-                bool useHighlight = false;
-                float highlightPadX = 0f;
-                float highlightPadY = 0f;
-
-                if (formattedText.HasColor && formattedText.HighlightBoost > 0f)
-                {
-                    var style = ImGui.GetStyle();
-                    useHighlight = true;
-                    highlightPadX = MathF.Max(style.FramePadding.X * 0.6f, 2f * ImGuiHelpers.GlobalScale);
-                    highlightPadY = MathF.Max(style.FramePadding.Y * 0.55f, 1.25f * ImGuiHelpers.GlobalScale);
-                    drawList.ChannelsSplit(2);
-                    drawList.ChannelsSetCurrent(1);
-                    _highlightBoost = formattedText.HighlightBoost;
-                }
-                else
-                {
-                    _highlightBoost = 0f;
-                }
-
                 UiText.DrawWithHitbox(formattedText, rowStart, targetFontSize, font, pair.UserData.UID);
                 nameRectMin = ImGui.GetItemRectMin();
                 nameRectMax = ImGui.GetItemRectMax();
-
-                if (useHighlight)
-                {
-                    var style = ImGui.GetStyle();
-                    var frameHeight = ImGui.GetFrameHeight();
-                    var rowTop = rowStart.Y - style.FramePadding.Y;
-                    var rowBottom = rowTop + frameHeight;
-
-                    var highlightMin = new Vector2(nameRectMin.X - highlightPadX, rowTop - highlightPadY);
-                    var highlightMax = new Vector2(nameRectMax.X + highlightPadX, rowBottom + highlightPadY);
-
-                    var windowPos = ImGui.GetWindowPos();
-                    var contentMin = windowPos + ImGui.GetWindowContentRegionMin();
-                    var contentMax = windowPos + ImGui.GetWindowContentRegionMax();
-                    highlightMin.X = MathF.Max(highlightMin.X, contentMin.X);
-                    highlightMax.X = MathF.Min(highlightMax.X, contentMax.X);
-                    highlightMin.Y = MathF.Max(highlightMin.Y, contentMin.Y);
-                    highlightMax.Y = MathF.Min(highlightMax.Y, contentMax.Y);
-
-                    var highlightColor = new Vector4(
-                        0.25f + _highlightBoost,
-                        0.25f + _highlightBoost,
-                        0.25f + _highlightBoost,
-                        1f);
-
-                    highlightColor = Luminance.BackgroundContrast(formattedText.TextColor, formattedText.GlowColor, highlightColor, ref _currentBg);
-
-                    float rounding = style.FrameRounding > 0f ? style.FrameRounding : 5f * ImGuiHelpers.GlobalScale;
-                    drawList.ChannelsSetCurrent(0);
-                    drawList.AddRectFilled(highlightMin, highlightMax, ImGui.GetColorU32(highlightColor), rounding);
-
-                    var borderColor = style.Colors[(int)ImGuiCol.Border];
-                    borderColor.W *= 0.25f;
-                    drawList.AddRect(highlightMin, highlightMax, ImGui.GetColorU32(borderColor), rounding);
-                    drawList.ChannelsMerge();
-                }
             }
 
             frameHeightForStats = ImGui.GetFrameHeight();
