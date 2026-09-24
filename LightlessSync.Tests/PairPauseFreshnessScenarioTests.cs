@@ -321,6 +321,7 @@ namespace LightlessSync.Tests
             public bool IsVisible => true;
             public bool ScheduledForDeletion { get; set; }
             public long LastAppliedDataBytes => -1;
+            public PairTriangleMetrics? Triangles => null;
             public string PlayerName => "Threshold Test Pair";
             public string PlayerNameHash => Ident;
             public nint PlayerCharacter => nint.Zero;
