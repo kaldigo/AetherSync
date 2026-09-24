@@ -63,14 +63,12 @@ internal static class UiFlatRow
         string id,
         UiFlatRowFrame frame,
         bool suppressRowClick,
-        string text,
-        float wrapEms)
+        string text)
         => uiSharedService.AttachLightlessTextTooltip(
             id,
             frame.Hovered && !suppressRowClick,
             text,
-            delaySeconds: 0.1f,
-            wrapEms: wrapEms);
+            delaySeconds: 0.1f);
 }
 
 internal sealed class UiFlatRowClickState

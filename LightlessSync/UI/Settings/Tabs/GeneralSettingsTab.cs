@@ -936,7 +936,7 @@ public sealed partial class GeneralSettingsTab
             }
 
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Right click to reset to default.");
+                UiSharedService.DrawLightlessTooltipText("Right click to reset to default.");
 
             ImGui.SetCursorPosX(contentStartX);
             if (UiSharedService.SliderInt("Label Offset Y", ref offsetY, -200, 200))
@@ -954,7 +954,7 @@ public sealed partial class GeneralSettingsTab
             }
 
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Right click to reset to default.");
+                UiSharedService.DrawLightlessTooltipText("Right click to reset to default.");
         }
 
         DrawSettingsCardInfoCallout(contentStartX, contentWidth, offsetHelpText);
@@ -975,7 +975,7 @@ public sealed partial class GeneralSettingsTab
         }
 
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Right click to reset to default.");
+            UiSharedService.DrawLightlessTooltipText("Right click to reset to default.");
 
         DrawSettingsCardInfoCallout(contentStartX, contentWidth, sizeHelpText);
     }
@@ -1842,7 +1842,7 @@ public sealed partial class GeneralSettingsTab
         }
 
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip($"Right click to reset to default ({_defaultConfig.MainWindowHeaderGradientOpacity:F2}).");
+            UiSharedService.DrawLightlessTooltipText($"Right click to reset to default ({_defaultConfig.MainWindowHeaderGradientOpacity:F2}).");
 
         EndSettingsCard(title, accent, layout);
     }
@@ -1989,7 +1989,7 @@ public sealed partial class GeneralSettingsTab
         }
 
         if (showTooltip && !string.IsNullOrEmpty(tooltip))
-            ImGui.SetTooltip(tooltip);
+            UiSharedService.DrawLightlessTooltipText(tooltip);
 
         var defaultColor = MainStyle.NormalizeColorVector(option.DefaultValue());
         var current = existing?.Color is { } packed ? SettingsHelper.PackedThemeColorToVector4(packed) : defaultColor;
@@ -2025,7 +2025,7 @@ public sealed partial class GeneralSettingsTab
         ImGui.AlignTextToFramePadding();
         ImGui.TextUnformatted(option.Label);
         if (!string.IsNullOrEmpty(option.Description) && ImGui.IsItemHovered())
-            ImGui.SetTooltip(option.Description);
+            UiSharedService.DrawLightlessTooltipText(option.Description);
 
         var overrides = _ctx.ThemeConfigService.Current.StyleOverrides;
         overrides.TryGetValue(option.Key, out var existing);
@@ -2085,7 +2085,7 @@ public sealed partial class GeneralSettingsTab
         ImGui.AlignTextToFramePadding();
         ImGui.TextUnformatted(option.Label);
         if (!string.IsNullOrEmpty(option.Description) && ImGui.IsItemHovered())
-            ImGui.SetTooltip(option.Description);
+            UiSharedService.DrawLightlessTooltipText(option.Description);
 
         var overrides = _ctx.ThemeConfigService.Current.StyleOverrides;
         overrides.TryGetValue(option.Key, out var existing);
@@ -2419,12 +2419,12 @@ public sealed partial class GeneralSettingsTab
         const ImGuiColorEditFlags colorFlags = ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.NoLabel;
         var changed = ImGui.ColorEdit3("###foreground", ref foregroundColor, colorFlags);
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Foreground Color - Set to pure black (#000000) to use the default color");
+            UiSharedService.DrawLightlessTooltipText("Foreground Color - Set to pure black (#000000) to use the default color");
 
         ImGui.SameLine(0.0f, innerSpacing);
         changed |= ImGui.ColorEdit3("###glow", ref glowColor, colorFlags);
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Glow Color - Set to pure black (#000000) to use the default color");
+            UiSharedService.DrawLightlessTooltipText("Glow Color - Set to pure black (#000000) to use the default color");
 
         if (changed)
             colors = new(Vector3ToPackedColor(foregroundColor), Vector3ToPackedColor(glowColor));

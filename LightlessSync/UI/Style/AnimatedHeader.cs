@@ -495,7 +495,7 @@ public class AnimatedHeader : IDisposable
                     if (ImGui.IsItemHovered() && !string.IsNullOrEmpty(button.Tooltip))
                     {
                         ImGui.PushFont(UiBuilder.DefaultFont);
-                        ImGui.SetTooltip(button.Tooltip);
+                        UiSharedService.DrawLightlessTooltipText(button.Tooltip);
                         ImGui.PopFont();
                     }
 

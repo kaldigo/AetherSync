@@ -1,4 +1,5 @@
 using Dalamud.Bindings.ImGui;
+using LightlessSync.UI.Tooltips;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
@@ -51,7 +52,6 @@ public sealed class PairListFlyoutMenuRenderer
 
     private Pair _pair = null!;
     private PairUiEntry _entry = null!;
-    private float _menuWidth;
 
     public PairListFlyoutMenuRenderer(
         ApiController apiController,
@@ -96,14 +96,13 @@ public sealed class PairListFlyoutMenuRenderer
     {
         _entry = entry;
         _pair = entry.DisplayEntry.Pair;
-        _menuWidth = menuWidth;
 
         using (ImRaii.PushId($"compact_pair_menu_{_pair.UserData.UID}"))
         {
-            ImGui.TextUnformatted("Common Pair Functions");
+            PopupRenderer.DrawHeader(FontAwesomeIcon.User, "Pair Actions");
             DrawCommonPairActions();
-            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
             DrawPairSpecificActions();
+            DrawPairManagementActions();
         }
 
         return CaptureMenuWidth(menuWidth);
@@ -111,18 +110,18 @@ public sealed class PairListFlyoutMenuRenderer
 
     public float DrawPairTagMenu(string tag, float menuWidth, IReadOnlyList<string> visibleOrderKeys)
     {
-        ImGui.TextUnformatted("Group Menu");
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Users, "Select Pairs", menuWidth, true))
+        PopupRenderer.DrawHeader(FontAwesomeIcon.Folder, "Pair Group");
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.Users, "Select Pairs"))
         {
             _selectPairForTagUi.Open(tag);
         }
 
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Edit, "Rename Pair Group", menuWidth, true))
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.Edit, "Rename Pair Group"))
         {
             _renamePairTagUi.Open(tag);
         }
 
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Trash, "Delete Pair Group", menuWidth, true) && UiSharedService.CtrlPressed())
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.Trash, "Delete Pair Group", danger: true, modifiers: PopupActionModifiers.Ctrl))
         {
             _tagHandler.RemovePairTag(tag);
         }
@@ -132,6 +131,7 @@ public sealed class PairListFlyoutMenuRenderer
             "Hold CTRL to remove this Group permanently." + Environment.NewLine +
             "Note: this will not unpair with users in this Group.");
 
+        PopupRenderer.Section("Appearance");
         DrawFolderColorPicker(
             "##pair-tag-color",
             _tagHandler.GetPairTagColor(tag),
@@ -148,7 +148,7 @@ public sealed class PairListFlyoutMenuRenderer
                 NotifyFolderStyleChanged();
             });
 
-        DrawFolderReorderSection(PairListFolderOrderKey.PairTag(tag), menuWidth, visibleOrderKeys);
+        DrawFolderReorderSection(PairListFolderOrderKey.PairTag(tag), visibleOrderKeys);
 
         return CaptureMenuWidth(menuWidth);
     }
@@ -166,7 +166,7 @@ public sealed class PairListFlyoutMenuRenderer
         _uiSharedService.IconText(FontAwesomeIcon.Palette);
         ImGui.SameLine(0f, iconTextGap);
         ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted("Folder color");
+        ImGui.TextUnformatted("Folder Color");
         ImGui.SameLine();
 
         void Apply(uint? color, bool save)
@@ -199,27 +199,26 @@ public sealed class PairListFlyoutMenuRenderer
 
     public float DrawFolderOrderMenu(string label, string orderKey, float menuWidth, IReadOnlyList<string> visibleOrderKeys)
     {
-        ImGui.TextUnformatted(label + " Folder Menu");
-        DrawFolderReorderSection(orderKey, menuWidth, visibleOrderKeys);
+        PopupRenderer.DrawHeader(FontAwesomeIcon.Folder, label + " Folders", followedBySection: true);
+        DrawFolderReorderSection(orderKey, visibleOrderKeys);
         return CaptureMenuWidth(menuWidth);
     }
     
-    private void DrawFolderReorderSection(string orderKey, float menuWidth, IReadOnlyList<string> visibleOrderKeys)
+    private void DrawFolderReorderSection(string orderKey, IReadOnlyList<string> visibleOrderKeys)
     {
         if (!visibleOrderKeys.Contains(orderKey, StringComparer.Ordinal))
         {
             return;
         }
 
-        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
-        ImGui.TextUnformatted("Folder Order");
+        PopupRenderer.Section("Order");
 
         var canUp = _tagHandler.CanMoveFolder(orderKey, up: true, visibleOrderKeys);
         var canDown = _tagHandler.CanMoveFolder(orderKey, up: false, visibleOrderKeys);
 
         using (ImRaii.Disabled(!canUp))
         {
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.AngleDoubleUp, "Move to top", menuWidth, true))
+            if (PopupRenderer.ActionRow(FontAwesomeIcon.AngleDoubleUp, "Move to Top"))
             {
                 _tagHandler.MoveFolderToEdge(orderKey, top: true, visibleOrderKeys);
                 ImGui.CloseCurrentPopup();
@@ -228,7 +227,7 @@ public sealed class PairListFlyoutMenuRenderer
 
         using (ImRaii.Disabled(!canUp))
         {
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.ArrowUp, "Move up", menuWidth, true))
+            if (PopupRenderer.ActionRow(FontAwesomeIcon.ArrowUp, "Move Up"))
             {
                 _tagHandler.MoveFolder(orderKey, up: true, visibleOrderKeys);
                 ImGui.CloseCurrentPopup();
@@ -237,7 +236,7 @@ public sealed class PairListFlyoutMenuRenderer
 
         using (ImRaii.Disabled(!canDown))
         {
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.ArrowDown, "Move down", menuWidth, true))
+            if (PopupRenderer.ActionRow(FontAwesomeIcon.ArrowDown, "Move Down"))
             {
                 _tagHandler.MoveFolder(orderKey, up: false, visibleOrderKeys);
                 ImGui.CloseCurrentPopup();
@@ -246,7 +245,7 @@ public sealed class PairListFlyoutMenuRenderer
 
         using (ImRaii.Disabled(!canDown))
         {
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.AngleDoubleDown, "Move to bottom", menuWidth, true))
+            if (PopupRenderer.ActionRow(FontAwesomeIcon.AngleDoubleDown, "Move to Bottom"))
             {
                 _tagHandler.MoveFolderToEdge(orderKey, top: false, visibleOrderKeys);
                 ImGui.CloseCurrentPopup();
@@ -256,26 +255,26 @@ public sealed class PairListFlyoutMenuRenderer
 
     public float DrawSyncshellTagMenu(string tag, float menuWidth, IReadOnlyList<string> visibleOrderKeys)
     {
-        ImGui.TextUnformatted("Syncshell Group Menu");
-        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+        PopupRenderer.DrawHeader(FontAwesomeIcon.FolderPlus, "Syncshell Group");
 
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Users, "Select Syncshells", menuWidth, true))
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.Users, "Select Syncshells"))
         {
             _selectSyncshellForTagUi.Open(tag);
         }
 
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Edit, "Rename Syncshell Group", menuWidth, true))
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.Edit, "Rename Syncshell Group"))
         {
             _renameSyncshellTagUi.Open(tag);
         }
 
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Trash, "Delete Syncshell Group", menuWidth, true) && UiSharedService.CtrlPressed())
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.Trash, "Delete Syncshell Group", danger: true, modifiers: PopupActionModifiers.Ctrl))
         {
             _tagHandler.RemoveSyncshellTag(tag);
         }
 
         AttachTooltip($"compact-delete-syncshell-group-{tag}", "Hold CTRL to remove this Group permanently.");
 
+        PopupRenderer.Section("Appearance");
         DrawFolderColorPicker(
             "##syncshell-tag-color",
             _tagHandler.GetSyncshellTagColor(tag),
@@ -292,15 +291,15 @@ public sealed class PairListFlyoutMenuRenderer
                 NotifyFolderStyleChanged();
             });
 
-        DrawFolderReorderSection(PairListFolderOrderKey.SyncshellTag(tag), menuWidth, visibleOrderKeys);
+        DrawFolderReorderSection(PairListFolderOrderKey.SyncshellTag(tag), visibleOrderKeys);
         return CaptureMenuWidth(menuWidth);
     }
 
     public float DrawAllSyncshellsFolderMenu(float menuWidth, IReadOnlyList<string> visibleOrderKeys)
     {
-        ImGui.TextUnformatted("All Syncshells Menu");
-        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+        PopupRenderer.DrawHeader(FontAwesomeIcon.UsersRectangle, "All Syncshells");
 
+        PopupRenderer.Section("Appearance");
         DrawFolderColorPicker(
             "##all-syncshells-color",
             _tagHandler.GetSyncshellTagColor(TagHandler.CustomAllSyncshellsTag),
@@ -317,32 +316,30 @@ public sealed class PairListFlyoutMenuRenderer
                 NotifyFolderStyleChanged();
             });
 
-        DrawFolderReorderSection(PairListFolderOrderKey.AllSyncshells, menuWidth, visibleOrderKeys);
+        DrawFolderReorderSection(PairListFolderOrderKey.AllSyncshells, visibleOrderKeys);
         return CaptureMenuWidth(menuWidth);
     }
 
     public float DrawSyncshellGroupMenu(GroupFullInfoDto group, IReadOnlyList<PairUiEntry> drawEntries, IReadOnlyList<PairUiEntry> allEntries, float menuWidth, IReadOnlyList<string> visibleOrderKeys)
     {
-        _menuWidth = menuWidth;
-        ImGui.TextUnformatted("Syncshell Menu (" + group.GroupAliasOrGID + ")");
-        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
-        ImGui.TextUnformatted("General Syncshell Actions");
+        PopupRenderer.DrawHeader(FontAwesomeIcon.Users, "Syncshell");
+        ImGui.TextUnformatted(group.GroupAliasOrGID);
 
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.AddressCard, "Open Syncshell Profile", menuWidth, true))
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.AddressCard, "Open Syncshell Profile"))
         {
             ImGui.CloseCurrentPopup();
             _mediator.Publish(new GroupProfileOpenStandaloneMessage(group.Group));
         }
         AttachTooltip($"tt_group_open_profile_{group.GID}", "Opens the profile for this syncshell in a new window.");
 
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Copy, "Copy ID", menuWidth, true))
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.Copy, "Copy ID"))
         {
             ImGui.CloseCurrentPopup();
             ImGui.SetClipboardText(group.GroupAliasOrGID);
         }
         AttachTooltip($"tt_group_copy_id_{group.GID}", "Copy Syncshell ID to clipboard");
 
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.StickyNote, "Copy Notes", menuWidth, true))
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.StickyNote, "Copy Notes"))
         {
             ImGui.CloseCurrentPopup();
             ImGui.SetClipboardText(UiSharedService.GetNotes(drawEntries.Select(entry => entry.DisplayEntry.Pair).ToList()));
@@ -350,17 +347,16 @@ public sealed class PairListFlyoutMenuRenderer
         AttachTooltip(
             $"tt_group_copy_notes_{group.GID}",
             "Copies all your notes for all users in this Syncshell to the clipboard." + UiSharedService.TooltipSeparator +
-            "Import via: Settings > General > Notes > Import notes from clipboard",
-            64f);
+            "Import via: Settings > General > Notes > Import notes from clipboard");
 
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Folder, "Syncshell Groups", menuWidth, true))
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.Folder, "Syncshell Groups"))
         {
             ImGui.CloseCurrentPopup();
             _selectTagForSyncshellUi.Open(group);
         }
         AttachTooltip($"tt_group_tags_{group.GID}", "Choose syncshell groups for " + group.GID);
 
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.ArrowCircleLeft, "Leave Syncshell", menuWidth, true) && UiSharedService.CtrlPressed())
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.ArrowCircleLeft, "Leave Syncshell", danger: true, modifiers: PopupActionModifiers.Ctrl))
         {
             _ = _apiController.GroupLeave(group);
             _mediator.Publish(new UserLeftSyncshell(group.GID));
@@ -369,11 +365,11 @@ public sealed class PairListFlyoutMenuRenderer
         DrawLeaveSyncshellTooltip(group);
 
         DrawIntonerSyncshellAction(group);
-        DrawSyncshellPermissionActions(group, menuWidth);
+        DrawSyncshellPermissionActions(group);
         DrawLocationSharingMenu(() => allEntries.Select(entry => entry.DisplayEntry.User.UID).ToList());
-        DrawSyncshellAdminActions(group, menuWidth);
+        DrawSyncshellAdminActions(group);
 
-        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+        PopupRenderer.Section("Appearance");
         DrawFolderColorPicker(
             "##syncshell-color",
             _tagHandler.GetSyncshellColor(group.GID),
@@ -390,42 +386,42 @@ public sealed class PairListFlyoutMenuRenderer
                 NotifyFolderStyleChanged();
             });
 
-        DrawFolderReorderSection(PairListFolderOrderKey.Syncshell(group.GID), menuWidth, visibleOrderKeys);
+        DrawFolderReorderSection(PairListFolderOrderKey.Syncshell(group.GID), visibleOrderKeys);
 
         return CaptureMenuWidth(menuWidth);
     }
 
     private void DrawCommonPairActions()
     {
-        if (!_pair.IsPaused && _uiSharedService.IconTextButton(FontAwesomeIcon.User, "Open Profile", _menuWidth, true))
+        if (!_pair.IsPaused && PopupRenderer.ActionRow(FontAwesomeIcon.User, "Open Profile"))
         {
             _displayHandler.OpenProfile(_pair);
             ImGui.CloseCurrentPopup();
         }
         if (!_pair.IsPaused)
         {
-            AttachTooltip("tt_open_profile", "Opens the profile for this user in a new window", 46f);
+            AttachTooltip("tt_open_profile", "Opens the profile for this user in a new window");
         }
 
-        if (_pair.IsVisible && _uiSharedService.IconTextButton(FontAwesomeIcon.Sync, "Reload last data", _menuWidth, true))
+        if (_pair.IsVisible && PopupRenderer.ActionRow(FontAwesomeIcon.Sync, "Reload Last Data"))
         {
             _pair.ApplyLastReceivedData(forced: true);
             ImGui.CloseCurrentPopup();
         }
         if (_pair.IsVisible)
         {
-            AttachTooltip("tt_reload_last", "This reapplies the last received character data to this character", 56f);
+            AttachTooltip("tt_reload_last", "This reapplies the last received character data to this character");
         }
 
         var isPaused = _pair.UserPair!.OwnPermissions.IsPaused();
-        if (_uiSharedService.IconTextButton(isPaused ? FontAwesomeIcon.Play : FontAwesomeIcon.Pause, isPaused ? "Toggle Unpause State" : "Toggle Pause State", _menuWidth, true))
+        if (PopupRenderer.ActionRow(isPaused ? FontAwesomeIcon.Play : FontAwesomeIcon.Pause, isPaused ? "Resume Syncing" : "Pause Syncing"))
         {
             _ = isPaused ? _apiController.UnpauseAsync(_pair.UserData) : _apiController.PauseAsync(_pair.UserData);
             ImGui.CloseCurrentPopup();
         }
-        AttachTooltip(isPaused ? "tt_unpause" : "tt_pause", isPaused ? "Resumes syncing with this user." : "Pauses syncing with this user.", 44f);
+        AttachTooltip(isPaused ? "tt_unpause" : "tt_pause", isPaused ? "Resumes syncing with this user." : "Pauses syncing with this user.");
 
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.PlayCircle, "Cycle pause state", _menuWidth, true))
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.PlayCircle, "Cycle Pause State"))
         {
             _ = _apiController.CyclePauseAsync(_pair);
             ImGui.CloseCurrentPopup();
@@ -433,16 +429,27 @@ public sealed class PairListFlyoutMenuRenderer
 
         DrawAutoPauseSnoozeAction();
 
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Truck, "Blacklist Pair", _menuWidth, true))
+        DrawOptimizationActions();
+        DrawPermissionActions();
+        DrawLocationSharingMenu();
+    }
+
+    private void DrawPairManagementActions()
+    {
+        PopupRenderer.Section("Pair Management");
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.Ban, "Blacklist Pair", danger: true))
         {
             _ = _blacklistService.BlockAsync(_pair.UserData.UID);
             ImGui.CloseCurrentPopup();
         }
-        AttachTooltip("tt_blacklist_pair", "Blacklists the pair from being paired completely", 48f);
+        AttachTooltip("tt_blacklist_pair", "Blacklists the pair from being paired completely");
 
-        DrawOptimizationActions();
-        DrawPermissionActions();
-        DrawLocationSharingMenu();
+        if (_pair.IndividualPairStatus != IndividualPairStatus.None)
+        {
+            if (PopupRenderer.ActionRow(FontAwesomeIcon.Trash, "Unpair Permanently", danger: true, modifiers: PopupActionModifiers.Ctrl))
+                _ = _apiController.UserRemovePair(new(_pair.UserData));
+            AttachTooltip("tt_unpair_perm", "Hold CTRL and click to unpair permanently from " + _pair.UserData.AliasOrUID);
+        }
     }
 
     private void DrawAutoPauseSnoozeAction()
@@ -462,30 +469,29 @@ public sealed class PairListFlyoutMenuRenderer
         if (isSnoozed)
         {
             var remaining = AutoPauseSnoozeDisplay.FormatRemaining(snoozedUntil - DateTime.UtcNow);
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.TimesCircle, $"End auto-pause snooze ({remaining})", _menuWidth, true))
+            if (PopupRenderer.ActionRow(FontAwesomeIcon.TimesCircle, $"End Auto-Pause Snooze ({remaining})"))
             {
                 config.AutoPauseSnoozedUntil.Remove(uid);
                 _performanceConfigService.Save();
                 ImGui.CloseCurrentPopup();
             }
-            AttachTooltip("tt_snooze_clear", "Ends the temporary exemption early. This pair can be auto-paused again as soon as they exceed a threshold.", 62f);
+            AttachTooltip("tt_snooze_clear", "Ends the temporary exemption early. This pair can be auto-paused again as soon as they exceed a threshold.");
             return;
         }
 
         var duration = AutoPauseSnoozeDisplay.FormatDuration(config.AutoPauseSnoozeDurationMinutes);
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Clock, $"Allow for {duration}", _menuWidth, true))
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.Clock, $"Allow for {duration}"))
         {
             _mediator.Publish(new SnoozeAutoPauseMessage(_pair.UserData));
             ImGui.CloseCurrentPopup();
         }
         AttachTooltip("tt_snooze_allow", $"Unpauses this pair and exempts them from threshold auto-pause for {duration}." + Environment.NewLine +
-            "Unlike whitelisting, this expires on its own and can be revoked from here or the performance settings.", 62f);
+            "Unlike whitelisting, this expires on its own and can be revoked from here or the performance settings.");
     }
 
     private void DrawOptimizationActions()
     {
-        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
-        ImGui.TextUnformatted("Optimization Functions");
+        PopupRenderer.Section("Assets");
 
         var config = _performanceConfigService.Current;
         var textureEnabled = PairOptimizationService.IsTextureOptimizationEnabled(config);
@@ -495,7 +501,7 @@ public sealed class PairListFlyoutMenuRenderer
 
         using (ImRaii.Disabled(!hasCachedData || !optimizationsEnabled))
         {
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.CompressArrowsAlt, "Reprocess downloaded assets", _menuWidth, true))
+            if (PopupRenderer.ActionRow(FontAwesomeIcon.CompressArrowsAlt, "Reprocess Downloaded Assets"))
             {
                 StartPairAssetReprocess(textureEnabled, modelEnabled);
                 ImGui.CloseCurrentPopup();
@@ -505,7 +511,7 @@ public sealed class PairListFlyoutMenuRenderer
 
         using (ImRaii.Disabled(!hasCachedData || !optimizationsEnabled))
         {
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Undo, "Use original assets", _menuWidth, true))
+            if (PopupRenderer.ActionRow(FontAwesomeIcon.Undo, "Use Original Assets"))
             {
                 RestorePairOriginalAssets(textureEnabled, modelEnabled);
                 ImGui.CloseCurrentPopup();
@@ -521,63 +527,44 @@ public sealed class PairListFlyoutMenuRenderer
             return;
         }
 
-        using var tooltip = ImRaii.Tooltip();
+        TooltipContent content = new();
         if (!optimizationsEnabled)
-        {
-            _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, UIColors.Get("LightlessYellow"));
-            ImGui.SameLine();
-            ImGui.TextColored(UIColors.Get("LightlessYellow"), "Enable any optimization option to use this.");
-            ImGui.Separator();
-        }
-
+            content.Text("Enable any optimization option to use this.", TooltipTone.Warning, FontAwesomeIcon.ExclamationTriangle).Separator();
         if (!hasCachedData)
-        {
-            _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, UIColors.Get("DimRed"));
-            ImGui.SameLine();
-            ImGui.TextColored(UIColors.Get("DimRed"), "Requires cached data for this pair.");
-            ImGui.Separator();
-        }
-
-        ImGui.TextUnformatted(reprocess
+            content.Text("Requires cached data for this pair.", TooltipTone.Negative, FontAwesomeIcon.ExclamationTriangle).Separator();
+        content.Text(reprocess
             ? "Runs the current optimization settings on already downloaded assets for this pair."
             : "Stops using processed copies for this pair and reapplies the original assets.");
-        ImGui.Separator();
-        _uiSharedService.IconText(FontAwesomeIcon.InfoCircle, UIColors.Get("LightlessGreen"));
-        ImGui.SameLine();
-        ImGui.TextColored(UIColors.Get("LightlessGreen"), reprocess ? "Originals are preserved when reprocessing." : "Missing originals are redownloaded automatically.");
+        content.Separator().Text(reprocess ? "Originals are preserved when reprocessing." : "Missing originals are redownloaded automatically.",
+            TooltipTone.Positive, FontAwesomeIcon.InfoCircle);
         if (!reprocess)
-        {
-            ImGui.Separator();
-            _uiSharedService.IconText(FontAwesomeIcon.InfoCircle, UIColors.Get("LightlessGreen"));
-            ImGui.SameLine();
-            ImGui.TextColored(UIColors.Get("LightlessGreen"), "Shared processed files are kept when another pair still uses them.");
-        }
+            content.Separator().Text("Shared processed files are kept when another pair still uses them.", TooltipTone.Positive, FontAwesomeIcon.InfoCircle);
+        TooltipRenderer.Draw(content);
     }
 
     private void DrawPermissionActions()
     {
-        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
-        ImGui.TextUnformatted("Pair Permission Functions");
+        PopupRenderer.Section("Permissions");
 
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.WindowMaximize, "Open Permissions Window", _menuWidth, true))
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.WindowMaximize, "Open Permissions"))
         {
             _mediator.Publish(new OpenPermissionWindow(_pair));
             ImGui.CloseCurrentPopup();
         }
-        AttachTooltip("tt_perm_window", "Opens the Permissions Window which allows you to manage multiple permissions at once.", 60f);
+        AttachTooltip("tt_perm_window", "Opens the Permissions Window which allows you to manage multiple permissions at once.");
 
         var permissions = _pair.UserPair!.OwnPermissions;
         var sticky = permissions.IsSticky();
-        if (_uiSharedService.IconTextButton(sticky ? FontAwesomeIcon.ArrowCircleDown : FontAwesomeIcon.ArrowCircleUp, sticky ? "Disable Preferred Permissions" : "Enable Preferred Permissions", _menuWidth, true))
+        if (PopupRenderer.ActionRow(sticky ? FontAwesomeIcon.ArrowCircleDown : FontAwesomeIcon.ArrowCircleUp, sticky ? "Disable Preferred Permissions" : "Enable Preferred Permissions"))
         {
             permissions.SetSticky(!sticky);
             _ = _apiController.UserSetPairPermissions(new(_pair.UserData, permissions));
         }
-        AttachTooltip("tt_preferred", "Preferred permissions means that this pair will not" + Environment.NewLine + "be affected by any syncshell permission changes through you.", 62f);
+        AttachTooltip("tt_preferred", "Preferred permissions means that this pair will not" + Environment.NewLine + "be affected by any syncshell permission changes through you.");
 
-        DrawPermissionToggle(PermissionKind.Sounds, permissions.IsDisableSounds(), FontAwesomeIcon.VolumeUp, FontAwesomeIcon.VolumeMute, "Enable sound sync", "Disable sound sync", "tt_sounds", "Changes sound sync permissions with this user.");
-        DrawPermissionToggle(PermissionKind.Animations, permissions.IsDisableAnimations(), FontAwesomeIcon.Running, FontAwesomeIcon.Stop, "Enable animation sync", "Disable animation sync", "tt_anims", "Changes animation sync permissions with this user.");
-        DrawPermissionToggle(PermissionKind.Vfx, permissions.IsDisableVFX(), FontAwesomeIcon.Sun, FontAwesomeIcon.Circle, "Enable VFX sync", "Disable VFX sync", "tt_vfx", "Changes VFX sync permissions with this user.");
+        DrawPermissionToggle(PermissionKind.Sounds, permissions.IsDisableSounds(), FontAwesomeIcon.VolumeUp, FontAwesomeIcon.VolumeMute, "Enable Sound Sync", "Disable Sound Sync", "tt_sounds", "Changes sound sync permissions with this user.");
+        DrawPermissionToggle(PermissionKind.Animations, permissions.IsDisableAnimations(), FontAwesomeIcon.Running, FontAwesomeIcon.Stop, "Enable Animation Sync", "Disable Animation Sync", "tt_anims", "Changes animation sync permissions with this user.");
+        DrawPermissionToggle(PermissionKind.Vfx, permissions.IsDisableVFX(), FontAwesomeIcon.Sun, FontAwesomeIcon.Circle, "Enable VFX Sync", "Disable VFX Sync", "tt_vfx", "Changes VFX sync permissions with this user.");
     }
 
     private void DrawPermissionToggle(
@@ -590,7 +577,7 @@ public sealed class PairListFlyoutMenuRenderer
         string tooltipId,
         string tooltipText)
     {
-        if (_uiSharedService.IconTextButton(disabled ? enabledIcon : disabledIcon, disabled ? enabledText : disabledText, _menuWidth, true))
+        if (PopupRenderer.ActionRow(disabled ? enabledIcon : disabledIcon, disabled ? enabledText : disabledText))
         {
             var permissions = _pair.UserPair!.OwnPermissions;
             SetPairPermission(ref permissions, kind, !disabled);
@@ -603,7 +590,7 @@ public sealed class PairListFlyoutMenuRenderer
               Environment.NewLine + "in the permission settings."
             : string.Empty;
 
-        AttachTooltip(tooltipId, tooltipText + individualText, 70f);
+        AttachTooltip(tooltipId, tooltipText + individualText);
     }
 
     private void DrawLocationSharingMenu()
@@ -611,27 +598,38 @@ public sealed class PairListFlyoutMenuRenderer
 
     private void DrawLocationSharingMenu(Func<List<string>> resolveUsers)
     {
-        ImGui.SetCursorPosX(10f);
-        _uiSharedService.IconText(FontAwesomeIcon.Globe);
-        ImGui.SameLine();
-        if (!ImGui.BeginMenu("Toggle Location sharing"))
+        if (!PopupRenderer.BeginSubmenu(FontAwesomeIcon.Globe, "Location Sharing"))
         {
             return;
         }
 
-        if (ImGui.MenuItem("Share for 30 Mins"))
+        PopupRenderer.Section("Share Location");
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.Clock, "For 30 Minutes"))
+        {
             _ = ToggleLocationSharing(resolveUsers(), DateTimeOffset.UtcNow.AddMinutes(30));
-        if (ImGui.MenuItem("Share for 1 Hour"))
+            ImGui.CloseCurrentPopup();
+        }
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.Clock, "For 1 Hour"))
+        {
             _ = ToggleLocationSharing(resolveUsers(), DateTimeOffset.UtcNow.AddHours(1));
-        if (ImGui.MenuItem("Share for 3 Hours"))
+            ImGui.CloseCurrentPopup();
+        }
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.Clock, "For 3 Hours"))
+        {
             _ = ToggleLocationSharing(resolveUsers(), DateTimeOffset.UtcNow.AddHours(3));
-        if (ImGui.MenuItem("Share until manually stop"))
+            ImGui.CloseCurrentPopup();
+        }
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.MapMarkerAlt, "Until Stopped"))
+        {
             _ = ToggleLocationSharing(resolveUsers(), DateTimeOffset.MaxValue);
-
-        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
-
-        if (ImGui.MenuItem("Stop Sharing"))
+            ImGui.CloseCurrentPopup();
+        }
+        PopupRenderer.Section("Sharing");
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.Stop, "Stop Sharing"))
+        {
             _ = ToggleLocationSharing(resolveUsers(), DateTimeOffset.MinValue);
+            ImGui.CloseCurrentPopup();
+        }
 
         ImGui.EndMenu();
     }
@@ -649,30 +647,24 @@ public sealed class PairListFlyoutMenuRenderer
     {
         using var idScope = ImRaii.PushId(_pair.UserData.UID);
 
-        ImGui.TextUnformatted("Individual Pair Functions");
+        PopupRenderer.Section("Pairing");
         DrawIntonerPairAction();
         var display = _pair.UserData.AliasOrUID;
         if (_pair.IndividualPairStatus != IndividualPairStatus.None)
         {
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Folder, "Pair Groups", _menuWidth, true))
+            if (PopupRenderer.ActionRow(FontAwesomeIcon.Folder, "Pair Groups"))
             {
                 _selectTagForPairUi.Open(_pair);
             }
-            AttachTooltip("tt_pair_groups", "Choose pair groups for " + display, 40f);
-
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Trash, "Unpair Permanently", _menuWidth, true) && UiSharedService.CtrlPressed())
-            {
-                _ = _apiController.UserRemovePair(new(_pair.UserData));
-            }
-            AttachTooltip("tt_unpair_perm", "Hold CTRL and click to unpair permanently from " + display, 50f);
+            AttachTooltip("tt_pair_groups", "Choose pair groups for " + display);
         }
         else
         {
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Plus, "Pair individually", _menuWidth, true))
+            if (PopupRenderer.ActionRow(FontAwesomeIcon.Plus, "Pair Individually"))
             {
                 _ = _apiController.UserAddPair(new(_pair.UserData));
             }
-            AttachTooltip("tt_pair_individual", "Pair individually with " + display, 42f);
+            AttachTooltip("tt_pair_individual", "Pair individually with " + display);
         }
 
         var groups = _entry.Groups;
@@ -681,7 +673,7 @@ public sealed class PairListFlyoutMenuRenderer
             return;
         }
 
-        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+        bool moderationHeadingDrawn = false;
         foreach (var group in groups)
         {
             var selfIsOwner = string.Equals(_apiController.UID, group.Owner.UID, StringComparison.Ordinal);
@@ -691,12 +683,18 @@ public sealed class PairListFlyoutMenuRenderer
                 continue;
             }
 
+            if (!moderationHeadingDrawn)
+            {
+                PopupRenderer.Section("Syncshell Moderation");
+                moderationHeadingDrawn = true;
+            }
+
             var userIsModerator = group.GroupPairUserInfos.TryGetValue(_pair.UserData.UID, out var modInfo) && modInfo.IsModerator();
             var userIsPinned = group.GroupPairUserInfos.TryGetValue(_pair.UserData.UID, out var info) && info.IsPinned();
             var groupNote = _serverConfigurationManager.GetNoteForGid(group.GID);
             var label = string.IsNullOrEmpty(groupNote) ? group.GroupAliasOrGID : $"{groupNote} ({group.GroupAliasOrGID})";
 
-            if (ImGui.BeginMenu(label + " Moderation Functions"))
+            if (PopupRenderer.BeginSubmenu(FontAwesomeIcon.Users, label))
             {
                 DrawPairSyncshellModeration(group, selfIsOwner, selfIsModerator, userIsPinned, userIsModerator);
                 ImGui.EndMenu();
@@ -712,15 +710,13 @@ public sealed class PairListFlyoutMenuRenderer
 
         var canChange = IntonerLayoutReceiveIntentUi.CanToggle(state);
         var label = state.ReceiveIntent
-            ? "Unsubscribe from Intoner layout"
-            : "Subscribe to published Intoner layout";
+            ? "Unsubscribe from Intoner Layout"
+            : "Subscribe to Published Intoner Layout";
         using (ImRaii.Disabled(!canChange))
         {
-            if (_uiSharedService.IconTextButton(
+            if (PopupRenderer.ActionRow(
                     state.ReceiveIntent ? FontAwesomeIcon.Unlink : FontAwesomeIcon.Cubes,
-                    label,
-                    _menuWidth,
-                    true))
+                    label))
             {
                 _ = _intonerLayouts.SetReceiveIntentAsync(
                     new(IntonerLayoutActivationKind.Pair, _pair.UserData.UID),
@@ -739,15 +735,13 @@ public sealed class PairListFlyoutMenuRenderer
 
         var canChange = IntonerLayoutReceiveIntentUi.CanToggle(state);
         var label = state.ReceiveIntent
-            ? "Unsubscribe from Intoner layout"
-            : "Subscribe to Intoner layout";
+            ? "Unsubscribe from Intoner Layout"
+            : "Subscribe to Intoner Layout";
         using (ImRaii.Disabled(!canChange))
         {
-            if (_uiSharedService.IconTextButton(
+            if (PopupRenderer.ActionRow(
                     state.ReceiveIntent ? FontAwesomeIcon.Unlink : FontAwesomeIcon.Cubes,
-                    label,
-                    _menuWidth,
-                    true))
+                    label))
             {
                 _ = _intonerLayouts.SetReceiveIntentAsync(
                     new(IntonerLayoutActivationKind.Syncshell, group.GID),
@@ -766,8 +760,7 @@ public sealed class PairListFlyoutMenuRenderer
             return;
 
         var action = IntonerLayoutReceiveIntentUi.FormatToggleAction(state, inputEnabled: true);
-        UiSharedService.DrawLightlessTooltip(
-            () => IntonerLayoutUiText.DrawTooltip(_uiSharedService, state, action));
+        TooltipRenderer.Draw(IntonerLayoutUiText.BuildTooltip(state, action));
     }
 
     private void DrawPairSyncshellModeration(GroupFullInfoDto group, bool selfIsOwner, bool selfIsModerator, bool userIsPinned, bool userIsModerator)
@@ -775,9 +768,9 @@ public sealed class PairListFlyoutMenuRenderer
         var showModeratorActions = selfIsOwner || (selfIsModerator && !userIsModerator);
         if (showModeratorActions)
         {
-            ImGui.TextUnformatted("Syncshell Moderator Functions");
+            PopupRenderer.Section("Moderation");
 
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Thumbtack, userIsPinned ? "Unpin user" : "Pin user", _menuWidth, true))
+            if (PopupRenderer.ActionRow(FontAwesomeIcon.Thumbtack, userIsPinned ? "Unpin User" : "Pin User"))
             {
                 ImGui.CloseCurrentPopup();
                 if (!group.GroupPairUserInfos.TryGetValue(_pair.UserData.UID, out var userInfo))
@@ -787,22 +780,21 @@ public sealed class PairListFlyoutMenuRenderer
 
                 _ = _apiController.GroupSetUserInfo(new GroupPairUserInfoDto(group.Group, _pair.UserData, userInfo));
             }
-            AttachTooltip($"tt_syncshell_pin_{group.GID}_{_pair.UserData.UID}", "Pin this user to the Syncshell." + UiSharedService.TooltipSeparator + "Pinned users will not be deleted in case of a manually initiated Syncshell clean", 64f);
+            AttachTooltip($"tt_syncshell_pin_{group.GID}_{_pair.UserData.UID}", "Pin this user to the Syncshell." + UiSharedService.TooltipSeparator + "Pinned users will not be deleted in case of a manually initiated Syncshell clean");
 
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Trash, "Remove user", _menuWidth, true) && UiSharedService.CtrlPressed())
+            if (PopupRenderer.ActionRow(FontAwesomeIcon.Trash, "Remove User", danger: true, modifiers: PopupActionModifiers.Ctrl))
             {
                 ImGui.CloseCurrentPopup();
                 _ = _apiController.GroupRemoveUser(new(group.Group, _pair.UserData));
             }
-            AttachTooltip($"tt_syncshell_remove_{group.GID}_{_pair.UserData.UID}", "Hold CTRL and click to remove user " + _pair.UserData.AliasOrUID + " from Syncshell", 60f);
+            AttachTooltip($"tt_syncshell_remove_{group.GID}_{_pair.UserData.UID}", "Hold CTRL and click to remove user " + _pair.UserData.AliasOrUID + " from Syncshell");
 
-            var banEnabled = UiSharedService.CtrlPressed();
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.UserSlash, banEnabled ? "Ban user" : "Ban user (Hold CTRL)", _menuWidth, true) && banEnabled)
+            if (PopupRenderer.ActionRow(FontAwesomeIcon.UserSlash, "Ban User", danger: true, modifiers: PopupActionModifiers.Ctrl))
             {
                 _mediator.Publish(new OpenBanUserPopupMessage(_pair, group));
                 ImGui.CloseCurrentPopup();
             }
-            AttachTooltip($"tt_syncshell_ban_{group.GID}_{_pair.UserData.UID}", "Hold CTRL to ban user " + _pair.UserData.AliasOrUID + " from this Syncshell", 60f);
+            AttachTooltip($"tt_syncshell_ban_{group.GID}_{_pair.UserData.UID}", "Hold CTRL to ban user " + _pair.UserData.AliasOrUID + " from this Syncshell");
         }
 
         if (!selfIsOwner)
@@ -810,14 +802,9 @@ public sealed class PairListFlyoutMenuRenderer
             return;
         }
 
-        if (showModeratorActions)
-        {
-            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
-        }
+        PopupRenderer.Section("Ownership");
 
-        ImGui.TextUnformatted("Syncshell Owner Functions");
-
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.UserShield, userIsModerator ? "Demod user" : "Mod user", _menuWidth, true) && UiSharedService.CtrlPressed())
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.UserShield, userIsModerator ? "Remove Moderator" : "Make Moderator", modifiers: PopupActionModifiers.Ctrl))
         {
             ImGui.CloseCurrentPopup();
             if (!group.GroupPairUserInfos.TryGetValue(_pair.UserData.UID, out var userInfo))
@@ -827,20 +814,19 @@ public sealed class PairListFlyoutMenuRenderer
 
             _ = _apiController.GroupSetUserInfo(new GroupPairUserInfoDto(group.Group, _pair.UserData, userInfo));
         }
-        AttachTooltip($"tt_syncshell_mod_{group.GID}_{_pair.UserData.UID}", "Hold CTRL to change the moderator status for " + _pair.UserData.AliasOrUID + UiSharedService.TooltipSeparator + "Moderators can kick, ban/unban, pin/unpin users and clear the Syncshell.", 66f);
+        AttachTooltip($"tt_syncshell_mod_{group.GID}_{_pair.UserData.UID}", "Hold CTRL to change the moderator status for " + _pair.UserData.AliasOrUID + UiSharedService.TooltipSeparator + "Moderators can kick, ban/unban, pin/unpin users and clear the Syncshell.");
 
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Crown, "Transfer Ownership", _menuWidth, true) && UiSharedService.CtrlPressed() && UiSharedService.ShiftPressed())
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.Crown, "Transfer Ownership", danger: true, modifiers: PopupActionModifiers.Ctrl | PopupActionModifiers.Shift))
         {
             ImGui.CloseCurrentPopup();
             _ = _apiController.GroupChangeOwnership(new(group.Group, _pair.UserData));
         }
-        AttachTooltip($"tt_syncshell_transfer_{group.GID}_{_pair.UserData.UID}", "Hold CTRL and SHIFT and click to transfer ownership of this Syncshell to " + _pair.UserData.AliasOrUID + UiSharedService.TooltipSeparator + "WARNING: This action is irreversible.", 70f);
+        AttachTooltip($"tt_syncshell_transfer_{group.GID}_{_pair.UserData.UID}", "Hold CTRL and SHIFT and click to transfer ownership of this Syncshell to " + _pair.UserData.AliasOrUID + UiSharedService.TooltipSeparator + "WARNING: This action is irreversible.");
     }
 
-    private void DrawSyncshellPermissionActions(GroupFullInfoDto group, float menuWidth)
+    private void DrawSyncshellPermissionActions(GroupFullInfoDto group)
     {
-        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
-        ImGui.TextUnformatted("Permission Settings");
+        PopupRenderer.Section("Permissions");
 
         var permissions = group.GroupUserPermissions;
         var soundsDisabled = permissions.IsDisableSounds();
@@ -851,7 +837,7 @@ public sealed class PairListFlyoutMenuRenderer
             group.GroupPermissions.IsPreferDisableSounds() != soundsDisabled ||
             group.GroupPermissions.IsPreferDisableVFX() != vfxDisabled;
 
-        if (showAlign && _uiSharedService.IconTextButton(FontAwesomeIcon.Check, "Align with suggested permissions", menuWidth, true))
+        if (showAlign && PopupRenderer.ActionRow(FontAwesomeIcon.Check, "Align with Suggested Permissions"))
         {
             permissions.SetDisableVFX(group.GroupPermissions.IsPreferDisableVFX());
             permissions.SetDisableSounds(group.GroupPermissions.IsPreferDisableSounds());
@@ -881,7 +867,7 @@ public sealed class PairListFlyoutMenuRenderer
         string tooltipId,
         string permissionName)
     {
-        if (_uiSharedService.IconTextButton(disabled ? enabledIcon : disabledIcon, disabled ? enabledText : disabledText, _menuWidth, true))
+        if (PopupRenderer.ActionRow(disabled ? enabledIcon : disabledIcon, disabled ? enabledText : disabledText))
         {
             SetSyncshellPermission(ref permissions, kind, !disabled);
             _ = _apiController.GroupChangeIndividualPermissionState(new(group.Group, new(_apiController.UID), permissions));
@@ -891,7 +877,7 @@ public sealed class PairListFlyoutMenuRenderer
         AttachTooltip($"{tooltipId}_{group.GID}", disabled ? $"Enable {permissionName} sync for this syncshell." : $"Disable {permissionName} sync for this syncshell.");
     }
 
-    private void DrawSyncshellAdminActions(GroupFullInfoDto group, float menuWidth)
+    private void DrawSyncshellAdminActions(GroupFullInfoDto group)
     {
         var isOwner = string.Equals(group.OwnerUID, _apiController.UID, StringComparison.Ordinal);
         var isModerator = isOwner || group.GroupUserInfo.IsModerator();
@@ -900,17 +886,16 @@ public sealed class PairListFlyoutMenuRenderer
             return;
         }
 
-        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
-        ImGui.TextUnformatted("Syncshell Admin Functions");
+        PopupRenderer.Section("Administration");
 
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.UserEdit, "Open Profile Editor", menuWidth, true))
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.UserEdit, "Open Profile Editor"))
         {
             ImGui.CloseCurrentPopup();
             _mediator.Publish(new OpenGroupProfileEditorMessage(group));
         }
         AttachTooltip($"tt_group_editor_{group.GID}", "Open the syncshell profile editor.");
 
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Cog, "Open Admin Panel", menuWidth, true))
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.Cog, "Open Admin Panel"))
         {
             ImGui.CloseCurrentPopup();
             _mediator.Publish(new OpenSyncshellAdminPanel(group));
@@ -926,16 +911,12 @@ public sealed class PairListFlyoutMenuRenderer
             return;
         }
 
-        UiSharedService.DrawLightlessTooltip(() =>
-        {
-            ImGui.TextUnformatted("Hold CTRL and click to leave this Syncshell.");
-            if (string.Equals(group.OwnerUID, _apiController.UID, StringComparison.Ordinal))
-            {
-                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
-                ImGui.TextUnformatted("WARNING: This action is irreversible.");
-                ImGui.TextUnformatted("Leaving an owned Syncshell transfers ownership to a random member.");
-            }
-        });
+        TooltipContent content = new();
+        content.Shortcut("Ctrl + left click", "Leave this Syncshell");
+        if (string.Equals(group.OwnerUID, _apiController.UID, StringComparison.Ordinal))
+            content.Separator().Warning("This action is irreversible.")
+                .Text("Leaving an owned Syncshell transfers ownership to a random member.");
+        TooltipRenderer.Draw(content);
     }
 
     private void StartPairAssetReprocess(bool textureOptimizationsEnabled, bool modelOptimizationsEnabled)
@@ -988,13 +969,12 @@ public sealed class PairListFlyoutMenuRenderer
         }
     }
 
-    private void AttachTooltip(string id, string text, float wrapEms = 52f)
+    private void AttachTooltip(string id, string text)
         => _uiSharedService.AttachLightlessTextTooltip(
             id,
             ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled | ImGuiHoveredFlags.AllowWhenBlockedByActiveItem),
             text,
-            delaySeconds: 0.05f,
-            wrapEms: wrapEms);
+            delaySeconds: 0.05f);
 
     private static float CaptureMenuWidth(float fallback)
     {

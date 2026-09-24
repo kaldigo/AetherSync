@@ -17,6 +17,7 @@ using LightlessSync.Utils;
 using LightlessSync.WebAPI;
 using Microsoft.Extensions.Logging;
 using System.Numerics;
+using LightlessSync.UI.Tooltips;
 
 namespace LightlessSync.UI;
 
@@ -31,7 +32,6 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
     private readonly ImageAssetService _imageAssets;
     private readonly ProfileMediaClient _profileMediaClient;
     private const int MaxDescriptionLength = 1500;
-    private static readonly Vector4 TooltipHeaderColor = new(0.85f, 0.85f, 0.9f, 1f);
     private static readonly Vector4 TooltipMacroColor = new(0.52f, 0.78f, 1f, 1f);
     private static readonly Vector4 TooltipAccentColor = new(0.98f, 0.74f, 0.36f, 1f);
 
@@ -612,28 +612,16 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         if (!ImGui.IsItemHovered())
             return;
 
-        ImGui.BeginTooltip();
-        ImGui.TextColored(TooltipHeaderColor, "SeString markup");
-        ImGui.Spacing();
-
-        DrawMacroTooltipLine(TooltipMacroColor, "<br> / <->", "Line break / soft hyphen (Enter inserts <br>).");
-        DrawMacroTooltipLine(TooltipMacroColor, "<icon(99)> / <icon2(99)>", "Game icons by numeric id.");
-
-        DrawMacroTooltipLine(TooltipAccentColor, "<color(0xAARRGGBB)>text<color(stackcolor)>", "Text color.");
-        DrawMacroTooltipLine(TooltipAccentColor, "<edgecolor(0xAARRGGBB)>text<edgecolor(stackcolor)>", "Text Outline color.");
-        DrawMacroTooltipLine(TooltipAccentColor, "<colortype(n)> / <edgecolortype(n)>", "Palette indices.");
-
-        DrawMacroTooltipLine(TooltipMacroColor, "<bold(1|0)> <italic(1|0)> <shadow(1|0)> <edge(1|0)>", "Style toggles.");
-        DrawMacroTooltipLine(TooltipMacroColor, "<link(0x0E,0,0,0,\\[\"text\"\\, \"https://\"\\])>label<link(0xCE)>", "Clickable link.");
-
-        ImGui.EndTooltip();
-    }
-
-    private static void DrawMacroTooltipLine(Vector4 macroColor, string macroText, string description)
-    {
-        ImGui.TextColored(macroColor, macroText);
-        ImGui.SameLine();
-        ImGui.TextUnformatted(description);
+        TooltipTable examples = new("", "");
+        examples
+            .Row(new("<br> / <->", Color: TooltipMacroColor), new("Line break / soft hyphen (Enter inserts <br>)."))
+            .Row(new("<icon(99)> / <icon2(99)>", Color: TooltipMacroColor), new("Game icons by numeric id."))
+            .Row(new("<color(0xAARRGGBB)>text<color(stackcolor)>", Color: TooltipAccentColor), new("Text color."))
+            .Row(new("<edgecolor(0xAARRGGBB)>text<edgecolor(stackcolor)>", Color: TooltipAccentColor), new("Text Outline color."))
+            .Row(new("<colortype(n)> / <edgecolortype(n)>", Color: TooltipAccentColor), new("Palette indices."))
+            .Row(new("<bold(1|0)> <italic(1|0)> <shadow(1|0)> <edge(1|0)>", Color: TooltipMacroColor), new("Style toggles."))
+            .Row(new("<link(0x0E,0,0,0,\\[\"text\"\\, \"https://\"\\])>label<link(0xCE)>", Color: TooltipMacroColor), new("Clickable link."));
+        TooltipRenderer.Draw(new TooltipContent("SeString markup", FontAwesomeIcon.InfoCircle).Table(examples), maximumWidth: 720f);
     }
 
     private void DrawDescriptionInput(string inputId, ref string text, int maxLength, Vector2 size, bool useGameFont, Vector2? framePadding = null)
@@ -806,7 +794,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             contentOffsetChanged = true;
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Right click to reset to default.");
+            UiSharedService.DrawLightlessTooltipText("Right click to reset to default.");
         if (contentOffsetChanged)
             SetPresentationDraft(current with { QuickProfileContentOffset = contentOffset });
 

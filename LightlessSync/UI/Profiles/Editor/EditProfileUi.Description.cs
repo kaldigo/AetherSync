@@ -1,7 +1,6 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Game.Text.SeStringHandling;
 using Dalamud.Interface;
-using Dalamud.Interface.Components;
 using Dalamud.Interface.ImGuiSeStringRenderer;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
@@ -240,8 +239,7 @@ public partial class EditProfileUi
 
             if (ImGui.IsItemHovered())
             {
-                using var tooltip = ImRaii.Tooltip();
-                ImGui.TextUnformatted($"{entry.Id}: {entry.Name}");
+                UiSharedService.DrawLightlessTooltipText($"{entry.Id}: {entry.Name}");
             }
         }
     }
@@ -319,14 +317,14 @@ public partial class EditProfileUi
             ImGui.CloseCurrentPopup();
         }
         ImGui.SameLine();
-        ImGuiComponents.HelpMarker("Wraps the current selection, or inserts open/close tags with the cursor between them.");
+        UiSharedService.DrawTooltipHelpMarker("Wraps the current selection, or inserts open/close tags with the cursor between them.");
         if (ImGui.Button("Stack Color"))
         {
             TryInsertDescriptionMacro("<color(stackcolor)>");
             ImGui.CloseCurrentPopup();
         }
         ImGui.SameLine();
-        ImGuiComponents.HelpMarker("Reverts to the previous stacked color (like closing a nested color).");
+        UiSharedService.DrawTooltipHelpMarker("Reverts to the previous stacked color (like closing a nested color).");
 
         ImGui.TextUnformatted("Edge Color");
         ImGui.SetNextItemWidth(180f * scale);
@@ -349,19 +347,19 @@ public partial class EditProfileUi
             ImGui.CloseCurrentPopup();
         }
         ImGui.SameLine();
-        ImGuiComponents.HelpMarker("Wraps the current selection, or inserts open/close tags with the cursor between them.");
+        UiSharedService.DrawTooltipHelpMarker("Wraps the current selection, or inserts open/close tags with the cursor between them.");
         if (ImGui.Button("Stack Edge"))
         {
             TryInsertDescriptionMacro("<edgecolor(stackcolor)>");
             ImGui.CloseCurrentPopup();
         }
         ImGui.SameLine();
-        ImGuiComponents.HelpMarker("Reverts to the previous stacked edge color.");
+        UiSharedService.DrawTooltipHelpMarker("Reverts to the previous stacked edge color.");
 
         ImGui.Separator();
         ImGui.TextUnformatted("Palette types");
         ImGui.SameLine();
-        ImGuiComponents.HelpMarker("Uses the game UI palette indices. 0 resets to default. Indices depend on UI theme.");
+        UiSharedService.DrawTooltipHelpMarker("Uses the game UI palette indices. 0 resets to default. Indices depend on UI theme.");
         ImGui.SetNextItemWidth(90f * scale);
         ImGui.InputInt("##descColorType", ref _descriptionMacroColorType);
         if (_descriptionMacroColorType < 0)
@@ -410,7 +408,7 @@ public partial class EditProfileUi
         ImGui.SetNextItemWidth(260f * scale);
         ImGui.InputText("##descLinkText", ref _descriptionMacroLinkText, 200);
         ImGui.SameLine();
-        ImGuiComponents.HelpMarker("If optional text is added, link will be embedded into the said text.");
+        UiSharedService.DrawTooltipHelpMarker("If optional text is added, link will be embedded into the said text.");
         if (string.IsNullOrWhiteSpace(_descriptionMacroLinkUrl))
             ImGui.BeginDisabled();
         if (ImGui.Button("Insert"))

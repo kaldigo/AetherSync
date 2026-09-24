@@ -49,6 +49,10 @@ public sealed partial class TextureDownscaleService : IDisposable
     private readonly ProcessedAssetPathTracker _downscaledPaths = new("downscaled");
     private readonly ConcurrentDictionary<string, byte> _suppressedHashes = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, long> _outputVersions = new(StringComparer.OrdinalIgnoreCase);
+    private readonly TextureSizeCache _sizeCache;
+    private readonly Lock _cacheRootLock = new();
+    private string _configuredCacheRoot;
+    private string _cacheRoot;
     private readonly ConcurrentDictionary<string, long> _scheduleDecisionCounts = new(StringComparer.OrdinalIgnoreCase);
     private readonly OptimizationQueueThresholdService _optimizationQueueThresholdService;
     private readonly AdjustableConcurrencyLimiter _downscaleLimiter;
@@ -75,6 +79,15 @@ public sealed partial class TextureDownscaleService : IDisposable
         _processingQueue = processingQueue;
         _assetReadinessService = assetReadinessService;
         _optimizationQueueThresholdService = optimizationQueueThresholdService;
+        _configuredCacheRoot = configService.Current.CacheFolder;
+        _cacheRoot = FileCacheKey.NormalizePath(_configuredCacheRoot);
+        _sizeCache = new TextureSizeCache(ResolveEffectiveSize);
+        _fileCacheManager.CachePathAddedOrUpdated += _sizeCache.InvalidatePath;
+        _fileCacheManager.CachePathRemoved += _sizeCache.InvalidatePath;
+        _fileCacheManager.FileCachePathInvalidated += _sizeCache.InvalidatePath;
+        _fileCacheManager.HashRemoved += _sizeCache.InvalidateHash;
+        _fileCacheManager.CacheInventoryReset += _sizeCache.Clear;
+        _fileCacheManager.CacheInventoryDirty += _sizeCache.Clear;
 
         var thresholds = optimizationQueueThresholdService.Current;
         _downscaleLimiter = new AdjustableConcurrencyLimiter(_logger, "TextureDownscale", thresholds.TextureDownscaleConcurrency);
@@ -84,6 +97,13 @@ public sealed partial class TextureDownscaleService : IDisposable
 
     public void Dispose()
     {
+        _fileCacheManager.CachePathAddedOrUpdated -= _sizeCache.InvalidatePath;
+        _fileCacheManager.CachePathRemoved -= _sizeCache.InvalidatePath;
+        _fileCacheManager.FileCachePathInvalidated -= _sizeCache.InvalidatePath;
+        _fileCacheManager.HashRemoved -= _sizeCache.InvalidateHash;
+        _fileCacheManager.CacheInventoryReset -= _sizeCache.Clear;
+        _fileCacheManager.CacheInventoryDirty -= _sizeCache.Clear;
+        _sizeCache.Clear();
         _optimizationQueueThresholdService.ThresholdsChanged -= HandleThresholdsChanged;
         _downscaleLimiter.Dispose();
         _compressionLimiter.Dispose();
@@ -467,14 +487,9 @@ public sealed partial class TextureDownscaleService : IDisposable
                 continue;
             }
 
-            if (suppressed)
-            {
-                _suppressedHashes[hash] = 1;
-            }
-            else
-            {
-                _suppressedHashes.TryRemove(hash, out _);
-            }
+            bool changed = suppressed ? _suppressedHashes.TryAdd(hash, 1) : _suppressedHashes.TryRemove(hash, out _);
+            if (changed)
+                _sizeCache.InvalidateHash(hash);
         }
     }
 
@@ -486,13 +501,69 @@ public sealed partial class TextureDownscaleService : IDisposable
 
     private string GetPreferredPathCore(string hash, string originalPath, Func<string, bool>? pathExists)
     {
+        string cacheRoot = GetCacheRoot();
         // force original path when pair requested original assets
         if (_suppressedHashes.ContainsKey(hash))
         {
             return originalPath;
         }
 
-        return _downscaledPaths.GetPreferredPath(hash, originalPath, () => GetExistingDownscaledPath(hash), pathExists);
+        return _downscaledPaths.GetPreferredPath(hash, originalPath,
+            () => Path.Combine(cacheRoot, "downscaled", $"{hash}.tex"), pathExists);
+    }
+
+    internal long GetEffectiveSize(string hash, FileCacheEntity entry, long originalSize)
+    {
+        TextureSizeCache.Input input = new(hash, entry.ResolvedFilepath, entry.EffectiveContentHash,
+            entry.LastModifiedTicks, originalSize, GetCacheRoot(), _suppressedHashes.ContainsKey(hash));
+        return _fileCacheManager.CanCacheFileSizes(input.SourcePath, input.CacheFolder)
+            ? _sizeCache.Get(input) : ResolveEffectiveSize(input).Size;
+    }
+
+    private string GetCacheRoot()
+    {
+        lock (_cacheRootLock)
+        {
+            string root = _configService.Current.CacheFolder;
+            if (!string.Equals(_configuredCacheRoot, root, StringComparison.OrdinalIgnoreCase))
+            {
+                _downscaledPaths.Clear();
+                _sizeCache.Clear();
+                _configuredCacheRoot = root;
+                _cacheRoot = FileCacheKey.NormalizePath(root);
+            }
+            return _cacheRoot;
+        }
+    }
+
+    private TextureSizeCache.Resolution ResolveEffectiveSize(TextureSizeCache.Input input)
+    {
+        FileInfo? metadata = null;
+        bool Exists(string path)
+        {
+            if (metadata == null || !string.Equals(metadata.FullName, path, StringComparison.OrdinalIgnoreCase))
+                metadata = new FileInfo(path);
+            return metadata.Exists;
+        }
+
+        try
+        {
+            string output = Path.Combine(input.CacheFolder, "downscaled", $"{input.Hash}.tex");
+            string path = input.Suppressed ? input.SourcePath
+                : _downscaledPaths.GetPreferredPath(input.Hash, input.SourcePath, () => output, Exists);
+            bool cacheable = _fileCacheManager.CanCacheFileSizes(path, input.CacheFolder);
+            if (string.Equals(path, input.SourcePath, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(input.Hash, input.ContentHash, StringComparison.OrdinalIgnoreCase)
+                && !IsManagedDownscaledPath(path))
+                return new(input.OriginalSize, output, path, cacheable);
+
+            return new(Exists(path) && metadata!.Length > 0 ? metadata.Length : input.OriginalSize, output, path, cacheable);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogTrace(ex, "Failed to read effective texture size for {Hash}", input.Hash);
+            return new(input.OriginalSize, string.Empty, string.Empty, Cacheable: false);
+        }
     }
 
     internal long GetOutputVersion(string hash)
@@ -505,7 +576,9 @@ public sealed partial class TextureDownscaleService : IDisposable
             return false;
         }
 
-        return _downscaledPaths.TryClear(hash, deleteFile, TryDelete, () => GetExistingDownscaledPath(hash));
+        bool cleared = _downscaledPaths.TryClear(hash, deleteFile, TryDelete, () => GetExistingDownscaledPath(hash));
+        _sizeCache.InvalidateHash(hash);
+        return cleared;
     }
 
     public Task WaitForPendingJobsAsync(IEnumerable<string>? hashes, CancellationToken token)

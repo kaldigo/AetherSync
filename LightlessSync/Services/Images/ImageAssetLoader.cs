@@ -11,6 +11,7 @@ namespace LightlessSync.Services.Images;
 
 internal sealed class ImageAssetLoader(
     HttpClient httpClient,
+    HttpClient serviceHttpClient,
     TokenProvider tokenProvider,
     ServerConfigurationManager serverManager,
     ApiController apiController)
@@ -32,12 +33,15 @@ internal sealed class ImageAssetLoader(
             throw new InvalidOperationException("Image URI must use HTTP or HTTPS");
         }
 
+        ApiConnectionSession? currentSession = apiController.ConnectionSession;
         ApiConnectionSession? session = null;
-        if (IsSameOrigin(uri, baseUri))
+        if (IsSameOrigin(uri, baseUri)
+            || (currentSession is not null && IsSameOrigin(uri, currentSession.Route.BaseUri)))
         {
-            session = apiController.ConnectionSession;
+            session = currentSession;
             if (session is null || !ReferenceEquals(session.Server, server))
                 throw new InvalidOperationException("Image authentication is unavailable");
+            uri = session.Route.ResolveService(uri);
         }
 
         return (uri, session);
@@ -61,13 +65,14 @@ internal sealed class ImageAssetLoader(
         {
             EnsureCurrent(session);
             var token = await tokenProvider
-                .GetOrUpdateToken(session.Identifier, requestToken)
+                .GetOrUpdateToken(session.Identifier, requestToken, session.Route)
                 .ConfigureAwait(false);
             EnsureCurrent(session);
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         }
 
-        using HttpResponseMessage response = await httpClient.SendAsync(
+        HttpClient client = session is null ? httpClient : serviceHttpClient;
+        using HttpResponseMessage response = await client.SendAsync(
             request,
             HttpCompletionOption.ResponseHeadersRead,
             requestToken).ConfigureAwait(false);

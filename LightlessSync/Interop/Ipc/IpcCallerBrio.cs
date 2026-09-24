@@ -21,7 +21,6 @@ public sealed class IpcCallerBrio : IpcServiceBase
 
     private readonly SpawnActor _spawnActor;
     private readonly DespawnActor _despawnActor;
-    private readonly GetAllActors _getAllActors;
     private readonly SetModelTransform _setModelTransform;
     private readonly GetModelTransform _getModelTransform;
 
@@ -40,7 +39,6 @@ public sealed class IpcCallerBrio : IpcServiceBase
         _apiVersion = new ApiVersion(dalamudPluginInterface);
         _spawnActor = new SpawnActor(dalamudPluginInterface);
         _despawnActor = new DespawnActor(dalamudPluginInterface);
-        _getAllActors = new GetAllActors(dalamudPluginInterface);
 
         _setModelTransform = new SetModelTransform(dalamudPluginInterface);
         _getModelTransform = new GetModelTransform(dalamudPluginInterface);
@@ -72,27 +70,6 @@ public sealed class IpcCallerBrio : IpcServiceBase
             _logger.LogDebug("Despawning Brio Actor {actor}", gameObject.Name.TextValue);
             return _despawnActor.Invoke(gameObject);
         });
-    }
-
-    public IReadOnlyList<nint> GetActorAddresses()
-    {
-        if (!APIAvailable) return [];
-        _dalamudUtilService.EnsureIsOnFramework();
-
-        try
-        {
-            var actors = _getAllActors.Invoke();
-            if (actors == null || actors.Length == 0) return [];
-
-            var addresses = new List<nint>(actors.Length);
-            addresses.AddRange(actors.Select(actor => actor.Address));
-            return addresses;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "Failed to query Brio actors");
-            return [];
-        }
     }
 
     public Task<bool> ApplyTransformAsync(nint address, WorldData data)

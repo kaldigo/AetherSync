@@ -122,8 +122,7 @@ public sealed class LightFinderPlayerService : DisposableMediatorSubscriberBase
 
     private IReadOnlyList<LightFinderPlayer> BuildSnapshot()
     {
-        string? localCid = _scannerService.TryGetLocalHashedCid(out string cid) ? cid : null;
-        List<KeyValuePair<string, LightFinderScannerService.BroadcastEntry>> broadcasts = _scannerService.GetActiveBroadcasts(localCid);
+        List<KeyValuePair<string, LightFinderBroadcastEntry>> broadcasts = _scannerService.GetActiveBroadcasts(excludeLocal: true);
         if (broadcasts.Count == 0)
         {
             return [];
@@ -133,7 +132,7 @@ public sealed class LightFinderPlayerService : DisposableMediatorSubscriberBase
         var players = new List<LightFinderPlayer>(broadcasts.Count);
         foreach ((string hashedCid, _) in broadcasts)
         {
-            if (!_actorObjectService.TryGetValidatedActorByHash(hashedCid, out ActorObjectService.ActorDescriptor actor))
+            if (!_actorObjectService.TryGetTrackedActorByHash(hashedCid, out ActorObjectService.ActorDescriptor actor))
             {
                 continue;
             }

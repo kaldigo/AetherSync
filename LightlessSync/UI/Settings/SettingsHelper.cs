@@ -81,12 +81,12 @@ public static class SettingsHelper
         const ImGuiColorEditFlags colorFlags = ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.NoLabel;
         var changed = ImGui.ColorEdit3("###foreground", ref foregroundColor, colorFlags);
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Foreground Color - Set to pure black (#000000) to use the default color");
+            UiSharedService.DrawLightlessTooltipText("Foreground Color - Set to pure black (#000000) to use the default color");
 
         ImGui.SameLine(0.0f, innerSpacing);
         changed |= ImGui.ColorEdit3("###glow", ref glowColor, colorFlags);
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Glow Color - Set to pure black (#000000) to use the default color");
+            UiSharedService.DrawLightlessTooltipText("Glow Color - Set to pure black (#000000) to use the default color");
 
         if (changed)
             colors = new(Vector3ToPackedColor(foregroundColor), Vector3ToPackedColor(glowColor));
@@ -249,8 +249,10 @@ public static class SettingsHelper
         sb.AppendLine($"Last Data Size: {FormatBytes(pair.LastAppliedDataBytes)}");
         sb.AppendLine($"Approx. VRAM: {FormatBytes(pair.LastAppliedApproximateVRAMBytes)}");
         sb.AppendLine($"Effective VRAM: {FormatBytes(pair.LastAppliedApproximateEffectiveVRAMBytes)}");
-        sb.AppendLine($"Last Triangles: {(pair.LastAppliedDataTris < 0 ? "n/a" : pair.LastAppliedDataTris.ToString(CultureInfo.InvariantCulture))}");
-        sb.AppendLine($"Effective Triangles: {(pair.LastAppliedApproximateEffectiveTris < 0 ? "n/a" : pair.LastAppliedApproximateEffectiveTris.ToString(CultureInfo.InvariantCulture))}");
+        PairTriangleMetrics? triangles = pair.Triangles;
+        sb.AppendLine($"Active Triangles: {triangles?.Active.ToString(CultureInfo.InvariantCulture) ?? "n/a"}");
+        sb.AppendLine($"Before Decimation: {triangles?.BeforeDecimation?.ToString(CultureInfo.InvariantCulture) ?? "n/a"}");
+        sb.AppendLine($"Decimation Saved: {triangles?.Saved?.ToString(CultureInfo.InvariantCulture) ?? "n/a"}");
 
         sb.AppendLine();
         sb.AppendLine("Height Threshold");

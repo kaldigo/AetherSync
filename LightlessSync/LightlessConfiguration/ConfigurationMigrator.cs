@@ -1,10 +1,11 @@
-using System.Text.Json;
-using System.Text.Json.Nodes;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.LightlessConfiguration.Models;
+using LightlessSync.UI.Models;
 using LightlessSync.WebAPI;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace LightlessSync.LightlessConfiguration;
 
@@ -146,6 +147,17 @@ public class ConfigurationMigrator(ILogger<ConfigurationMigrator> logger, Transi
         MigrateTempCollectionConfig(tempCollectionConfigService);
         MigrateAnimationSettings(lightlessConfigService);
         MigrateTransferConcurrencyDefaults(lightlessConfigService);
+        if (MigrateTriangleSort(lightlessConfigService.Current))
+            lightlessConfigService.Save();
+    }
+
+    internal static bool MigrateTriangleSort(LightlessConfig config)
+    {
+        if ((int)config.VisiblePairSortMode != 6)
+            return false;
+
+        config.VisiblePairSortMode = VisiblePairSortMode.TriangleCount;
+        return true;
     }
 
     public Task StartAsync(CancellationToken cancellationToken)

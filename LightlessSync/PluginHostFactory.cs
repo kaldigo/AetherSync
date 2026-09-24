@@ -4,6 +4,9 @@ using Dalamud.Interface.Windowing;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using LightlessSync.FileCache;
+using LightlessSync.Platform;
+using LightlessSync.API.Routing;
+using LightlessSync.WebAPI.Routing;
 using LightlessSync.Interop;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.Interop.Ipc.Framework;
@@ -65,6 +68,11 @@ internal static class PluginHostFactory
         ShutdownParticipants terminalShutdown)
     {
         return new HostBuilder().UseContentRoot(dependencies.PluginInterface.ConfigDirectory.FullName)
+            .UseDefaultServiceProvider(options =>
+            {
+                options.ValidateScopes = true;
+                options.ValidateOnBuild = true;
+            })
             .ConfigureLogging(logging => ConfigureLogging(logging, traceDirectory, dependencies))
             .ConfigureServices(services => ConfigureServices(services, dependencies, terminalShutdown))
             .Build();
@@ -84,7 +92,7 @@ internal static class PluginHostFactory
         logging.SetMinimumLevel(LogLevel.Trace);
     }
 
-    private static void ConfigureServices(IServiceCollection services, PluginHostDependencies dependencies,
+    internal static void ConfigureServices(IServiceCollection services, PluginHostDependencies dependencies,
         ShutdownParticipants terminalShutdown)
     {
         var configDir = dependencies.PluginInterface.ConfigDirectory.FullName;
@@ -116,6 +124,9 @@ internal static class PluginHostFactory
 
         // Core singletons
         services.AddSingleton<LightlessMediator>();
+        services.AddSingleton<IPlatformPaths>(_ => new PlatformPaths(Dalamud.Utility.Util.IsWine()));
+        services.AddSingleton<IUnixCommandRunner, UnixCommandRunner>();
+        services.AddSingleton<IPlatformFileSystem, PlatformFileSystem>();
         services.AddSingleton<FileCacheMutationService>();
         services.AddSingleton<FileCacheHashService>();
         services.AddSingleton<CacheLeaseRegistry>();
@@ -185,6 +196,7 @@ internal static class PluginHostFactory
         services.AddSingleton<ILocalCharacterDataSnapshotProvider>(sp =>
             sp.GetRequiredService<LocalCharacterDataSnapshotStore>());
         services.AddSingleton<GameObjectHandlerFactory>();
+        services.AddSingleton<PlayerDataFactory>();
         services.AddSingleton<FileDownloadDeduplicator>();
         services.AddSingleton<ShardHealthTracker>();
         services.AddSingleton<DownloadSessionStats>();
@@ -207,7 +219,6 @@ internal static class PluginHostFactory
         services.AddSingleton<PairRequestService>();
         services.AddSingleton<ZoneChatService>();
         services.AddSingleton<ChatEmoteService>();
-        services.AddSingleton<IdDisplayHandler>();
         services.AddSingleton<PlayerHeightCalculationService>();
         services.AddSingleton<PlayerHeightThresholdService>();
         services.AddSingleton<PlayerPerformanceService>();
@@ -251,15 +262,7 @@ internal static class PluginHostFactory
             sp.GetRequiredService<CharaDataConfigService>(),
             sp.GetRequiredService<CharaDataNearbyManager>(), sp.GetRequiredService<CharaDataCharacterHandler>(),
             sp.GetRequiredService<PairUiService>()));
-        services.AddSingleton(sp => new CharaDataFileHandler(
-            sp.GetRequiredService<ILogger<CharaDataFileHandler>>(),
-            sp.GetRequiredService<FileDownloadManager>(),
-            sp.GetRequiredService<FileUploadManager>(),
-            sp.GetRequiredService<FileCacheManager>(),
-            sp.GetRequiredService<DalamudUtilService>(),
-            sp.GetRequiredService<GposeActorService>(), sp.GetRequiredService<GameObjectHandlerFactory>(),
-            sp.GetRequiredService<PlayerDataFactory>(), sp.GetRequiredService<CharacterSyncAlgebra>(),
-            sp.GetRequiredService<NotificationService>()));
+        services.AddSingleton<CharaDataFileHandler>();
         services.AddSingleton<CharaDataCharacterHandler>();
         services.AddSingleton<CharaDataNearbyManager>();
         services.AddSingleton<CharaDataGposeTogetherManager>();
@@ -273,10 +276,10 @@ internal static class PluginHostFactory
             sp.GetRequiredService<LightlessMediator>()));
 
         // Tag (Groups) UIs
-        services.AddSingleton<SelectPairForTagUi>();
-        services.AddSingleton<RenamePairTagUi>();
+        services.AddScoped<SelectPairForTagUi>();
+        services.AddScoped<RenamePairTagUi>();
         services.AddSingleton<SelectSyncshellForTagUi>();
-        services.AddSingleton<RenameSyncshellTagUi>();
+        services.AddScoped<RenameSyncshellTagUi>();
 
         // Eventing / utilities
         services.AddSingleton(sp => new EventAggregator(
@@ -295,7 +298,6 @@ internal static class PluginHostFactory
             sp.GetRequiredService<CharacterSyncAlgebra>(), sp.GetRequiredService<PairRuntimeDisposalService>(),
             sp.GetRequiredService<BlacklistService>()));
         services.AddSingleton<PairPauseService>();
-        services.AddSingleton<PairPerformanceMetricsCache>();
         services.AddSingleton<PairRedrawEventTracker>();
         services.AddSingleton<PairInboundFilterPolicy>();
         services.AddSingleton<PairUiService>();
@@ -313,6 +315,7 @@ internal static class PluginHostFactory
             sp.GetRequiredService<FileCacheManager>(),
             sp.GetRequiredService<PlayerPerformanceConfigService>(),
             sp.GetRequiredService<PlayerPerformanceService>(),
+            sp.GetRequiredService<XivDataAnalyzer>(),
             sp.GetRequiredService<PairProcessingLimiter>(),
             sp.GetRequiredService<ServerConfigurationManager>(),
             sp.GetRequiredService<TextureDownscaleService>(),
@@ -335,7 +338,7 @@ internal static class PluginHostFactory
             sp.GetRequiredService<PairRequestService>(),
             sp.GetRequiredService<ApiController>(),
             sp.GetRequiredService<ServerConfigurationManager>(),
-            sp.GetRequiredService<LightFinderService>(), sp.GetRequiredService<LightFinderScannerService>(),
+            sp.GetRequiredService<LightFinderService>(), sp.GetRequiredService<LightFinderPlayerService>(),
             sp.GetRequiredService<DalamudUtilService>()));
 
         // Light finder / redraw / context menu
@@ -401,6 +404,24 @@ internal static class PluginHostFactory
             return httpClient;
         });
 
+        services.AddKeyedSingleton<HttpClient>(GatewayDirectory.HttpClientKey, (_, _) =>
+        {
+            SocketsHttpHandler handler = new()
+            {
+                AllowAutoRedirect = false,
+                UseCookies = false,
+                EnableMultipleHttp2Connections = true,
+                PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+                ConnectTimeout = TimeSpan.FromSeconds(10),
+            };
+            HttpClient client = new(handler);
+            Version version = Assembly.GetExecutingAssembly().GetName().Version!;
+            client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("LightlessSync",
+                $"{version.Major}.{version.Minor}.{version.Build}"));
+            return client;
+        });
+        services.AddSingleton<GatewayRouteService>();
+
         // Lightless Config services
         AddConfigService(services, sp =>
         {
@@ -439,12 +460,13 @@ internal static class PluginHostFactory
             sp.GetRequiredService<DalamudUtilService>()));
 
         // Scoped factories / UI
+        services.AddScoped<IdDisplayHandler>();
         services.AddScoped(sp => new PairUiEntryFactory(
             sp.GetRequiredService<ILogger<PairUiEntryFactory>>(),
             sp.GetRequiredService<LocationShareService>(),
             sp.GetRequiredService<PlayerPerformanceConfigService>(), sp.GetRequiredService<PlayerPerformanceService>(),
             sp.GetRequiredService<ServerConfigurationManager>(),
-            sp.GetRequiredService<IntonerLayoutUiService>()));
+            sp.GetRequiredService<IntonerLayoutUiService>(), sp.GetRequiredService<PairUiService>()));
         services.AddScoped<PairLocationIndicatorRenderer>();
         services.AddScoped<PairListFlyoutMenuRenderer>();
         services.AddScoped<PairUiEntryRowRenderer>();
@@ -513,7 +535,6 @@ internal static class PluginHostFactory
         services.AddScoped<WindowMediatorSubscriberBase, LightlessNotificationUi>();
 
         services.AddScoped<ShutdownParticipants>();
-        services.AddScoped<PlayerDataFactory>();
         services.AddScoped<LocalPairModStateCache>();
         services.AddScoped<CacheCreationService>();
         services.AddScoped<IPairOutboundTransport, PairOutboundTransport>();

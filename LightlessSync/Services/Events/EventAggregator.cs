@@ -116,11 +116,11 @@ public class EventAggregator : MediatorSubscriberBase, IHostedService
     {
         try
         {
-            foreach (var file in Directory.EnumerateFiles(EventLogFolder, "*.log")
-                         .OrderByDescending(File.GetLastWriteTimeUtc)
+            foreach (var file in new DirectoryInfo(EventLogFolder).EnumerateFiles("*.log")
+                         .OrderByDescending(file => file.LastWriteTimeUtc)
                          .Skip(RetainedLogCount))
             {
-                File.Delete(file);
+                file.Delete();
             }
         }
         catch (Exception ex)

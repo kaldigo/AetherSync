@@ -432,9 +432,7 @@ public partial class EditProfileUi
                 if (ImGui.IsItemHovered())
                 {
                     var stateLabel = selected ? "Available" : "Unavailable";
-                    ImGui.BeginTooltip();
-                    ImGui.TextUnformatted($"{TimeDayFullLabels[i]} \u00B7 {stateLabel}");
-                    ImGui.EndTooltip();
+                    UiSharedService.DrawLightlessTooltipText($"{TimeDayFullLabels[i]} \u00B7 {stateLabel}");
                 }
             }
         }

@@ -167,6 +167,7 @@ public sealed partial class TextureDownscaleService
     private void RegisterDownscaledTexture(string hash, string sourcePath, string destination, bool preserveOriginal)
     {
         _downscaledPaths.Track(hash, destination);
+        _sizeCache.InvalidateHash(hash);
         _fileCacheManager.ReportCachePathAddedOrUpdated(destination);
         _outputVersions.AddOrUpdate(hash, 1, static (_, version) => version + 1);
         _logger.LogDebug("Downscaled texture {Hash} -> {Path}", hash, destination);

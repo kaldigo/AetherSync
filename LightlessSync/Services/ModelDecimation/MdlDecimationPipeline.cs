@@ -1,7 +1,8 @@
-using System.Diagnostics;
 using LightlessSync.FileCache;
+using LightlessSync.FileFormats;
 using LightlessSync.Services.ModelDecimation.Engine;
 using Microsoft.Extensions.Logging;
+using System.Diagnostics;
 using MdlFile = Penumbra.GameData.Files.MdlFile;
 
 namespace LightlessSync.Services.ModelDecimation;
@@ -161,6 +162,8 @@ public sealed class MdlDecimationPipeline(
                 return MdlDecimationResult.Skipped($"assembled model failed validation: {reason}");
             }
 
+            using MemoryStream sourceMetadata = new(data, writable: false);
+            ModelTriangleReader.TryReadFile(sourceMetadata, out ModelTriangleData? originalTriangles);
             await WriteAtomicAsync(destinationPath, outputData, cancellationToken).ConfigureAwait(false);
             logger.LogDebug(
                 "Model decimation completed: meshes {MeshCount}, triangles {SourceTriangles}->{OutputTriangles}, bytes {SourceBytes}->{OutputBytes}, elapsed {ElapsedMs:0.###}ms",
@@ -170,7 +173,7 @@ public sealed class MdlDecimationPipeline(
                 data.Length,
                 outputData.Length,
                 stopwatch.Elapsed.TotalMilliseconds);
-            return new MdlDecimationResult(true, decimatedMeshes, sourceTriangles, outputTriangles, null);
+            return new MdlDecimationResult(true, decimatedMeshes, sourceTriangles, outputTriangles, null, originalTriangles);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -295,8 +298,9 @@ internal readonly record struct MdlDecimationResult(
     int DecimatedMeshes,
     int SourceTriangles,
     int OutputTriangles,
-    string? Reason)
+    string? Reason,
+    ModelTriangleData? OriginalTriangles)
 {
     public static MdlDecimationResult Skipped(string? reason)
-        => new(false, 0, 0, 0, reason);
+        => new(false, 0, 0, 0, reason, null);
 }

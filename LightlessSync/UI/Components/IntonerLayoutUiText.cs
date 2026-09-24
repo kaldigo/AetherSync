@@ -1,11 +1,10 @@
-using Dalamud.Bindings.ImGui;
-using Dalamud.Interface.Utility;
-using Dalamud.Interface.Utility.Raii;
+using Dalamud.Interface;
 using Lifestream.Enums;
 using LightlessSync.API.Dto.Intoner;
 using LightlessSync.API.Dto.Intoner.Snapshot;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.Intoner;
+using LightlessSync.UI.Tooltips;
 
 namespace LightlessSync.UI.Components;
 
@@ -25,59 +24,50 @@ internal static class IntonerLayoutUiText
             IntonerLayoutRuntimeState.NotInstalled => "Not installed",
             _ when affectsCurrentLocation == true => "Affects this location",
             _ when affectsCurrentLocation == false => "Does not affect this location",
-            _ => "Runtime state unknown",
+            _ => string.Empty,
         };
 
-    internal static void DrawTooltip(
-        UiSharedService uiSharedService,
+    internal static TooltipContent BuildTooltip(
         IntonerLayoutUiState state,
         string? action = null)
     {
-        var wrapPosition = ImGui.GetCursorPosX() + (ImGui.GetFontSize() * 16f);
-        ImGui.PushTextWrapPos(wrapPosition);
-        try
+        TooltipContent content = new(state.Summary?.Name, FontAwesomeIcon.Home);
+        if (state.Summary is { } summary)
         {
-            if (state.Summary is { } summary)
-            {
-                using (uiSharedService.TooltipTitleFont.Push())
-                    ImGui.TextUnformatted(summary.Name);
-                if (!string.IsNullOrWhiteSpace(summary.Description))
-                    ImGui.TextUnformatted(summary.Description);
+            if (!string.IsNullOrWhiteSpace(summary.Description))
+                content.Text(summary.Description);
+            content.Section("Layout")
+                .Row("Objects", summary.ObjectCount.ToString("N0"))
+                .Row("Mod files", summary.ResourceCount.ToString("N0"))
+                .Row("Download size", UiSharedService.ByteToString(summary.TotalResourceBytes))
+                .Section("Location")
+                .Text(state.TerritorySummary.Length > 0
+                    ? state.TerritorySummary
+                    : $"{summary.LocationCount:N0} location{(summary.LocationCount == 1 ? string.Empty : "s")}", TooltipTone.Muted);
+        }
+        else
+            content.Text("No layout is currently published.");
 
-                using (ImRaii.PushColor(ImGuiCol.Text, ImGui.GetStyle().Colors[(int)ImGuiCol.TextDisabled]))
-                {
-                    ImGui.TextUnformatted(
-                        $"{summary.ObjectCount:N0} objects · {summary.ResourceCount:N0} mod files · {UiSharedService.ByteToString(summary.TotalResourceBytes)}{Environment.NewLine}"
-                        + (state.TerritorySummary.Length > 0
-                            ? state.TerritorySummary
-                            : $"{summary.LocationCount:N0} location{(summary.LocationCount == 1 ? string.Empty : "s")}"));
-                }
-            }
-            else
-            {
-                ImGui.TextUnformatted("No layout is currently published.");
-            }
-
-            DrawGap();
-            ImGui.TextUnformatted(state.LocationStatus);
-            var dependencyHint = FormatDependencyHint(state);
-            if (dependencyHint.Length > 0)
-                ImGui.TextUnformatted(dependencyHint);
-            if (!string.IsNullOrWhiteSpace(state.ServerUnavailableReason))
-                ImGui.TextUnformatted(state.ServerUnavailableReason);
+        if (!state.IsIntonerAvailable || !string.IsNullOrWhiteSpace(state.LocationStatus)
+            || !string.IsNullOrWhiteSpace(state.StatusMessage) || !string.IsNullOrWhiteSpace(state.ServerUnavailableReason))
+            content.Section("Status");
+        if (!state.IsIntonerAvailable)
+        {
+            content.Row("Intoner", "Unavailable", tone: TooltipTone.Warning)
+                .Row("Subscription", state.ReceiveIntent ? "Subscribed" : "Not subscribed")
+                .Text(FormatDependencyHint(state), TooltipTone.Muted);
+        }
+        else
+        {
+            content.Text(state.LocationStatus, TooltipTone.Muted);
             if (!string.IsNullOrWhiteSpace(state.StatusMessage))
-                ImGui.TextUnformatted(state.StatusMessage);
-
-            if (!string.IsNullOrWhiteSpace(action))
-            {
-                DrawGap();
-                ImGui.TextUnformatted(action);
-            }
+                content.Text(state.StatusMessage);
         }
-        finally
-        {
-            ImGui.PopTextWrapPos();
-        }
+        if (!string.IsNullOrWhiteSpace(state.ServerUnavailableReason))
+            content.Warning(state.ServerUnavailableReason);
+        if (!string.IsNullOrWhiteSpace(action))
+            content.Shortcut("Left click", action);
+        return content;
     }
 
     internal static string FormatDependencyHint(IntonerLayoutUiState state)
@@ -90,9 +80,6 @@ internal static class IntonerLayoutUiText
             ? "Your subscription is saved; the layout can load once Intoner is available."
             : "You can subscribe now; the layout can load once Intoner is available.");
     }
-
-    private static void DrawGap()
-        => ImGui.SetCursorPosY(ImGui.GetCursorPosY() + (3f * ImGuiHelpers.GlobalScale));
 
     internal static string FormatTerritories(
         IntonerLayoutSummaryDto? summary,

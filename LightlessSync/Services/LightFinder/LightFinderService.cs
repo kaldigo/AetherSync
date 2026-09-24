@@ -234,8 +234,8 @@ public sealed class LightFinderService : IHostedService, IMediatorSubscriber
     public void ToggleBroadcast()
         => Enqueue(new ToggleCommand());
 
-    internal async Task<IReadOnlyDictionary<string, BroadcastStatusInfoDto?>?> AreUsersBroadcastingAsync(
-        List<string> hashedCids)
+    internal async Task<IReadOnlyDictionary<string, BroadcastStatusInfoDto>?> AreUsersBroadcastingAsync(
+        List<string> hashedCids, CancellationToken cancellationToken)
     {
         var session = _apiController.ConnectionSession;
         if (session is null)
@@ -244,25 +244,15 @@ public sealed class LightFinderService : IHostedService, IMediatorSubscriber
         try
         {
             var batch = await new LightFinderApiClient(session)
-                .AreUsersBroadcastingAsync(hashedCids, session.Lifetime)
+                .AreUsersBroadcastingAsync(hashedCids, cancellationToken)
                 .ConfigureAwait(false);
             if (session.Lifetime.IsCancellationRequested)
                 return null;
 
-            var result = new Dictionary<string, BroadcastStatusInfoDto?>(StringComparer.Ordinal);
-
-            foreach (var (cid, status) in batch?.Results ?? [])
-                result[cid] = status;
-
-            return result;
+            return batch?.Results;
         }
         catch (OperationCanceledException) when (session.Lifetime.IsCancellationRequested)
         {
-            return null;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to batch check broadcast status");
             return null;
         }
     }

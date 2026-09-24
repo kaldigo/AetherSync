@@ -47,13 +47,13 @@
     <PackageReference Include="Brio.API" Version="3.0.1" />
     <PackageReference Include="Downloader" Version="4.1.1" />
     <PackageReference Include="K4os.Compression.LZ4.Legacy" Version="1.3.8" />
-    <PackageReference Include="MessagePack" Version="3.1.7" />
+    <PackageReference Include="MessagePack" Version="3.1.8" />
     <PackageReference Include="Meziantou.Analyzer" Version="3.0.58">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
-    <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="10.0.7" />
-    <PackageReference Include="Microsoft.AspNetCore.SignalR.Protocols.MessagePack" Version="10.0.9" />
+    <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="11.0.0-rc.1.26425.128" />
+    <PackageReference Include="Microsoft.AspNetCore.SignalR.Protocols.MessagePack" Version="11.0.0-rc.1.26425.128" />
     <PackageReference Include="Microsoft.Extensions.Caching.Memory" Version="10.0.7" />
     <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.7" />
     <PackageReference Include="Glamourer.Api" Version="2.8.0" />
@@ -68,6 +68,7 @@
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
     <PackageReference Include="System.IdentityModel.Tokens.Jwt" Version="8.17.0" />
+    <PackageReference Include="System.Net.Http.Json" Version="11.0.0-rc.1.26425.128" />
     <PackageReference Include="YamlDotNet" Version="16.3.0" />
   </ItemGroup>
 
@@ -123,6 +124,7 @@
     <ProjectReference Include="..\LightlessCompactor\LightlessCompactor.csproj" />
     <ProjectReference Include="..\LightlessCompactorWorker\LightlessCompactorWorker.csproj"
                       ReferenceOutputAssembly="false"
+                      Private="false"
                       GlobalPropertiesToRemove="OutputPath" />
     <ProjectReference Include="..\Penumbra.Api\Penumbra.Api.csproj" />
     <ProjectReference Include="..\Penumbra.GameData\Penumbra.GameData.csproj" />
@@ -182,11 +184,14 @@
                                              $(CompactorWorkerOutputPath)\LightlessCompactorWorker.dll;
                                              $(CompactorWorkerOutputPath)\LightlessCompactorWorker.deps.json;
                                              $(CompactorWorkerOutputPath)\LightlessCompactorWorker.runtimeconfig.json" />
-      <CompactorWorkerFiles Include="$(CompactorWorkerOutputPath)\*.*" />
+      <CompactorWorkerFiles Include="$(CompactorWorkerOutputPath)\**\*.*" />
   </ItemGroup>
     <Error Condition="!Exists('%(CompactorWorkerRequiredFiles.Identity)')"
            Text="The compactor worker output is missing %(CompactorWorkerRequiredFiles.Filename)%(CompactorWorkerRequiredFiles.Extension) from $(CompactorWorkerOutputPath)." />
-    <Copy SourceFiles="@(CompactorWorkerFiles)" DestinationFolder="$(OutputPath)" SkipUnchangedFiles="true" />
+    <Delete Files="@(CompactorWorkerRequiredFiles->'$(OutputPath)\%(Filename)%(Extension)');$(OutputPath)\LightlessCompactorWorker.pdb;$(OutputPath)\LightlessCompactorWorker.runtimeconfig.dev.json" />
+    <Copy SourceFiles="@(CompactorWorkerFiles)"
+          DestinationFiles="@(CompactorWorkerFiles->'$(OutputPath)\CompactorWorker\%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true" />
   </Target>
 
   <Target Name="CopyBc7f" AfterTargets="Build">

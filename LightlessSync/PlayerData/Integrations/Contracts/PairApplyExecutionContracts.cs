@@ -31,6 +31,8 @@ internal readonly record struct IntegrationApplyResult(
     public bool RequiresRetry => Disposition == IntegrationApplyDisposition.RetryRealization;
     public bool AllowsCharacterCommit => !RequiresRetry;
 
+    public PairChangeType InvalidatedTypes { get; init; }
+
     public static IntegrationApplyResult Applied(IntegrationRedrawIntent redrawIntent = IntegrationRedrawIntent.None)
     {
         return new IntegrationApplyResult(IntegrationApplyDisposition.Applied, redrawIntent, null);

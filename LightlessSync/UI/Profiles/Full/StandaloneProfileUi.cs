@@ -19,6 +19,7 @@ using LightlessSync.Utils;
 using LightlessSync.WebAPI;
 using Microsoft.Extensions.Logging;
 using System.Numerics;
+using LightlessSync.UI.Tooltips;
 
 namespace LightlessSync.UI;
 
@@ -1381,13 +1382,7 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
     }
 
     private static void DrawWhiteTooltip(string text)
-    {
-        ImGui.BeginTooltip();
-        ImGui.PushStyleColor(ImGuiCol.Text, Vector4.One);
-        ImGui.TextUnformatted(text);
-        ImGui.PopStyleColor();
-        ImGui.EndTooltip();
-    }
+        => UiSharedService.DrawLightlessTooltipText(text);
 
     private static float Brightness(Vector4 color)
         => MathF.Max(color.X, MathF.Max(color.Y, color.Z));
@@ -1601,16 +1596,10 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             {
                 if (ImGui.IsItemHovered())
                 {
-                    ImGui.BeginTooltip();
-                    if (!string.IsNullOrEmpty(token.TooltipTitle))
-                    {
-                        ImGui.TextUnformatted(token.TooltipTitle);
-                        ImGui.Separator();
-                    }
-
+                    TooltipContent content = new(token.TooltipTitle);
                     foreach (var line in token.Tooltip)
-                        ImGui.TextUnformatted(line);
-                    ImGui.EndTooltip();
+                        content.Text(line);
+                    TooltipRenderer.Draw(content);
                 }
             }
 

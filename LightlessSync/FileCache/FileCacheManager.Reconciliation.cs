@@ -99,40 +99,20 @@ public sealed partial class FileCacheManager
         }
 
         var refreshed = 0;
-        var deferred = 0;
+        List<FileInventoryFailure> failures = [];
         var removed = 0;
         foreach (var update in changes.UpdatedEntries)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (!TryApplyInventoryUpdate(update, out var current))
             {
-                deferred++;
+                failures.Add(new(update.CurrentPath, null));
                 continue;
             }
 
-            if (!update.RequiresMetadataRefresh)
+            if (!update.RequiresMetadataRefresh || TryRefreshInventoryEntry(current, ref removed, failures))
             {
                 refreshed++;
-                continue;
-            }
-
-            try
-            {
-                _ = RefreshFileMetadata(current);
-            }
-            catch (Exception exception) when (IsUnavailableInventoryFileException(exception))
-            {
-                RecordUnavailableInventoryEntry(current, ref removed, ref deferred);
-                continue;
-            }
-
-            if (_fileCacheIndex.ContainsPath(current.PrefixedFilePath))
-            {
-                refreshed++;
-            }
-            else
-            {
-                deferred++;
             }
         }
 
@@ -140,13 +120,13 @@ public sealed partial class FileCacheManager
         foreach (var path in changes.AddedPaths)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            switch (CreateInventoryEntry(path, create))
+            switch (CreateInventoryEntry(path, create, out var error))
             {
                 case InventoryEntryCreation.Added:
                     added++;
                     break;
                 case InventoryEntryCreation.Deferred:
-                    deferred++;
+                    failures.Add(new(path, error));
                     break;
             }
         }
@@ -154,17 +134,10 @@ public sealed partial class FileCacheManager
         foreach (var entry in changes.RemovedEntries)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (TryRemoveInventoryEntry(entry, requireMissingSource: policy.IncludesPath(entry.ResolvedFilepath)))
-            {
-                removed++;
-            }
-            else
-            {
-                deferred++;
-            }
+            RemoveInventoryEntry(entry, ref removed, failures, requireMissingSource: policy.IncludesPath(entry.ResolvedFilepath));
         }
 
-        FileInventoryReconciliationResult result = new(added, refreshed, removed, deferred);
+        FileInventoryReconciliationResult result = new(added, refreshed, removed, failures);
         if (result.HasChanges)
         {
             RequestCheckpoint();
@@ -198,8 +171,9 @@ public sealed partial class FileCacheManager
         return true;
     }
 
-    private InventoryEntryCreation CreateInventoryEntry(string path, Func<string, FileCacheEntity?> create)
+    private InventoryEntryCreation CreateInventoryEntry(string path, Func<string, FileCacheEntity?> create, out Exception? error)
     {
+        error = null;
         var prefixedPath = NormalizeToPrefixedPath(path);
         if (string.IsNullOrEmpty(prefixedPath))
         {
@@ -219,17 +193,15 @@ public sealed partial class FileCacheManager
                 {
                     return InventoryEntryCreation.Added;
                 }
-
-                return File.Exists(path)
-                    ? InventoryEntryCreation.Deferred
-                    : InventoryEntryCreation.Unchanged;
             }
             catch (Exception exception) when (IsUnavailableInventoryFileException(exception))
             {
-                return File.Exists(path)
-                    ? InventoryEntryCreation.Deferred
-                    : InventoryEntryCreation.Unchanged;
+                error = exception;
             }
+
+            return IsInventoryFileMissing(path)
+                ? InventoryEntryCreation.Unchanged
+                : InventoryEntryCreation.Deferred;
         }
     }
 
@@ -237,7 +209,7 @@ public sealed partial class FileCacheManager
     {
         lock (GetKeyStripe(_pathLocks, entry.PrefixedFilePath))
         {
-            if (requireMissingSource && File.Exists(entry.ResolvedFilepath))
+            if (requireMissingSource && !IsInventoryFileMissing(entry.ResolvedFilepath))
             {
                 return false;
             }
@@ -262,7 +234,7 @@ public sealed partial class FileCacheManager
     {
         var refreshed = 0;
         var removed = 0;
-        var deferred = 0;
+        List<FileInventoryFailure> failures = [];
         foreach (var entry in entries)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -273,50 +245,76 @@ public sealed partial class FileCacheManager
             }
             catch (Exception exception) when (IsUnavailableInventoryFileException(exception))
             {
-                RecordUnavailableInventoryEntry(entry, ref removed, ref deferred);
+                RemoveInventoryEntry(entry, ref removed, failures, error: exception);
                 continue;
             }
 
-            if (validation.State == FileState.RequireUpdate)
+            if (validation.State == FileState.RequireUpdate
+                && TryRefreshInventoryEntry(validation.FileCache, ref removed, failures))
             {
-                try
-                {
-                    _ = RefreshFileMetadata(validation.FileCache);
-                }
-                catch (Exception exception) when (IsUnavailableInventoryFileException(exception))
-                {
-                    RecordUnavailableInventoryEntry(validation.FileCache, ref removed, ref deferred);
-                    continue;
-                }
-
-                if (_fileCacheIndex.ContainsPath(validation.FileCache.PrefixedFilePath))
-                {
-                    refreshed++;
-                }
-                else
-                {
-                    deferred++;
-                }
+                refreshed++;
             }
-            else if (validation.State == FileState.RequireDeletion
-                     && TryRemoveInventoryEntry(validation.FileCache, requireMissingSource: true))
+            else if (validation.State == FileState.RequireDeletion)
             {
-                removed++;
+                RemoveInventoryEntry(validation.FileCache, ref removed, failures);
             }
         }
 
-        return new(0, refreshed, removed, deferred);
+        return new(0, refreshed, removed, failures);
     }
 
-    private void RecordUnavailableInventoryEntry(FileCacheEntity entry, ref int removed, ref int deferred)
+    private bool TryRefreshInventoryEntry(FileCacheEntity entry, ref int removed, List<FileInventoryFailure> failures)
     {
-        if (TryRemoveInventoryEntry(entry, requireMissingSource: true))
+        try
+        {
+            _ = RefreshFileMetadata(entry);
+        }
+        catch (Exception exception) when (IsUnavailableInventoryFileException(exception))
+        {
+            RemoveInventoryEntry(entry, ref removed, failures, error: exception);
+            return false;
+        }
+
+        if (_fileCacheIndex.ContainsPath(entry.PrefixedFilePath))
+        {
+            return true;
+        }
+
+        failures.Add(new(entry.ResolvedFilepath, null));
+        return false;
+    }
+
+    private void RemoveInventoryEntry(
+        FileCacheEntity entry,
+        ref int removed,
+        List<FileInventoryFailure> failures,
+        bool requireMissingSource = true,
+        Exception? error = null)
+    {
+        if (TryRemoveInventoryEntry(entry, requireMissingSource))
         {
             removed++;
         }
         else
         {
-            deferred++;
+            failures.Add(new(entry.ResolvedFilepath, error));
+        }
+    }
+
+    private static bool IsInventoryFileMissing(string path)
+    {
+        try
+        {
+            _ = File.GetAttributes(path);
+            return false;
+        }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return true;
+        }
+        catch (Exception exception) when (IsUnavailableInventoryFileException(exception))
+        {
+            return false;
         }
     }
 
@@ -331,15 +329,20 @@ public sealed partial class FileCacheManager
     }
 }
 
+internal readonly record struct FileInventoryFailure(string Path, Exception? Error);
+
 internal readonly record struct FileInventoryReconciliationResult(
     int Added,
     int Refreshed,
     int Removed,
-    int Deferred)
+    IReadOnlyList<FileInventoryFailure>? Failures = null)
 {
+    public IReadOnlyList<FileInventoryFailure> DeferredFiles => Failures ?? [];
+    public int Deferred => DeferredFiles.Count;
     public bool HasChanges => Added > 0 || Refreshed > 0 || Removed > 0;
     public bool HasDeferredFiles => Deferred > 0;
 
     public FileInventoryReconciliationResult Combine(FileInventoryReconciliationResult other)
-        => new(Added + other.Added, Refreshed + other.Refreshed, Removed + other.Removed, Deferred + other.Deferred);
+        => new(Added + other.Added, Refreshed + other.Refreshed, Removed + other.Removed,
+            HasDeferredFiles || other.HasDeferredFiles ? [.. DeferredFiles, .. other.DeferredFiles] : null);
 }

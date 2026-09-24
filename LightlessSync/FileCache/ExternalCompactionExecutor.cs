@@ -149,7 +149,7 @@ internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposa
             var startInfo = new ProcessStartInfo
             {
                 FileName = workerPath,
-                WorkingDirectory = _context.InstallationDirectory,
+                WorkingDirectory = Path.GetDirectoryName(workerPath)!,
                 CreateNoWindow = true,
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
@@ -266,7 +266,7 @@ internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposa
         string exeName = OperatingSystem.IsWindows() || _context.IsWine
             ? "LightlessCompactorWorker.exe"
             : "LightlessCompactorWorker";
-        return Path.Combine(_context.InstallationDirectory, exeName);
+        return Path.Combine(_context.InstallationDirectory, "CompactorWorker", exeName);
     }
 
     private static void ConfigureRuntimeEnvironment(ProcessStartInfo startInfo)

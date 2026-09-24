@@ -142,8 +142,7 @@ internal sealed class PluginLifecycle(
 
     private static async Task CleanupOldTraceFilesAsync(string traceDirectory, CancellationToken cancellationToken)
     {
-        foreach (var file in Directory.EnumerateFiles(traceDirectory)
-                     .Select(static filePath => new FileInfo(filePath))
+        foreach (var file in new DirectoryInfo(traceDirectory).EnumerateFiles()
                      .OrderByDescending(static file => file.LastWriteTimeUtc)
                      .Skip(TraceFileRetentionCount))
         {

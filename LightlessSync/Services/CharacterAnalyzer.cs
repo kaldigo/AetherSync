@@ -196,7 +196,7 @@ public sealed class CharacterAnalyzer : DisposableMediatorSubscriberBase
                     var triangleSourcePath = resolvedPath ?? entry.FilePaths.FirstOrDefault(path => !string.IsNullOrWhiteSpace(path));
                     if (!string.IsNullOrWhiteSpace(triangleSourcePath))
                     {
-                        entry.UpdateTriangles(_xivDataAnalyzer.RefreshTrianglesForPath(entry.Hash, triangleSourcePath));
+                        entry.UpdateTriangles(_xivDataAnalyzer.ReadTriangleCount(triangleSourcePath));
                     }
                 }
 
@@ -373,7 +373,7 @@ public sealed class CharacterAnalyzer : DisposableMediatorSubscriberBase
                     var triangleSourcePath = resolvedPath ?? entry.FilePaths.FirstOrDefault(path => !string.IsNullOrWhiteSpace(path));
                     if (!string.IsNullOrWhiteSpace(triangleSourcePath))
                     {
-                        entry.UpdateTriangles(_xivDataAnalyzer.RefreshTrianglesForPath(entry.Hash, triangleSourcePath));
+                        entry.UpdateTriangles(_xivDataAnalyzer.ReadTriangleCount(triangleSourcePath));
                     }
                 }
 
@@ -589,7 +589,7 @@ public sealed class CharacterAnalyzer : DisposableMediatorSubscriberBase
             && !string.IsNullOrWhiteSpace(resolved)
             && File.Exists(resolved))
         {
-            tris = _xivDataAnalyzer.RefreshTrianglesForPath(fileEntry.Hash, resolved);
+            tris = _xivDataAnalyzer.ReadTriangleCount(resolved);
         }
         else
         {

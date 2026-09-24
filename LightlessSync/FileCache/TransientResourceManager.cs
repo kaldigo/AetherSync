@@ -874,7 +874,7 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         if (!_actorObjectService.IsLocalOwnerEntity(msg.OwnerEntityId))
             return;
 
-        if (!_actorObjectService.TryResolveDescriptorByAddress(msg.Address, out var descriptor))
+        if (!_actorObjectService.TryGetTrackedDescriptor(msg.Address, out var descriptor))
             return;
 
         if (descriptor.IsInGpose)

@@ -14,8 +14,10 @@ namespace LightlessSync.PlayerData.Pairs
             IReadOnlyList<PairIntegrationApplyStepReport> steps)
         {
             var appliedTypes = PairChangeType.None;
+            var invalidatedTypes = PairChangeType.None;
             foreach (var step in steps)
             {
+                invalidatedTypes |= step.Result.InvalidatedTypes;
                 if (step.Result.Disposition == IntegrationApplyDisposition.Applied)
                 {
                     appliedTypes |= step.Types;
@@ -28,7 +30,7 @@ namespace LightlessSync.PlayerData.Pairs
                 appliedTypes |= PairChangeType.Manipulation;
             }
 
-            return appliedTypes & plan.ChangeSet.Get(ObjectKind.Player);
+            return appliedTypes & plan.ChangeSet.Get(ObjectKind.Player) & ~invalidatedTypes;
         }
 
         /// <summary> classifies player fields using the actual redraw outcome </summary>
@@ -43,6 +45,7 @@ namespace LightlessSync.PlayerData.Pairs
 
             foreach (var step in steps)
             {
+                retryTypes |= step.Result.InvalidatedTypes;
                 var playerTypes = step.Types & selectedPlayerTypes;
                 if (playerTypes == PairChangeType.None)
                 {

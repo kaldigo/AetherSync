@@ -20,7 +20,7 @@ namespace LightlessSync.UI.Handlers
         {
             _hoveredThisFrame = true;
             if (!enabled)
-                return new QuickProfileHoverChange(Reset(), Show: false, Waiting: false);
+                return new QuickProfileHoverChange(Reset(), Show: false);
 
             string? hideUid = null;
             if (!string.Equals(_sourceKey, sourceKey, StringComparison.Ordinal)
@@ -36,7 +36,7 @@ namespace LightlessSync.UI.Handlers
             if (show)
                 _shown = true;
 
-            return new QuickProfileHoverChange(hideUid, show, !_shown);
+            return new QuickProfileHoverChange(hideUid, show);
         }
 
         public string? EndFrame()
@@ -56,5 +56,5 @@ namespace LightlessSync.UI.Handlers
         }
     }
 
-    internal readonly record struct QuickProfileHoverChange(string? HideUid, bool Show, bool Waiting);
+    internal readonly record struct QuickProfileHoverChange(string? HideUid, bool Show);
 }

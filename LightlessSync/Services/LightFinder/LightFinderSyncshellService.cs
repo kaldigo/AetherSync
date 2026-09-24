@@ -250,7 +250,7 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
             string broadcaster = "You";
             if (!own)
             {
-                if (!_actorObjectService.TryGetValidatedActorByHash(broadcast.HashedCID, out ActorObjectService.ActorDescriptor actor))
+                if (!_actorObjectService.TryGetTrackedActorByHash(broadcast.HashedCID, out ActorObjectService.ActorDescriptor actor))
                 {
                     continue;
                 }

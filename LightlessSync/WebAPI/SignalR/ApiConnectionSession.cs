@@ -1,6 +1,7 @@
 using LightlessSync.API.Dto;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Utils;
+using LightlessSync.WebAPI.Routing;
 using Microsoft.AspNetCore.SignalR.Client;
 
 namespace LightlessSync.WebAPI.SignalR;
@@ -26,19 +27,22 @@ internal sealed class ApiConnectionSession
         string serviceUri,
         ConnectionDto connection,
         ServerStorage server,
-        JwtIdentifier identifier)
+        JwtIdentifier identifier,
+        ServiceRoute route)
     {
         _hub = hub;
         ServiceUri = serviceUri;
         Connection = connection;
         Server = server;
         Identifier = identifier;
+        Route = route;
     }
 
     internal string ServiceUri { get; }
     internal ConnectionDto Connection { get; }
     internal ServerStorage Server { get; }
     internal JwtIdentifier Identifier { get; }
+    internal ServiceRoute Route { get; }
     public CancellationToken Lifetime => _lifetimeCts.Token;
 
     internal async Task InvokeAsync(string methodName, object?[] args, CancellationToken cancellationToken)

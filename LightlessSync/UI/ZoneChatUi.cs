@@ -28,6 +28,7 @@ using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.Extensions.Logging;
 using System.Globalization;
 using System.Numerics;
+using LightlessSync.UI.Tooltips;
 using System.Reflection;
 
 namespace LightlessSync.UI;
@@ -559,7 +560,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
             ImGui.TextUnformatted(worldName);
             if (ImGui.IsItemHovered())
             {
-                ImGui.SetTooltip($"World ID: {worldId}");
+                UiSharedService.DrawLightlessTooltipText($"World ID: {worldId}");
             }
         }
 
@@ -2107,26 +2108,27 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
             return;
         }
 
-        ImGui.BeginTooltip();
-        ImGui.SetWindowFontScale(1f);
-
-        if (texture is not null)
+        UiSharedService.DrawLightlessTooltip(() =>
         {
-            var size = 48f * ImGuiHelpers.GlobalScale;
-            ImGui.Image(texture.Handle, new Vector2(size));
-        }
+            ImGui.SetWindowFontScale(1f);
 
-        if (!string.IsNullOrEmpty(name))
-        {
             if (texture is not null)
             {
-                ImGui.Spacing();
+                var size = 48f * ImGuiHelpers.GlobalScale;
+                ImGui.Image(texture.Handle, new Vector2(size));
             }
 
-            ImGui.TextUnformatted(name);
-        }
+            if (!string.IsNullOrEmpty(name))
+            {
+                if (texture is not null)
+                {
+                    ImGui.Spacing();
+                }
 
-        ImGui.EndTooltip();
+                ImGui.TextUnformatted(name);
+            }
+
+        });
     }
 
     private readonly record struct MentionQuery(int StartIndex, int EndIndex, string Token);
@@ -2331,7 +2333,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip("Open Emotes");
+            UiSharedService.DrawLightlessTooltipText("Open Emotes");
         }
 
         ImGui.SetCursorScreenPos(new Vector2(sendX, buttonScreenPos.Y));
@@ -3337,7 +3339,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
 
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip(useCompactUiChat
+            UiSharedService.DrawLightlessTooltipText(useCompactUiChat
                 ? "Disable Compact Chat Mode"
                 : "Enable Compact Chat Mode");
         }
@@ -3378,7 +3380,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
             _uiSharedService.IconText(FontAwesomeIcon.CheckCircle, statusColor);
             if (ImGui.IsItemHovered())
             {
-                ImGui.SetTooltip(chatStatusText);
+                UiSharedService.DrawLightlessTooltipText(chatStatusText);
             }
 
             if (!string.IsNullOrWhiteSpace(_apiController.AuthFailureMessage) && hubState == ServerState.Unauthorized)
@@ -3459,7 +3461,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
                 clipPadding: padding,
                 highlightColorOverride: lightfinderColor,
                 highlightAlphaOverride: 0.2f);
-            ImGui.SetTooltip("If Lightfinder is enabled, you will be able to see the character names of other Lightfinder users in the same zone when they send a message.");
+            UiSharedService.DrawLightlessTooltipText("If Lightfinder is enabled, you will be able to see the character names of other Lightfinder users in the same zone when they send a message.");
         }
 
         ImGui.SameLine();
@@ -3470,7 +3472,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip("Show chat rules");
+            UiSharedService.DrawLightlessTooltipText("Show chat rules");
         }
 
         if (showCompactToggleOnMainRow)
@@ -3493,7 +3495,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
             }
             if (ImGui.IsItemHovered())
             {
-                ImGui.SetTooltip("Chat settings");
+                UiSharedService.DrawLightlessTooltipText("Chat settings");
             }
         }
 
@@ -3529,7 +3531,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
             }
             if (ImGui.IsItemHovered())
             {
-                ImGui.SetTooltip(_isWindowPinned ? "Unpin window" : "Pin window");
+                UiSharedService.DrawLightlessTooltipText(_isWindowPinned ? "Unpin window" : "Pin window");
             }
         }
 
@@ -3614,7 +3616,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip("Automatically connect to chat whenever Lightless loads.");
+            UiSharedService.DrawLightlessTooltipText("Automatically connect to chat whenever Lightless loads.");
         }
 
         var autoOpen = chatConfig.AutoOpenChatOnPluginLoad;
@@ -3629,12 +3631,9 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
         if (ImGui.IsItemHovered())
         {
-            ImGui.BeginTooltip();
-            ImGui.TextUnformatted("Opens the chat window automatically whenever the plugin loads.");
-            _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, UIColors.Get("LightlessYellow"));
-            ImGui.SameLine();
-            ImGui.TextColored(UIColors.Get("LightlessYellow"), "Does not work while Compact chat mode is enabled.");
-            ImGui.EndTooltip();
+            TooltipRenderer.Draw(new TooltipContent()
+                .Text("Opens the chat window automatically whenever the plugin loads.")
+                .Text("Does not work while Compact chat mode is enabled.", TooltipTone.Warning, FontAwesomeIcon.ExclamationTriangle));
         }
 
         var showRules = chatConfig.ShowRulesOverlayOnOpen;
@@ -3646,7 +3645,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip("Toggles if the rules popup appears everytime the chat is opened for the first time.");
+            UiSharedService.DrawLightlessTooltipText("Toggles if the rules popup appears everytime the chat is opened for the first time.");
         }
     }
 
@@ -3668,7 +3667,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip("Adjust scale of chat message text.\nRight-click to reset to default.");
+            UiSharedService.DrawLightlessTooltipText("Adjust scale of chat message text.\nRight-click to reset to default.");
         }
 
         var showTimestamps = chatConfig.ShowMessageTimestamps;
@@ -3679,7 +3678,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip("Toggles the timestamp prefix on messages.");
+            UiSharedService.DrawLightlessTooltipText("Toggles the timestamp prefix on messages.");
         }
 
         var showNotesInSyncshellChat = chatConfig.ShowNotesInSyncshellChat;
@@ -3690,7 +3689,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip("When enabled, your notes replace user names in syncshell chat.");
+            UiSharedService.DrawLightlessTooltipText("When enabled, your notes replace user names in syncshell chat.");
         }
 
         var enableAnimatedEmotes = chatConfig.EnableAnimatedEmotes;
@@ -3701,7 +3700,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip("When disabled, emotes render as static images.");
+            UiSharedService.DrawLightlessTooltipText("When disabled, emotes render as static images.");
         }
 
         var emoteScale = Math.Clamp(chatConfig.EmoteScale, MinEmoteScale, MaxEmoteScale);
@@ -3720,7 +3719,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip("Scales emotes relative to text height.\nRight-click to reset to default.");
+            UiSharedService.DrawLightlessTooltipText("Scales emotes relative to text height.\nRight-click to reset to default.");
         }
 
         ImGui.Separator();
@@ -3739,7 +3738,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip("Stores the latest 200 syncshell messages on disk and restores them when chat loads.\nStored messages are considered stale and cannot be muted or reported.");
+            UiSharedService.DrawLightlessTooltipText("Stores the latest 200 syncshell messages on disk and restores them when chat loads.\nStored messages are considered stale and cannot be muted or reported.");
         }
 
         bool hasPersistedHistory = chatConfig.SyncshellChannelHistory.Count > 0;
@@ -3764,7 +3763,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip("Show a notification when someone mentions you in syncshell chat.");
+            UiSharedService.DrawLightlessTooltipText("Show a notification when someone mentions you in syncshell chat.");
         }
 
         var autoOpenOnMessage = chatConfig.AutoOpenChatOnNewMessage;
@@ -3775,7 +3774,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip("Reopens the chat window when a new message arrives while it is closed.");
+            UiSharedService.DrawLightlessTooltipText("Reopens the chat window when a new message arrives while it is closed.");
         }
     }
 
@@ -3827,7 +3826,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip("Temporarily hides the chat window while in combat.");
+            UiSharedService.DrawLightlessTooltipText("Temporarily hides the chat window while in combat.");
         }
 
         var autoHideDuty = chatConfig.HideInDuty;
@@ -3839,7 +3838,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip("Hides the chat window inside duties.");
+            UiSharedService.DrawLightlessTooltipText("Hides the chat window inside duties.");
         }
 
         var showWhenUiHidden = chatConfig.ShowWhenUiHidden;
@@ -3851,7 +3850,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip("Allow the chat window to remain visible when the game UI is hidden.");
+            UiSharedService.DrawLightlessTooltipText("Allow the chat window to remain visible when the game UI is hidden.");
         }
 
         var showInCutscenes = chatConfig.ShowInCutscenes;
@@ -3863,7 +3862,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip("Allow the chat window to remain visible during cutscenes.");
+            UiSharedService.DrawLightlessTooltipText("Allow the chat window to remain visible during cutscenes.");
         }
 
         var showInGpose = chatConfig.ShowInGpose;
@@ -3875,7 +3874,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip("Allow the chat window to remain visible in /gpose.");
+            UiSharedService.DrawLightlessTooltipText("Allow the chat window to remain visible in /gpose.");
         }
     }
 
@@ -3898,13 +3897,10 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
 
         if (ImGui.IsItemHovered())
         {
-            ImGui.BeginTooltip();
-            ImGui.TextUnformatted("Adjust chat window transparency.");
-            ImGui.TextUnformatted("Right-click to reset to default.");
-            _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, UIColors.Get("LightlessYellow"));
-            ImGui.SameLine();
-            ImGui.TextColored(UIColors.Get("LightlessYellow"), "Does not work while Compact chat mode is enabled.");
-            ImGui.EndTooltip();
+            TooltipRenderer.Draw(new TooltipContent()
+                .Text("Adjust chat window transparency.")
+                .Text("Right-click to reset to default.")
+                .Text("Does not work while Compact chat mode is enabled.", TooltipTone.Warning, FontAwesomeIcon.ExclamationTriangle));
         }
 
         var fadeUnfocused = chatConfig.FadeWhenUnfocused;
@@ -3915,13 +3911,10 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
         if (ImGui.IsItemHovered())
         {
-            ImGui.BeginTooltip();
-            ImGui.TextUnformatted("When enabled, the chat window fades after it loses focus.");
-            ImGui.TextUnformatted("Hovering the window restores opacity.");
-            _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, UIColors.Get("LightlessYellow"));
-            ImGui.SameLine();
-            ImGui.TextColored(UIColors.Get("LightlessYellow"), "Does not work while Compact chat mode is enabled.");
-            ImGui.EndTooltip();
+            TooltipRenderer.Draw(new TooltipContent()
+                .Text("When enabled, the chat window fades after it loses focus.")
+                .Text("Hovering the window restores opacity.")
+                .Text("Does not work while Compact chat mode is enabled.", TooltipTone.Warning, FontAwesomeIcon.ExclamationTriangle));
         }
 
         ImGui.BeginDisabled(!fadeUnfocused);
@@ -3940,13 +3933,10 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
         if (ImGui.IsItemHovered())
         {
-            ImGui.BeginTooltip();
-            ImGui.TextUnformatted("Target transparency while the chat window is unfocused.");
-            ImGui.TextUnformatted("Right-click to reset to default.");
-            _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, UIColors.Get("LightlessYellow"));
-            ImGui.SameLine();
-            ImGui.TextColored(UIColors.Get("LightlessYellow"), "Does not work while Compact chat mode is enabled.");
-            ImGui.EndTooltip();
+            TooltipRenderer.Draw(new TooltipContent()
+                .Text("Target transparency while the chat window is unfocused.")
+                .Text("Right-click to reset to default.")
+                .Text("Does not work while Compact chat mode is enabled.", TooltipTone.Warning, FontAwesomeIcon.ExclamationTriangle));
         }
         ImGui.EndDisabled();
     }
@@ -4335,7 +4325,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip("Unhide channels from Chat Settings -> Visibility.");
+            UiSharedService.DrawLightlessTooltipText("Unhide channels from Chat Settings -> Visibility.");
         }
 
         var preferNote = _chatConfigService.Current.PreferNotesForChannels.TryGetValue(channel.Key, out var value) && value;
@@ -4476,7 +4466,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
 
         if (action.Tooltip is { Length: > 0 } && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
         {
-            ImGui.SetTooltip(action.Tooltip);
+            UiSharedService.DrawLightlessTooltipText(action.Tooltip);
         }
 
         if (clicked && action.IsEnabled)

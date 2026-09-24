@@ -1,4 +1,4 @@
-using Dalamud.Bindings.ImGui;
+﻿using Dalamud.Bindings.ImGui;
 using Dalamud.Game.Gui.ContextMenu;
 using Dalamud.Game.Text.SeStringHandling;
 using Dalamud.Interface;
@@ -18,11 +18,13 @@ using LightlessSync.Interop.Ipc;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
+using LightlessSync.Platform;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI.FreyjaUI;
+using LightlessSync.UI.Tooltips;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI;
 using Microsoft.Extensions.Logging;
@@ -55,6 +57,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
     private readonly CacheMonitor _cacheMonitor;
     private readonly LightlessConfigService _configService;
     private readonly DalamudUtilService _dalamudUtil;
+    private readonly IPlatformPaths _platformPaths;
     private readonly IpcManager _ipcManager;
     private readonly PerformanceCollectorService _performanceCollector;
     private readonly Dalamud.Localization _localization;
@@ -87,7 +90,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         ITextureProvider textureProvider,
         Dalamud.Localization localization,
         ServerConfigurationManager serverManager, LightlessMediator mediator,
-        PerformanceCollectorService performanceCollector) : base(logger, mediator)
+        PerformanceCollectorService performanceCollector, IPlatformPaths platformPaths) : base(logger, mediator)
     {
         _ipcManager = ipcManager;
         _apiController = apiController;
@@ -95,6 +98,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         FileDialogManager = fileDialogManager;
         _configService = configService;
         _dalamudUtil = dalamudUtil;
+        _platformPaths = platformPaths;
         _performanceCollector = performanceCollector;
         _pluginInterface = pluginInterface;
         _textureProvider = textureProvider;
@@ -158,7 +162,6 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
             });
 
         SettingsRowTitleFont = CreateTitleFont(UiBuilder.DefaultFontSizePx);
-        TooltipTitleFont = CreateTitleFont(UiBuilder.DefaultFontSizePx + 2f);
 
         GameFont = _pluginInterface.UiBuilder.FontAtlas.NewGameFontHandle(new(GameFontFamilyAndSize.Axis12));
         IconFont = _pluginInterface.UiBuilder.IconFontFixedWidthHandle;
@@ -181,7 +184,6 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
     public IFontHandle UidFont { get; init; }
     public IFontHandle MediumFont { get; init; }
     public IFontHandle SettingsRowTitleFont { get; init; }
-    public IFontHandle TooltipTitleFont { get; init; }
 
     public Dictionary<ushort, string> WorldData => _dalamudUtil.WorldData.Value;
     public Dictionary<uint, string> DataCenterData => _dalamudUtil.DataCenterData.Value;
@@ -189,135 +191,38 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
     public uint WorldId => _dalamudUtil.GetHomeWorldId();
 
 
-    private static void RenderTooltipText(
-        string text,
-        float wrapEms,
-        bool useColoredSeparator,
-        Vector4? separatorColor = null)
-    {
-        if (string.IsNullOrEmpty(text))
-            return;
-
-        if (wrapEms > 0)
-            ImGui.PushTextWrapPos(ImGui.GetFontSize() * wrapEms);
-
-        var sections = SplitTooltipSections(text);
-        for (var i = 0; i < sections.Length; i++)
-        {
-            var section = sections[i];
-            if (string.IsNullOrEmpty(section))
-            {
-                continue;
-            }
-
-            ImGui.TextUnformatted(section);
-
-            if (i < sections.Length - 1)
-            {
-                if (useColoredSeparator)
-                    ColoredSeparator(separatorColor ?? UIColors.Get("LightlessPurple"), 2f);
-                else
-                    ImGui.Separator();
-            }
-        }
-
-        if (wrapEms > 0)
-            ImGui.PopTextWrapPos();
-    }
-
-    private static string[] SplitTooltipSections(string text)
-    {
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            return [];
-        }
-
-        if (!string.IsNullOrEmpty(TooltipSeparator) &&
-            text.Contains(TooltipSeparator, StringComparison.Ordinal))
-        {
-            return text.Split([TooltipSeparator], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        }
-
-        return [text.Trim()];
-    }
-
-    private static void DrawLightlessTooltipCore(
-        Action body,
-        Vector4? accentOverride = null,
-        Vector2? windowPaddingOverride = null,
-        Vector2? itemSpacingOverride = null,
-        float unscaledFixedWidth = 0f)
-    {
-        float scale = ImGuiHelpers.GlobalScale;
-        Vector4 accent = accentOverride ?? UIColors.Get("LightlessPurple");
-        Vector2 windowPadding = windowPaddingOverride ?? new Vector2(12f, 10f);
-        Vector2 itemSpacing = itemSpacingOverride ?? new Vector2(8f, 6f);
-        if (unscaledFixedWidth > 0f)
-        {
-            float scaledWidth = unscaledFixedWidth * scale;
-            ImGui.SetNextWindowSizeConstraints(new Vector2(scaledWidth, 0f), new Vector2(scaledWidth, float.MaxValue));
-        }
-
-        using var _rounding = ImRaii.PushStyle(ImGuiStyleVar.WindowRounding, 10f * scale);
-        using var _padding = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, windowPadding * scale);
-        using var _spacing = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, itemSpacing * scale);
-        using var _border = ImRaii.PushStyle(ImGuiStyleVar.WindowBorderSize, 1f * scale);
-        using var _borderCol = ImRaii.PushColor(ImGuiCol.Border, new Vector4(accent.X, accent.Y, accent.Z, 0.55f));
-
-        using var tooltip = ImRaii.Tooltip();
-
-        var dl = ImGui.GetWindowDrawList();
-        var pos = ImGui.GetWindowPos();
-        var sz = ImGui.GetWindowSize();
-        dl.AddRectFilled(pos, new Vector2(pos.X + sz.X, pos.Y + 2f * scale), ImGui.GetColorU32(accent));
-
-        body();
-    }
-
-    public static void DrawLightlessTooltip(Action body)
-        => DrawLightlessTooltipCore(body);
-
-    public static void DrawLightlessTooltipText(
-        string text,
-        Vector4? accentOverride = null,
-        float wrapEms = 0f,
-        bool useColoredSeparator = false,
-        float unscaledFixedWidth = 0f)
-        => DrawLightlessTooltipCore(
-            () => RenderTooltipText(text, wrapEms, useColoredSeparator, accentOverride),
-            accentOverride,
-            unscaledFixedWidth: unscaledFixedWidth);
-
     public static void DrawLightlessTooltip(
         Action body,
-        Vector4 accent,
         Vector2? windowPaddingOverride = null,
         Vector2? itemSpacingOverride = null,
         float unscaledFixedWidth = 0f)
-        => DrawLightlessTooltipCore(body, accent, windowPaddingOverride, itemSpacingOverride, unscaledFixedWidth);
+        => TooltipRenderer.DrawCustom(body, unscaledFixedWidth, windowPaddingOverride, itemSpacingOverride);
+
+    public static void DrawLightlessTooltipText(string? text, float maximumWidth = 380f)
+        => TooltipRenderer.Draw(TooltipContent.FromText(text), maximumWidth);
 
     public static void AttachToolTip(string text)
     {
         if (!ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             return;
 
-        DrawLightlessTooltipCore(() =>
-        {
-            RenderTooltipText(
-                text: text,
-                wrapEms: 35f,
-                useColoredSeparator: true,
-                separatorColor: UIColors.Get("LightlessPurple"));
-        });
+        DrawLightlessTooltipText(text);
+    }
+
+    public static void DrawTooltipHelpMarker(string text)
+    {
+        ImGui.SameLine();
+        using (ImRaii.PushFont(UiBuilder.IconFont))
+            ImGui.TextDisabled(FontAwesomeIcon.InfoCircle.ToIconString());
+        if (ImGui.IsItemHovered())
+            DrawLightlessTooltipText(text);
     }
 
     public void AttachLightlessTextTooltip(
         string stableId,
         bool hoveredThisFrame,
-        string text,
-        float delaySeconds = 0.15f,
-        float wrapEms = 42f,
-        bool useColoredSeparator = true)
+        string? text,
+        float delaySeconds = 0.15f)
     {
         if (!hoveredThisFrame && _ltTooltipHoverId == 0)
             return;
@@ -327,19 +232,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         if (!TooltipReady(id, hoveredThisFrame, delaySeconds))
             return;
 
-        DrawLightlessTextTooltip(text, wrapEms, useColoredSeparator);
-    }
-
-    public void DrawLightlessTextTooltip(string text, float wrapEms = 42f, bool useColoredSeparator = true)
-    {
-        DrawLightlessTooltip(() =>
-        {
-            RenderTooltipText(
-                text: text,
-                wrapEms: wrapEms,
-                useColoredSeparator: useColoredSeparator,
-                separatorColor: UIColors.Get("LightlessPurple"));
-        });
+        DrawLightlessTooltipText(text);
     }
 
     public static string ByteToString(long bytes, bool addSuffix = true)
@@ -407,8 +300,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         string stableId,
         float delaySeconds = 0.0f,
         ImGuiHoveredFlags hoverFlags = ImGuiHoveredFlags.None,
-        float alpha = 0.85f,
-        float wrapEms = 34f)
+        float alpha = 1f)
     {
         bool hovered = ImGui.IsItemHovered(hoverFlags);
         uint id = ImGui.GetID(stableId);
@@ -416,15 +308,8 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         if (!TooltipReady(id, hovered, delaySeconds))
             return;
 
-        DrawLightlessTooltip(() =>
-        {
-            using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, alpha))
-                RenderTooltipText(
-                    text,
-                    wrapEms,
-                    useColoredSeparator: true,
-                    separatorColor: UIColors.Get("LightlessPurple"));
-        });
+        using var opacity = ImRaii.PushStyle(ImGuiStyleVar.Alpha, alpha);
+        DrawLightlessTooltipText(text);
     }
 
     public static bool Tab<T>(string id, IReadOnlyList<TabOption<T>> options, ref T selectedValue) where T : struct
@@ -693,7 +578,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         {
             if (_dalamudUtil.IsWine)
             {
-                var resolved = LinuxProcessHelper.ResolvePaths(path).linuxPath;
+                var resolved = _platformPaths.ToUnixPath(Path.GetFullPath(path));
                 if (!string.IsNullOrEmpty(resolved))
                 {
                     if (resolved.StartsWith("/media/", StringComparison.OrdinalIgnoreCase) ||
@@ -1487,7 +1372,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
 
                     _isOneDrive = path.Contains("onedrive", StringComparison.OrdinalIgnoreCase);
                     _isPenumbraDirectory = string.Equals(path.ToLowerInvariant(), _ipcManager.Penumbra.ModDirectory?.ToLowerInvariant(), StringComparison.Ordinal);
-                    var files = Directory.GetFiles(path, "*", SearchOption.AllDirectories);
+                    var files = Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories);
                     _cacheDirectoryHasOtherFilesThanCache = false;
                     foreach (var file in files)
                     {
@@ -1499,7 +1384,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
                             break;
                         }
                     }
-                    var dirs = Directory.GetDirectories(path)
+                    var dirs = Directory.EnumerateDirectories(path)
                         .Where(directory => !_managedCacheDirectories.Contains(Path.GetFileName(directory)))
                         .ToArray();
 
@@ -1706,7 +1591,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         if (InfoCalloutScope.IsEnabled)
         {
             var helpStartY = ImGui.GetCursorScreenPos().Y;
-            var sections = SplitTooltipSections(helpText);
+            var sections = helpText.Split([TooltipSeparator], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
             if (SettingsCardScope.TryDrawPendingCardDescription(sections, helpStartY))
             {
                 return;
@@ -2152,6 +2037,11 @@ private static void SetOptionalContentStart(float? contentStartX)
         return _textureProvider.CreateFromImageAsync(imageData).Result;
     }
 
+    public Task<IDalamudTextureWrap> LoadImageAsync(byte[] imageData, CancellationToken token)
+    {
+        return _textureProvider.CreateFromImageAsync(imageData, cancellationToken: token);
+    }
+
     public IDalamudTextureWrap? LoadImageOrNull(byte[] imageData)
         => imageData.Length == 0 ? null : LoadImage(imageData);
 
@@ -2300,7 +2190,6 @@ private static void SetOptionalContentStart(float? contentStartX)
         GameFont.Dispose();
         MediumFont.Dispose();
         SettingsRowTitleFont.Dispose();
-        TooltipTitleFont.Dispose();
     }
 
     private static void CenterWindow(float width, float height, ImGuiCond cond = ImGuiCond.None)

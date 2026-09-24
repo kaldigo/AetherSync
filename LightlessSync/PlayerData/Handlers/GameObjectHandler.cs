@@ -23,6 +23,12 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         int Generation)
     {
         public bool IsPresent => Address != nint.Zero;
+
+        public bool IsSameActor(ObjectIdentity other)
+        {
+            return Address == other.Address && GameObjectId == other.GameObjectId && EntityId == other.EntityId &&
+                   ObjectIndex == other.ObjectIndex && Generation == other.Generation;
+        }
     }
 
     private const int ActiveFrameworkCheckIntervalMs = 100;
@@ -188,9 +194,10 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         return $"{scope}/{ObjectKind}:{Name} ({Address:X},{DrawObjectAddress:X})";
     }
 
-    internal void ApplyRuntimeState(ActorObjectService.ObjectRuntimeState runtimeState)
+    private void ApplyRuntimeState(ActorObjectService.ObjectRuntimeState runtimeState)
     {
-        if (runtimeState.Address == nint.Zero)
+        _dalamudUtil.EnsureIsOnFramework();
+        if (runtimeState.Address == nint.Zero || runtimeState.Address != Address)
             return;
 
         ObjectIndex = runtimeState.ObjectIndex != 0 ? runtimeState.ObjectIndex : ObjectIndex;
@@ -242,7 +249,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         DrawObjectAddress = nextDrawObj;
         EntityId = nextEntityId;
         ObjectIndex = nextObjectIndex;
-        GameObjectId = Address != IntPtr.Zero && NativeGameObjectUtils.TryGetGameObjectId(Address, _dalamudUtil.IsWine, out var nextGameObjectId)
+        GameObjectId = Address != IntPtr.Zero && _actorObjectService.TryGetLiveActorId(Address, out var nextGameObjectId)
             ? nextGameObjectId
             : NativeGameObjectUtils.InvalidGameObjectId;
 
@@ -366,7 +373,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
             return;
         }
 
-        if (_actorObjectService.TryResolveDescriptorByAddress(Address, out var descriptor))
+        if (_actorObjectService.TryGetTrackedDescriptor(Address, out var descriptor))
         {
             ObjectIndex = descriptor.ObjectIndex;
             if (!string.IsNullOrWhiteSpace(descriptor.Name))
@@ -382,7 +389,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
                 ? drawObjectAddress
                 : IntPtr.Zero;
             EntityId = goSnap.EntityId;
-            GameObjectId = NativeGameObjectUtils.TryGetGameObjectId(Address, _dalamudUtil.IsWine, out var nextGameObjectId)
+            GameObjectId = _actorObjectService.TryGetLiveActorId(Address, out var nextGameObjectId)
                 ? nextGameObjectId
                 : NativeGameObjectUtils.InvalidGameObjectId;
         }
@@ -406,12 +413,13 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
     }
 
     private unsafe bool TryReadLiveGameObject(nint address, out FFXIVGameObject snapshot)
-        => NativeGameObjectUtils.TryReadLiveGameObject(address, _dalamudUtil.IsWine, out snapshot);
+        => _actorObjectService.TryReadLiveActor(address, out snapshot);
 
     private unsafe bool TryGetLiveCharacterPointer(out Character* character)
     {
         character = null;
-        if (!NativeGameObjectUtils.TryGetLiveGameObjectByAddress(Address, _dalamudUtil.IsWine, out var gameObject))
+        if (!_actorObjectService.TryGetLiveActor(Address, out var gameObject)
+            || !gameObject->IsCharacter())
             return false;
 
         character = (Character*)gameObject;

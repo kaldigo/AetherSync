@@ -18,7 +18,6 @@ public sealed class PairOptimizationService : IDisposable
     private const int OptimizationWorkerCount = 2;
 
     private readonly ILogger<PairOptimizationService> _logger;
-    private readonly PlayerPerformanceService _playerPerformanceService;
     private readonly PairAssetOptimizationScheduler _assetOptimizationScheduler;
     private readonly TextureDownscaleService _textureDownscaleService;
     private readonly ModelDecimationService _modelDecimationService;
@@ -32,14 +31,12 @@ public sealed class PairOptimizationService : IDisposable
 
     public PairOptimizationService(
         ILogger<PairOptimizationService> logger,
-        PlayerPerformanceService playerPerformanceService,
         PairAssetOptimizationScheduler assetOptimizationScheduler,
         TextureDownscaleService textureDownscaleService,
         ModelDecimationService modelDecimationService,
         PairManager pairManager)
     {
         _logger = logger;
-        _playerPerformanceService = playerPerformanceService;
         _assetOptimizationScheduler = assetOptimizationScheduler;
         _textureDownscaleService = textureDownscaleService;
         _modelDecimationService = modelDecimationService;
@@ -380,16 +377,6 @@ public sealed class PairOptimizationService : IDisposable
                 }
                 finally
                 {
-                    if (textureHashes.Count > 0)
-                    {
-                        _playerPerformanceService.InvalidateEffectiveTextureSizes(textureHashes);
-                    }
-
-                    if (modelHashes.Count > 0)
-                    {
-                        _playerPerformanceService.InvalidateEffectiveModelMetrics(modelHashes);
-                    }
-
                     ReapplyPair(pairIdent);
                 }
 

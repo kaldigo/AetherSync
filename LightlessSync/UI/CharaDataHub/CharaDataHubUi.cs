@@ -170,7 +170,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
             _sharedWithYouOwnerFilter = msg.UserData.AliasOrUID;
             UpdateFilteredItems();
         });
-        Mediator.Subscribe<FrameworkUpdateMessage>(this, (_msg) =>
+        Mediator.Subscribe<FrameworkTickMessage>(this, (_msg) =>
         {
             if (!IsOpen) return;
             UpdateGposeTarget();
@@ -230,22 +230,22 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         UpdateGposeTarget();
     }
 
-    /// <summary>
-    /// Updates the current GPose target from the native target state.
-    /// </summary>
+    /// <summary> refreshes the selected actor from the native target state </summary>
     private void UpdateGposeTarget()
     {
+        ActorIdentity? target = null;
         try
         {
-            var target = _gposeActors.GetTarget();
-            _hasValidGposeTarget = target != null;
-            _gposeTarget = target?.Name ?? "Invalid Target";
-            _gposeTargetIdentity = target;
+            target = _gposeActors.GetTarget();
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Error updating GPose target");
         }
+
+        _hasValidGposeTarget = target != null;
+        _gposeTarget = target?.Name ?? "Invalid Target";
+        _gposeTargetIdentity = target;
     }
 
     /// <summary>
@@ -298,8 +298,6 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
             _lastFavoriteUpdateTime = DateTime.UtcNow;
             UpdateFilteredFavoritesAsync();
         }
-
-        // Handled asynchronously via FrameworkUpdateMessage cache
 
         if (!_charaDataManager.BrioAvailable)
         {

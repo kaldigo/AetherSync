@@ -18,7 +18,7 @@ internal static class IntonerLayoutReceiveIntentUi
             return string.Empty;
 
         return state.ReceiveIntent
-            ? "Click to unsubscribe from this layout."
-            : "Click to subscribe to this published layout.";
+            ? "Unsubscribe from this layout"
+            : "Subscribe to this published layout";
     }
 }

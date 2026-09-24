@@ -2,6 +2,7 @@ using Dalamud.Plugin.Services;
 using FFXIVClientStructs.Havok.Common.Base.Object;
 using FFXIVClientStructs.Havok.Common.Serialize.Resource;
 using LightlessSync.PlayerData.Factories;
+using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Diagnostics;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
@@ -12,6 +13,7 @@ internal sealed partial class PapHavokRuntimeService : IDisposable
 {
     private readonly ILogger<PapHavokRuntimeService> _logger;
     private readonly IFramework _framework;
+    private readonly ActorObjectService _actors;
     private readonly IDataManager _dataManager;
     private readonly AnimationRuntimeCacheManager _animationRuntimeCacheManager;
     private readonly IntPtr _havokInterleavedAnimationVtbl;
@@ -32,16 +34,20 @@ internal sealed partial class PapHavokRuntimeService : IDisposable
         IFramework framework,
         IDataManager dataManager,
         AnimationRuntimeCacheManager animationRuntimeCacheManager,
-        ISigScanner sigScanner)
+        ISigScanner sigScanner,
+        ActorObjectService actors)
     {
         _logger                       = logger;
         _framework                    = framework;
+        _actors                       = actors;
         _dataManager                  = dataManager;
+
         _animationRuntimeCacheManager = animationRuntimeCacheManager;
         _havokInterleavedAnimationVtbl = ResolveHavokInterleavedAnimationVtbl(sigScanner);
         _havokSplineCtor = ResolveHavokSplineCtor(sigScanner);
         _havokInterleavedConversionCtor = ResolveHavokInterleavedConversionCtor(sigScanner);
         _havokInterleavedDtor = ResolveHavokInterleavedDtor();
+
 #if DEBUG
         DebugStripPapFunc = DebugStripPapToMaxBoneIndexAsync;
 #endif

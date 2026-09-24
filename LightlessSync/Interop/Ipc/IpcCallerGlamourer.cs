@@ -1,6 +1,5 @@
 ﻿using Dalamud.Plugin;
 using Glamourer.Api.Enums;
-using Glamourer.Api.Helpers;
 using Glamourer.Api.IpcSubscribers;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.LightlessConfiguration.Models;
@@ -62,12 +61,14 @@ public sealed class IpcCallerGlamourer : IpcServiceBase, IGlamourerCharacterIpc
             return;
         }
 
-        await _redrawManager
+        var applied = await _redrawManager
             .RunWithRedrawSlotAsync(
                 redrawToken => _redrawManager.PenumbraRedrawInternalAsync(logger, handler, applicationId,
-                    chara => ApplyAllByObjectIndexOnFrameworkThread(logger, chara.ObjectIndex, customization, applicationId),
+                    chara => ApplyCharaDataByObjectIndexOnFrameworkThread(logger, chara.ObjectIndex, customization, applicationId),
                     redrawToken), token)
             .ConfigureAwait(false);
+        if (!applied)
+            throw new InvalidOperationException("Glamourer could not apply character data to the selected actor.");
     }
 
     ValueTask<string> IGlamourerCharacterIpc.CaptureCustomizationAsync(nint character, CancellationToken cancellationToken)
@@ -79,22 +80,36 @@ public sealed class IpcCallerGlamourer : IpcServiceBase, IGlamourerCharacterIpc
                     throw new InvalidOperationException("Glamourer capture target is no longer available.");
                 }
 
-                var (result, customization) = _glamourerGetAllCustomization.Invoke(chara.ObjectIndex);
-                if (result != GlamourerApiEc.Success)
-                {
-                    throw new InvalidOperationException(
-                        $"Glamourer could not capture object index {chara.ObjectIndex}: {result}.");
-                }
-
-                if (string.IsNullOrEmpty(customization))
-                {
-                    throw new InvalidOperationException(
-                        $"Glamourer returned success without customization data for object index {chara.ObjectIndex}.");
-                }
-
-                return customization;
+                return CaptureByObjectIndexOnFrameworkThread(chara.ObjectIndex);
             }))
             .WaitAsync(cancellationToken));
+    }
+
+    internal string CaptureByObjectIndexOnFrameworkThread(ushort objectIndex)
+    {
+        _dalamudUtil.EnsureIsOnFramework();
+        var (result, customization) = _glamourerGetAllCustomization.Invoke(objectIndex, LockCode);
+        if (result != GlamourerApiEc.Success)
+            throw new InvalidOperationException($"Glamourer could not capture object index {objectIndex}: {result}.");
+        if (string.IsNullOrEmpty(customization))
+            throw new InvalidOperationException($"Glamourer returned success without customization data for object index {objectIndex}.");
+        return customization;
+    }
+
+    internal bool ApplyCharaDataByObjectIndexOnFrameworkThread(ILogger logger, ushort objectIndex, string customization,
+        Guid applicationId)
+    {
+        if (!APIAvailable)
+            return false;
+
+        return RunGlamourerCall(logger, applicationId, "Failed to apply character data in Glamourer", () =>
+        {
+            var unlocked = _glamourerUnlock.Invoke(objectIndex, LockCode);
+            if (unlocked is not (GlamourerApiEc.Success or GlamourerApiEc.NothingDone))
+                return unlocked;
+
+            return _glamourerApplyAll.Invoke(customization, objectIndex, 0, ApplyFlagEx.DesignDefault);
+        });
     }
 
     internal bool TryReapplyByObjectIndexOnFrameworkThread(ILogger logger, int objectIndex, Guid applicationId)

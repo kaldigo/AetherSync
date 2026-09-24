@@ -212,7 +212,6 @@ namespace LightlessSync.PlayerData.Pairs
                             latestResolution.Value, scheduled,
                             (hashes, token) => textureDownscaleService.WaitForPendingJobsAsync(hashes, token),
                             textureDownscaleService.GetOutputVersion,
-                            playerPerformanceService.InvalidateEffectiveTextureSizes,
                             assetResolver.RealizePendingAsync, cancellationToken)
                         .ConfigureAwait(false);
                 }
@@ -234,9 +233,8 @@ namespace LightlessSync.PlayerData.Pairs
             PlayerPerformanceCheckResult performanceCheck;
             using (OperationTimingProfile.MeasureCurrent("download.thresholds"))
             {
-                performanceCheck = await playerPerformanceService
-                    .EvaluatePerformanceThresholdsAsync(performanceSubject, preparedCompatibilityData, cancellationToken)
-                    .ConfigureAwait(false);
+                performanceCheck = playerPerformanceService
+                    .EvaluatePerformanceThresholds(performanceSubject, preparedCompatibilityData, cancellationToken);
             }
 
             return performanceCheck.Allowed

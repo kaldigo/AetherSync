@@ -137,7 +137,8 @@ public sealed class TextureDerivedCacheService
         var task = _persistTasks.GetOrStart(
             normalizedHash,
             () => PersistDownloadedXubc7Async(normalizedHash, encodedAscf, profile, token));
-        return await task.WaitAsync(token).ConfigureAwait(false);
+        
+        return await task.ConfigureAwait(false);
     }
 
     private async Task<string?> PersistDownloadedXubc7Async(

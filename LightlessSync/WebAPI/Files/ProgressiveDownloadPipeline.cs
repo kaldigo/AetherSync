@@ -14,10 +14,12 @@ internal sealed class ProgressiveDownloadPipeline
     public ProgressiveDownloadPipeline(
         string path,
         long availableLength,
-        Func<Stream, CancellationToken, Task> consumer,
+        Func<ProgressiveFileReadStream, CancellationToken, Task> consumer,
+        Func<CancellationToken, ValueTask<IAsyncDisposable>> acquireContext,
         CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(consumer);
+        ArgumentNullException.ThrowIfNull(acquireContext);
 
         var stream = new ProgressiveFileReadStream(path, availableLength);
         try
@@ -25,7 +27,7 @@ internal sealed class ProgressiveDownloadPipeline
             _cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(token);
             _stream = stream;
             TransferToken = _cancellationTokenSource.Token;
-            _consumerTask = ConsumeAsync(consumer);
+            _consumerTask = ConsumeAsync(consumer, acquireContext);
         }
         catch
         {
@@ -73,11 +75,23 @@ internal sealed class ProgressiveDownloadPipeline
         _consumerFailure?.Throw();
     }
 
-    private async Task ConsumeAsync(Func<Stream, CancellationToken, Task> consumer)
+    private async Task ConsumeAsync(
+        Func<ProgressiveFileReadStream, CancellationToken, Task> consumer,
+        Func<CancellationToken, ValueTask<IAsyncDisposable>> acquireContext)
     {
         try
         {
-            await consumer(_stream, TransferToken).ConfigureAwait(false);
+            await using (await acquireContext(TransferToken).ConfigureAwait(false))
+            {
+                try
+                {
+                    await consumer(_stream, TransferToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    await _stream.DisposeAsync().ConfigureAwait(false);
+                }
+            }
         }
         catch (Exception ex)
         {

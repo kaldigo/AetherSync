@@ -47,6 +47,9 @@ internal sealed class ProcessedAssetPathTracker
         _paths.TryRemove(hash, out _);
     }
 
+    public void Clear()
+        => _paths.Clear();
+
     public bool TryGetLiveTrackedPath(string hash, out string path, Func<string, bool>? pathExists = null)
     {
         path = string.Empty;

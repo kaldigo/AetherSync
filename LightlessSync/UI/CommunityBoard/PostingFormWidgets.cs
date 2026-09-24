@@ -446,7 +446,7 @@ internal static class PostingFormWidgets
                 if (ImGui.Selectable($"{venue.Name}##av_{venue.AetheryteId}", venue.AetheryteId == state.AetheryteId))
                     state.AetheryteId = venue.AetheryteId;
                 if (ImGui.IsItemHovered())
-                    ImGui.SetTooltip($"{venue.Zone}, {venue.Region}");
+                    UiSharedService.DrawLightlessTooltipText($"{venue.Zone}, {venue.Region}");
             }
             ImGui.EndCombo();
         }

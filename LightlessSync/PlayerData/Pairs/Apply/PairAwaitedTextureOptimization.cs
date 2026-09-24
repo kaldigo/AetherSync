@@ -8,7 +8,6 @@ namespace LightlessSync.PlayerData.Pairs
         public static async Task<PairAssetResolutionResult> RefreshAsync(PairAssetResolutionSession session,
             PairAssetResolutionResult currentResolution, PairAssetOptimizationScheduleResult optimization,
             Func<IReadOnlyList<string>, CancellationToken, Task> waitForPendingJobs, Func<string, long> getOutputVersion,
-            Action<IReadOnlyList<string>> invalidateMetrics,
             Func<PairAssetResolutionSession, CancellationToken, Task<PairAssetResolutionResult>> realize,
             CancellationToken token)
         {
@@ -28,7 +27,6 @@ namespace LightlessSync.PlayerData.Pairs
                 return currentResolution;
             }
 
-            invalidateMetrics(completedHashes);
             session.RefreshHashes(completedHashes);
             return await realize(session, token).ConfigureAwait(false);
         }

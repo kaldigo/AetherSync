@@ -118,7 +118,11 @@ internal sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBa
     {
         var handler = await _gameObjectHandlerFactory.CreateAsync(ObjectKind.Player,
             () => _gposeActors.ResolveAddress(target), false).ConfigureAwait(false);
-        if (handler.Address == nint.Zero) return null;
+        if (handler.Address == nint.Zero)
+        {
+            handler.Dispose();
+            return null;
+        }
         return handler;
     }
 

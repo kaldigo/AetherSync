@@ -83,6 +83,7 @@ internal sealed class PairOutboundDistributionCoordinator : IDisposable
     private ApiConnectionSession? _session;
     private CharacterSyncSnapshot? _desired; // current desired snapshot that should be sent to visible pairs
     private PreparedState? _prepared; // patches recording fields successfully prepared (e.g. uploaded files)
+    private string? _preparationServiceUri;
     private DateTimeOffset? _retryAt;
     private bool _stateRefreshRequested;
 
@@ -276,6 +277,12 @@ internal sealed class PairOutboundDistributionCoordinator : IDisposable
         if (ReferenceEquals(_session, session))
         {
             return;
+        }
+
+        if (session is not null && !string.Equals(_preparationServiceUri, session.ServiceUri, StringComparison.Ordinal))
+        {
+            _prepared = null;
+            _preparationServiceUri = session.ServiceUri;
         }
 
         _session = session;

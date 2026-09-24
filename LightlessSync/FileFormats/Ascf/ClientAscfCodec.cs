@@ -41,14 +41,17 @@ internal static class ClientAscfCodec
         Stream encodedStream,
         string outputPath,
         string expectedHash,
+        IAscfStreamDecodeScheduler scheduler,
         CancellationToken token)
     {
         var result = await AscfFileReader
-            .DecodeStreamToRawFilePreferStoredHashesAsync(
+            .DecodeReadyStreamToRawFilePreferStoredHashesAsync(
                 encodedStream,
+                encodedLength: null,
                 outputPath,
                 transform: null,
                 ClientAscfOptions.CreateHashingReader(expectedHash),
+                scheduler,
                 token)
             .ConfigureAwait(false);
 
@@ -62,6 +65,7 @@ internal static class ClientAscfCodec
         string expectedHash,
         AscfBufferTransform transform,
         EncodedFileFormat format,
+        IAscfStreamDecodeScheduler scheduler,
         CancellationToken token)
     {
         if (encodedLength < 0)
@@ -72,12 +76,13 @@ internal static class ClientAscfCodec
         if (format == EncodedFileFormat.Ascf)
         {
             var result = await AscfFileReader
-                .DecodeStreamToRawFilePreferStoredHashesAsync(
+                .DecodeReadyStreamToRawFilePreferStoredHashesAsync(
                     encodedStream,
                     encodedLength,
                     outputPath,
                     transform,
                     ClientAscfOptions.CreateHashingReader(expectedHash),
+                    scheduler,
                     token)
                 .ConfigureAwait(false);
 
@@ -86,6 +91,8 @@ internal static class ClientAscfCodec
 
         if (format == EncodedFileFormat.WrappedLz4)
         {
+            await scheduler.WaitForBytesAsync(encodedLength, token).ConfigureAwait(false);
+            await using var lease = await scheduler.AcquireAsync(token).ConfigureAwait(false);
             var result = await WrappedLz4FileFormat
                 .ExtractStreamToRawFileWithHashAsync(
                     encodedStream,

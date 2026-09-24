@@ -10,6 +10,7 @@ using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI.Components;
 using LightlessSync.UI.FreyjaUI;
 using LightlessSync.Utils;
+using LightlessSync.WebAPI.Routing;
 using Microsoft.AspNetCore.Http.Connections;
 using Microsoft.Extensions.Logging;
 using System.Net.Http.Headers;
@@ -79,7 +80,7 @@ public sealed class ServiceSettingsTab
             "Census" => "census statistics upload service data",
             "Character Management" => "character management world name home server cid",
             "Secret Key Management" => "secret key authentication oauth auth login",
-            "Service Configuration" => "service server uri url endpoint connection",
+            "Service Configuration" => "service server uri url endpoint connection gateway",
             "Permission Settings" => "permissions permission default sync",
             _ => string.Empty,
         };
@@ -122,6 +123,7 @@ public sealed class ServiceSettingsTab
                 SettingsSearchTarget.Create("Add custom service", "add custom service uri name self hosted server"),
                 SettingsSearchTarget.Create("Service identity", "service uri name endpoint url label"),
                 SettingsSearchTarget.Create("Transport", "transport websocket server sent events long polling connection"),
+                SettingsSearchTarget.Create("Gateways", "gateway regional automatic direct proxy connection"),
                 SettingsSearchTarget.Create("Authentication", "auth provider secret key discord oauth xivauth"),
                 SettingsSearchTarget.Create("Delete service", "remove delete service server ctrl"),
                 SettingsSearchTarget.ForCard("Add custom service", "Custom Service URI", "custom service uri endpoint url"),
@@ -361,6 +363,7 @@ public sealed class ServiceSettingsTab
         DrawAddCustomServiceCard();
         DrawServiceIdentityCard(state.SelectedServer);
         DrawServiceTransportCard(state.SelectedServer);
+        DrawServiceRouteCard(state.SelectedServer);
         DrawServiceAuthenticationCard(state.SelectedServer);
         DrawDeleteServiceCard(state.SelectedServer);
     }
@@ -788,6 +791,59 @@ public sealed class ServiceSettingsTab
             "Keep this on WebSockets unless you are diagnosing connection issues.",
             "If needed, try ServerSentEvents before LongPolling.");
 
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private void DrawServiceRouteCard(ServerStorage selectedServer)
+    {
+        const string title = "Gateways";
+        Vector4 accent = UIColors.Get("LightlessPurple");
+        SettingsCardLayout layout = BeginSettingsCard(title);
+        SetCardContentStart(layout.ContentStartX);
+        float rowStartX = ImGui.GetCursorScreenPos().X;
+        bool enableGateways = selectedServer.EnableGateways;
+        if (UiSharedService.ToggleSwitch("##service-enable-gateways", ref enableGateways))
+        {
+            selectedServer.EnableGateways = enableGateways;
+            _ctx.ServerConfigurationManager.Save();
+        }
+        ImGui.SameLine(0f, 10f * ImGuiHelpers.GlobalScale);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted("Connect through a gateway");
+        float toggleWidth = ImGui.GetItemRectMax().X - rowStartX;
+
+        var status = _ctx.GatewayRoutes.GetStatus(selectedServer);
+        var session = _ctx.ApiController.ConnectionSession;
+        ServiceRoute? active = _ctx.ApiController.IsConnected && session is not null && ReferenceEquals(session.Server, selectedServer)
+            ? session.Route : null;
+        string connectionText = active switch
+        {
+            null => "Not connected",
+            { IsDirect: true } => "Connected directly",
+            _ => $"Connected through {active.Name}",
+        };
+        float connectionWidth = ImGui.CalcTextSize(connectionText).X;
+        if (toggleWidth + connectionWidth + 24f * layout.Scale <= layout.ContentWidth)
+        {
+            ImGui.SameLine(layout.ContentStartX + layout.ContentWidth - connectionWidth);
+            ImGui.AlignTextToFramePadding();
+        }
+        else
+        {
+            AddSettingsCardSectionSpacing(layout.ContentStartX);
+        }
+
+        using (ImRaii.PushColor(ImGuiCol.Text, ImGui.GetStyle().Colors[(int)ImGuiCol.TextDisabled]))
+            UiSharedService.TextWrapped(connectionText, layout.ContentStartX + layout.ContentWidth);
+
+        if (enableGateways && status.Failure is not null)
+        {
+            DrawSettingsCardInfoCallout(layout.ContentStartX, layout.ContentWidth,
+                UIColors.Get("LightlessYellow"), status.Failure);
+        }
+        DrawSettingsCardInfoCallout(layout.ContentStartX, layout.ContentWidth,
+            "Try this if you're having trouble connecting. Gateways let you reach the same service through another server.",
+            "Lightless chooses the connection automatically. Leave this off to connect directly.");
         EndSettingsCard(title, accent, layout);
     }
 
@@ -1583,12 +1639,13 @@ public sealed class ServiceSettingsTab
                 string.Join(", ", failedConversions.Select(k => k.CharacterName)));
         }
 
-        if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(serverStorage.ServerUri, out var baseUri))
+        if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(serverStorage.ServerUri, out _))
         {
             return (false, false, "The service URI is invalid. Failed to convert all entries.");
         }
 
-        var oauthCheckUri = LightlessAuth.GetUIDsBasedOnSecretKeyFullPath(baseUri);
+        ServiceRoute route = await _ctx.GatewayRoutes.SelectAsync(serverStorage, token).ConfigureAwait(false);
+        var oauthCheckUri = LightlessAuth.GetUIDsBasedOnSecretKeyFullPath(route.BaseUri);
         var requestContent = JsonContent.Create(secretKeyMapping.Select(k => k.Key).ToList());
         HttpRequestMessage requestMessage = new(HttpMethod.Post, oauthCheckUri);
         requestMessage.Headers.Authorization = new AuthenticationHeaderValue("Bearer", serverStorage.OAuthToken);

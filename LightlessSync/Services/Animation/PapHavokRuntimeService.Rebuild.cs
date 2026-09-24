@@ -488,7 +488,7 @@ internal sealed partial class PapHavokRuntimeService
         if (TryGetCachedReferencePoses(cacheIdentity, out _))
             return;
 
-        if (!NativeGameObjectUtils.TryGetLocalPlayer(out var localPlayer))
+        if (!_actors.TryGetLiveLocalPlayer(out var localPlayer))
             return;
 
         var localPlayerObject = (FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject*)localPlayer;

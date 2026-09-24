@@ -1,8 +1,10 @@
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Plugin.Services;
+using LightlessSync.API.Routing;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.SignalR;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Services.Images;
@@ -33,6 +35,7 @@ public sealed class ImageAssetService : IDisposable
         ITextureProvider textureProvider,
         IFramework framework,
         HttpClient httpClient,
+        [FromKeyedServices(GatewayDirectory.HttpClientKey)] HttpClient serviceHttpClient,
         TokenProvider tokenProvider,
         ServerConfigurationManager serverManager,
         ApiController apiController)
@@ -40,7 +43,7 @@ public sealed class ImageAssetService : IDisposable
         _logger = logger;
         _textureProvider = textureProvider;
         _framework = framework;
-        _loader = new ImageAssetLoader(httpClient, tokenProvider, serverManager, apiController);
+        _loader = new ImageAssetLoader(httpClient, serviceHttpClient, tokenProvider, serverManager, apiController);
         _disposeToken = _disposeCts.Token;
     }
 

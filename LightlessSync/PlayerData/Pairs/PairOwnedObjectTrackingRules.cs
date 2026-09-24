@@ -10,6 +10,11 @@ namespace LightlessSync.PlayerData.Pairs;
 /// <summary> shared owned object mapping rules for tracked local actor kinds </summary>
 internal static unsafe class PairOwnedObjectTrackingRules
 {
+    public static bool IsPetOwnerSupported(uint classJobId)
+    {
+        return classJobId != 30;
+    }
+
     public static bool TryResolveLocalOwnedObjectKind(
         GameObject* gameObject,
         nint address,

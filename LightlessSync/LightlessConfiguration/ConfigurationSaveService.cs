@@ -107,10 +107,7 @@ public class ConfigurationSaveService : IHostedService
                 File.Copy(config.ConfigurationPath, backupPath, overwrite: true);
                 File.SetLastWriteTimeUtc(backupPath, DateTime.UtcNow);
 
-                var existingConfigs = Directory.EnumerateFiles(
-                    configBackupFolder,
-                    configName + "*" + configExtension)
-                    .Select(c => new FileInfo(c))
+                var existingConfigs = new DirectoryInfo(configBackupFolder).EnumerateFiles(configName + "*" + configExtension)
                     .OrderByDescending(c => c.LastWriteTime).ToList();
                 foreach (var oldBackup in existingConfigs.Skip(10))
                 {

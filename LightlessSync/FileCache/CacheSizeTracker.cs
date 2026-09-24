@@ -740,19 +740,18 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
             return;
         }
 
-        foreach (var path in Directory.EnumerateFiles(directory))
+        foreach (FileInfo file in new DirectoryInfo(directory).EnumerateFiles())
         {
             token.ThrowIfCancellationRequested();
 
             try
             {
-                var file = new FileInfo(path);
                 var size = GetFileSizeOnDisk(file, isWine);
                 candidates.Add(new CacheEvictionCandidate(file.FullName, size, file.LastAccessTimeUtc));
             }
             catch (Exception ex)
             {
-                Logger.LogTrace(ex, "Error getting size for {file}", path);
+                Logger.LogTrace(ex, "Error getting size for {file}", file.FullName);
             }
         }
     }

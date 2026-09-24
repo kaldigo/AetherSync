@@ -82,11 +82,8 @@ public class Pair : IPairRuntimeOwner
     public long LastAppliedDataBytes =>
         _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedDataBytes, -1L);
 
-    public long LastAppliedDataTris =>
-        _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedDataTris, -1L);
-
-    public long LastAppliedApproximateEffectiveTris =>
-        _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedApproximateEffectiveTris, -1L);
+    public PairTriangleMetrics? Triangles =>
+        _runtime.GetCachedPlayerValue(static handler => handler.Triangles, null);
 
     public long LastAppliedApproximateVRAMBytes =>
         _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedApproximateVRAMBytes, -1L);
@@ -330,8 +327,8 @@ public class Pair : IPairRuntimeOwner
             if (_inboundDesiredState.HasState)
             {
                 _logger.LogDebug("Invalidating received baseline for {uid} because the pair is now paused", UserData.UID);
-                _inboundDesiredState = _inboundDesiredStateReducer.Clear();
             }
+            _inboundDesiredState = _inboundDesiredStateReducer.Clear();
         }
 
         _runtime.TryInvokeCachedPlayer(static handler => handler.InvalidateRemoteBaseline());
@@ -413,10 +410,9 @@ public class Pair : IPairRuntimeOwner
                 handler.IsVisible,
                 handler.PlayerName ?? string.Empty,
                 includePerformanceMetrics ? handler.LastAppliedDataBytes : -1L,
-                includePerformanceMetrics ? handler.LastAppliedDataTris : -1L,
-                includePerformanceMetrics ? handler.LastAppliedApproximateEffectiveTris : -1L,
                 includePerformanceMetrics ? handler.LastAppliedApproximateVRAMBytes : -1L,
-                includePerformanceMetrics ? handler.LastAppliedApproximateEffectiveVRAMBytes : -1L, soundActivity);
+                includePerformanceMetrics ? handler.LastAppliedApproximateEffectiveVRAMBytes : -1L, soundActivity,
+                includePerformanceMetrics ? handler.Triangles : null);
         }
     }
 
@@ -589,11 +585,15 @@ internal readonly record struct PairDisplayRuntimeState(
     bool IsVisible,
     string PlayerName,
     long LastAppliedDataBytes,
-    long LastAppliedDataTris,
-    long LastAppliedApproximateEffectiveTris,
     long LastAppliedApproximateVramBytes,
     long LastAppliedApproximateEffectiveVramBytes,
-    PairSoundActivityInfo? RecentSoundActivity)
+    PairSoundActivityInfo? RecentSoundActivity,
+    PairTriangleMetrics? Triangles)
 {
-    public static PairDisplayRuntimeState Empty { get; } = new(false, string.Empty, -1L, -1L, -1L, -1L, -1L, null);
+    public static PairDisplayRuntimeState Empty { get; } = new(false, string.Empty, -1L, -1L, -1L, null, null);
+
+    public long GetVramBytes(bool preferEffective)
+        => preferEffective && LastAppliedApproximateEffectiveVramBytes >= 0
+            ? LastAppliedApproximateEffectiveVramBytes
+            : LastAppliedApproximateVramBytes;
 }

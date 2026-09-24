@@ -1,5 +1,6 @@
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
+using LightlessSync.Platform;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.Notifications;
 using Microsoft.Extensions.Hosting;
@@ -16,7 +17,7 @@ internal enum StorageCapacityState
 
 internal readonly record struct StorageCapacitySnapshot(
     StorageCapacityState State,
-    string? VolumeRoot,
+    string? DirectoryPath,
     long AvailableFreeBytes,
     long TotalSizeBytes,
     long SafetyReserveBytes,
@@ -34,6 +35,7 @@ public sealed class StorageCapacityService : IHostedService, IDisposable
     private readonly ILogger<StorageCapacityService> _logger;
     private readonly LightlessMediator _mediator;
     private readonly LightlessConfigService _configService;
+    private readonly Func<string, StorageVolumeSpace> _readDirectorySpace;
     private readonly CancellationTokenSource _pollCancellationTokenSource = new();
     private readonly Lock _stateLock = new();
     private Task? _pollTask;
@@ -47,11 +49,26 @@ public sealed class StorageCapacityService : IHostedService, IDisposable
     public StorageCapacityService(
         ILogger<StorageCapacityService> logger,
         LightlessMediator mediator,
-        LightlessConfigService configService)
+        LightlessConfigService configService,
+        IPlatformFileSystem fileSystem)
+        : this(logger, mediator, configService, path =>
+        {
+            PlatformStorageSpace space = fileSystem.GetStorageSpace(path);
+            return new StorageVolumeSpace(space.AvailableBytes, space.TotalBytes);
+        })
+    {
+    }
+
+    internal StorageCapacityService(
+        ILogger<StorageCapacityService> logger,
+        LightlessMediator mediator,
+        LightlessConfigService configService,
+        Func<string, StorageVolumeSpace> readDirectorySpace)
     {
         _logger = logger;
         _mediator = mediator;
         _configService = configService;
+        _readDirectorySpace = readDirectorySpace;
         _observedCacheFolder = _configService.Current.CacheFolder;
         _configService.ConfigSave += OnConfigurationChanged;
         _configService.ConfigReload += OnConfigurationChanged;
@@ -172,7 +189,7 @@ public sealed class StorageCapacityService : IHostedService, IDisposable
         return new Dictionary<string, object?>
         {
             ["state"] = snapshot.State.ToString(),
-            ["volumeRoot"] = snapshot.VolumeRoot,
+            ["directoryPath"] = snapshot.DirectoryPath,
             ["availableFreeBytes"] = snapshot.AvailableFreeBytes,
             ["totalSizeBytes"] = snapshot.TotalSizeBytes,
             ["safetyReserveBytes"] = snapshot.SafetyReserveBytes,
@@ -234,6 +251,11 @@ public sealed class StorageCapacityService : IHostedService, IDisposable
         lock (_stateLock)
         {
             _reservedBytes = Math.Max(0, _reservedBytes - Math.Max(0, reservedBytes));
+            if (_snapshot.IsReady && _blockedRequestBytes == 0)
+            {
+                _snapshot = _snapshot with { ReservedBytes = _reservedBytes };
+                return;
+            }
         }
 
         Refresh();
@@ -254,7 +276,7 @@ public sealed class StorageCapacityService : IHostedService, IDisposable
         var previousRequiredFreeBytes = _snapshot.RequiredFreeBytes;
         _snapshot = new StorageCapacitySnapshot(
             nextState,
-            volume.Root,
+            volume.DirectoryPath,
             volume.Space.AvailableFreeBytes,
             volume.Space.TotalSizeBytes,
             decision.SafetyReserveBytes,
@@ -350,21 +372,16 @@ public sealed class StorageCapacityService : IHostedService, IDisposable
 
         try
         {
-            var root = Path.GetPathRoot(Path.GetFullPath(cacheFolder));
-            if (string.IsNullOrWhiteSpace(root))
+            string directoryPath = Path.GetFullPath(cacheFolder);
+            if (!Path.EndsInDirectorySeparator(directoryPath))
             {
-                return null;
+                directoryPath += Path.DirectorySeparatorChar;
             }
 
-            var drive = new DriveInfo(root);
-            if (!drive.IsReady)
-            {
-                return null;
-            }
+            StorageVolumeSpace space = _readDirectorySpace(directoryPath);
 
             Interlocked.Exchange(ref _volumeReadFailureLogged, 0);
-            return new AvailableVolume(drive.Name,
-                new StorageVolumeSpace(drive.AvailableFreeSpace, drive.TotalSize));
+            return new AvailableVolume(directoryPath, space);
         }
         catch (Exception ex)
         {
@@ -387,7 +404,7 @@ public sealed class StorageCapacityService : IHostedService, IDisposable
     private static long SaturatingAdd(long left, long right)
         => left > long.MaxValue - right ? long.MaxValue : left + right;
 
-    private readonly record struct AvailableVolume(string Root, StorageVolumeSpace Space);
+    private readonly record struct AvailableVolume(string DirectoryPath, StorageVolumeSpace Space);
 
     private readonly record struct CapacityStateChange(
         bool PressureStarted,

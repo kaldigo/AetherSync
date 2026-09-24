@@ -5,6 +5,10 @@ namespace LightlessSync.UI;
 internal sealed class TransferUiSnapshotBuilder
 {
     private readonly DownloadUiState _downloadUiState;
+    private DownloadUiTransferSnapshot _snapshot = DownloadUiTransferSnapshot.Empty;
+    private CachedTransfer[] _transfers = [];
+    private CachedTransfer[] _transfersBySize = [];
+    private long _downloadRevision = -1;
 
     public TransferUiSnapshotBuilder(DownloadUiState downloadUiState)
     {
@@ -13,103 +17,93 @@ internal sealed class TransferUiSnapshotBuilder
 
     public DownloadUiTransferSnapshot Build(double now)
     {
-        if (!_downloadUiState.HasDownloads)
+        var revision = _downloadUiState.DownloadRevision;
+        var changed = revision != _downloadRevision;
+        if (changed)
         {
-            _downloadUiState.CleanupStaleSpeedTrackers(new HashSet<string>(StringComparer.Ordinal));
-            return DownloadUiTransferSnapshot.Empty;
+            _downloadRevision = revision;
+            List<CachedTransfer> transfers = [];
+            HashSet<string> keys = new(StringComparer.Ordinal);
+            foreach (var (key, transfer) in _downloadUiState.EnumerateDownloads())
+            {
+                transfers.Add(new(key, transfer));
+                keys.Add(key);
+            }
+            transfers.Sort(static (left, right) =>
+            {
+                var name = StringComparer.OrdinalIgnoreCase.Compare(left.Transfer.Name, right.Transfer.Name);
+                return name != 0 ? name : StringComparer.Ordinal.Compare(left.Key, right.Key);
+            });
+            _transfers = transfers.ToArray();
+            _downloadUiState.CleanupStaleSpeedTrackers(keys);
         }
 
-        var entries = new List<DownloadUiTransferEntry>();
-        var activeDownloadKeys = new HashSet<string>(StringComparer.Ordinal);
-        var metrics = new DownloadUiTransferMetrics();
-        var totalSpeedBytesPerSecond = 0d;
-
-        foreach (var transfer in _downloadUiState.EnumerateDownloads())
+        var sizeChanged = changed;
+        var metrics = new DownloadProgressMetrics();
+        var totalSpeed = 0d;
+        var utcNow = DateTime.UtcNow;
+        foreach (var cached in _transfers)
         {
-            var entry = BuildEntry(transfer.Key, transfer.Value, now);
-            if (entry == null)
+            var progress = cached.Transfer.Progress.GetSnapshot();
+            if (progress.StatusCount == 0)
             {
+                _downloadUiState.RemoveTransferTracking(cached.Key);
+                _downloadRevision = -1;
+                changed |= cached.Entry is not null;
+                cached.Entry = null;
                 continue;
             }
 
-            entries.Add(entry);
-            activeDownloadKeys.Add(entry.DownloadKey);
-            metrics.Add(entry.Metrics);
-            totalSpeedBytesPerSecond += entry.SpeedBytesPerSecond;
+            var speed = _downloadUiState.UpdateSpeed(cached.Key, now, progress.Metrics.NetworkBytes, progress.Metrics.TotalBytes);
+            int? retrySeconds = progress.RetryAtUtc is { } deadline
+                ? (int)Math.Ceiling(Math.Max(0d, (deadline - utcNow).TotalSeconds)) : null;
+            var previous = cached.Entry;
+            sizeChanged |= previous is null || previous.Metrics.TotalBytes != progress.Metrics.TotalBytes;
+            if (previous is null || !previous.Metrics.Equals(progress.Metrics)
+                || !previous.SpeedBytesPerSecond.Equals(speed) || previous.ServerRetrySeconds != retrySeconds)
+            {
+                cached.Entry = new(cached.Key, cached.Transfer.OwnerKey, cached.Transfer.Handler,
+                    cached.Transfer.Name, progress.Metrics, speed, retrySeconds);
+                changed = true;
+            }
+            metrics.Add(progress.Metrics);
+            totalSpeed += speed;
         }
 
-        _downloadUiState.CleanupStaleSpeedTrackers(activeDownloadKeys);
-
-        if (entries.Count == 0)
+        if (sizeChanged)
         {
-            return DownloadUiTransferSnapshot.Empty;
+            _transfersBySize = (CachedTransfer[])_transfers.Clone();
+            Array.Sort(_transfersBySize, static (left, right) =>
+            {
+                var size = (right.Entry?.Metrics.TotalBytes ?? 0).CompareTo(left.Entry?.Metrics.TotalBytes ?? 0);
+                return size != 0 ? size : StringComparer.Ordinal.Compare(left.Key, right.Key);
+            });
         }
 
-        entries.Sort(static (left, right) =>
+        if (changed)
         {
-            var nameCompare = StringComparer.OrdinalIgnoreCase.Compare(left.Name, right.Name);
-            return nameCompare != 0
-                ? nameCompare
-                : StringComparer.Ordinal.Compare(left.DownloadKey, right.DownloadKey);
-        });
-
-        return new DownloadUiTransferSnapshot(entries, metrics, totalSpeedBytesPerSecond);
+            List<DownloadUiTransferEntry> entries = new(_transfers.Length);
+            foreach (var cached in _transfers)
+            {
+                if (cached.Entry is { } entry)
+                    entries.Add(entry);
+            }
+            List<DownloadUiTransferEntry> entriesBySize = new(entries.Count);
+            foreach (var cached in _transfersBySize)
+            {
+                if (cached.Entry is { } entry)
+                    entriesBySize.Add(entry);
+            }
+            _snapshot = entries.Count == 0
+                ? DownloadUiTransferSnapshot.Empty : new(entries, metrics, totalSpeed, entriesBySize);
+        }
+        return _snapshot;
     }
 
-    private DownloadUiTransferEntry? BuildEntry(
-        string downloadKey,
-        DownloadUiTrackedEntry transfer,
-        double now)
+    private sealed class CachedTransfer(string key, DownloadUiTrackedEntry transfer)
     {
-        if (transfer.Statuses.Count == 0)
-        {
-            _downloadUiState.RemoveTransferTracking(downloadKey);
-            return null;
-        }
-
-        var metrics = new DownloadUiTransferMetrics();
-        DateTime? minServerRetryAt = null;
-        var hasStatus = false;
-
-        foreach (var entry in transfer.Statuses)
-        {
-            var fileStatus = entry.Value;
-            if (fileStatus == null)
-            {
-                continue;
-            }
-
-            hasStatus = true;
-            metrics.Add(fileStatus);
-            if (fileStatus.DownloadStatus == DownloadStatus.WaitingForServer
-                && fileStatus.RetryAtUtc is { } retryAt
-                && (minServerRetryAt is null || retryAt < minServerRetryAt))
-            {
-                minServerRetryAt = retryAt;
-            }
-        }
-
-        if (!hasStatus)
-        {
-            _downloadUiState.RemoveTransferTracking(downloadKey);
-            return null;
-        }
-
-        var speedBytesPerSecond = _downloadUiState.UpdateSpeed(downloadKey, now, metrics.NetworkBytes, metrics.TotalBytes);
-        var handler = _downloadUiState.ResolveCurrentHandler(transfer.OwnerKey, transfer.Handler);
-
-        int? serverRetrySeconds = minServerRetryAt is { } retryDeadline
-            ? (int)Math.Ceiling(Math.Max(0d, (retryDeadline - DateTime.UtcNow).TotalSeconds))
-            : null;
-
-        return new DownloadUiTransferEntry(
-            downloadKey,
-            transfer.OwnerKey,
-            handler,
-            transfer.Name,
-            metrics,
-            speedBytesPerSecond,
-            serverRetrySeconds
-        );
+        public readonly string Key = key;
+        public readonly DownloadUiTrackedEntry Transfer = transfer;
+        public DownloadUiTransferEntry? Entry;
     }
 }

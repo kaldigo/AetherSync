@@ -17,6 +17,14 @@ internal sealed class PenumbraModState(
 
     public ImmutableDictionary<string, string> Paths { get; } = paths;
 
+    public string TriangleWarningKey { get; } = string.Concat(paths
+        .Where(static entry => entry.Key.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase))
+        .OrderBy(static entry => entry.Key, StringComparer.Ordinal)
+        .Select(static entry => $"{entry.Key.Length}:{entry.Key}{entry.Value.Length}:{entry.Value}"));
+
+    public ImmutableDictionary<string, string?> ModelHashes { get; init; } =
+        ImmutableDictionary<string, string?>.Empty.WithComparers(StringComparer.OrdinalIgnoreCase);
+
     public void Dispose() => Interlocked.Exchange(ref _cacheLease, null)?.Dispose();
 }
 

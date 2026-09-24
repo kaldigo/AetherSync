@@ -22,10 +22,11 @@ internal sealed record DownloadUiFrameContext(
 
 internal sealed record DownloadUiTransferSnapshot(
     IReadOnlyList<DownloadUiTransferEntry> Entries,
-    DownloadUiTransferMetrics Metrics,
-    double TotalSpeedBytesPerSecond)
+    DownloadProgressMetrics Metrics,
+    double TotalSpeedBytesPerSecond,
+    IReadOnlyList<DownloadUiTransferEntry> EntriesBySize)
 {
-    public static readonly DownloadUiTransferSnapshot Empty = new([], default, 0);
+    public static readonly DownloadUiTransferSnapshot Empty = new([], default, 0, []);
 
     public bool HasEntries => Entries.Count > 0;
 }
@@ -35,7 +36,7 @@ internal sealed record DownloadUiTransferEntry(
     string? OwnerKey,
     GameObjectHandler? Handler,
     string Name,
-    DownloadUiTransferMetrics Metrics,
+    DownloadProgressMetrics Metrics,
     double SpeedBytesPerSecond,
     int? ServerRetrySeconds = null)
 {
@@ -45,181 +46,48 @@ internal sealed record DownloadUiTransferEntry(
 
     public string StatusText => Metrics.State switch
     {
-        DownloadUiTransferState.Downloading => "Downloading",
-        DownloadUiTransferState.Decompressing => "Preparing",
-        DownloadUiTransferState.WaitingForQueue => "Waiting for queue",
-        DownloadUiTransferState.WaitingForServer => ServerRetrySeconds is { } s
+        DownloadProgressState.Downloading => "Downloading",
+        DownloadProgressState.Decompressing => "Preparing",
+        DownloadProgressState.WaitingForQueue => "Waiting for queue",
+        DownloadProgressState.WaitingForServer => ServerRetrySeconds is { } s
             ? $"Server busy, retry in {s}s"
             : "Server busy, retrying soon",
-        DownloadUiTransferState.WaitingForSlot => "Waiting for slot",
-        DownloadUiTransferState.Failed => "Failed",
-        DownloadUiTransferState.Cancelled => "Cancelled",
-        DownloadUiTransferState.Completed => "Completed",
+        DownloadProgressState.WaitingForSlot => "Waiting for slot",
+        DownloadProgressState.Failed => "Failed",
+        DownloadProgressState.Cancelled => "Cancelled",
+        DownloadProgressState.Completed => "Completed",
         _ => "Waiting",
     };
 
-    public string DetailText => Metrics.State is DownloadUiTransferState.Downloading or DownloadUiTransferState.Decompressing
+    public string DetailText => Metrics.State is DownloadProgressState.Downloading or DownloadProgressState.Decompressing
         ? $"{Metrics.ProcessedFiles}/{Metrics.ProcessingTotalFiles} ready"
         : StatusText;
 
     public string NotificationStatus => Metrics.State switch
     {
-        DownloadUiTransferState.Downloading => DetailText,
-        DownloadUiTransferState.Decompressing => DetailText,
-        DownloadUiTransferState.WaitingForQueue => "queued",
-        DownloadUiTransferState.WaitingForServer => "server busy",
-        DownloadUiTransferState.WaitingForSlot => "waiting",
-        DownloadUiTransferState.Failed => "failed",
-        DownloadUiTransferState.Cancelled => "cancelled",
-        DownloadUiTransferState.Completed => "completed",
+        DownloadProgressState.Downloading => DetailText,
+        DownloadProgressState.Decompressing => DetailText,
+        DownloadProgressState.WaitingForQueue => "queued",
+        DownloadProgressState.WaitingForServer => "server busy",
+        DownloadProgressState.WaitingForSlot => "waiting",
+        DownloadProgressState.Failed => "failed",
+        DownloadProgressState.Cancelled => "cancelled",
+        DownloadProgressState.Completed => "completed",
         _ => "completed",
     };
-}
-
-internal struct DownloadUiTransferMetrics
-{
-    public int TotalFiles { get; private set; }
-    public int TransferredFiles { get; private set; }
-    public long TotalBytes { get; private set; }
-    public long TransferredBytes { get; private set; }
-    public long NetworkBytes { get; private set; }
-    public int WaitingForSlot { get; private set; }
-    public int WaitingForQueue { get; private set; }
-    public int Downloading { get; private set; }
-    public int Decompressing { get; private set; }
-    public int Completed { get; private set; }
-    public int WaitingForServer { get; private set; }
-    public int ProcessedFiles { get; private set; }
-    public int ProcessingTotalFiles { get; private set; }
-    public bool HasFailures { get; private set; }
-    public bool WasCancelled { get; private set; }
-
-    public readonly bool IsAllComplete
-        => Completed > 0 && !HasFailures && !WasCancelled && !HasActiveWork;
-
-    public readonly float DownloadProgress => TotalBytes > 0
-        ? Math.Clamp((float)(TransferredBytes / (double)TotalBytes), 0f, 1f)
-        : 0f;
-
-    public readonly float ProcessingProgress => ProcessingTotalFiles > 0
-        ? Math.Clamp(ProcessedFiles / (float)ProcessingTotalFiles, 0f, 1f)
-        : 0f;
-
-    public readonly float Progress => IsAllComplete
-        ? 1f
-        : (DownloadProgress + ProcessingProgress) * 0.5f;
-
-    public readonly DownloadUiTransferState State
-    {
-        get
-        {
-            if (Decompressing > 0) return DownloadUiTransferState.Decompressing;
-            if (Downloading > 0) return DownloadUiTransferState.Downloading;
-            if (WaitingForServer > 0) return DownloadUiTransferState.WaitingForServer;
-            if (WaitingForQueue > 0) return DownloadUiTransferState.WaitingForQueue;
-            if (WaitingForSlot > 0) return DownloadUiTransferState.WaitingForSlot;
-            if (HasFailures) return DownloadUiTransferState.Failed;
-            if (WasCancelled) return DownloadUiTransferState.Cancelled;
-            if (IsAllComplete) return DownloadUiTransferState.Completed;
-            return DownloadUiTransferState.Waiting;
-        }
-    }
-
-    public void Add(FileDownloadStatus status)
-    {
-        TotalFiles += status.TotalFiles;
-        TransferredFiles += status.TransferredFiles;
-        TotalBytes += status.TotalBytes;
-        TransferredBytes += status.TransferredBytes;
-        NetworkBytes += status.NetworkBytes;
-        ProcessingTotalFiles += status.TotalFiles;
-        ProcessedFiles += status.DownloadStatus == DownloadStatus.Completed
-            ? status.TotalFiles
-            : Math.Min(status.ProcessedFiles, status.TotalFiles);
-
-        if (status.IsProcessing
-            && status.DownloadStatus is not (DownloadStatus.Completed or DownloadStatus.Failed or DownloadStatus.Cancelled))
-        {
-            Decompressing++;
-        }
-
-        switch (status.DownloadStatus)
-        {
-            case DownloadStatus.Initializing:
-            case DownloadStatus.WaitingForQueue:
-                WaitingForQueue++;
-                break;
-            case DownloadStatus.WaitingForSlot:
-                WaitingForSlot++;
-                break;
-            case DownloadStatus.WaitingForServer:
-                WaitingForServer++;
-                break;
-            case DownloadStatus.Downloading:
-                Downloading++;
-                break;
-            case DownloadStatus.Decompressing:
-                if (status.TotalBytes <= 0 || status.TransferredBytes < status.TotalBytes)
-                    Downloading++;
-                break;
-            case DownloadStatus.Completed:
-                Completed++;
-                break;
-            case DownloadStatus.Failed:
-                HasFailures = true;
-                break;
-            case DownloadStatus.Cancelled:
-                WasCancelled = true;
-                break;
-        }
-    }
-
-    public void Add(in DownloadUiTransferMetrics metrics)
-    {
-        TotalFiles += metrics.TotalFiles;
-        TransferredFiles += metrics.TransferredFiles;
-        TotalBytes += metrics.TotalBytes;
-        TransferredBytes += metrics.TransferredBytes;
-        NetworkBytes += metrics.NetworkBytes;
-        WaitingForSlot += metrics.WaitingForSlot;
-        WaitingForQueue += metrics.WaitingForQueue;
-        Downloading += metrics.Downloading;
-        Decompressing += metrics.Decompressing;
-        Completed += metrics.Completed;
-        WaitingForServer += metrics.WaitingForServer;
-        ProcessedFiles += metrics.ProcessedFiles;
-        ProcessingTotalFiles += metrics.ProcessingTotalFiles;
-        HasFailures |= metrics.HasFailures;
-        WasCancelled |= metrics.WasCancelled;
-    }
-
-    private readonly bool HasActiveWork
-        => Downloading > 0 || Decompressing > 0 || WaitingForQueue > 0 || WaitingForSlot > 0 || WaitingForServer > 0;
 }
 
 internal sealed record DownloadUiTrackedEntry(
     GameObjectHandler? Handler,
     string? OwnerKey,
     string Name,
-    IReadOnlyDictionary<string, FileDownloadStatus> Statuses);
+    IReadOnlyDictionary<string, FileDownloadStatus> Statuses,
+    DownloadProgressTotals Progress);
 
 internal sealed record UploadUiTrackedEntry(
     string UploadKey,
     string? OwnerKey,
     GameObjectHandler? Handler);
-
-internal enum DownloadUiTransferState
-{
-    Waiting,
-    WaitingForSlot,
-    WaitingForQueue,
-    WaitingForServer,
-    Downloading,
-    Decompressing,
-    Failed,
-    Cancelled,
-    Completed,
-}
 
 internal sealed class DownloadSpeedTracker
 {
@@ -236,10 +104,13 @@ internal sealed class DownloadSpeedTracker
 
     public double Update(double now, long networkBytes)
     {
-        if (_samples.Count > 0 && networkBytes < _latestSample.Bytes)
+        if (_samples.Count > 0 && (networkBytes < _latestSample.Bytes || now < _latestSample.Time))
         {
             _samples.Clear();
         }
+
+        if (_samples.Count > 0 && now - _latestSample.Time < 0.05)
+            return SpeedBytesPerSecond;
 
         var sample = (now, networkBytes);
         _samples.Enqueue(sample);

@@ -54,7 +54,8 @@ internal sealed class PairOwnedObjectHandler(
     PairIntegrationCleanupRunner cleanupRunner,
     CancellationToken lifetimeToken,
     Func<nint, CancellationToken, ValueTask<(bool Retry, ActorObjectService.ActorDescriptor? Descriptor)>>? resolveBinding =
-        null) : DisposableMediatorSubscriberBase(logger, mediator), IPairTargetEffectAdmission
+        null,
+    Func<nint, bool>? isPetOwnerSupported = null) : DisposableMediatorSubscriberBase(logger, mediator), IPairTargetEffectAdmission
 {
     private const int OwnedObjectReadyTimeoutMs = 60000;
     private static readonly TimeSpan OwnedObjectApplyPollInterval = TimeSpan.FromMilliseconds(100);
@@ -89,6 +90,9 @@ internal sealed class PairOwnedObjectHandler(
         _resolveBinding = resolveBinding ??
                           ((address, token) =>
                               ResolveBindingAsync(objectKind, dalamudUtil, actorObjectService, address, token));
+
+    private readonly Func<nint, bool> _isPetOwnerSupported =
+        isPetOwnerSupported ?? (address => dalamudUtil.IsPetOwnerSupported(address));
 
     private readonly CancellationTokenSource _transitionLifetimeSource =
         CancellationTokenSource.CreateLinkedTokenSource(lifetimeToken);
@@ -142,7 +146,11 @@ internal sealed class PairOwnedObjectHandler(
             if (state.InvalidatesBindingFrom(previous))
             {
                 _requestedResolution = null;
-                _requestedBinding = null;
+                SetRequestedBindingUnsafe(null);
+                SignalTransitionUnsafe();
+            }
+            else if (!previous.AdmitsOwnedObjectApply && state.AdmitsOwnedObjectApply)
+            {
                 SignalTransitionUnsafe();
             }
         }
@@ -177,18 +185,18 @@ internal sealed class PairOwnedObjectHandler(
         QueueResolveCurrentBinding();
     }
 
-    public async Task RedrawIfRenderedAsync(Guid applicationId, CancellationToken cancellationToken)
+    /// <summary> queues a redraw owned by this handler without delaying player completion </summary>
+    public void RequestRedrawIfRendered(Guid applicationId)
     {
-        if (!ParentState.AdmitsOwnedObjectApply)
+        if (!ParentState.CanResolveOwnedObject)
         {
             return;
         }
 
         Logger.LogTrace(
-            "[{applicationId}] Probing for owned Penumbra redraw target {objectKind} on {handler}",
+            "[{applicationId}] Queuing owned Penumbra redraw lookup for {objectKind} on {handler}",
             applicationId, objectKind, pairIdentity);
         QueueResolveCurrentBinding(redrawIfResolved: true);
-        await WhenTransitionsIdleAsync().WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -278,6 +286,8 @@ internal sealed class PairOwnedObjectHandler(
         try
         {
             var resolved = await _resolveBinding(request.PlayerAddress, cancellationToken).ConfigureAwait(false);
+            Logger.LogTrace("Owned {objectKind} lookup for {handler}: retry={retry}, address={address:X}",
+                objectKind, pairIdentity, resolved.Retry, resolved.Descriptor?.Address ?? nint.Zero);
             return !resolved.Retry && CommitResolvedBinding(request, resolved.Descriptor);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -334,7 +344,7 @@ internal sealed class PairOwnedObjectHandler(
 
                 if (descriptor is not { } target || !CanBindResolvedDescriptor(target))
                 {
-                    _requestedBinding = null;
+                    SetRequestedBindingUnsafe(null);
                     _requestedResolution = null;
                     return true;
                 }
@@ -351,8 +361,8 @@ internal sealed class PairOwnedObjectHandler(
                 }
                 else
                 {
-                    _requestedBinding = CreateBindingUnsafe(target.Address, target.ObjectIndex, target.OwnerEntityId,
-                        target.Name, target.Lifetime);
+                    SetRequestedBindingUnsafe(CreateBindingUnsafe(target.Address, target.ObjectIndex, target.OwnerEntityId,
+                        target.Name, target.Lifetime));
                 }
 
                 if (request.RedrawIfResolved)
@@ -398,9 +408,9 @@ internal sealed class PairOwnedObjectHandler(
                 return false;
             }
 
-            _requestedBinding = address == nint.Zero
+            SetRequestedBindingUnsafe(address == nint.Zero
                 ? null
-                : CreateBindingUnsafe(address, objectIndex, ownerEntityId, displayName, trackerLifetime);
+                : CreateBindingUnsafe(address, objectIndex, ownerEntityId, displayName, trackerLifetime));
             if (redrawIfResolved)
             {
                 _reconcileState.RequestHardRedraw();
@@ -408,6 +418,15 @@ internal sealed class PairOwnedObjectHandler(
 
             SignalTransitionUnsafe();
             return true;
+        }
+    }
+
+    private void SetRequestedBindingUnsafe(Binding? binding)
+    {
+        if (!ReferenceEquals(_requestedBinding, binding))
+        {
+            _reconcileState.ClearHardRedraw();
+            _requestedBinding = binding;
         }
     }
 
@@ -669,7 +688,7 @@ internal sealed class PairOwnedObjectHandler(
         lock (_stateGate)
         {
             _requestedResolution = null;
-            _requestedBinding = null;
+            SetRequestedBindingUnsafe(null);
             binding = _currentBinding;
         }
 
@@ -711,7 +730,7 @@ internal sealed class PairOwnedObjectHandler(
 
             _disposed = true;
             _requestedResolution = null;
-            _requestedBinding = null;
+            SetRequestedBindingUnsafe(null);
             return _retirementTask = Task.Run(() => RetireCoreAsync(reason, restoreExternalState, cancellationToken));
         }
     }
@@ -743,7 +762,7 @@ internal sealed class PairOwnedObjectHandler(
             lock (_stateGate)
             {
                 _currentBinding = null;
-                _requestedBinding = null;
+                SetRequestedBindingUnsafe(null);
             }
 
             _effectReceipts.Clear();
@@ -1006,6 +1025,7 @@ internal sealed class PairOwnedObjectHandler(
                parent.MatchesOwnerEntity(binding.OwnerEntityId) &&
                dalamudUtil.TryGetHashedCIDFromAddress(playerAddress, out var currentIdentity) &&
                string.Equals(currentIdentity, pairIdentity, StringComparison.OrdinalIgnoreCase) &&
+               (objectKind != ObjectKind.Pet || _isPetOwnerSupported(playerAddress)) &&
                actorObjectService.TryResolveDescriptorByAddressOnFrameworkThread(binding.Address, out var descriptor) &&
                DescriptorMatches(descriptor, binding);
     }
@@ -1014,7 +1034,7 @@ internal sealed class PairOwnedObjectHandler(
     {
         lock (_stateGate)
         {
-            return ReferenceEquals(_requestedBinding, binding);
+            return ReferenceEquals(_requestedBinding, binding) && _requestedResolution is null;
         }
     }
 
@@ -1030,13 +1050,15 @@ internal sealed class PairOwnedObjectHandler(
         var parent = ParentState;
         return IsValidObservation(message.CurrentAddress, message.CurrentObjectIndex, message.CurrentOwnerEntityId) &&
                parent.CanObserveTarget &&
-               IsCurrentPairOwner(parent, message.CurrentOwnerEntityId, message.CurrentOwnerIdent);
+               IsCurrentPairOwner(parent, message.CurrentOwnerEntityId, message.CurrentOwnerIdent) &&
+               (objectKind != ObjectKind.Pet || _isPetOwnerSupported(parent.PlayerAddress));
     }
 
     private bool CanBindResolvedDescriptor(ActorObjectService.ActorDescriptor descriptor)
     {
         var parent = ParentState;
         return IsValidObservation(descriptor.Address, descriptor.ObjectIndex, descriptor.OwnerEntityId) &&
+               parent.CanObserveTarget &&
                descriptor.OwnedKind == objectKind &&
                IsCurrentPairOwner(parent, descriptor.OwnerEntityId, null);
     }
@@ -1051,7 +1073,7 @@ internal sealed class PairOwnedObjectHandler(
         ActorLifetimeHandle? trackerLifetime)
     {
         if (actorObjectService is null ||
-            !actorObjectService.TryResolveDescriptorByAddress(address, out var descriptor) ||
+            !actorObjectService.TryGetTrackedDescriptor(address, out var descriptor) ||
             !DescriptorMatches(descriptor, address, objectIndex, ownerEntityId, trackerLifetime))
         {
             return null;

@@ -1124,7 +1124,7 @@ public sealed class TransfersSettingsTab
             using var result = await _ctx.FileTransferOrchestrator.SendRequestAsync(
                     connection,
                     HttpMethod.Get,
-                    new Uri(connection.FilesCdnUri, "files/downloadServers"),
+                    new Uri(connection.FilesServiceUri, "files/downloadServers"),
                     CancellationToken.None)
                 .ConfigureAwait(false);
             result.EnsureSuccessStatusCode();

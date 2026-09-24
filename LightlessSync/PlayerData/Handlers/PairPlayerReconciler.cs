@@ -347,6 +347,7 @@ internal sealed partial class PairHandler
                 }
 
                 active.ClaimTarget(target);
+                _appliedState.BeginApply(active.Plan.ChangeSet.Get(ObjectKind.Player));
                 return true;
             }
         }
@@ -464,10 +465,12 @@ internal sealed partial class PairHandler
                     return false;
                 }
 
-                var redrawPlan = PairRedrawPlan.Create(acknowledgedSnapshot, realizationSnapshot, changeSet);
+                var redrawPlan = PairRedrawPlan.Create(acknowledgedSnapshot, realizationSnapshot, changeSet,
+                    acknowledged.UnsettledTypes);
                 var plan = new PlayerRealizationPlan(applicationBase, forceReplay, realizationSnapshot, changeSet,
                     redrawPlan);
                 active = new ActivePlayerRealization(plan, _desired.Snapshot, _host.CreateOperationCancellation());
+                _appliedState.BeginAttempt();
                 _active = active;
                 return true;
             }
@@ -504,6 +507,12 @@ internal sealed partial class PairHandler
                         }
 
                         var selectedTypes = active.Plan.ChangeSet.Get(ObjectKind.Player);
+                        var invalidatedTypes = _appliedState.InvalidatedTypes & selectedTypes;
+                        result.AppliedTypes &= ~invalidatedTypes;
+                        result.DeferredTypes &= ~invalidatedTypes;
+                        result.RetryNowTypes |= invalidatedTypes;
+                        if (invalidatedTypes.Has(PairChangeType.ModdedPaths))
+                            result.PostApplyOptimization = null;
                         var classifiedTypes = result.AppliedTypes |
                                               result.DeferredTypes |
                                               result.RetryNowTypes |
@@ -725,16 +734,6 @@ internal sealed partial class PairHandler
             if (completedTextureHashes.Length == 0 && completedModelHashes.Length == 0)
             {
                 return;
-            }
-
-            if (completedTextureHashes.Length > 0)
-            {
-                _host._playerPerformanceService.InvalidateEffectiveTextureSizes(completedTextureHashes);
-            }
-
-            if (completedModelHashes.Length > 0)
-            {
-                _host._playerPerformanceService.InvalidateEffectiveModelMetrics(completedModelHashes);
             }
 
             _runner.MarkPerformanceMetricsDirty();

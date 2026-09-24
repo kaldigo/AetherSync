@@ -1,9 +1,10 @@
 using LightlessSync.API.Data;
 using LightlessSync.API.Dto;
 using LightlessSync.API.Dto.Profile;
+using LightlessSync.API.Routing;
 using LightlessSync.Services.Images;
-using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.WebAPI.SignalR;
+using Microsoft.Extensions.DependencyInjection;
 using System.Net.Http.Headers;
 using System.Text.Json;
 
@@ -22,7 +23,7 @@ internal sealed class ProfileMediaClient
     private readonly ApiController _apiController;
 
     public ProfileMediaClient(
-        HttpClient httpClient,
+        [FromKeyedServices(GatewayDirectory.HttpClientKey)] HttpClient httpClient,
         TokenProvider tokenProvider,
         ApiController apiController)
     {
@@ -231,7 +232,7 @@ internal sealed class ProfileMediaClient
             throw new ProfileMediaRequestException(ServiceChangedMessage);
 
         var token = await _tokenProvider
-            .GetOrUpdateToken(context.Session.Identifier, cancellationToken)
+            .GetOrUpdateToken(context.Session.Identifier, cancellationToken, context.Session.Route)
             .ConfigureAwait(false);
         if (!IsCurrent(context))
             throw new ProfileMediaRequestException(ServiceChangedMessage);
@@ -313,7 +314,7 @@ internal sealed class ProfileMediaClient
             throw new ProfileMediaRequestException("Lightless is not connected.");
 
         var context = new ProfileMediaRequestContext(
-            new Uri(ResolveBaseUri(session.Identifier.ApiUrl), path),
+            new Uri(session.Route.BaseUri, path),
             session);
         return IsCurrent(context)
             ? context
@@ -327,14 +328,6 @@ internal sealed class ProfileMediaClient
         ProfileMediaRequestContext context,
         CancellationToken cancellationToken)
         => CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, context.Session.Lifetime);
-
-    private static Uri ResolveBaseUri(string serverUri)
-    {
-        if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(serverUri, out Uri baseUri))
-            throw new ProfileMediaRequestException("The current Lightless server address is invalid.");
-
-        return baseUri;
-    }
 
     private static string GetSlot(ProfileImageKind kind, bool allowPortrait)
         => kind switch

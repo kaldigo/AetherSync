@@ -10,7 +10,7 @@ public interface IAssetMutationLeaseCoordinator
 /// <summary> provides the storage state required by the file compactor </summary>
 public interface ICompactorContext
 {
-    /// <summary> gets the directory containing the plugin and compactor worker </summary>
+    /// <summary> gets the plugin directory containing the CompactorWorker subdirectory </summary>
     string InstallationDirectory { get; }
 
     /// <summary> indicates whether file compaction is enabled </summary>

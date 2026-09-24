@@ -67,7 +67,7 @@ public partial class CommunityBoardUi
 
         if (ownPosting != null && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
         {
-            ImGui.SetTooltip("You can only have one post active");
+            UiSharedService.DrawLightlessTooltipText("You can only have one post active");
         }
     }
 

@@ -333,7 +333,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         var underline = UIColors.Get("LightlessPurpleActive") with { W = 0.95f };
         ImGui.GetWindowDrawList().AddLine(new Vector2(min.X, max.Y - 1f), new Vector2(max.X, max.Y - 1f),
             ImGui.GetColorU32(underline), 1f);
-        ImGui.SetTooltip("Click to teleport here");
+        UiSharedService.DrawLightlessTooltipText("Click to teleport here");
 
         if (ImGui.IsMouseClicked(ImGuiMouseButton.Left))
             OnLocationClicked(loc);
@@ -730,7 +730,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         var draw = ImGui.GetWindowDrawList();
         draw.AddLine(new Vector2(min.X, max.Y - 1f), new Vector2(max.X, max.Y - 1f),
             ImGui.GetColorU32(UIColors.Get("LightlessBlue")), 1f);
-        ImGui.SetTooltip($"Open external link\n{url}");
+        UiSharedService.DrawLightlessTooltipText($"Open external link\n{url}");
 
         if (ImGui.IsMouseClicked(ImGuiMouseButton.Left))
         {
@@ -1034,9 +1034,9 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
                 if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
                 {
                     if (pendingTemp)
-                        ImGui.SetTooltip("Syncshell will be available 12 hours prior to the event.");
+                        UiSharedService.DrawLightlessTooltipText("Syncshell will be available 12 hours prior to the event.");
                     else if (alreadyMember)
-                        ImGui.SetTooltip("You are already in this Syncshell");
+                        UiSharedService.DrawLightlessTooltipText("You are already in this Syncshell");
                 }
             }
 
@@ -1046,7 +1046,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
                 if (_uiSharedService.IconTextButton(FontAwesomeIcon.Copy, posterUid))
                     ImGui.SetClipboardText(posterUid);
                 if (ImGui.IsItemHovered())
-                    ImGui.SetTooltip($"Poster UID: {posterUid}\nClick to copy.");
+                    UiSharedService.DrawLightlessTooltipText($"Poster UID: {posterUid}\nClick to copy.");
             }
 
             if (showAdminDelete)

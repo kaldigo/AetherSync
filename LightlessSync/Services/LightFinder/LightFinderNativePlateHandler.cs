@@ -5,6 +5,7 @@ using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using LightlessSync.LightlessConfiguration;
+using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI;
 using LightlessSync.UI.Services;
@@ -29,6 +30,7 @@ public unsafe class LightFinderNativePlateHandler : DisposableMediatorSubscriber
     private readonly IClientState _clientState;
     private readonly LightlessConfigService _configService;
     private readonly PairUiService _pairUiService;
+    private readonly ActorObjectService _actors;
     private readonly NameplateUpdateHookService _nameplateUpdateHookService;
 
     private readonly int[] _cachedNameplateTextWidths = new int[AddonNamePlate.NumNamePlateObjects];
@@ -49,12 +51,14 @@ public unsafe class LightFinderNativePlateHandler : DisposableMediatorSubscriber
         LightlessConfigService configService,
         LightlessMediator mediator,
         PairUiService pairUiService,
-        NameplateUpdateHookService nameplateUpdateHookService) : base(logger, mediator)
+        NameplateUpdateHookService nameplateUpdateHookService,
+        ActorObjectService actors) : base(logger, mediator)
     {
         _logger = logger;
         _clientState = clientState;
         _configService = configService;
         _pairUiService = pairUiService;
+        _actors = actors;
         _nameplateUpdateHookService = nameplateUpdateHookService;
         _lastRenderer = _configService.Current.LightfinderLabelRenderer;
 
@@ -306,11 +310,11 @@ public unsafe class LightFinderNativePlateHandler : DisposableMediatorSubscriber
             if ((ObjectKind)gameObject->ObjectKind != ObjectKind.Pc)
                 continue;
 
-            var cid = DalamudUtilService.GetHashedCIDFromPlayerPointer((nint)gameObject);
-            if (cid == null || !_activeBroadcastingCids.Contains(cid))
+            if (!_actors.TryGetHashedCidFromAddressSnapshot((nint)gameObject, out var cid)
+                || !_activeBroadcastingCids.Contains(cid))
                 continue;
 
-            if (!config.LightfinderLabelShowOwn && NativeGameObjectUtils.IsLocalPlayer(objectInfo->GameObject))
+            if (!config.LightfinderLabelShowOwn && _actors.IsLiveLocalPlayer((nint)objectInfo->GameObject))
                 continue;
 
             var hidePaired = !config.LightfinderLabelShowPaired;

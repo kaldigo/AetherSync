@@ -1,6 +1,7 @@
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Services.Mediator;
+using LightlessSync.UI.Optimization;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.UI.Services;
@@ -13,6 +14,9 @@ public sealed class PairUiService : DisposableMediatorSubscriberBase
     private int _snapshotVersion;
     private int _builtSnapshotVersion = -1;
     private int _pairStateVersion;
+    private int _metricsVersion;
+    private int _builtTotalsVersion = -1;
+    private PairPerformanceTotals? _totals;
 
     public PairUiService(ILogger<PairUiService> logger, PairManager pairManager, LightlessMediator mediator)
         : base(logger, mediator)
@@ -20,10 +24,30 @@ public sealed class PairUiService : DisposableMediatorSubscriberBase
         _pairManager = pairManager;
         Mediator.Subscribe<RefreshUiMessage>(this, _ => InvalidateSnapshot(pairStateChanged: true));
         Mediator.Subscribe<PairDataChangedMessage>(this, _ => InvalidateSnapshot(pairStateChanged: true));
-        Mediator.Subscribe<PairPerformanceMetricsChangedMessage>(this, _ => InvalidateSnapshot());
+        Mediator.Subscribe<PairPerformanceMetricsChangedMessage>(this, _ => Interlocked.Increment(ref _metricsVersion));
     }
 
     internal int PairStateVersion => Volatile.Read(ref _pairStateVersion);
+    internal int MetricsVersion => Volatile.Read(ref _metricsVersion);
+
+    internal PairPerformanceTotals GetPerformanceTotals()
+    {
+        int version = MetricsVersion;
+        if (_totals != null && _builtTotalsVersion == version)
+            return _totals;
+
+        lock (_snapshotLock)
+        {
+            version = MetricsVersion;
+            if (_totals != null && _builtTotalsVersion == version)
+                return _totals;
+
+            _totals = PairPerformanceTotals.FromStates(GetSnapshot().PairsByUid.Values
+                .Select(static pair => pair.GetDisplayRuntimeState(includePerformanceMetrics: true, includeSoundActivity: false)));
+            _builtTotalsVersion = version;
+            return _totals;
+        }
+    }
 
     public PairCollectionView GetSnapshot()
     {
@@ -58,6 +82,7 @@ public sealed class PairUiService : DisposableMediatorSubscriberBase
     private void InvalidateSnapshot(bool pairStateChanged = false)
     {
         Interlocked.Increment(ref _snapshotVersion);
+        Interlocked.Increment(ref _metricsVersion);
         if (pairStateChanged)
         {
             Interlocked.Increment(ref _pairStateVersion);

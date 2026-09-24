@@ -10,12 +10,13 @@ using LightlessSync.Services.Notifications;
 using Microsoft.Extensions.Logging;
 using Penumbra.Api.Enums;
 using Penumbra.Api.IpcSubscribers;
+using Penumbra.Api.Wrappers;
 
 namespace LightlessSync.Interop.Ipc;
 
 public sealed class IpcCallerPenumbra : IpcServiceBase
 {
-    private static readonly IpcServiceDescriptor PenumbraDescriptor = new("Penumbra", "Penumbra", new Version(1, 2, 0, 22));
+    private static readonly IpcServiceDescriptor PenumbraDescriptor = new("Penumbra", "Penumbra", new Version(1, 7, 2, 0));
 
     private readonly PenumbraCollections _collections;
     private readonly PenumbraResource _resources;
@@ -24,6 +25,10 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
     private readonly Stack<IDisposable> _eventSubscriptions = [];
 
     private readonly DalamudUtilService _dalamudUtil;
+    private readonly IDalamudPluginInterface _pluginInterface;
+    private CollectionManagerWrapper? _collectionManager;
+    private PenumbraRuntimeSession? _collectionEventSession;
+    private int _collectionReconnectRequested;
     private readonly GetEnabledState _penumbraEnabled;
     private readonly GetModDirectory _penumbraGetModDirectory;
     private readonly GetModList _penumbraGetModList;
@@ -38,6 +43,7 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
         pluginInterface, PenumbraDescriptor)
     {
         _dalamudUtil = dalamudUtil;
+        _pluginInterface = pluginInterface;
         _runtimeLifetime = new PenumbraRuntimeLifetime(() => State == IpcConnectionState.Available);
         _penumbraEnabled = new GetEnabledState(pluginInterface);
         _penumbraGetModDirectory = new GetModDirectory(pluginInterface);
@@ -151,6 +157,14 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
         GetCollectionForObjectAsync(int objectIndex)
     {
         return _collections.GetCollectionForObjectAsync(objectIndex);
+    }
+
+    internal bool? IsCollectionAssignedOnFrameworkThread(PenumbraTemporaryCollectionHandle handle, int objectIndex)
+    {
+        _dalamudUtil.EnsureIsOnFramework();
+        var result = handle.Execute(_runtimeLifetime,
+            () => _collections.IsAssignedOnFrameworkThread(handle.CollectionId, objectIndex));
+        return result.Completed ? result.Value : null;
     }
 
     public Task<Dictionary<string, HashSet<string>>?> GetCharacterData(GameObjectHandler handler)
@@ -300,6 +314,11 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
         if (current == IpcConnectionState.Available)
         {
             _runtimeLifetime.ObserveAvailable();
+            if (!ConnectCollectionEvents())
+            {
+                SetConnectionState(IpcConnectionState.Error);
+                return;
+            }
             if (string.IsNullOrEmpty(ModDirectory))
             {
                 CheckModDirectory();
@@ -309,6 +328,7 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
             return;
         }
 
+        DisconnectCollectionEvents();
         ModDirectory = string.Empty;
         _redraw.CancelPendingRedraws();
         ReconcileAvailabilityAlert(current);
@@ -316,6 +336,14 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
 
     private void SubscribeMediatorEvents()
     {
+        Mediator.Subscribe<DelayedFrameworkUpdateMessage>(this, _ =>
+        {
+            if (Interlocked.Exchange(ref _collectionReconnectRequested, 0) != 0 &&
+                State == IpcConnectionState.Available && !ConnectCollectionEvents())
+                SetConnectionState(IpcConnectionState.Error);
+            if (_collections.Changes.TakePending() is { } session)
+                Mediator.Publish(new PenumbraCollectionsChangedMessage(session));
+        });
         Mediator.Subscribe<PenumbraRedrawCharacterMessage>(this, msg =>
         {
             _redraw.TryRequestImmediateRedraw(msg.Character.ObjectIndex, RedrawType.AfterGPose);
@@ -327,10 +355,13 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
 
     private void HandlePenumbraInitialized()
     {
+        DisconnectCollectionEvents();
         _runtimeLifetime.Initialize(session =>
         {
             _runtimeDisposed = false;
             CheckAPI();
+            if (State == IpcConnectionState.Available && !ConnectCollectionEvents())
+                SetConnectionState(IpcConnectionState.Error);
             CheckModDirectory();
             _redraw.TryRequestImmediateRedraw(0, RedrawType.Redraw);
             Mediator.Publish(new PenumbraInitializedMessage(session));
@@ -405,6 +436,7 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
     {
         if (disposing)
         {
+            DisconnectCollectionEvents();
             _runtimeLifetime.Dispose();
             while (_eventSubscriptions.TryPop(out var subscription))
             {
@@ -413,6 +445,54 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
         }
 
         base.Dispose(disposing);
+    }
+
+    private bool ConnectCollectionEvents()
+    {
+        if (_runtimeLifetime.Current is not { } session)
+            return false;
+        if (ReferenceEquals(_collectionEventSession, session) && _collectionManager is { HasAdapter: true })
+            return true;
+
+        DisconnectCollectionEvents();
+        var manager = new CollectionManagerWrapper();
+        try
+        {
+            if (!manager.Reconnect(_pluginInterface, requiredMajorVersion: 1))
+            {
+                manager.Dispose();
+                Logger.LogWarning("Penumbra collection notifications are unavailable");
+                return false;
+            }
+
+            manager.CollectionChanged += (in CollectionChangedArguments change) => _collections.Changes.Observe(session, change);
+            manager.Disposed += () =>
+            {
+                if (ReferenceEquals(_collectionManager, manager))
+                    Interlocked.Exchange(ref _collectionReconnectRequested, 1);
+            };
+            _collections.Changes.Reset(session);
+            _collections.Changes.RequestCheck(session);
+            _collectionEventSession = session;
+            _collectionManager = manager;
+            return true;
+        }
+        catch (Exception exception)
+        {
+            manager.Dispose();
+            Logger.LogWarning(exception, "Failed to subscribe to Penumbra collection notifications");
+            return false;
+        }
+    }
+
+    private void DisconnectCollectionEvents()
+    {
+        _collections?.Changes.Reset(null);
+        Interlocked.Exchange(ref _collectionReconnectRequested, 0);
+        _collectionEventSession = null;
+        var manager = _collectionManager;
+        _collectionManager = null;
+        manager?.Dispose();
     }
 
     private static string NormalizeModDirectory(string? path)

@@ -1,17 +1,17 @@
 using Dalamud.Interface.Textures.TextureWraps;
+using Dalamud.Plugin.Services;
 using LightlessSync.LightlessConfiguration;
-using LightlessSync.UI;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
-using System.Collections.Concurrent;
-using System.Diagnostics;
-using System.Text.Json;
 using SixLabors.ImageSharp;
 using SixLabors.ImageSharp.Formats.Gif;
 using SixLabors.ImageSharp.Formats.Webp;
 using SixLabors.ImageSharp.Metadata;
 using SixLabors.ImageSharp.PixelFormats;
 using SixLabors.ImageSharp.Processing;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text.Json;
 
 namespace LightlessSync.Services.Chat;
 
@@ -23,7 +23,7 @@ public sealed class ChatEmoteService : IDisposable
 
     private readonly ILogger<ChatEmoteService> _logger;
     private readonly HttpClient _httpClient;
-    private readonly UiSharedService _uiSharedService;
+    private readonly ITextureProvider _textureProvider;
     private readonly ChatConfigService _chatConfigService;
     private readonly ConcurrentDictionary<string, EmoteEntry> _emotes = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _downloadGate = new(3, 3);
@@ -35,11 +35,11 @@ public sealed class ChatEmoteService : IDisposable
     private Task? _loadTask;
     private int _disposeState;
 
-    public ChatEmoteService(ILogger<ChatEmoteService> logger, HttpClient httpClient, UiSharedService uiSharedService, ChatConfigService chatConfigService)
+    public ChatEmoteService(ILogger<ChatEmoteService> logger, HttpClient httpClient, ITextureProvider textureProvider, ChatConfigService chatConfigService)
     {
         _logger = logger;
         _httpClient = httpClient;
-        _uiSharedService = uiSharedService;
+        _textureProvider = textureProvider;
         _chatConfigService = chatConfigService;
     }
 
@@ -481,7 +481,8 @@ public sealed class ChatEmoteService : IDisposable
         {
             var data = await _httpClient.GetByteArrayAsync(entry.StaticUrl, cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
-            var texture = _uiSharedService.LoadImage(data);
+            var texture = await _textureProvider.CreateFromImageAsync(data, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
             if (cancellationToken.IsCancellationRequested)
             {
                 texture.Dispose();
@@ -614,7 +615,7 @@ public sealed class ChatEmoteService : IDisposable
                     using var ms = new MemoryStream();
                     renderedFrame.SaveAsPng(ms);
 
-                    var texture = _uiSharedService.LoadImage(ms.ToArray());
+                    var texture = _textureProvider.CreateFromImageAsync(ms.ToArray()).Result;
                     frames.Add(new EmoteFrame(texture, delayMs));
 
                     pendingGifDisposal = currentGifDisposal;

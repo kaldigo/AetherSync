@@ -158,14 +158,14 @@ public sealed class OAuth2SignInCoordinator
 
             var token = provider switch
             {
-                OAuth2Provider.Discord => await _serverConfigurationManager.GetDiscordOAuthToken(endpoint, server.ServerUri, ct, urlHandling).ConfigureAwait(false),
-                OAuth2Provider.XIVAuth => await _serverConfigurationManager.GetXIVAuthOAuthToken(endpoint, server.ServerUri, ct, urlHandling).ConfigureAwait(false),
+                OAuth2Provider.Discord => await _serverConfigurationManager.GetDiscordOAuthToken(server.ServerUri, ct, urlHandling).ConfigureAwait(false),
+                OAuth2Provider.XIVAuth => await _serverConfigurationManager.GetXIVAuthOAuthToken(server.ServerUri, ct, urlHandling).ConfigureAwait(false),
                 _ => null,
             };
             if (token is null)
             {
                 TrySetFailure(server, operation,
-                    new OAuth2SignInFailure("Sign-in didn't complete (timed out or denied)."));
+                    new OAuth2SignInFailure("Sign-in didn't complete (timed out or denied). If the connection failed, start sign-in again to choose a working route."));
                 return;
             }
             if (!ServerConfigurationMaintenance.TryReadOAuthToken(token, out _))

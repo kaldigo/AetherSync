@@ -20,6 +20,7 @@ using Microsoft.Extensions.Logging;
 using SixLabors.ImageSharp;
 using System.Globalization;
 using System.Numerics;
+using LightlessSync.UI.Tooltips;
 
 namespace LightlessSync.UI;
 
@@ -228,11 +229,8 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
 
         if (ImGui.IsItemHovered())
         {
-            ImGui.BeginTooltip();
-            ImGui.Text($"{GroupFullInfo.GroupAliasOrGID} is created at:");
-            ImGui.Separator();
-            ImGui.Text(GroupFullInfo.Group.CreatedAt?.ToString("yyyy-MM-dd HH:mm:ss 'UTC'") ?? "Unknown");
-            ImGui.EndTooltip();
+            TooltipRenderer.Draw(new TooltipContent(GroupFullInfo.GroupAliasOrGID)
+                .Row("Created", GroupFullInfo.Group.CreatedAt?.ToString("yyyy-MM-dd HH:mm:ss 'UTC'") ?? "Unknown"));
         }
 
         var titlePos = new Vector2(pMin.X + 12f * scale, pMin.Y + 8f * scale);

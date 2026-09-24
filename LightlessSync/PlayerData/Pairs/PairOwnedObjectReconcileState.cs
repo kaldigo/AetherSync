@@ -128,6 +128,14 @@ internal sealed class PairOwnedObjectReconcileState(ObjectKind objectKind,
         }
     }
 
+    public void ClearHardRedraw()
+    {
+        lock (_gate)
+        {
+            _pendingHardRedrawVersion = 0;
+        }
+    }
+
     public PairOwnedObjectReconcileWork Capture()
     {
         lock (_gate)

@@ -15,11 +15,19 @@ internal static class FileInventoryScanner
         FileInventoryPolicy policy,
         CancellationToken cancellationToken = default)
     {
-        if (!Directory.Exists(policy.RootPath))
+        try
+        {
+            _ = File.GetAttributes(policy.RootPath);
+        }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
         {
             return policy.MissingRootIsEmpty
                 ? new(true, [])
-                : new(false, [], new DirectoryNotFoundException($"Cache directory not found: {policy.RootPath}"));
+                : new(false, [], exception);
+        }
+        catch (Exception exception)
+        {
+            return new(false, [], exception);
         }
 
         return Scan(

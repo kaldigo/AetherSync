@@ -72,8 +72,9 @@ public record OwnedObjectSlotChangedMessage(
     string? CurrentOwnerIdent,
     ActorLifetimeHandle? PreviousLifetime = null,
     ActorLifetimeHandle? CurrentLifetime = null) : SameThreadMessage;
-public record DrawObjectLinkedMessage(nint GameObject, nint DrawObject) : SameThreadMessage;
+public record DrawObjectLinkedMessage(nint GameObject, nint DrawObject, ushort ObjectIndex) : SameThreadMessage;
 public record DrawObjectUnlinkedMessage(nint GameObject, nint DrawObject) : SameThreadMessage;
+public record FrameworkTickMessage : SameThreadMessage;
 public record PriorityFrameworkUpdateMessage : SameThreadMessage;
 public record FrameworkUpdateMessage : SameThreadMessage;
 public record ClassJobChangedMessage(GameObjectHandler GameObjectHandler) : MessageBase;
@@ -97,6 +98,7 @@ public record PenumbraModMovedMessage(string PreviousModDirectory, string Curren
 public record PenumbraModSettingChangedMessage(ModSettingChange Change) : MessageBase;
 
 internal record PenumbraInitializedMessage(PenumbraRuntimeSession Session) : MessageBase;
+internal record PenumbraCollectionsChangedMessage(PenumbraRuntimeSession Session) : SameThreadMessage;
 
 internal record PenumbraDisposedMessage(PenumbraRuntimeSession Session) : MessageBase;
 
@@ -169,6 +171,7 @@ public record DownloadStartedMessage(
     GameObjectHandler? Handler,
     string DisplayName,
     IReadOnlyDictionary<string, FileDownloadStatus> DownloadStatus,
+    DownloadProgressTotals Progress,
     string? OwnerKey = null) : MessageBase;
 public record DownloadFinishedMessage(
     string DownloadKey,

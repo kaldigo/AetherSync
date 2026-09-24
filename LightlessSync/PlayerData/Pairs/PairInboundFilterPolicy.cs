@@ -110,7 +110,7 @@ internal sealed class PairInboundFilterPolicy(
     {
         if (!actorObjectService.TryGetOwnedObject(ownerEntityId, LightlessObjectKind.MinionOrMount, out var address,
                 out _) ||
-            !actorObjectService.TryResolveDescriptorByAddress(address, out var descriptor))
+            !actorObjectService.TryGetTrackedDescriptor(address, out var descriptor))
         {
             return MinionOrMountKind.Unknown;
         }

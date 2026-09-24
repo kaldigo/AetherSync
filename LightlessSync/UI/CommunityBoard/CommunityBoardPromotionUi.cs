@@ -134,7 +134,6 @@ public sealed class CommunityBoardPromotionUi
         UpdateTooltipTime();
         UiSharedService.DrawLightlessTooltip(
             DrawTooltipBody,
-            UIColors.Get("LightlessPurple"),
             windowPaddingOverride: new Vector2(11f, 10f),
             itemSpacingOverride: new Vector2(7f, 8f),
             unscaledFixedWidth: TooltipWidth);

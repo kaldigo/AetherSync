@@ -1,4 +1,4 @@
-﻿using Microsoft.AspNetCore.Http.Connections;
+using Microsoft.AspNetCore.Http.Connections;
 
 namespace LightlessSync.LightlessConfiguration.Models;
 
@@ -19,6 +19,7 @@ public class ServerStorage
     public Dictionary<int, SecretKey> SecretKeys { get; set; } = [];
     public string ServerName { get; set; } = string.Empty;
     public string ServerUri { get; set; } = string.Empty;
+    public bool EnableGateways { get; set; } = false;
     public bool UseOAuth2 { get; set; } = false;
     public AuthProvider AuthProvider { get; set; } = AuthProvider.SecretKey;
 

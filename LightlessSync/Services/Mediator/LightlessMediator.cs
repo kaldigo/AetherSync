@@ -238,7 +238,7 @@ public sealed class LightlessMediator(
 
     private void ExecuteReflected<T>(IReadOnlyList<SubscriberAction> subscribers, T message) where T : MessageBase
     {
-        var skipPerf = message is DelayedFrameworkUpdateMessage or FrameworkUpdateMessage;
+        var skipPerf = message is DelayedFrameworkUpdateMessage or FrameworkUpdateMessage or FrameworkTickMessage;
         foreach (SubscriberAction subscriber in subscribers)
         {
             try

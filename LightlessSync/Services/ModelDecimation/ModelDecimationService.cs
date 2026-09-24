@@ -16,7 +16,6 @@ public sealed class ModelDecimationService
     private readonly LightlessConfigService            _configService;
     private readonly FileCacheManager                  _fileCacheManager;
     private readonly PlayerPerformanceConfigService    _performanceConfigService;
-    private readonly XivDataStorageService             _xivDataStorageService;
     private readonly XivDataAnalyzer                   _xivDataAnalyzer;
     private readonly LightlessMediator                 _mediator;
     private readonly MdlDecimationPipeline             _pipeline;
@@ -36,7 +35,6 @@ public sealed class ModelDecimationService
         LightlessConfigService configService,
         FileCacheManager fileCacheManager,
         PlayerPerformanceConfigService performanceConfigService,
-        XivDataStorageService xivDataStorageService,
         XivDataAnalyzer xivDataAnalyzer,
         LightlessMediator mediator,
         MdlDecimationPipeline pipeline,
@@ -47,7 +45,6 @@ public sealed class ModelDecimationService
         _configService                     = configService;
         _fileCacheManager                  = fileCacheManager;
         _performanceConfigService          = performanceConfigService;
-        _xivDataStorageService             = xivDataStorageService;
         _xivDataAnalyzer                   = xivDataAnalyzer;
         _mediator                          = mediator;
         _pipeline                          = pipeline;
@@ -473,6 +470,7 @@ public sealed class ModelDecimationService
             {
                 if (registerDecimatedPath)
                 {
+                    await _xivDataAnalyzer.GetOriginalTrianglesAsync(hash).WaitAsync(cancellationToken).ConfigureAwait(false);
                     RegisterDecimatedModel(hash, sourcePath, destination, preserveOriginal);
                 }
                 return;
@@ -483,6 +481,9 @@ public sealed class ModelDecimationService
 
         cancellationToken.ThrowIfCancellationRequested();
 
+        FileCacheEntity? sourceEntry = _fileCacheManager.GetFileCacheByHash(hash);
+        bool sourceIsOriginal = sourceEntry != null && XivDataAnalyzer.IsOriginalFile(sourceEntry)
+            && string.Equals(sourceEntry.ResolvedFilepath, sourcePath, StringComparison.OrdinalIgnoreCase);
         var result = await _pipeline.DecimateAsync(
                 sourcePath,
                 destination,
@@ -495,6 +496,10 @@ public sealed class ModelDecimationService
             return;
         }
 
+        if (sourceIsOriginal)
+        {
+            _xivDataAnalyzer.StoreOriginalTriangles(hash, result.OriginalTriangles);
+        }
         if (registerDecimatedPath)
         {
             RegisterDecimatedModel(hash, sourcePath, destination, preserveOriginal);
@@ -508,7 +513,6 @@ public sealed class ModelDecimationService
         _decimatedPaths.Track(hash, destination);
         _fileCacheManager.ReportCachePathAddedOrUpdated(destination);
         _outputVersions.AddOrUpdate(hash, 1, static (_, version) => version + 1);
-        CaptureOriginalTriangleCount(hash, sourcePath);
 
         if (preserveOriginal)
         {
@@ -609,26 +613,6 @@ public sealed class ModelDecimationService
     private bool IsDecimationEnabled()
         => _performanceConfigService.Current.EnableModelDecimation;
 
-    private void CaptureOriginalTriangleCount(string hash, string sourcePath)
-    {
-        if (string.IsNullOrWhiteSpace(hash)
-            || string.IsNullOrWhiteSpace(sourcePath)
-            || !sourcePath.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase)
-            || !File.Exists(sourcePath))
-        {
-            return;
-        }
-
-        try
-        {
-            _xivDataAnalyzer.RefreshTrianglesForPath(hash, sourcePath);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogTrace(ex, "Failed to capture original triangle count for {Hash}", hash);
-        }
-    }
-
     private bool ShouldSkipByTriangleCache(string hash, int triangleThreshold)
     {
         if (string.IsNullOrEmpty(hash))
@@ -636,12 +620,12 @@ public sealed class ModelDecimationService
             return false;
         }
 
-        if (!_xivDataStorageService.Current.TriangleDictionary.TryGetValue(hash, out var cachedTris) || cachedTris <= 0)
+        if (!_xivDataAnalyzer.TryGetOriginalTriangles(hash, out var data) || data is null)
         {
             return false;
         }
 
-        return triangleThreshold > 0 && cachedTris < triangleThreshold;
+        return triangleThreshold > 0 && data.Total < triangleThreshold;
     }
 
     private bool IsDecimationAllowed(string? gamePath)

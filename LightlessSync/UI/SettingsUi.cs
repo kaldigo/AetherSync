@@ -28,6 +28,9 @@ using LightlessSync.Utils;
 using LightlessSync.UtilsEnum.Enum;
 using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.Files;
+using LightlessSync.WebAPI.Routing;
+using LightlessSync.API.Routing;
+using Microsoft.Extensions.DependencyInjection;
 using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
@@ -228,7 +231,8 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         ApiController apiController,
         IpcManager ipcManager, CacheMonitor cacheMonitor,
         ITextureProvider textureProvider,
-        DalamudUtilService dalamudUtilService, HttpClient httpClient,
+        DalamudUtilService dalamudUtilService, [FromKeyedServices(GatewayDirectory.HttpClientKey)] HttpClient httpClient,
+        GatewayRouteService gatewayRoutes,
         EstateBroadcastCoordinator estateBroadcastCoordinator,
         LightFinderSyncshellService lightFinderSyncshellService,
         NameplateService nameplateService,
@@ -277,6 +281,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
             EstateBroadcastCoordinator = estateBroadcastCoordinator,
             LightFinderSyncshellService = lightFinderSyncshellService,
             HttpClient = httpClient,
+            GatewayRoutes = gatewayRoutes,
             NameplateService = nameplateService,
             ActorObjectService = actorObjectService,
             OptimizationSettingsPanel = _optimizationSettingsPanel,
@@ -333,7 +338,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         Mediator.Subscribe<CutsceneStartMessage>(this, (_) => UiSharedService_GposeStart());
         Mediator.Subscribe<CutsceneEndMessage>(this, (_) => UiSharedService_GposeEnd());
         Mediator.Subscribe<DownloadStartedMessage>(this,
-            msg => _currentDownloads[msg.DownloadKey] = new DownloadUiTrackedEntry(msg.Handler, msg.OwnerKey, msg.DisplayName, msg.DownloadStatus));
+            msg => _currentDownloads[msg.DownloadKey] = new DownloadUiTrackedEntry(msg.Handler, msg.OwnerKey, msg.DisplayName, msg.DownloadStatus, msg.Progress));
         Mediator.Subscribe<DownloadFinishedMessage>(this, msg => _currentDownloads.TryRemove(msg.DownloadKey, out _));
         Mediator.Subscribe<DownloadClearedMessage>(this, msg =>
         {
@@ -818,7 +823,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
 
         if (!string.IsNullOrEmpty(tooltip) && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem))
         {
-            ImGui.SetTooltip(tooltip);
+            UiSharedService.DrawLightlessTooltipText(tooltip);
         }
 
         ImGui.SameLine(0f, 8f * ImGuiHelpers.GlobalScale);

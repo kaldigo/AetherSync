@@ -3,10 +3,11 @@ using LightlessSync.API.Dto;
 using LightlessSync.API.Dto.Intoner;
 using LightlessSync.API.Dto.Intoner.Snapshot;
 using LightlessSync.API.Routes;
-using LightlessSync.Services.ServerConfiguration;
+using LightlessSync.API.Routing;
 using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.SignalR;
 using MessagePack;
+using Microsoft.Extensions.DependencyInjection;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Headers;
@@ -45,7 +46,7 @@ namespace LightlessSync.Services.Intoner
     /// Uploads/downloads snapshots and updates server publications.
     /// </summary>
     internal sealed class IntonerLayoutSnapshotClient(
-        HttpClient httpClient,
+        [FromKeyedServices(GatewayDirectory.HttpClientKey)] HttpClient httpClient,
         TokenProvider tokenProvider,
         ApiController apiController)
     {
@@ -218,7 +219,7 @@ namespace LightlessSync.Services.Intoner
         private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, RequestContext context,
             CancellationToken cancellationToken)
         {
-            var token = await tokenProvider.GetOrUpdateToken(context.Session.Identifier, cancellationToken)
+            var token = await tokenProvider.GetOrUpdateToken(context.Session.Identifier, cancellationToken, context.Session.Route)
                 .ConfigureAwait(false);
 
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
@@ -338,17 +339,12 @@ namespace LightlessSync.Services.Intoner
 
         private RequestContext CreateContext(ApiConnectionSession session, Func<Uri, Uri> createUri)
         {
-            if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(session.Identifier.ApiUrl, out var baseUri))
-            {
-                throw new IntonerLayoutException("The current Lightless server address is invalid.");
-            }
-
             if (!apiController.IsCurrentConnectionSession(session))
             {
                 throw new IntonerLayoutException(ServiceChangedMessage);
             }
 
-            return new RequestContext(createUri(baseUri), session);
+            return new RequestContext(createUri(session.Route.BaseUri), session);
         }
 
         private static Uri PublicationUri(Uri baseUri, IntonerLayoutPublicationTargetDto target)

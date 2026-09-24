@@ -1,9 +1,9 @@
-using LightlessSync.API.Dto;
 using LightlessSync.API.Dto.User;
+using LightlessSync.API.Routing;
 using LightlessSync.API.SignalR;
 using LightlessSync.LightlessConfiguration.Models;
-using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
+using LightlessSync.WebAPI.Routing;
 using LightlessSync.WebAPI.SignalR.Utils;
 using MessagePack;
 using MessagePack.Resolvers;
@@ -20,9 +20,8 @@ namespace LightlessSync.WebAPI.SignalR;
 /// </summary>
 public sealed class HubFactory(
     ILogger<HubFactory> logger,
-    LightlessMediator mediator,
-    TokenProvider tokenProvider,
-    ILoggerProvider pluginLog)
+    ILoggerProvider pluginLog,
+    [FromKeyedServices(GatewayDirectory.HttpClientKey)] HttpClient serviceHttpClient)
 {
     private static readonly TimeSpan ShutdownTimeout = TimeSpan.FromSeconds(5);
     private static readonly ClientCapabilitiesDto ClientCapabilities = CreateClientCapabilities(
@@ -34,7 +33,8 @@ public sealed class HubFactory(
             DeltaUpdates: true,
             TemporarySync: true);
 
-    public (HubConnection Hub, string ServiceUri) Create(ServerStorage server, JwtIdentifier identifier)
+    internal (HubConnection Hub, string ServiceUri) Create(ServerStorage server, HubAuthentication authentication,
+        Action connectionUnavailable)
     {
         var transportType = server.HttpTransportType switch
         {
@@ -49,18 +49,23 @@ public sealed class HubFactory(
         logger.LogDebug("Building new HubConnection for {ServiceUri} using transport {Transport}", serviceUri, transportType);
         var msgpackOptions = MessagePackSerializerOptions.Standard
             .WithCompression(MessagePackCompression.Lz4Block)
-            .WithResolver(ContractlessStandardResolver.Instance);
+            .WithResolver(ContractlessStandardResolver.Instance)
+            .WithSecurity(MessagePackSecurity.UntrustedData.WithMaximumObjectGraphDepth(128)
+                .WithMaximumDecompressedSize(64 * 1024 * 1024));
 
         var hub = new HubConnectionBuilder()
-            .WithUrl(serviceUri + ILightlessHub.Path, options =>
+            .WithUrl(new Uri(authentication.Route.BaseUri, ILightlessHub.Path), options =>
             {
-                options.AccessTokenProvider = async () =>
-                    await tokenProvider.GetOrUpdateToken(identifier, CancellationToken.None).ConfigureAwait(false);
+                options.HttpMessageHandlerFactory = handler => ServiceOriginHandler.Protect(handler, authentication.Route.BaseUri);
+                options.WebSocketFactory = (context, cancellationToken) => ServiceOriginHandler.ConnectWebSocketAsync(
+                    context, serviceHttpClient, authentication.Route.BaseUri, cancellationToken);
+                options.AccessTokenProvider = authentication.GetAccessTokenAsync;
                 options.Transports = transportType;
                 options.Headers.Add(ClientCapabilitiesDto.ClientCapabilitiesHeader, ClientCapabilities.ToHeaderValue());
             })
             .AddMessagePackProtocol(options => options.SerializerOptions = msgpackOptions)
-            .WithAutomaticReconnect(new ForeverRetryPolicy(mediator))
+            .WithAuthenticationRefresh(options => options.EnableAutoRefresh = false)
+            .WithAutomaticReconnect(new HubRetryPolicy(authentication.RecoverTransportAuthentication, connectionUnavailable))
             .ConfigureLogging(logging =>
             {
                 logging.ClearProviders().AddProvider(pluginLog);

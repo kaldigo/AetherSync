@@ -10,10 +10,20 @@ using Penumbra.Api.IpcSubscribers;
 
 namespace LightlessSync.Interop.Ipc.Penumbra;
 
+public enum PenumbraCollectionAssignment
+{
+    /// <summary> leaves assignment untouched during structural cleanup </summary>
+    None,
+    /// <summary> checks the effective collection and restores assignment only when needed </summary>
+    Verify,
+    /// <summary> assigns a collection to a newly admitted target </summary>
+    Assign,
+}
+
 public readonly record struct PenumbraTemporaryCollectionState(
     Guid CollectionId,
     int ObjectIndex,
-    bool AssignCollection,
+    PenumbraCollectionAssignment Assignment,
     Dictionary<string, string> ModPaths,
     string ManipulationData,
     bool UpdateState);
@@ -43,8 +53,13 @@ internal sealed class PenumbraTemporaryCollectionHandle(Guid collectionId, Penum
     }
 }
 
-public readonly record struct PenumbraTemporaryCollectionApplyResult(bool StateAcknowledged, bool AssignmentAcknowledged)
+public readonly record struct PenumbraTemporaryCollectionApplyResult(
+    PenumbraApiEc? StateResult, PenumbraApiEc? AssignmentResult)
 {
+    public bool StateAcknowledged => StateResult == PenumbraApiEc.Success;
+    public bool AssignmentAcknowledged => AssignmentResult == PenumbraApiEc.Success;
+    public bool CollectionMissing => StateResult == PenumbraApiEc.CollectionMissing ||
+                                     AssignmentResult == PenumbraApiEc.CollectionMissing;
     public bool Succeeded => StateAcknowledged && AssignmentAcknowledged;
 }
 
@@ -54,6 +69,8 @@ public sealed class PenumbraCollections(
     DalamudUtilService dalamudUtil,
     LightlessMediator mediator) : PenumbraBase(logger, dalamudUtil, mediator)
 {
+    internal PenumbraCollectionChanges Changes { get; } = new();
+
     private static readonly TimeSpan TemporaryModApplyWarningThreshold = TimeSpan.FromMilliseconds(16);
 
     private readonly CreateTemporaryCollection _createNamedTemporaryCollection = new(pluginInterface);
@@ -104,6 +121,7 @@ public sealed class PenumbraCollections(
         }
 
         logger.LogTrace("[{ApplicationId}] Removing temp collection for {CollectionId}", applicationId, collectionId);
+        using var expectedChange = Changes.ExpectOwnChange(collectionId, removal: true);
         var result = _removeTemporaryCollection.Invoke(collectionId);
         logger.LogTrace("[{ApplicationId}] RemoveTemporaryCollection: {Result}", applicationId, result);
         return result;
@@ -132,33 +150,46 @@ public sealed class PenumbraCollections(
             return default;
         }
 
-        var stateAcknowledged = !state.UpdateState;
-        if (!stateAcknowledged)
+        var stateResult = PenumbraApiEc.Success;
+        if (state.UpdateState)
         {
             using (OperationTimingProfile.MeasureCurrent("penumbra.ipc_state_inner"))
             using (LightlessProfiler.Measure(ProfileZone.PairPenumbraStateUpdate))
             {
-                stateAcknowledged = ApplyTemporaryState(logger, applicationId, state.CollectionId, state.ModPaths,
+                stateResult = ApplyTemporaryState(logger, applicationId, state.CollectionId, state.ModPaths,
                     state.ManipulationData);
             }
         }
 
-        if (!stateAcknowledged || !state.AssignCollection)
+        if (stateResult != PenumbraApiEc.Success)
         {
-            return new PenumbraTemporaryCollectionApplyResult(stateAcknowledged, !state.AssignCollection);
+            return new PenumbraTemporaryCollectionApplyResult(stateResult, null);
+        }
+
+        if (state.Assignment == PenumbraCollectionAssignment.None)
+            return new PenumbraTemporaryCollectionApplyResult(stateResult, PenumbraApiEc.Success);
+
+        if (state.Assignment == PenumbraCollectionAssignment.Verify)
+        {
+            var current = _getCollectionForObject.Invoke(state.ObjectIndex);
+            if (!current.ObjectValid)
+                return new PenumbraTemporaryCollectionApplyResult(stateResult, PenumbraApiEc.InvalidArgument);
+            if (current.EffectiveCollection.Id == state.CollectionId)
+                return new PenumbraTemporaryCollectionApplyResult(stateResult, PenumbraApiEc.Success);
         }
 
         PenumbraApiEc assignResult;
         using (OperationTimingProfile.MeasureCurrent("penumbra.ipc_assign"))
         using (LightlessProfiler.Measure(ProfileZone.PairPenumbraCollectionAssign))
         {
+            using var expectedChange = Changes.ExpectOwnChange(state.CollectionId);
             assignResult = _assignTemporaryCollection.Invoke(state.CollectionId, state.ObjectIndex, true);
         }
 
         logger.Log(assignResult == PenumbraApiEc.Success ? LogLevel.Trace : LogLevel.Warning,
             "[{ApplicationId}] Assign collection {CollectionId} to {ObjectIndex}: {Result}", applicationId,
             state.CollectionId, state.ObjectIndex, assignResult);
-        return new PenumbraTemporaryCollectionApplyResult(true, assignResult == PenumbraApiEc.Success);
+        return new PenumbraTemporaryCollectionApplyResult(stateResult, assignResult);
     }
 
     public async Task<( bool ObjectValid, bool IndividualSet, Guid CollectionId, string CollectionName )?>
@@ -178,7 +209,15 @@ public sealed class PenumbraCollections(
             .ConfigureAwait(false);
     }
 
-    private bool ApplyTemporaryState(
+    internal bool? IsAssignedOnFrameworkThread(Guid collection, int objectIndex)
+    {
+        if (!IsAvailable)
+            return null;
+        var current = _getCollectionForObject.Invoke(objectIndex);
+        return current.ObjectValid ? current.EffectiveCollection.Id == collection : null;
+    }
+
+    private PenumbraApiEc ApplyTemporaryState(
         ILogger logger,
         Guid applicationId,
         Guid collectionId, Dictionary<string, string> modPaths, string manipulationData)
@@ -195,7 +234,7 @@ public sealed class PenumbraCollections(
             applicationId,
             collectionId,
             stopwatch.Elapsed.TotalMilliseconds, modPaths.Count, result);
-        return result == PenumbraApiEc.Success;
+        return result;
     }
 
 }

@@ -2,7 +2,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Win32.SafeHandles;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
-using static LightlessSync.Utils.FileSystemHelper;
+using LightlessSync.Platform;
 
 namespace LightlessSync.FileCache;
 
@@ -18,6 +18,7 @@ public sealed partial class WofCompactionEngine
 
     private readonly ILogger _logger;
     private readonly bool _isWine;
+    private readonly IPlatformFileSystem _fileSystem;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct WofFileCompressionInfo
@@ -34,10 +35,11 @@ public sealed partial class WofCompactionEngine
         Xpress16K
     }
 
-    public WofCompactionEngine(ILogger logger, bool isWine)
+    public WofCompactionEngine(ILogger logger, bool isWine, IPlatformFileSystem fileSystem)
     {
         _logger = logger;
         _isWine = isWine;
+        _fileSystem = fileSystem;
     }
 
     public FileCompactionResult Compact(string filePath)
@@ -150,7 +152,7 @@ public sealed partial class WofCompactionEngine
 
         try
         {
-            int blockSize = GetBlockSizeForPath(file.FullName, _logger, _isWine);
+            int blockSize = _fileSystem.GetAllocationUnitSize(file.FullName) ?? 0;
             if (blockSize <= 0)
                 return file.Length;
 
@@ -173,7 +175,7 @@ public sealed partial class WofCompactionEngine
     }
 
     private bool SupportsWof(string filePath)
-        => !_isWine && GetFilesystemType(filePath, _isWine) == FilesystemType.NTFS;
+        => OperatingSystem.IsWindows() && !_isWine && _fileSystem.GetFilesystemType(filePath) == FilesystemType.NTFS;
 
     private static bool TryGetCompression(string filePath, out bool compacted, out uint provider)
     {

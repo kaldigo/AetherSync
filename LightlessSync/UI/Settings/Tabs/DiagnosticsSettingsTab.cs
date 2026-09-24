@@ -714,7 +714,7 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
         {
             FileTransferConnection connection = _ctx.FileTransferOrchestrator.GetConnection();
             using var result = await _ctx.FileTransferOrchestrator.SendRequestAsync(connection, HttpMethod.Get,
-                    new Uri(connection.FilesCdnUri, "files/downloadServers"), token)
+                    new Uri(connection.FilesServiceUri, "files/downloadServers"), token)
                 .ConfigureAwait(false);
             result.EnsureSuccessStatusCode();
             var servers = await JsonSerializer
@@ -865,6 +865,7 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
                 ["downloadState"] = _ctx.FileTransferOrchestrator.GetDiagnosticInfo(),
                 ["downloadProcessingState"] = _ctx.FileDownloadManager.GetDiagnosticInfo(),
                 ["ipcState"] = _ctx.IpcManager.GetDiagnosticInfo(),
+                ["cacheMonitorState"] = _ctx.CacheMonitor.GetDiagnosticInfo(),
                 ["performanceMetrics"] = performanceMetrics,
             };
 
@@ -903,9 +904,9 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
 
                 if (Directory.Exists(traceDir))
                 {
-                    foreach (var logFile in Directory.GetFiles(traceDir, "*.log"))
+                    foreach (var fileInfo in new DirectoryInfo(traceDir).GetFiles("*.log"))
                     {
-                        var fileInfo = new FileInfo(logFile);
+                        var logFile = fileInfo.FullName;
                         if (fileInfo.LastWriteTime.Date == today)
                         {
                             try
@@ -926,9 +927,9 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
                 var eventLogDir = _ctx.EventAggregator.EventLogFolder;
                 if (Directory.Exists(eventLogDir))
                 {
-                    foreach (var logFile in Directory.GetFiles(eventLogDir, "*.log"))
+                    foreach (var fileInfo in new DirectoryInfo(eventLogDir).GetFiles("*.log"))
                     {
-                        var fileInfo = new FileInfo(logFile);
+                        var logFile = fileInfo.FullName;
                         if (fileInfo.LastWriteTime.Date == today)
                         {
                             try

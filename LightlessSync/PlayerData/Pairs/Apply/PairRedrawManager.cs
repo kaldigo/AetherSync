@@ -180,12 +180,12 @@ internal sealed class PairRedrawManager(
                 ClearHardRedrawBaseline();
             }
 
-            using (OperationTimingProfile.MeasureCurrent("redraw.owned"))
+            token.ThrowIfCancellationRequested();
+            using (OperationTimingProfile.MeasureCurrent("redraw.owned_queue"))
             {
                 foreach (var objectKind in redraws.OwnedObjects)
                 {
-                    await ExecuteOwnedRedrawAsync(ownedObjectSyncCoordinator, objectKind, applicationId, token)
-                        .ConfigureAwait(false);
+                    ownedObjectSyncCoordinator.RequestRedrawIfRendered(objectKind, applicationId);
                 }
             }
 
@@ -430,16 +430,5 @@ internal sealed class PairRedrawManager(
             ClearHardRedrawBaselineUnsafe();
             return baseline;
         }
-    }
-
-    private async Task ExecuteOwnedRedrawAsync(
-        PairOwnedObjectSyncCoordinator ownedObjectSyncCoordinator,
-        ObjectKind objectKind,
-        Guid applicationId,
-        CancellationToken token)
-    {
-        await ownedObjectSyncCoordinator
-            .RedrawIfRenderedAsync(objectKind, applicationId, token)
-            .ConfigureAwait(false);
     }
 }

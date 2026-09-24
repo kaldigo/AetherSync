@@ -757,7 +757,7 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
 
             if (!string.IsNullOrEmpty(action.Tooltip) && ImGui.IsItemHovered())
             {
-                ImGui.SetTooltip(action.Tooltip);
+                UiSharedService.DrawLightlessTooltipText(action.Tooltip);
             }
 
             if (buttonPressed)

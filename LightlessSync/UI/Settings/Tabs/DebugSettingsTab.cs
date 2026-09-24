@@ -746,7 +746,7 @@ public sealed class DebugSettingsTab
                 }
                 if (!string.IsNullOrWhiteSpace(entry.LastFailureReason) && ImGui.IsItemHovered())
                 {
-                    ImGui.SetTooltip(entry.LastFailureReason);
+                    UiSharedService.DrawLightlessTooltipText(entry.LastFailureReason);
                 }
 
                 ImGui.TableNextColumn();
@@ -906,7 +906,7 @@ public sealed class DebugSettingsTab
 
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip($"UID: {uid}\nVisible: {entry.IsVisible}\nOnline: {entry.IsOnline}\nDirect pair: {entry.IsDirectlyPaired}");
+            UiSharedService.DrawLightlessTooltipText($"UID: {uid}\nVisible: {entry.IsVisible}\nOnline: {entry.IsOnline}\nDirect pair: {entry.IsDirectlyPaired}");
         }
 
         ImGui.TableNextColumn();
@@ -1109,8 +1109,10 @@ public sealed class DebugSettingsTab
             DrawPairPropertyRow("Last Data Size", FormatBytes(pair.LastAppliedDataBytes));
             DrawPairPropertyRow("Approx. VRAM", FormatBytes(pair.LastAppliedApproximateVRAMBytes));
             DrawPairPropertyRow("Effective VRAM", FormatBytes(pair.LastAppliedApproximateEffectiveVRAMBytes));
-            DrawPairPropertyRow("Last Triangles", pair.LastAppliedDataTris < 0 ? "n/a" : pair.LastAppliedDataTris.ToString(CultureInfo.InvariantCulture));
-            DrawPairPropertyRow("Effective Triangles", pair.LastAppliedApproximateEffectiveTris < 0 ? "n/a" : pair.LastAppliedApproximateEffectiveTris.ToString(CultureInfo.InvariantCulture));
+            PairTriangleMetrics? triangles = pair.Triangles;
+            DrawPairPropertyRow("Active Triangles", triangles?.Active.ToString(CultureInfo.InvariantCulture) ?? "n/a");
+            DrawPairPropertyRow("Before Decimation", triangles?.BeforeDecimation?.ToString(CultureInfo.InvariantCulture) ?? "n/a");
+            DrawPairPropertyRow("Decimation Saved", triangles?.Saved?.ToString(CultureInfo.InvariantCulture) ?? "n/a");
             ImGui.EndTable();
         }
 

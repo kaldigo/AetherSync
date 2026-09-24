@@ -727,6 +727,10 @@ internal sealed partial class PairHandler
             IntegrationApplyResult result)
         {
             outcomes.Add(new PairIntegrationApplyStepReport(types, result));
+            if (result.InvalidatedTypes != PairChangeType.None)
+            {
+                host._playerReconciler.InvalidateAndWake(result.InvalidatedTypes);
+            }
             if (result.Disposition == IntegrationApplyDisposition.Applied)
             {
                 host._pairRedrawManager.QueueIntegrationRedraw(types, result.RedrawIntent);
@@ -770,8 +774,7 @@ internal sealed partial class PairHandler
                     return;
                 }
 
-                await CommitApplySuccessAsync(plan.ApplicationBase, prepared.Snapshot, prepared.PerformanceMeasurement)
-                    .ConfigureAwait(false);
+                CommitApplySuccess(plan.ApplicationBase, prepared.Snapshot, prepared.PerformanceMeasurement);
                 if (prepared.PostApplyOptimization.HasWork)
                 {
                     realizationResult.PostApplyOptimization = new PairPostApplyOptimizationWork(plan.ApplicationBase,
@@ -803,14 +806,14 @@ internal sealed partial class PairHandler
                             applyCompletedSuccessfully, appliedTypes,
                             applyCompletedSuccessfully ? token : CancellationToken.None)
                         .ConfigureAwait(false);
-                    redrawSucceeded = applyCompletedSuccessfully;
-
                     if (applyCompletedSuccessfully &&
                         targetContext is not null &&
                         (plan.ForceReplay || redrawDecision != PairRedrawDecision.None))
                     {
                         await TryReapplyRetainedLivePoseAsync(targetContext, token).ConfigureAwait(false);
                     }
+
+                    redrawSucceeded = applyCompletedSuccessfully;
                 }
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -906,7 +909,7 @@ internal sealed partial class PairHandler
                    handlerForApply.ObjectIndex == expectedObjectIndex;
         }
 
-        private async Task CommitApplySuccessAsync(Guid applicationId, CharacterSyncSnapshot desiredSnapshot,
+        private void CommitApplySuccess(Guid applicationId, CharacterSyncSnapshot desiredSnapshot,
             PlayerPerformanceMeasurement? preparedMeasurement)
         {
             using var commitProfile = host._applyMetricsTracker.BeginStage(applicationId, PairApplyMetricStage.Commit);
@@ -923,7 +926,6 @@ internal sealed partial class PairHandler
             {
                 var charaData = host._characterSyncAlgebra.ExportFull(desiredSnapshot);
                 host._playerPerformanceService.ComputeAndAutoPauseOnVRAMUsageThresholds(host, charaData, [], true);
-                await host._playerPerformanceService.CheckTriangleUsageThresholds(host, charaData).ConfigureAwait(false);
                 Interlocked.Exchange(ref _performanceMetricsDirty, 0);
             }
             else
@@ -939,6 +941,7 @@ internal sealed partial class PairHandler
             }
 
             LastSuccessfulApplyAt = DateTime.UtcNow;
+            host.RequestTriangleRefresh();
             host.ClearFailureState();
             host.Logger.LogDebug("[{applicationId}] Application finished", applicationId);
         }
@@ -973,9 +976,7 @@ internal sealed partial class PairHandler
         {
             return Volatile.Read(ref _performanceMetricsDirty) != 0 ||
                    host.LastAppliedApproximateVRAMBytes < 0 ||
-                   host.LastAppliedApproximateEffectiveVRAMBytes < 0 ||
-                   host.LastAppliedDataTris < 0 ||
-                   host.LastAppliedApproximateEffectiveTris < 0;
+                   host.LastAppliedApproximateEffectiveVRAMBytes < 0;
         }
     }
 }

@@ -195,7 +195,7 @@ public sealed partial class PerformanceSettingsTab
         DrawSettingsCardInfoCallout(
             layout.ContentStartX,
             layout.ContentWidth,
-            "Adds approximate VRAM usage and triangle count next to the pair alias.",
+            "Adds approximate VRAM usage and the active triangle count next to the pair alias.",
             "Requires the performance indicator to stay enabled.");
 
         EndSettingsCard(title, accent, layout);
@@ -283,7 +283,7 @@ public sealed partial class PerformanceSettingsTab
             layout.ContentStartX,
             layout.ContentWidth,
             "VRAM threshold: limit in MiB of approximate VRAM usage needed to trigger the warning or indicator. Default: 375 MiB.",
-            "Triangle threshold: limit in approximate used triangles from mods needed to trigger the warning or indicator. Default: 165 thousand.");
+            "Triangle threshold: active triangles from mods, excluding meshes hidden by attributes. Default: 165 thousand.");
 
         EndSettingsCard(title, accent, layout);
     }

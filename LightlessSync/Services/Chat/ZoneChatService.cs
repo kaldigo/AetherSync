@@ -1326,7 +1326,7 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
     {
         var isZone = dto.Channel.Type == ChatChannelType.Zone;
         if (!string.IsNullOrEmpty(dto.Sender.HashedCid) &&
-            _actorObjectService.TryGetValidatedActorByHash(dto.Sender.HashedCid, out var descriptor) &&
+            _actorObjectService.TryGetTrackedActorByHash(dto.Sender.HashedCid, out var descriptor) &&
             !string.IsNullOrWhiteSpace(descriptor.Name))
         {
             return descriptor.Name;

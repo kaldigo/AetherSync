@@ -19,7 +19,7 @@ internal sealed partial class PairHandler
             return false;
         }
 
-        if (_actorObjectService.TryResolveDescriptorByAddress(address, out var descriptor))
+        if (_actorObjectService.TryGetTrackedDescriptor(address, out var descriptor))
         {
             if (descriptor.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Pc
                 && (descriptor.Address == PlayerCharacter

@@ -22,8 +22,7 @@ namespace LightlessSync.UI;
 
 public sealed class DtrEntry : IDisposable, IHostedService
 {
-    private static readonly TimeSpan _localHashedCidCacheDuration = TimeSpan.FromMinutes(2);
-    private static readonly TimeSpan _localHashedCidErrorCooldown = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan _dtrErrorCooldown = TimeSpan.FromMinutes(1);
 
     private readonly ApiController _apiController;
     private readonly ServerConfigurationManager _serverManager;
@@ -34,7 +33,7 @@ public sealed class DtrEntry : IDisposable, IHostedService
     private readonly Lazy<IDtrBarEntry> _lightfinderEntry;
     private readonly ILogger<DtrEntry> _logger;
     private readonly LightFinderService _broadcastService;
-    private readonly LightFinderScannerService _broadcastScannerService;
+    private readonly LightFinderPlayerService _lightFinderPlayerService;
     private readonly LightlessMediator _lightlessMediator;
     private readonly PairUiService _pairUiService;
     private readonly PairRequestService _pairRequestService;
@@ -46,12 +45,8 @@ public sealed class DtrEntry : IDisposable, IHostedService
     private string? _lightfinderText;
     private string? _lightfinderTooltip;
     private Colors _lightfinderColors;
-    private readonly Lock _localHashedCidLock = new();
-    private string? _localHashedCid;
-    private DateTime _localHashedCidFetchedAt = DateTime.MinValue;
-    private DateTime _localHashedCidNextErrorLog = DateTime.MinValue;
     private DateTime _pairRequestNextErrorLog = DateTime.MinValue;
-    private int _localHashedCidRefreshActive;
+    private DateTime _nextUpdateErrorLog = DateTime.MinValue;
 
     public DtrEntry(
         ILogger<DtrEntry> logger,
@@ -63,7 +58,7 @@ public sealed class DtrEntry : IDisposable, IHostedService
         ApiController apiController,
         ServerConfigurationManager serverManager,
         LightFinderService broadcastService,
-        LightFinderScannerService broadcastScannerService,
+        LightFinderPlayerService lightFinderPlayerService,
         DalamudUtilService dalamudUtilService)
     {
         _logger = logger;
@@ -77,7 +72,7 @@ public sealed class DtrEntry : IDisposable, IHostedService
         _apiController = apiController;
         _serverManager = serverManager;
         _broadcastService = broadcastService;
-        _broadcastScannerService = broadcastScannerService;
+        _lightFinderPlayerService = lightFinderPlayerService;
         _dalamudUtilService = dalamudUtilService;
     }
 
@@ -226,15 +221,33 @@ public sealed class DtrEntry : IDisposable, IHostedService
 
     private async Task RunAsync()
     {
-        while (!_cancellationTokenSource.IsCancellationRequested)
+        var cancellationToken = _cancellationTokenSource.Token;
+        while (!cancellationToken.IsCancellationRequested)
         {
-            await Task.Delay(1000, _cancellationTokenSource.Token).ConfigureAwait(false);
+            await Task.Delay(1000, cancellationToken).ConfigureAwait(false);
 
-            Update();
+            try
+            {
+                await UpdateAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                HideLightfinderEntry();
+                var now = DateTime.UtcNow;
+                if (now >= _nextUpdateErrorLog)
+                {
+                    _logger.LogWarning(ex, "Could not update DTR entries");
+                    _nextUpdateErrorLog = now + _dtrErrorCooldown;
+                }
+            }
         }
     }
 
-    private void Update()
+    private async Task UpdateAsync(CancellationToken cancellationToken)
     {
         var config = _configService.Current;
 
@@ -251,7 +264,7 @@ public sealed class DtrEntry : IDisposable, IHostedService
             HideStatusEntry();
 
         if (config.ShowLightfinderInDtr)
-            UpdateLightfinderEntry(config);
+            await UpdateLightfinderEntryAsync(config, cancellationToken).ConfigureAwait(false);
         else
             HideLightfinderEntry();
     }
@@ -318,8 +331,15 @@ public sealed class DtrEntry : IDisposable, IHostedService
         }
     }
 
-    private void UpdateLightfinderEntry(LightlessConfig config)
+    private async Task UpdateLightfinderEntryAsync(LightlessConfig config, CancellationToken cancellationToken)
     {
+        IReadOnlyList<LightFinderPlayer> nearbyPlayers = [];
+        if (_broadcastService.IsBroadcasting && config.LightfinderDtrDisplayMode == LightfinderDtrDisplayMode.NearbyBroadcasts)
+        {
+            nearbyPlayers = await _dalamudUtilService.RunOnFrameworkThread(
+                () => _lightFinderPlayerService.GetNearbyPlayers(), cancellationToken).ConfigureAwait(false);
+        }
+
         var lightfinderEntry = _lightfinderEntry.Value;
         if (!lightfinderEntry.Shown)
         {
@@ -327,7 +347,7 @@ public sealed class DtrEntry : IDisposable, IHostedService
             lightfinderEntry.Shown = true;
         }
 
-        var indicator = BuildLightfinderIndicator();
+        var indicator = BuildLightfinderIndicator(nearbyPlayers);
         var lightfinderText = indicator.Text ?? string.Empty;
         var lightfinderColors = config.UseLightfinderColorsInDtr ? indicator.Colors : default;
         var lightfinderTooltip = BuildLightfinderTooltip(indicator.Tooltip);
@@ -347,89 +367,6 @@ public sealed class DtrEntry : IDisposable, IHostedService
         }
     }
 
-    private string? GetLocalHashedCid()
-    {
-        var now = DateTime.UtcNow;
-        lock (_localHashedCidLock)
-        {
-            if (_localHashedCid is not null && now - _localHashedCidFetchedAt < _localHashedCidCacheDuration)
-            {
-                return _localHashedCid;
-            }
-        }
-
-        QueueLocalHashedCidRefresh();
-
-        lock (_localHashedCidLock)
-        {
-            return _localHashedCid;
-        }
-    }
-
-    private void QueueLocalHashedCidRefresh()
-    {
-        if (Interlocked.Exchange(ref _localHashedCidRefreshActive, 1) != 0)
-        {
-            return;
-        }
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                var cid = _dalamudUtilService.GetCID();
-				var hashedCid = cid.ToString().GetHash256();
-                lock (_localHashedCidLock)
-                {
-                    _localHashedCid = hashedCid;
-                    _localHashedCidFetchedAt = DateTime.UtcNow;
-                }
-            }
-            catch (Exception ex)
-            {
-                var now = DateTime.UtcNow;
-                lock (_localHashedCidLock)
-                {
-                    if (now >= _localHashedCidNextErrorLog)
-                    {
-                        _logger.LogDebug(ex, "Failed to refresh local hashed CID for Lightfinder DTR entry.");
-                        _localHashedCidNextErrorLog = now + _localHashedCidErrorCooldown;
-                    }
-
-                    _localHashedCid = null;
-                    _localHashedCidFetchedAt = now;
-                }
-            }
-            finally
-            {
-                Interlocked.Exchange(ref _localHashedCidRefreshActive, 0);
-            }
-        });
-    }
-
-    private List<string> GetNearbyBroadcasts()
-    {
-        try
-        {
-            var localHashedCid = GetLocalHashedCid();
-            return [.. _broadcastScannerService
-                .GetActiveBroadcasts(string.IsNullOrEmpty(localHashedCid) ? null : localHashedCid)
-                .Select(b => _dalamudUtilService.FindPlayerByNameHash(b.Key).Name)];
-        }
-        catch (Exception ex)
-        {
-            var now = DateTime.UtcNow;
-
-            if (now >= _pairRequestNextErrorLog)
-            {
-                _logger.LogDebug(ex, "Failed to retrieve nearby broadcasts for Lightfinder DTR entry.");
-                _pairRequestNextErrorLog = now + _localHashedCidErrorCooldown;
-            }
-
-            return [];
-        }
-    }
-
     private IReadOnlyList<PairRequestDisplay> GetPendingPairRequest()
     {
         try
@@ -443,14 +380,15 @@ public sealed class DtrEntry : IDisposable, IHostedService
             if (now >= _pairRequestNextErrorLog)
             {
                 _logger.LogDebug(ex, "Failed to retrieve pair request count for Lightfinder DTR entry.");
-                _pairRequestNextErrorLog = now + _localHashedCidErrorCooldown;
+                _pairRequestNextErrorLog = now + _dtrErrorCooldown;
             }
 
             return [];
         }
     }
 
-    private (string Text, Colors Colors, string Tooltip) BuildLightfinderIndicator()
+    private (string Text, Colors Colors, string Tooltip) BuildLightfinderIndicator(
+        IReadOnlyList<LightFinderPlayer> nearbyPlayers)
     {
         var config = _configService.Current;
         const string icon = "\uE048";
@@ -469,7 +407,8 @@ public sealed class DtrEntry : IDisposable, IHostedService
                 }
                 default:
                 {
-                    return FormatTooltip("Nearby Lightfinder users", GetNearbyBroadcasts(), icon, SwapColorChannels(config.DtrColorsLightfinderEnabled));
+                    return FormatTooltip("Nearby Lightfinder users", nearbyPlayers.Select(player => player.Name), icon,
+                        SwapColorChannels(config.DtrColorsLightfinderEnabled));
                 }
             }
         }

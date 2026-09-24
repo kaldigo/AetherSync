@@ -35,7 +35,7 @@ internal sealed class CharaDataFileHandler
     private readonly CharacterSyncAlgebra _syncAlgebra;
     private readonly NotificationService _notificationService;
 
-    internal CharaDataFileHandler(ILogger<CharaDataFileHandler> logger, FileDownloadManager fileDownloadManager, FileUploadManager fileUploadManager, FileCacheManager fileCacheManager,
+    public CharaDataFileHandler(ILogger<CharaDataFileHandler> logger, FileDownloadManager fileDownloadManager, FileUploadManager fileUploadManager, FileCacheManager fileCacheManager,
         DalamudUtilService dalamudUtilService, GposeActorService gposeActors, GameObjectHandlerFactory gameObjectHandlerFactory,
         PlayerDataFactory playerDataFactory, CharacterSyncAlgebra syncAlgebra, NotificationService notificationService)
     {

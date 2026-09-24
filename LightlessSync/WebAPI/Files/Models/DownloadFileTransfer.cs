@@ -27,11 +27,6 @@ public class DownloadFileTransfer : FileTransfer
     public long TotalRaw => Dto.RawSize;
     private DownloadFileDto Dto => (DownloadFileDto)TransferDto;
 
-    public void SetDirectUrl(string directUrl)
-    {
-        Dto.CDNDownloadUrl = directUrl ?? string.Empty;
-    }
-
     public void UpdateFromDto(DownloadFileDto dto)
     {
         Dto.FileExists = dto.FileExists;

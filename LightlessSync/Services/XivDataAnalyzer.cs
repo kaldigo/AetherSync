@@ -1,250 +1,126 @@
 using LightlessSync.FileCache;
+using LightlessSync.FileFormats;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services.Diagnostics.Profiling;
+using LightlessSync.Services.ModelDecimation;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
-using System.Collections.Concurrent;
-using MdlFile = Penumbra.GameData.Files.MdlFile;
+using System.Collections.Immutable;
 
-namespace LightlessSync.Services;
-
-public sealed partial class XivDataAnalyzer : IDisposable
+namespace LightlessSync.Services
 {
-    private readonly ILogger<XivDataAnalyzer> _logger;
-    private readonly FileCacheManager _fileCacheManager;
-    private readonly XivDataStorageService _configService;
-
-    private readonly ConcurrentDictionary<string, byte> _failedCalculatedTris = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, byte> _failedCalculatedEffectiveTris = new(StringComparer.Ordinal);
-    private readonly TaskRegistry<string> _triangleParseDeduplicator = new();
-    private readonly TaskRegistry<string> _effectiveTriangleParseDeduplicator = new();
-    private const int TransientReadRetryCount = 4;
-    private const int TransientReadRetryDelayMs = 150;
-    private const int SharingViolationHResult = unchecked((int)0x80070020);
-    private const int LockViolationHResult = unchecked((int)0x80070021);
-
-    public XivDataAnalyzer(
-        ILogger<XivDataAnalyzer> logger,
-        FileCacheManager fileCacheManager,
-        XivDataStorageService configService)
+    public sealed class XivDataAnalyzer
     {
-        _logger = logger;
-        _fileCacheManager = fileCacheManager;
-        _configService = configService;
-    }
+        private readonly ILogger<XivDataAnalyzer> _logger;
+        private readonly FileCacheManager _fileCacheManager;
+        private readonly XivDataStorageService _configService;
+        private readonly TaskRegistry<string> _originalLoads = new();
 
-    public void Dispose() { }
-
-    public async Task<long> GetTrianglesByHash(string hash)
-    {
-        if (_configService.Current.TriangleDictionary.TryGetValue(hash, out var cachedTris) && cachedTris > 0)
-            return cachedTris;
-
-        if (_failedCalculatedTris.ContainsKey(hash))
-            return 0;
-
-        var path = _fileCacheManager.GetFileCacheByHash(hash);
-        if (path == null || !path.ResolvedFilepath.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase))
-            return 0;
-
-        return await GetOrCreateTriangleComputationAsync(
-            _triangleParseDeduplicator,
-            hash,
-            () => CalculateTrianglesFromPath(hash, path.ResolvedFilepath, _configService.Current.TriangleDictionary, _failedCalculatedTris))
-            .ConfigureAwait(false);
-    }
-
-    public long RefreshTrianglesForPath(string hash, string filePath)
-    {
-        if (string.IsNullOrEmpty(filePath)
-            || !filePath.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase)
-            || !File.Exists(filePath))
+        public XivDataAnalyzer(ILogger<XivDataAnalyzer> logger, FileCacheManager fileCacheManager,
+            XivDataStorageService configService)
         {
-            return 0;
+            _logger = logger;
+            _fileCacheManager = fileCacheManager;
+            _configService = configService;
         }
 
-        _failedCalculatedTris.TryRemove(hash, out _);
-        _configService.Current.TriangleDictionary.TryRemove(hash, out _);
-        return CalculateTrianglesFromPath(hash, filePath, _configService.Current.TriangleDictionary, _failedCalculatedTris);
-    }
+        public bool TryGetOriginalTriangles(string hash, out ModelTriangleData? data)
+            => _configService.Current.ModelTriangles.TryGetValue(hash, out data);
 
-    public async Task<long> GetEffectiveTrianglesByHash(string hash, string filePath)
-    {
-        if (string.IsNullOrEmpty(filePath)
-            || !filePath.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase)
-            || !File.Exists(filePath))
+        public void StoreOriginalTriangles(string hash, ModelTriangleData? data)
         {
-            return 0;
-        }
-
-        var effectiveKey = BuildEffectiveTrianglesCacheKey(hash, filePath);
-        if (_configService.Current.EffectiveTriangleDictionary.TryGetValue(effectiveKey, out var cachedTris) && cachedTris > 0)
-            return cachedTris;
-
-        if (!string.Equals(effectiveKey, hash, StringComparison.OrdinalIgnoreCase)
-            && _configService.Current.EffectiveTriangleDictionary.ContainsKey(hash))
-        {
-            _configService.Current.EffectiveTriangleDictionary.TryRemove(hash, out _);
-        }
-
-        if (_failedCalculatedEffectiveTris.ContainsKey(effectiveKey))
-            return 0;
-
-        return await GetOrCreateTriangleComputationAsync(
-            _effectiveTriangleParseDeduplicator,
-            effectiveKey,
-            () => CalculateTrianglesFromPath(effectiveKey, filePath, _configService.Current.EffectiveTriangleDictionary, _failedCalculatedEffectiveTris))
-            .ConfigureAwait(false);
-    }
-
-    private string BuildEffectiveTrianglesCacheKey(string hash, string filePath)
-    {
-        hash = (hash ?? string.Empty).ToUpperInvariant();
-        if (string.IsNullOrEmpty(filePath))
-        {
-            return hash;
-        }
-
-        var cacheEntry = _fileCacheManager.GetFileCacheByHash(hash);
-        if (cacheEntry != null
-            && string.Equals(cacheEntry.ResolvedFilepath, filePath, StringComparison.OrdinalIgnoreCase))
-        {
-            var contentHash = string.IsNullOrWhiteSpace(cacheEntry.ContentHash)
-                ? cacheEntry.Hash
-                : cacheEntry.ContentHash;
-            if (!string.IsNullOrWhiteSpace(contentHash))
+            if (data != null && FileCacheKey.TryNormalizeHash(hash, out string normalized)
+                && _configService.Current.ModelTriangles.TryAdd(normalized, data))
             {
-                return hash + "|" + contentHash.ToUpperInvariant();
+                _configService.Current.Version = 1;
+                _configService.Save();
             }
         }
 
-        try
+        public async Task<long> GetTrianglesByHash(string hash)
+            => (await GetOriginalTrianglesAsync(hash).ConfigureAwait(false))?.Total ?? 0;
+
+        public long ReadTriangleCount(string filePath) => ReadMetadata(filePath)?.Total ?? 0;
+
+        internal async Task<ImmutableDictionary<string, ModelTriangleSource>> PrepareModelSourcesAsync(
+            IReadOnlyDictionary<string, string?> modelHashes, CancellationToken cancellationToken)
         {
-            var info = new FileInfo(filePath);
-            if (info.Exists)
+            ImmutableDictionary<string, ModelTriangleSource>.Builder sources =
+                ImmutableDictionary.CreateBuilder<string, ModelTriangleSource>(StringComparer.OrdinalIgnoreCase);
+            foreach ((string path, string? hash) in modelHashes)
             {
-                var fullPath = Path.GetFullPath(filePath).Replace('\\', '/');
-                return hash + "|P|" + fullPath.ToUpperInvariant() + "|" + info.Length.ToString() + "|" + info.LastWriteTimeUtc.Ticks.ToString();
-            }
-        }
-        catch
-        {
-            // fallback to hash key
-        }
-
-        return hash;
-    }
-
-    private static Task<long> GetOrCreateTriangleComputationAsync(
-        TaskRegistry<string> deduplicator,
-        string hash,
-        Func<long> compute)
-    {
-        if (string.IsNullOrEmpty(hash))
-        {
-            return Task.FromResult(compute());
-        }
-
-        hash = hash.ToUpperInvariant();
-        return deduplicator.GetOrStart(hash, () => Task.Run(compute));
-    }
-
-    private long CalculateTrianglesFromPath(
-        string hash,
-        string filePath,
-        ConcurrentDictionary<string, long> cache,
-        ConcurrentDictionary<string, byte> failedSet)
-    {
-        using var profile = LightlessProfiler.Measure(ProfileZone.PairPerformanceModelParse);
-        if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
-            return 0;
-
-        for (var attempt = 1; attempt <= TransientReadRetryCount; attempt++)
-        {
-            try
-            {
-                var file = new MdlFile(File.ReadAllBytes(filePath));
-                if (file.LodCount <= 0)
+                cancellationToken.ThrowIfCancellationRequested();
+                if (hash is null)
                 {
-                    failedSet.TryAdd(hash, 0);
-                    cache[hash] = 0;
-                    _configService.Save();
-                    return 0;
-                }
-
-                long tris = 0;
-                foreach (var lod in file.Lods)
-                {
-                    try
-                    {
-                        var meshIdx = lod.MeshIndex;
-                        var meshCnt = lod.MeshCount;
-
-                        tris = file.Meshes.Skip(meshIdx).Take(meshCnt).Sum(p => p.IndexCount) / 3;
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogDebug(ex, "Could not load lod mesh {mesh} from path {path}", lod.MeshIndex, filePath);
-                        continue;
-                    }
-
-                    if (tris > 0)
-                    {
-                        cache[hash] = tris;
-                        _configService.Save();
-                        break;
-                    }
-                }
-
-                return tris;
-            }
-            catch (Exception ex) when (IsTransientFileAccessException(ex))
-            {
-                if (attempt < TransientReadRetryCount)
-                {
-                    _logger.LogTrace(ex, "Transient model file access issue for {file}, retrying ({attempt}/{max})",
-                        filePath, attempt, TransientReadRetryCount);
-                    Thread.Sleep(TransientReadRetryDelayMs);
+                    sources[path] = new ModelTriangleSource(true, null);
                     continue;
                 }
 
-                _logger.LogDebug(ex, "Transient model file access issue for {file}; skipping cache failure and retrying later", filePath);
-                return 0;
+                if (!FileCacheKey.TryNormalizeHash(hash, out string normalized))
+                {
+                    sources[path] = default;
+                    continue;
+                }
+
+                FileCacheEntity? entry = _fileCacheManager.GetFileCacheByHash(normalized);
+                bool isOriginal = entry != null && IsOriginalFile(entry)
+                    && string.Equals(path, LoadedModelTriangleReader.NormalizePath(entry.ResolvedFilepath), StringComparison.OrdinalIgnoreCase);
+                ModelTriangleData? original = isOriginal ? null
+                    : await GetOriginalTrianglesAsync(normalized).WaitAsync(cancellationToken).ConfigureAwait(false);
+                sources[path] = new ModelTriangleSource(isOriginal, original);
             }
-            catch (Exception ex)
+
+            return sources.ToImmutable();
+        }
+
+        internal Task<ModelTriangleData?> GetOriginalTrianglesAsync(string hash)
+        {
+            if (!FileCacheKey.TryNormalizeHash(hash, out string normalized))
+                return Task.FromResult<ModelTriangleData?>(null);
+            if (TryGetOriginalTriangles(normalized, out ModelTriangleData? data))
+                return Task.FromResult(data);
+
+            return _originalLoads.GetOrStart(normalized, () => Task.Run(() =>
             {
-                failedSet.TryAdd(hash, 0);
-                cache[hash] = 0;
-                _configService.Save();
-                _logger.LogWarning(ex, "Could not parse file {file}", filePath);
-                return 0;
+                if (TryGetOriginalTriangles(normalized, out ModelTriangleData? existing))
+                    return existing;
+
+                FileCacheEntity? entry = _fileCacheManager.GetFileCacheByHash(normalized);
+                if (entry is null || !IsOriginalFile(entry))
+                    return null;
+
+                ModelTriangleData? original = ReadMetadata(entry.ResolvedFilepath);
+                FileCacheEntity? current = _fileCacheManager.GetFileCacheByHash(normalized);
+                if (current is null || !IsOriginalFile(current)
+                    || !string.Equals(entry.ResolvedFilepath, current.ResolvedFilepath, StringComparison.OrdinalIgnoreCase)
+                    || entry.LastModifiedTicks != current.LastModifiedTicks)
+                    return null;
+
+                StoreOriginalTriangles(normalized, original);
+                return original;
+            }));
+        }
+
+        internal static bool IsOriginalFile(FileCacheEntity entry)
+            => string.Equals(entry.Hash, entry.EffectiveContentHash, StringComparison.OrdinalIgnoreCase)
+                && !ModelDecimationCache.IsDerivedPath(entry.ResolvedFilepath);
+
+        private ModelTriangleData? ReadMetadata(string filePath)
+        {
+            using var profile = LightlessProfiler.Measure(ProfileZone.PairPerformanceModelParse);
+            if (string.IsNullOrEmpty(filePath) || !filePath.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            try
+            {
+                using FileStream stream = new(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                return ModelTriangleReader.TryReadFile(stream, out ModelTriangleData? data) ? data : null;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogDebug(ex, "Could not read model triangle metadata from {Path}", filePath);
+                return null;
             }
         }
-
-        return 0;
     }
-
-    private static bool IsTransientFileAccessException(Exception exception)
-    {
-        if (exception is IOException ioException)
-        {
-            return ioException.HResult is SharingViolationHResult
-                or LockViolationHResult
-                || ioException is FileNotFoundException
-                || ioException is DirectoryNotFoundException;
-        }
-
-        if (exception is UnauthorizedAccessException)
-        {
-            return true;
-        }
-
-        if (exception.InnerException != null)
-        {
-            return IsTransientFileAccessException(exception.InnerException);
-        }
-
-        return false;
-    }
-
 }

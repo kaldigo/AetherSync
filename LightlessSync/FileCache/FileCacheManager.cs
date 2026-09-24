@@ -98,10 +98,33 @@ public sealed partial class FileCacheManager :
     private readonly ConcurrentDictionary<string, byte> _activeCheckpointDeferredDownloads =
         new(StringComparer.Ordinal);
     private long _lastDownloadActivityUtcTicks = DateTime.UtcNow.Ticks;
+    private sealed record FileWatchPaths(string? Cache, string? Penumbra);
+    private FileWatchPaths _fileWatchPaths = new(null, null);
+
+    internal void SetFileWatchPaths(string? cache, string? penumbra)
+    {
+        FileWatchPaths paths = new(cache, penumbra);
+        if (paths == Volatile.Read(ref _fileWatchPaths))
+            return;
+        Volatile.Write(ref _fileWatchPaths, paths);
+        NotifyCacheInventoryDirty();
+    }
+
+    internal bool CanCacheFileSizes(string sourcePath, string cacheFolder)
+    {
+        FileWatchPaths paths = Volatile.Read(ref _fileWatchPaths);
+        return Contains(paths.Cache, cacheFolder) && (Contains(paths.Cache, sourcePath) || Contains(paths.Penumbra, sourcePath));
+
+        static bool Contains(string? root, string path)
+            => !string.IsNullOrEmpty(root) && path.StartsWith(root, StringComparison.OrdinalIgnoreCase)
+                && (path.Length == root.Length || Path.EndsInDirectorySeparator(root)
+                    || path[root.Length] is '/' or '\\');
+    }
 
     public event Action<string>? HashRemoved;
     public event Action<string>? CachePathAddedOrUpdated;
     public event Action<string>? CachePathRemoved;
+    internal event Action<string>? FileCachePathInvalidated;
     public event Action? CacheInventoryReset;
     public event Action? CacheInventoryDirty;
     public LightlessMediator Mediator => _lightlessMediator;
@@ -1692,12 +1715,16 @@ public sealed partial class FileCacheManager :
         _preferredMutableManagedPathsByHash.TryRemove(hash, out _);
     }
 
-    internal void InvalidateFileCachePath(string? path)
+    internal void InvalidateFileCachePath(string? path, bool invalidateEntry = true)
     {
         if (string.IsNullOrWhiteSpace(path))
         {
             return;
         }
+
+        FileCachePathInvalidated?.Invoke(path);
+        if (!invalidateEntry)
+            return;
 
         var prefixedPath = NormalizeToPrefixedPath(path);
         if (string.IsNullOrEmpty(prefixedPath))
@@ -2686,22 +2713,22 @@ public sealed partial class FileCacheManager :
 
                     if (!string.IsNullOrWhiteSpace(CacheFolder) && Directory.Exists(CacheFolder))
                     {
-                        var compressedFiles = Directory.EnumerateFiles(CacheFolder, "*" + _compressedCacheExtension, SearchOption.TopDirectoryOnly)
+                        var compressedFiles = new DirectoryInfo(CacheFolder).EnumerateFiles("*" + _compressedCacheExtension, SearchOption.TopDirectoryOnly)
                             .ToList();
 
                         var total = compressedFiles.Count;
                         var current = 0;
 
-                        foreach (var filePath in compressedFiles)
+                        foreach (var fi in compressedFiles)
                         {
                             cancellationToken.ThrowIfCancellationRequested();
 
+                            var filePath = fi.FullName;
                             current++;
-                            progress?.Report((current, total, Path.GetFileName(filePath)));
+                            progress?.Report((current, total, fi.Name));
 
                             try
                             {
-                                var fi = new FileInfo(filePath);
                                 if (!fi.Exists)
                                     continue;
 
@@ -3664,16 +3691,14 @@ public sealed partial class FileCacheManager :
                 }
             }
 
-            var files = Directory.EnumerateFiles(CacheFolder, "*" + _compressedCacheExtension, SearchOption.TopDirectoryOnly)
-                .Select(p => new FileInfo(p))
+            var files = new DirectoryInfo(CacheFolder).EnumerateFiles("*" + _compressedCacheExtension, SearchOption.TopDirectoryOnly)
                 .Where(fi => fi.Exists)
-                .OrderBy(fi => fi.LastWriteTimeUtc)
                 .ToList();
 
             long total = files.Sum(f => f.Length);
             if (total <= maxBytes) return;
 
-            foreach (var fi in files)
+            foreach (var fi in files.OrderBy(fi => fi.LastWriteTimeUtc))
             {
                 token.ThrowIfCancellationRequested();
                 if (total <= maxBytes) break;

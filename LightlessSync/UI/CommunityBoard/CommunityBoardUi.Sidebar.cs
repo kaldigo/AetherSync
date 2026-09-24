@@ -58,7 +58,7 @@ public partial class CommunityBoardUi
         }
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip(_adminView
+            UiSharedService.DrawLightlessTooltipText(_adminView
                 ? "Admin View is ON. Showing every posting regardless of world. Click to return to normal."
                 : "Show every posting (bypasses world filtering). Available because you are a moderator/admin.");
         }
@@ -84,7 +84,7 @@ public partial class CommunityBoardUi
         {
             if (unreachable > 0 && ImGui.IsItemHovered())
             {
-                ImGui.SetTooltip(inactive
+                UiSharedService.DrawLightlessTooltipText(inactive
                     ? "Your saved world filter is not reachable from this world, so every visible posting is shown. Open the list to clear it."
                     : $"{unreachable} saved world(s) are not reachable from this world and are being ignored.");
             }
@@ -181,7 +181,7 @@ public partial class CommunityBoardUi
         }
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip(allSelected
+            UiSharedService.DrawLightlessTooltipText(allSelected
                 ? $"Deselect all worlds in {datacenter}."
                 : $"Select all worlds in {datacenter}.");
         }
@@ -217,7 +217,7 @@ public partial class CommunityBoardUi
 
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
         {
-            ImGui.SetTooltip(hasFilters
+            UiSharedService.DrawLightlessTooltipText(hasFilters
                 ? "Clear the world, search and SFW/NSFW filters, and forget the saved defaults."
                 : "No filters are active.");
         }
@@ -243,7 +243,7 @@ public partial class CommunityBoardUi
 
         if (onCooldown && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
         {
-            ImGui.SetTooltip($"To prevent spam, you can refresh again in {seconds}s.");
+            UiSharedService.DrawLightlessTooltipText($"To prevent spam, you can refresh again in {seconds}s.");
         }
     }
 

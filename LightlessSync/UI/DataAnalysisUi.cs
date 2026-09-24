@@ -25,6 +25,7 @@ using SixLabors.ImageSharp.Processing;
 using System.Buffers.Binary;
 using System.Globalization;
 using System.Numerics;
+using LightlessSync.UI.Tooltips;
 using ImageSharpImage = SixLabors.ImageSharp.Image;
 
 namespace LightlessSync.UI;
@@ -59,6 +60,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
     private readonly TextureMetadataHelper _textureMetadataHelper;
     private readonly TextureProcessingQueue _processingQueue;
     private readonly RuntimeScopeWorkTracker _shutdownWorkTracker = new();
+    private readonly SemaphoreSlim _previewWorker = new(1, 1);
 
     private readonly List<TextureRow> _textureRows = new();
     private readonly Dictionary<string, TextureCompressionTarget> _textureSelections = new(StringComparer.OrdinalIgnoreCase);
@@ -367,7 +369,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
         if (!string.IsNullOrEmpty(tooltipText) && ImGui.IsItemHovered())
         {
-            UiSharedService.DrawLightlessTooltipText(tooltipText, UIColors.Get("LightlessPurple"), wrapEms: 24f);
+            UiSharedService.DrawLightlessTooltipText(tooltipText);
         }
     }
 
@@ -450,24 +452,11 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             return;
         }
 
-        UiSharedService.DrawLightlessTooltip(() =>
-        {
-            DrawReviewTooltipPathSection("Will change:", item.PrimaryFilePath, UIColors.Get("LightlessYellow"));
-            if (item.GamePaths.Count > 0)
-            {
-                ImGuiHelpers.ScaledDummy(4);
-                DrawReviewTooltipPathSection("Used by:", string.Join(Environment.NewLine, item.GamePaths), UIColors.Get("LightlessBlue"));
-            }
-        }, UIColors.Get("LightlessPurple"), unscaledFixedWidth: 520f);
-    }
-
-    private static void DrawReviewTooltipPathSection(string label, string pathText, Vector4 labelColor)
-    {
-        UiSharedService.ColorText(label, labelColor);
-        using (ImRaii.PushColor(ImGuiCol.Text, ImGuiColors.DalamudWhite))
-        {
-            UiSharedService.TextWrapped(pathText);
-        }
+        TooltipContent content = new();
+        content.Section("Will change:").Text(item.PrimaryFilePath);
+        if (item.GamePaths.Count > 0)
+            content.Section("Used by:").Text(string.Join(Environment.NewLine, item.GamePaths));
+        TooltipRenderer.Draw(content, maximumWidth: 520f);
     }
 
     private void CloseTextureCompressionReviewPopup()
@@ -1330,6 +1319,24 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         SetTextureFormatSortMode(savedFormatSort, persist: false);
     }
 
+    public override void OnClose()
+    {
+        ClearTexturePreviews();
+        base.OnClose();
+    }
+
+    private void ClearTexturePreviews()
+    {
+        foreach (var preview in _texturePreviews.Values)
+        {
+            preview.Dispose();
+        }
+
+        _texturePreviews.Clear();
+        _textureHoverKey = string.Empty;
+        _textureHoverStartTime = 0;
+    }
+
     protected override void Dispose(bool disposing)
     {
         if (!disposing)
@@ -1346,12 +1353,8 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         finally
         {
             base.Dispose(disposing);
-            foreach (var preview in _texturePreviews.Values)
-            {
-                preview.Texture?.Dispose();
-            }
-
-            _texturePreviews.Clear();
+            ClearTexturePreviews();
+            _previewWorker.Dispose();
             _textureRowsBuildCts?.Dispose();
             _conversionProgress.ProgressChanged -= ConversionProgress_ProgressChanged;
             _conversionCancellationTokenSource.Dispose();
@@ -1438,10 +1441,9 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
         foreach (var key in _texturePreviews.Keys.ToArray())
         {
-            if (!result.ValidKeys.Contains(key) && _texturePreviews.TryGetValue(key, out var preview))
+            if (!result.ValidKeys.Contains(key))
             {
-                preview.Texture?.Dispose();
-                _texturePreviews.Remove(key);
+                ResetPreview(key);
             }
         }
 
@@ -1865,14 +1867,6 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         TextureMapKind MapKind,
         TextureCompressionTarget Target,
         long OriginalSize);
-
-    private sealed class TexturePreviewState
-    {
-        public Task? LoadTask { get; set; }
-        public IDalamudTextureWrap? Texture { get; set; }
-        public string? ErrorMessage { get; set; }
-        public DateTime LastAccessUtc { get; set; } = DateTime.UtcNow;
-    }
 
     private readonly struct TextureResolutionInfo
     {
@@ -2359,7 +2353,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
         if (!string.IsNullOrWhiteSpace(tooltip) && ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip(tooltip);
+            UiSharedService.DrawLightlessTooltipText(tooltip);
         }
     }
 
@@ -3687,7 +3681,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip("Click to cycle sort: normal, compressed first, uncompressed first.");
+            UiSharedService.DrawLightlessTooltipText("Click to cycle sort: normal, compressed first, uncompressed first.");
         }
     }
 
@@ -4342,56 +4336,12 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         var key = row.Key;
         if (!_texturePreviews.TryGetValue(key, out var state))
         {
-            state = new TexturePreviewState();
+            state = new TexturePreviewState(_shutdownWorkTracker, token => BuildPreviewAsync(row, token),
+                ex => _logger.LogWarning(ex, "Failed to load preview for {File}", row.PrimaryFilePath));
             _texturePreviews[key] = state;
         }
 
-        state.LastAccessUtc = DateTime.UtcNow;
-
-        if (state.Texture != null)
-        {
-            return (state.Texture, false, state.ErrorMessage);
-        }
-
-        if (state.LoadTask == null)
-        {
-            if (!_shutdownWorkTracker.TryRun(async token =>
-                {
-                    try
-                    {
-                        var texture = await BuildPreviewAsync(row, token).ConfigureAwait(false);
-                        if (token.IsCancellationRequested)
-                        {
-                            texture?.Dispose();
-                            token.ThrowIfCancellationRequested();
-                        }
-
-                        state.Texture = texture;
-                        state.ErrorMessage = texture == null ? "Preview unavailable." : null;
-                    }
-                    catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex, "Failed to load preview for {File}", row.PrimaryFilePath);
-                        state.ErrorMessage = "Failed to load preview.";
-                    }
-                }, out var previewTask))
-            {
-                state.LoadTask = previewTask;
-            }
-            else
-            {
-                return (null, false, "Preview unavailable during shutdown.");
-            }
-        }
-
-        if (state.LoadTask.IsCompleted)
-        {
-            state.LoadTask = null;
-            return (state.Texture, false, state.ErrorMessage);
-        }
-
-        return (null, true, state.ErrorMessage);
+        return state.GetPreview();
     }
 
     private async Task<IDalamudTextureWrap?> BuildPreviewAsync(TextureRow row, CancellationToken token)
@@ -4405,9 +4355,12 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             return null;
         }
 
+        await _previewWorker.WaitAsync(token).ConfigureAwait(false);
         try
         {
+            token.ThrowIfCancellationRequested();
             using var scratch = TexFileHelper.Load(row.PrimaryFilePath);
+            token.ThrowIfCancellationRequested();
             using var rgbaScratch = scratch.GetRGBA(out var rgbaInfo).ThrowIfError(rgbaInfo);
 
             var meta = rgbaInfo.Meta;
@@ -4418,8 +4371,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
             token.ThrowIfCancellationRequested();
 
-            var rgbaPixels = rgbaScratch.Pixels[..requiredLength].ToArray();
-            using var image = ImageSharpImage.LoadPixelData<Rgba32>(rgbaPixels, width, height);
+            using var image = ImageSharpImage.LoadPixelData<Rgba32>(rgbaScratch.Pixels[..requiredLength], width, height);
 
             if (Math.Max(width, height) > PreviewMaxDimension)
             {
@@ -4432,34 +4384,19 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
             using var ms = new MemoryStream();
             await image.SaveAsPngAsync(ms, cancellationToken: token).ConfigureAwait(false);
-            return _uiSharedService.LoadImage(ms.ToArray());
+            return await _uiSharedService.LoadImageAsync(ms.ToArray(), token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        finally
         {
-            return null;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "Preview generation failed for {File}", row.PrimaryFilePath);
-            return null;
+            _previewWorker.Release();
         }
     }
 
     private void ResetPreview(string key)
     {
-        if (_texturePreviews.TryGetValue(key, out var state))
+        if (_texturePreviews.Remove(key, out var state))
         {
-            var loadTask = state.LoadTask;
-            if (loadTask is { IsCompleted: false })
-            {
-                _ = loadTask.ContinueWith(_ =>
-                {
-                    state.Texture?.Dispose();
-                }, TaskScheduler.Default);
-            }
-
-            state.Texture?.Dispose();
-            _texturePreviews.Remove(key);
+            state.Dispose();
         }
     }
 
@@ -4804,36 +4741,38 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
     private void DrawTextureRowTextTooltip(TextureRow row, float progress)
     {
-        ImGui.BeginTooltip();
-        ImGui.SetWindowFontScale(1f);
-        DrawTextureRowTooltipBody(row);
-        ImGuiHelpers.ScaledDummy(4);
-        DrawTextureHoverProgressBar(progress, GetTooltipContentWidth());
-        ImGui.EndTooltip();
+        UiSharedService.DrawLightlessTooltip(() =>
+        {
+            ImGui.SetWindowFontScale(1f);
+            DrawTextureRowTooltipBody(row);
+            ImGuiHelpers.ScaledDummy(4);
+            DrawTextureHoverProgressBar(progress, GetTooltipContentWidth());
+        });
     }
 
     private void DrawTextureRowPreviewTooltip(TextureRow row)
     {
-        ImGui.BeginTooltip();
-        ImGui.SetWindowFontScale(1f);
-
-        DrawTextureRowTooltipBody(row);
-        ImGuiHelpers.ScaledDummy(4);
-
-        var previewSize = new Vector2(TextureHoverPreviewSize * ImGuiHelpers.GlobalScale);
-        var (previewTexture, previewLoading, previewError) = GetTexturePreview(row);
-        if (previewTexture != null)
+        UiSharedService.DrawLightlessTooltip(() =>
         {
-            ImGui.Image(previewTexture.Handle, previewSize);
-        }
-        else
-        {
-            using (ImRaii.Child("textureHoverPreview", previewSize, true))
+            ImGui.SetWindowFontScale(1f);
+
+            DrawTextureRowTooltipBody(row);
+            ImGuiHelpers.ScaledDummy(4);
+
+            var previewSize = new Vector2(TextureHoverPreviewSize * ImGuiHelpers.GlobalScale);
+            var (previewTexture, previewLoading, previewError) = GetTexturePreview(row);
+            if (previewTexture != null)
             {
-                UiSharedService.TextWrapped(previewLoading ? "Loading preview..." : previewError ?? "Preview unavailable.");
+                ImGui.Image(previewTexture.Handle, previewSize);
             }
-        }
-        ImGui.EndTooltip();
+            else
+            {
+                using (ImRaii.Child("textureHoverPreview", previewSize, true))
+                {
+                    UiSharedService.TextWrapped(previewLoading ? "Loading preview..." : previewError ?? "Preview unavailable.");
+                }
+            }
+        });
     }
 
     private static void DrawTextureRowTooltipBody(TextureRow row)

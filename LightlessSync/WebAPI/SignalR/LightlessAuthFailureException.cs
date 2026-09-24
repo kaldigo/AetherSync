@@ -10,7 +10,8 @@ public class LightlessAuthFailureException : Exception
     {
     }
 
-    public LightlessAuthFailureException(string reason, AuthFailure failure)
+    public LightlessAuthFailureException(string reason, AuthFailure failure, Exception? innerException = null)
+        : base(reason, innerException)
     {
         Reason = reason;
         Failure = failure;

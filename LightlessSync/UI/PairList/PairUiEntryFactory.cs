@@ -4,9 +4,10 @@ using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
-using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.Services.Intoner;
+using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI.Models;
+using LightlessSync.UI.Services;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.UI.PairList;
@@ -19,6 +20,9 @@ public sealed class PairUiEntryFactory
     private readonly PlayerPerformanceService _playerPerformanceService;
     private readonly ServerConfigurationManager _serverConfigurationManager;
     private readonly IntonerLayoutUiService _intonerLayouts;
+    private readonly PairUiService _pairUiService;
+    private readonly Dictionary<string, PairUiPerformance> _performance = new(StringComparer.Ordinal);
+    private int _performanceVersion = -1;
 
     internal PairUiEntryFactory(
         ILogger<PairUiEntryFactory> logger,
@@ -26,7 +30,8 @@ public sealed class PairUiEntryFactory
         PlayerPerformanceConfigService playerPerformanceConfigService,
         PlayerPerformanceService playerPerformanceService,
         ServerConfigurationManager serverConfigurationManager,
-        IntonerLayoutUiService intonerLayouts)
+        IntonerLayoutUiService intonerLayouts,
+        PairUiService pairUiService)
     {
         _logger = logger;
         _locationShareService = locationShareService;
@@ -34,6 +39,30 @@ public sealed class PairUiEntryFactory
         _playerPerformanceService = playerPerformanceService;
         _serverConfigurationManager = serverConfigurationManager;
         _intonerLayouts = intonerLayouts;
+        _pairUiService = pairUiService;
+    }
+
+    internal PairUiPerformance GetPerformance(PairUiEntry entry)
+    {
+        int version = _pairUiService.MetricsVersion;
+        if (_performanceVersion != version)
+        {
+            _performance.Clear();
+            _performanceVersion = version;
+        }
+
+        string uid = entry.Ident.UserId;
+        if (_performance.TryGetValue(uid, out PairUiPerformance? cached))
+            return cached;
+
+        PairDisplayRuntimeState runtime = entry.DisplayEntry.Pair.GetDisplayRuntimeState(
+            includePerformanceMetrics: true, includeSoundActivity: false);
+        PlayerPerformanceConfig config = _playerPerformanceConfigService.Current;
+        PairUiThresholdWarning? warning = config.ShowPerformanceIndicator
+            ? CreateThresholdWarning(uid, entry.AliasOrUid, entry.SelfPermissions.IsSticky(), runtime, config) : null;
+        PairUiPerformance performance = new(runtime, warning);
+        _performance[uid] = performance;
+        return performance;
     }
 
     internal IReadOnlyList<PairUiEntry> GetEntries(
@@ -60,10 +89,6 @@ public sealed class PairUiEntryFactory
         IReadOnlyDictionary<string, string>? notes = options.IncludePairContext
             ? _serverConfigurationManager.GetCurrentUidNotes()
             : null;
-        PlayerPerformanceConfig? performanceConfig = options.IncludeThresholdWarnings
-            ? _playerPerformanceConfigService.Current
-            : null;
-
         var entries = include is null
             ? new List<PairUiEntry>(snapshot.PairsByUid.Count)
             : [];
@@ -77,7 +102,7 @@ public sealed class PairUiEntryFactory
             var groups = options.IncludePairContext && snapshot.PairsWithGroups.TryGetValue(pair, out var value)
                 ? value
                 : Array.Empty<GroupFullInfoDto>();
-            entries.Add(BuildUiEntry(pair, groups, notes, performanceConfig, options));
+            entries.Add(BuildUiEntry(pair, groups, notes, options));
         }
 
         return entries;
@@ -87,14 +112,13 @@ public sealed class PairUiEntryFactory
         Pair pair,
         IReadOnlyList<GroupFullInfoDto> groups,
         IReadOnlyDictionary<string, string>? notes,
-        PlayerPerformanceConfig? performanceConfig,
         PairUiEntryBuildOptions options)
     {
         var entry = new PairDisplayEntry(pair, groups);
         var userPair = pair.UserPair;
         var userData = pair.UserData;
         var uid = userData.UID;
-        var runtimeState = pair.GetDisplayRuntimeState(options.IncludePerformanceMetrics, options.IncludeSoundActivity);
+        var runtimeState = pair.GetDisplayRuntimeState(includePerformanceMetrics: false, options.IncludeSoundActivity);
         var location = options.IncludePairContext
             ? PairUiLocation.From(_locationShareService.GetSnapshot(uid))
             : null;
@@ -123,10 +147,6 @@ public sealed class PairUiEntryFactory
         var isOnline = pair.IsOnline && !maskAsOffline;
         var isVisible = runtimeState.IsVisible && !maskAsOffline;
 
-        var thresholdWarning = options.IncludeThresholdWarnings
-            ? CreateThresholdWarning(uid, alias, ownPermissions.IsSticky(), runtimeState, performanceConfig!)
-            : null;
-
         return new PairUiEntry(
             entry,
             alias,
@@ -142,12 +162,6 @@ public sealed class PairUiEntryFactory
             ownPermissions,
             otherPermissions,
             userPair.IndividualPairStatus,
-            runtimeState.LastAppliedDataBytes,
-            runtimeState.LastAppliedDataTris,
-            runtimeState.LastAppliedApproximateEffectiveTris,
-            runtimeState.LastAppliedApproximateVramBytes,
-            runtimeState.LastAppliedApproximateEffectiveVramBytes,
-            thresholdWarning,
             runtimeState.RecentSoundActivity is { } soundActivity
                 ? PairUiSoundActivity.From(soundActivity, uid, alias)
                 : null,
@@ -171,14 +185,14 @@ public sealed class PairUiEntryFactory
             aliasOrUid,
             hasPreferredPermissions,
             runtimeState.LastAppliedApproximateVramBytes,
-            runtimeState.LastAppliedDataTris,
+            runtimeState.Triangles?.Active ?? -1,
             heightDetails,
             config);
     }
 }
 
 internal readonly record struct PairUiEntryBuildOptions(
-    bool IncludePerformanceMetrics,
     bool IncludeSoundActivity,
-    bool IncludeThresholdWarnings,
     bool IncludePairContext = true);
+
+internal sealed record PairUiPerformance(PairDisplayRuntimeState State, PairUiThresholdWarning? Warning);

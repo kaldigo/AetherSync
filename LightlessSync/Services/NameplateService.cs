@@ -7,6 +7,7 @@ using FFXIVClientStructs.FFXIV.Client.Game.Object;
 using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using LightlessSync.LightlessConfiguration;
+using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Services;
 using Microsoft.Extensions.Logging;
@@ -27,6 +28,7 @@ public unsafe class NameplateService : DisposableMediatorSubscriberBase
     private readonly IClientState _clientState;
     private readonly IGameGui _gameGui;
     private readonly PairUiService _pairUiService;
+    private readonly ActorObjectService _actors;
     private readonly NameplateUpdateHookService _nameplateUpdateHookService;
 
     public NameplateService(ILogger<NameplateService> logger,
@@ -35,13 +37,15 @@ public unsafe class NameplateService : DisposableMediatorSubscriberBase
         IGameGui gameGui,
         LightlessMediator lightlessMediator,
         PairUiService pairUiService,
-        NameplateUpdateHookService nameplateUpdateHookService) : base(logger, lightlessMediator)
+        NameplateUpdateHookService nameplateUpdateHookService,
+        ActorObjectService actors) : base(logger, lightlessMediator)
     {
         _logger = logger;
         _configService = configService;
         _clientState = clientState;
         _gameGui = gameGui;
         _pairUiService = pairUiService;
+        _actors = actors;
         _nameplateUpdateHookService = nameplateUpdateHookService;
 
         _nameplateUpdateHookService.NameplateUpdated += OnNameplateUpdated;
@@ -111,7 +115,8 @@ public unsafe class NameplateService : DisposableMediatorSubscriberBase
                     .Select(u => u.Ident)
                     .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-        var playerHash = DalamudUtilService.GetHashedCIDFromPlayerPointer((nint)battleChara);
+        if (!_actors.TryGetHashedCidFromAddressSnapshot((nint)battleChara, out var playerHash))
+            return;
 
         //Check if player should be colored
         if (!ShouldColorPlayer((Character*)battleChara, playerHash, visibleUserHashes))

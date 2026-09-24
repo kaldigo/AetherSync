@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Services;
@@ -180,6 +181,9 @@ public sealed class AssetProcessingQueue : IDisposable
                 if (!TryDequeue(ref foregroundBurst, out var item))
                     continue;
 
+                if (!item.TryStart())
+                    continue;
+
                 if (item.Token.IsCancellationRequested)
                 {
                     item.Completion.TrySetCanceled(item.Token);
@@ -200,7 +204,7 @@ public sealed class AssetProcessingQueue : IDisposable
                 Interlocked.Increment(ref _activeWorkers);
                 try
                 {
-                    item.Work(item.Token).GetAwaiter().GetResult();
+                    item.Work!(item.Token).GetAwaiter().GetResult();
                     item.Completion.TrySetResult(null);
                 }
                 catch (OperationCanceledException ex)
@@ -241,7 +245,7 @@ public sealed class AssetProcessingQueue : IDisposable
     private Queue<WorkItem> GetQueue(AssetProcessingPriority priority)
         => priority == AssetProcessingPriority.Foreground ? _foregroundQueue : _backgroundQueue;
 
-    private bool TryDequeue(ref int foregroundBurst, out WorkItem item)
+    private bool TryDequeue(ref int foregroundBurst, [NotNullWhen(true)] out WorkItem? item)
     {
         lock (_queueGate)
         {
@@ -282,7 +286,10 @@ public sealed class AssetProcessingQueue : IDisposable
 
         _disposeCts.Cancel();
         foreach (var item in pending)
-            item.Completion.TrySetCanceled(_disposeCts.Token);
+        {
+            item.CancelQueued(_disposeCts.Token);
+            item.DisposeCancellation();
+        }
 
         List<Thread> workers;
         lock (_workerGate)
@@ -315,12 +322,50 @@ public sealed class AssetProcessingQueue : IDisposable
         Thread Thread,
         CancellationTokenSource StopSource);
 
-    private readonly record struct WorkItem(
-        Func<CancellationToken, Task> Work,
-        CancellationToken Token,
-        TaskCompletionSource<object?> Completion,
-        string Label,
-        long EnqueuedAt);
+    private sealed class WorkItem
+    {
+        private readonly CancellationTokenRegistration _cancellation;
+        private int _state;
+
+        public Func<CancellationToken, Task>? Work { get; private set; }
+        public CancellationToken Token { get; }
+        public TaskCompletionSource<object?> Completion { get; }
+        public string Label { get; }
+        public long EnqueuedAt { get; }
+
+        public WorkItem(Func<CancellationToken, Task> work, CancellationToken token,
+            TaskCompletionSource<object?> completion, string label, long enqueuedAt)
+        {
+            Work = work;
+            Token = token;
+            Completion = completion;
+            Label = label;
+            EnqueuedAt = enqueuedAt;
+            _cancellation = token.UnsafeRegister(static state =>
+            {
+                var item = (WorkItem)state!;
+                item.CancelQueued(item.Token);
+            }, this);
+        }
+
+        public bool TryStart()
+        {
+            var started = Interlocked.CompareExchange(ref _state, 1, 0) == 0;
+            DisposeCancellation();
+            return started;
+        }
+
+        public void CancelQueued(CancellationToken token)
+        {
+            if (Interlocked.CompareExchange(ref _state, 2, 0) != 0)
+                return;
+
+            Work = null;
+            Completion.TrySetCanceled(token);
+        }
+
+        public void DisposeCancellation() => _cancellation.Dispose();
+    }
 }
 
 public enum AssetProcessingPriority

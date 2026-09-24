@@ -257,13 +257,11 @@ public partial class SettingsUi
 
         if (clearHovered)
         {
-            using var tooltip = ImRaii.Tooltip();
-            ImGui.TextUnformatted("Clear search filter");
+            UiSharedService.DrawLightlessTooltipText("Clear search filter");
         }
         else if (showCounter && resultHovered)
         {
-            using var tooltip = ImRaii.Tooltip();
-            ImGui.TextUnformatted(currentMatchLabel);
+            UiSharedService.DrawLightlessTooltipText(currentMatchLabel);
         }
 
         return new SettingsSearchIconInteraction(clearClicked, previousClicked, nextClicked);

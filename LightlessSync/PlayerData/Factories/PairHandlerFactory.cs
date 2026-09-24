@@ -33,6 +33,7 @@ public sealed class PairHandlerFactory
     private readonly FileCacheManager _fileCacheManager;
     private readonly PlayerPerformanceConfigService _playerPerformanceConfigService;
     private readonly PlayerPerformanceService _playerPerformanceService;
+    private readonly XivDataAnalyzer _xivDataAnalyzer;
     private readonly PairProcessingLimiter _pairProcessingLimiter;
     private readonly ServerConfigurationManager _serverConfigManager;
     private readonly TextureDownscaleService _textureDownscaleService;
@@ -67,6 +68,7 @@ public sealed class PairHandlerFactory
         FileCacheManager fileCacheManager,
         PlayerPerformanceConfigService playerPerformanceConfigService,
         PlayerPerformanceService playerPerformanceService,
+        XivDataAnalyzer xivDataAnalyzer,
         PairProcessingLimiter pairProcessingLimiter,
         ServerConfigurationManager serverConfigManager,
         TextureDownscaleService textureDownscaleService,
@@ -95,6 +97,7 @@ public sealed class PairHandlerFactory
         _fileCacheManager = fileCacheManager;
         _playerPerformanceConfigService = playerPerformanceConfigService;
         _playerPerformanceService = playerPerformanceService;
+        _xivDataAnalyzer = xivDataAnalyzer;
         _pairProcessingLimiter = pairProcessingLimiter;
         _serverConfigManager = serverConfigManager;
         _textureDownscaleService = textureDownscaleService;
@@ -138,6 +141,7 @@ public sealed class PairHandlerFactory
             _fileCacheManager,
             _playerPerformanceConfigService,
             _playerPerformanceService,
+            _xivDataAnalyzer,
             _pairProcessingLimiter,
             _serverConfigManager,
             _textureDownscaleService,

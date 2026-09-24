@@ -7,6 +7,7 @@ using LightlessSync.UI.Style;
 using LightlessSync.UI.Tags;
 using LightlessSync.Utils;
 using System.Numerics;
+using LightlessSync.UI.Tooltips;
 
 namespace LightlessSync.UI;
 
@@ -427,10 +428,7 @@ public partial class EditProfileUi
         if (!ImGui.IsItemHovered())
             return;
 
-        using var tooltip = ImRaii.Tooltip();
-        ImGui.TextUnformatted(GetTagDisplayName(tag, tagId));
-        if (action is not null)
-            ImGui.TextDisabled(action);
+        TooltipRenderer.Draw(new TooltipContent().Text(GetTagDisplayName(tag, tagId)).Text(action, TooltipTone.Muted));
     }
 
     private static float RowActionHeight(float rowHeight, ImGuiStylePtr style)

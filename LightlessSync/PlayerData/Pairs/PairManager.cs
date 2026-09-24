@@ -44,6 +44,13 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
 
     private sealed record RetiredPair(Pair Pair, DateTime ExpiresAt);
 
+    private sealed class RuntimeActivationRequest(Pair pair)
+    {
+        public Pair Pair { get; } = pair;
+        public bool IsRunning { get; set; }
+        public bool Repeat { get; set; }
+    }
+
     private readonly PairFactory _pairFactory;
     private readonly PendingInboundUpdateBuffer _pendingInboundUpdates;
     private readonly LightlessConfigService _configService;
@@ -59,12 +66,12 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
     private readonly Lock _lastAddedUserLock = new();
     private readonly Lock _snapshotRefreshTaskLock = new();
     private readonly Lock _activeRuntimeLock = new();
+    private readonly Lock _runtimeActivationLock = new();
     private readonly RuntimeScopeWorkTracker _runtimeActivationWork = new();
     private readonly CancellationTokenSource _lifetimeCts = new();
     private readonly CancellationToken _lifetimeToken;
-    private readonly ConcurrentQueue<Pair> _pendingFrameworkRuntimeActivations = new();
-
-    private readonly ConcurrentDictionary<Pair, byte> _pendingFrameworkRuntimeActivationSet =
+    private readonly Queue<RuntimeActivationRequest> _pendingFrameworkRuntimeActivations = new();
+    private readonly Dictionary<Pair, RuntimeActivationRequest> _runtimeActivationRequests =
         new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<string, PendingPresenceState> _pendingPresenceByUid = new(StringComparer.Ordinal);
     private readonly Dictionary<string, RetiredPair> _retiredPairsByUid = new(StringComparer.Ordinal);
@@ -125,6 +132,14 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
         Mediator.Subscribe<ActorAddressReplacedMessage>(this, HandleActorAddressReplaced);
         Mediator.Subscribe<OwnedObjectSlotChangedMessage>(this, HandleOwnedObjectSlotChanged);
         Mediator.Subscribe<DrawObjectLinkedMessage>(this, HandleDrawObjectLinked);
+        Mediator.Subscribe<PenumbraRedrawMessage>(this, message =>
+        {
+            RouteActivePairHandlers(handler =>
+            {
+                if (handler.PlayerCharacter == message.Address)
+                    handler.InvalidateTriangles();
+            });
+        });
         // A draw unlink also happens during an ordinary redraw, so it must not remove
         // the handler or its applied state. Actor address events report actual visibility loss.
         Mediator.Subscribe<FrameworkUpdateMessage>(this, _ =>
@@ -171,6 +186,8 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
             message => RouteActivePairHandlers(handler => handler.RoutePenumbraInitialized(message.Session)));
         Mediator.Subscribe<PenumbraDisposedMessage>(this,
             message => RouteActivePairHandlers(handler => handler.RoutePenumbraDisposed(message.Session)));
+        Mediator.Subscribe<PenumbraCollectionsChangedMessage>(this,
+            message => RouteActivePairHandlers(handler => handler.RoutePenumbraCollectionsChanged(message.Session)));
         Mediator.Subscribe<CriticalPluginsReadyMessage>(this,
             _ => RouteActivePairHandlers(static handler => handler.RouteCriticalPluginsReady()));
     }
@@ -179,10 +196,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
     {
         ProcessQueuedRuntimeActivations();
         CleanupIdlePairRuntime();
-        if (!_actorObjectService.HooksActive)
-        {
-            RouteActivePairHandlers(static handler => handler.RouteDelayedFrameworkUpdate());
-        }
+        RouteActivePairHandlers(static handler => handler.RouteDelayedFrameworkUpdate());
     }
 
     internal PairCollectionView GetCollectionView()
@@ -236,7 +250,8 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
 
     internal void CancelQueuedRuntimeActivation(Pair pair)
     {
-        _pendingFrameworkRuntimeActivationSet.TryRemove(pair, out _);
+        lock (_runtimeActivationLock)
+            _runtimeActivationRequests.Remove(pair);
     }
 
     internal void QueueCurrentDesiredStateForVisibleRuntimes()
@@ -1085,7 +1100,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
         }
 
         pair.ApplyReceivedUpdate(update);
-        if (update.IsFull && ShouldActivatePairRuntime(pair))
+        if (update.IsFull)
         {
             QueuePairRuntimeActivation(pair);
         }
@@ -1948,7 +1963,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
     {
         if (!_actorObjectService.DrawHooksActive ||
             msg.GameObject == nint.Zero ||
-            !_actorObjectService.TryResolveDescriptorByAddress(msg.GameObject, out var descriptor) ||
+            !_actorObjectService.TryGetTrackedDescriptor(msg.GameObject, out var descriptor) ||
             string.IsNullOrWhiteSpace(descriptor.HashedContentId) ||
             !TryGetOnlinePairByIdent(descriptor.HashedContentId, out var pair))
         {
@@ -2012,7 +2027,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
         }
 
         return address != nint.Zero &&
-               _actorObjectService.TryResolveDescriptorByAddress(address, out var descriptor) &&
+               _actorObjectService.TryGetTrackedDescriptor(address, out var descriptor) &&
                !string.IsNullOrWhiteSpace(descriptor.HashedContentId) &&
                TryGetOnlinePairByIdent(descriptor.HashedContentId, out var routedPair) &&
                TryRouteActiveHandler(routedPair, route);
@@ -2131,7 +2146,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
 
     private bool CanActivateVisiblePairRuntime(string hashedContentId, nint address)
     {
-        return _actorObjectService.TryGetVisibleActorByHash(hashedContentId, out var descriptor) &&
+        return _actorObjectService.TryGetTrackedActorByHash(hashedContentId, out var descriptor) &&
                (address == nint.Zero || descriptor.Address == nint.Zero || descriptor.Address == address);
     }
 
@@ -2139,13 +2154,12 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
     {
         if (_actorObjectService.DrawHooksActive)
         {
-            return _actorObjectService.TryGetVisibleActorByHash(pair.Ident, out var descriptor) &&
+            return _actorObjectService.TryGetTrackedActorByHash(pair.Ident, out var descriptor) &&
                    descriptor.Address != nint.Zero &&
                    _actorObjectService.HasRenderedPlayerAddress(descriptor.Address);
         }
 
-        return _actorObjectService.TryGetTrackedActorByHashSnapshot(pair.Ident, out _) ||
-               _actorObjectService.TryGetVisibleActorByHash(pair.Ident, out _);
+        return _actorObjectService.TryGetTrackedActorByHash(pair.Ident, out _);
     }
 
     private async Task ActivatePairRuntimeAsync(Pair pair, CancellationToken cancellationToken)
@@ -2179,14 +2193,20 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
 
     private void QueuePairRuntimeActivation(Pair pair)
     {
-        if (_runtimeActivationWork.IsClosed || _lifetimeToken.IsCancellationRequested)
+        lock (_runtimeActivationLock)
         {
-            return;
-        }
+            if (_runtimeActivationWork.IsClosed || _lifetimeToken.IsCancellationRequested)
+                return;
 
-        if (_pendingFrameworkRuntimeActivationSet.TryAdd(pair, 0))
-        {
-            _pendingFrameworkRuntimeActivations.Enqueue(pair);
+            if (_runtimeActivationRequests.TryGetValue(pair, out var current))
+            {
+                current.Repeat |= current.IsRunning;
+                return;
+            }
+
+            var request = new RuntimeActivationRequest(pair);
+            _runtimeActivationRequests.Add(pair, request);
+            _pendingFrameworkRuntimeActivations.Enqueue(request);
         }
     }
 
@@ -2194,24 +2214,33 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
     {
         for (var i = 0; i < RuntimeActivationsPerDelayedUpdate; i++)
         {
-            if (!_pendingFrameworkRuntimeActivations.TryDequeue(out var pair))
+            RuntimeActivationRequest request;
+            lock (_runtimeActivationLock)
             {
-                return;
+                if (!_pendingFrameworkRuntimeActivations.TryDequeue(out request!))
+                    return;
+
+                if (!_runtimeActivationRequests.TryGetValue(request.Pair, out var current) || !ReferenceEquals(current, request))
+                    continue;
+
+                request.IsRunning = true;
             }
 
+            var pair = request.Pair;
             var uid = pair.UserData.UID;
-            if (!ReferenceEquals(GetPairByUID(uid), pair) || !ShouldActivatePairRuntime(pair))
+            if (!ReferenceEquals(GetPairByUID(uid), pair))
             {
-                _pendingFrameworkRuntimeActivationSet.TryRemove(pair, out _);
+                CompleteRuntimeActivation(request);
                 continue;
             }
 
-            ActivateQueuedPairRuntime(pair);
+            ActivateQueuedPairRuntime(request);
         }
     }
 
-    private void ActivateQueuedPairRuntime(Pair pair)
+    private void ActivateQueuedPairRuntime(RuntimeActivationRequest request)
     {
+        var pair = request.Pair;
         if (_runtimeActivationWork.TryRun(async cancellationToken =>
             {
                 try
@@ -2225,21 +2254,43 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
                 }
                 finally
                 {
-                    _pendingFrameworkRuntimeActivationSet.TryRemove(pair, out _);
+                    CompleteRuntimeActivation(request);
                 }
             }, out _))
         {
             return;
         }
 
-        _pendingFrameworkRuntimeActivationSet.TryRemove(pair, out _);
+        CompleteRuntimeActivation(request);
+    }
+
+    private void CompleteRuntimeActivation(RuntimeActivationRequest request)
+    {
+        lock (_runtimeActivationLock)
+        {
+            if (!_runtimeActivationRequests.TryGetValue(request.Pair, out var current) || !ReferenceEquals(current, request))
+                return;
+
+            if (request.Repeat && !_runtimeActivationWork.IsClosed && !_lifetimeToken.IsCancellationRequested)
+            {
+                request.IsRunning = false;
+                request.Repeat = false;
+                _pendingFrameworkRuntimeActivations.Enqueue(request);
+            }
+            else
+            {
+                _runtimeActivationRequests.Remove(request.Pair);
+            }
+        }
     }
 
     internal void ClearQueuedRuntimeActivations()
     {
-        while (_pendingFrameworkRuntimeActivations.TryDequeue(out _)) { }
-
-        _pendingFrameworkRuntimeActivationSet.Clear();
+        lock (_runtimeActivationLock)
+        {
+            _pendingFrameworkRuntimeActivations.Clear();
+            _runtimeActivationRequests.Clear();
+        }
     }
 
     private void CleanupIdlePairRuntime()

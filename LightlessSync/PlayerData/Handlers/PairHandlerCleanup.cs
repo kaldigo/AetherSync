@@ -26,6 +26,7 @@ internal sealed partial class PairHandler
 
         try
         {
+            await _visibleReplacement.StopAsync().ConfigureAwait(false);
             await WaitForTerminalMutationDrainAsync(quiescence, pauseTransition).ConfigureAwait(false);
         }
         catch

@@ -1084,7 +1084,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
                 new PenumbraTemporaryCollectionState(
                     penumbraCollection,
                     objectIndex.Value,
-                    AssignCollection: true,
+                    Assignment: PenumbraCollectionAssignment.Assign,
                     ModPaths: modPaths,
                     ManipulationData: manipData ?? string.Empty,
                     UpdateState: true),

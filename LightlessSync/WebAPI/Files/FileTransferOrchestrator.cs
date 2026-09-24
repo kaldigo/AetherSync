@@ -1,11 +1,13 @@
 using LightlessSync.API.Dto;
 using LightlessSync.API.Routes;
+using LightlessSync.API.Routing;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.Mediator;
 using LightlessSync.WebAPI.Files.Models;
 using LightlessSync.WebAPI.SignalR;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Diagnostics;
@@ -18,10 +20,31 @@ namespace LightlessSync.WebAPI.Files;
 
 internal sealed record FileTransferConnection(
     ApiConnectionSession Session,
-    Uri FilesCdnUri,
+    Uri AdvertisedFilesBaseUri,
     FileTransferCapabilitySnapshot Capabilities)
 {
     internal Guid Id { get; } = Guid.NewGuid();
+    internal Uri FilesServiceUri { get; } = Session.Route.ResolveFilesServiceBase(AdvertisedFilesBaseUri);
+
+    internal Uri ResolveServiceUri(Uri uri) => Session.Route.ResolveFileService(uri, AdvertisedFilesBaseUri);
+
+    internal static Uri ValidateDownloadUri(Uri uri)
+    {
+        if (!uri.IsAbsoluteUri || uri.UserInfo.Length != 0
+            || (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.Ordinal)
+                && !string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.Ordinal)))
+            throw new HttpRequestException("File download requires an absolute HTTP or HTTPS URL without user information");
+        return uri;
+    }
+
+    internal static Uri ResolveDownloadRedirect(Uri requestUri, Uri location)
+    {
+        Uri destination = ValidateDownloadUri(location.IsAbsoluteUri ? location : new Uri(requestUri, location));
+        if (string.Equals(requestUri.Scheme, Uri.UriSchemeHttps, StringComparison.Ordinal)
+            && !string.Equals(destination.Scheme, Uri.UriSchemeHttps, StringComparison.Ordinal))
+            throw new HttpRequestException("File download redirect cannot downgrade HTTPS");
+        return destination;
+    }
 }
 
 internal sealed record FileTransferCapabilitySnapshot(
@@ -62,6 +85,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     private readonly LightlessConfigService _lightlessConfig;
     private readonly List<FileTransfer> _forbiddenTransfers = [];
     private readonly Lock _forbiddenTransfersLock = new();
+    private string? _forbiddenServiceUri;
     private readonly TokenProvider _tokenProvider;
     private readonly ConcurrentDictionary<string, byte> _observedHttpProtocols = new(StringComparer.Ordinal);
 
@@ -77,7 +101,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
         LightlessMediator mediator,
         TokenProvider tokenProvider,
         ApiConnectionSessionSource connectionSessionSource,
-        HttpClient httpClient) : base(logger, mediator)
+        [FromKeyedServices(GatewayDirectory.HttpClientKey)] HttpClient httpClient) : base(logger, mediator)
     {
         _lightlessConfig = lightlessConfig;
         _tokenProvider = tokenProvider;
@@ -92,10 +116,8 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
         Mediator.Subscribe<DownloadReadyMessage>(this, msg => GetDownloadReadySignal(msg.RequestId).TrySetResult());
     }
 
-    /// <summary>
-    /// Files CDN Uri from server
-    /// </summary>
-    public Uri? FilesCdnUri => Volatile.Read(ref _connection)?.FilesCdnUri;
+    /// <summary> selected destination for file service requests </summary>
+    public Uri? FilesServiceUri => Volatile.Read(ref _connection)?.FilesServiceUri;
     private FileTransferCapabilitySnapshot CurrentCapabilities
         => Volatile.Read(ref _connection)?.Capabilities ?? FileTransferCapabilitySnapshot.Empty;
     public bool SupportsAscfUpload => CurrentCapabilities.SupportsAscfUpload;
@@ -121,7 +143,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// <summary>
     /// Is the FileTransferOrchestrator initialized
     /// </summary>
-    public bool IsInitialized => FilesCdnUri != null;
+    public bool IsInitialized => FilesServiceUri != null;
 
     internal FileTransferConnection GetConnection()
         => Volatile.Read(ref _connection)
@@ -139,7 +161,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
         return new Dictionary<string, object?>
         {
             ["isInitialized"] = IsInitialized,
-            ["filesCdnUri"] = FilesCdnUri?.ToString(),
+            ["filesServiceUri"] = FilesServiceUri?.ToString(),
             ["configuredParallelDownloads"] = ConfiguredParallelDownloads,
             ["currentlyUsedDownloadSlots"] = CurrentlyUsedDownloadSlots,
             ["downloadSlotMetrics"] = new
@@ -168,7 +190,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
         };
     }
 
-    public bool AddForbiddenTransfer(FileTransfer transfer)
+    internal bool AddForbiddenTransfer(FileTransfer transfer, FileTransferConnection connection)
     {
         if (string.IsNullOrWhiteSpace(transfer.Hash))
         {
@@ -177,6 +199,11 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
 
         lock (_forbiddenTransfersLock)
         {
+            if (!ReferenceEquals(connection, _connection))
+            {
+                return false;
+            }
+
             if (_forbiddenTransfers.Exists(f => string.Equals(f.Hash, transfer.Hash, StringComparison.OrdinalIgnoreCase)))
             {
                 return false;
@@ -327,6 +354,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// <param name="httpCompletionOption">Enum of HttpCollectionOption</param>
     /// <param name="connection">connection that owns the request</param>
     /// <param name="configure">optional request configuration</param>
+    /// <param name="allowRetry">false when the caller owns retries and download slots</param>
     /// <returns>HTTP response</returns>
     internal Task<HttpResponseMessage> SendRequestAsync(
         FileTransferConnection connection,
@@ -334,7 +362,8 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
         Uri uri,
         CancellationToken? ct = null,
         HttpCompletionOption httpCompletionOption = HttpCompletionOption.ResponseContentRead,
-        Action<HttpRequestMessage>? configure = null)
+        Action<HttpRequestMessage>? configure = null,
+        bool allowRetry = true)
         => SendRequestInternalAsync(
             () =>
             {
@@ -345,15 +374,21 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
             ct,
             httpCompletionOption,
             connection,
-            allowRetry: true);
+            allowRetry: allowRetry);
 
-    internal Task<HttpResponseMessage> SendUnauthenticatedRequestAsync(
+    internal Task<HttpResponseMessage> SendDownloadRequestAsync(
+        FileTransferConnection connection,
         HttpMethod method,
         Uri uri,
         CancellationToken? ct = null,
         HttpCompletionOption httpCompletionOption = HttpCompletionOption.ResponseContentRead,
-        Action<HttpRequestMessage>? configure = null)
-        => SendRequestInternalAsync(
+        Action<HttpRequestMessage>? configure = null,
+        bool allowRetry = true)
+    {
+        if (method != HttpMethod.Get && method != HttpMethod.Head)
+            throw new ArgumentException("Download requests must use GET or HEAD", nameof(method));
+
+        return SendRequestInternalAsync(
             () =>
             {
                 var requestMessage = new HttpRequestMessage(method, uri);
@@ -362,8 +397,10 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
             },
             ct,
             httpCompletionOption,
-            connection: null,
-            allowRetry: true);
+            connection,
+            allowRetry: allowRetry,
+            isDownload: true);
+    }
 
     /// <summary>
     /// Sends an HTTP request with JSON content serialization
@@ -410,33 +447,41 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// <param name="requestFactory">Request factory</param>
     /// <param name="ct">Cancellation Token</param>
     /// <param name="httpCompletionOption">response completion behavior</param>
-    /// <param name="connection">connection that owns the request, or null for an unauthenticated request</param>
+    /// <param name="connection">connection that owns the request and its network route</param>
     /// <param name="allowRetry">whether transient failures may be retried</param>
+    /// <param name="isDownload">whether to preserve the content destination and omit service credentials</param>
     /// <returns>HTTP response</returns>
     private async Task<HttpResponseMessage> SendRequestInternalAsync(
         Func<HttpRequestMessage> requestFactory,
-        CancellationToken? ct = null,
-        HttpCompletionOption httpCompletionOption = HttpCompletionOption.ResponseContentRead,
-        FileTransferConnection? connection = null,
-        bool allowRetry = true)
+        CancellationToken? ct,
+        HttpCompletionOption httpCompletionOption,
+        FileTransferConnection connection,
+        bool allowRetry,
+        bool isDownload = false)
     {
         const int maxAttempts = 2;
         var attempt = 0;
-        ApiConnectionSession? session = connection?.Session;
+        int redirects = 0;
+        Uri? redirectedUri = null;
+        ApiConnectionSession session = connection.Session;
 
         CancellationToken cancellationToken = ct ?? CancellationToken.None;
-        using CancellationTokenSource? requestCts = session is null
-            ? null
-            : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, session.Lifetime);
-        CancellationToken requestToken = requestCts?.Token ?? cancellationToken;
+        using CancellationTokenSource requestCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, session.Lifetime);
+        CancellationToken requestToken = requestCts.Token;
 
         while (true)
         {
-            if (connection is not null && !IsCurrentConnection(connection))
+            if (!IsCurrentConnection(connection))
                 throw new InvalidOperationException("The active file transfer connection changed");
 
             attempt++;
             using var requestMessage = requestFactory();
+            if (redirectedUri is not null)
+                requestMessage.RequestUri = redirectedUri;
+            if (requestMessage.RequestUri is { } requestUri)
+                requestMessage.RequestUri = isDownload
+                    ? FileTransferConnection.ValidateDownloadUri(requestUri)
+                    : connection.ResolveServiceUri(requestUri);
 
             // Manually set HTTP/3 here
             // as documented here: https://learn.microsoft.com/en-us/dotnet/api/system.net.http.httpclient.defaultrequestversion?view=net-10.0
@@ -444,12 +489,12 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
             requestMessage.Version = HttpVersion.Version30;
             requestMessage.VersionPolicy = HttpVersionPolicy.RequestVersionOrLower;
 
-            if (session is not null)
+            if (!isDownload)
             {
                 string token = await _tokenProvider
-                    .GetOrUpdateToken(session.Identifier, requestToken)
+                    .GetOrUpdateToken(session.Identifier, requestToken, session.Route)
                     .ConfigureAwait(false);
-                if (!IsCurrentConnection(connection!))
+                if (!IsCurrentConnection(connection))
                     throw new InvalidOperationException("The active file transfer connection changed");
 
                 requestMessage.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
@@ -460,11 +505,11 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
                 if (requestMessage.Content is JsonContent jsonContent)
                 {
                     var content = await jsonContent.ReadAsStringAsync().ConfigureAwait(false);
-                    Logger.LogDebug("Sending {method} to {uri} (Content: {content})", requestMessage.Method, requestMessage.RequestUri, content);
+                    Logger.LogDebug("Sending {method} to {uri} (Content: {content})", requestMessage.Method, requestMessage.RequestUri?.GetLeftPart(UriPartial.Path), content);
                 }
                 else
                 {
-                    Logger.LogDebug("Sending {method} to {uri}", requestMessage.Method, requestMessage.RequestUri);
+                    Logger.LogDebug("Sending {method} to {uri}", requestMessage.Method, requestMessage.RequestUri?.GetLeftPart(UriPartial.Path));
                 }
             }
 
@@ -474,29 +519,43 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
                 var response = await _httpClient
                     .SendAsync(requestMessage, httpCompletionOption, requestToken)
                     .ConfigureAwait(false);
-                if (connection is not null && !IsCurrentConnection(connection))
+                if (!IsCurrentConnection(connection))
                 {
                     response.Dispose();
                     throw new InvalidOperationException("The active file transfer connection changed");
                 }
 
                 RecordNegotiatedProtocol(requestMessage, response);
+                if (isDownload && response.Headers.Location is { } location
+                    && response.StatusCode is HttpStatusCode.MovedPermanently or HttpStatusCode.Redirect
+                        or HttpStatusCode.SeeOther or HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect)
+                {
+                    using (response)
+                    {
+                        if (++redirects > 5)
+                            throw new HttpRequestException("File download exceeded the redirect limit");
+                        redirectedUri = FileTransferConnection.ResolveDownloadRedirect(requestMessage.RequestUri!, location);
+                    }
+                    continue;
+                }
                 return response;
             }
             catch (TaskCanceledException)
             {
                 throw;
             }
-            catch (Exception ex) when (allowRetry && attempt < maxAttempts && IsTransientNetworkException(ex))
+            catch (Exception ex) when (allowRetry && attempt < maxAttempts
+                && (requestMessage.Method == HttpMethod.Get || requestMessage.Method == HttpMethod.Head)
+                && IsTransientNetworkException(ex))
             {
                 Logger.LogWarning(ex, "Transient error during SendRequestInternal for {uri}, retrying attempt {attempt}/{maxAttempts}",
-                    requestMessage.RequestUri, attempt, maxAttempts);
+                    requestMessage.RequestUri?.GetLeftPart(UriPartial.Path), attempt, maxAttempts);
 
                 await Task.Delay(TimeSpan.FromMilliseconds(200), requestToken).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
-                throw new HttpRequestException($"Error during SendRequestInternal for {requestMessage.RequestUri}", ex);
+                throw new HttpRequestException($"Error during SendRequestInternal for {requestMessage.RequestUri?.GetLeftPart(UriPartial.Path)}", ex);
             }
         }
     }
@@ -511,7 +570,17 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
             connection = new FileTransferConnection(session, fileServerAddress, capabilities);
         }
 
-        Volatile.Write(ref _connection, connection);
+        lock (_forbiddenTransfersLock)
+        {
+            if (connection is not null &&
+                !string.Equals(_forbiddenServiceUri, connection.Session.ServiceUri, StringComparison.Ordinal))
+            {
+                _forbiddenTransfers.Clear();
+                _forbiddenServiceUri = connection.Session.ServiceUri;
+            }
+
+            Volatile.Write(ref _connection, connection);
+        }
         _observedHttpProtocols.Clear();
         _downloadSlotMetrics.Reset();
     }
@@ -540,7 +609,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// </summary>
     /// <param name="ex">expection</param>
     /// <returns>Is transient network expection</returns>
-    private static bool IsTransientNetworkException(Exception ex)
+    internal static bool IsTransientNetworkException(Exception ex)
     {
         var current = ex;
         while (current != null)

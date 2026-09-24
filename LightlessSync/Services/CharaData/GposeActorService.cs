@@ -1,5 +1,5 @@
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
-using LightlessSync.Interop.Ipc;
+using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.CharaData.Models;
 using LightlessSync.Utils;
 using NativeObjectKind = FFXIVClientStructs.FFXIV.Client.Game.Object.ObjectKind;
@@ -10,12 +10,12 @@ namespace LightlessSync.Services.CharaData;
 internal sealed class GposeActorService
 {
     private readonly DalamudUtilService _dalamudUtil;
-    private readonly IpcCallerBrio _brio;
+    private readonly ActorObjectService _actors;
 
-    public GposeActorService(DalamudUtilService dalamudUtil, IpcCallerBrio brio)
+    public GposeActorService(DalamudUtilService dalamudUtil, ActorObjectService actors)
     {
         _dalamudUtil = dalamudUtil;
-        _brio = brio;
+        _actors = actors;
     }
 
     public Task<ActorIdentity?> GetTargetAsync()
@@ -37,26 +37,11 @@ internal sealed class GposeActorService
             return [];
 
         var actors = new List<ActorIdentity>();
-        var addresses = new HashSet<nint>();
-        var manager = GameObjectManager.Instance();
-        if (manager == null)
-            return actors;
-
-        var objects = manager->Objects.IndexSorted;
-        for (var i = GposeIndexUtils.GposePlayerIndexStart;
-             i < Math.Min(GposeIndexUtils.GposePlayerIndexEnd, objects.Length);
-             i++)
+        foreach (var descriptor in _actors.GposeDescriptors)
         {
-            AddActor(objects[i].Value, i, actors, addresses);
-        }
-
-        foreach (var address in _brio.GetActorAddresses())
-        {
-            if (!addresses.Contains(address)
-                && TryFindTableIndex((GameObject*)address, out var tableIndex))
-            {
-                AddActor(objects[tableIndex].Value, tableIndex, actors, addresses);
-            }
+            if (descriptor.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Pc
+                && _actors.TryGetLiveActor(descriptor, out var actor))
+                actors.Add(CreateIdentity(actor, descriptor));
         }
 
         actors.Sort(static (left, right) => left.TableIndex.CompareTo(right.TableIndex));
@@ -81,68 +66,49 @@ internal sealed class GposeActorService
         if (!_dalamudUtil.IsInGpose || string.IsNullOrEmpty(name))
             return null;
 
-        var manager = GameObjectManager.Instance();
-        if (manager == null)
-            return null;
-
-        var objects = manager->Objects.IndexSorted;
-        for (var i = GposeIndexUtils.GposePlayerIndexStart;
-             i < Math.Min(GposeIndexUtils.GposePlayerIndexEnd, objects.Length);
-             i++)
+        ActorIdentity? result = null;
+        foreach (var descriptor in _actors.GposeDescriptors)
         {
-            var actor = objects[i].Value;
-            if (actor != null
-                && actor->ObjectKind == NativeObjectKind.Pc
-                && string.Equals(actor->NameString ?? string.Empty, name, StringComparison.Ordinal))
+            // gpose tools can rename an actor without changing its lifetime
+            if (descriptor.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Pc
+                && _actors.TryGetLiveActor(descriptor, out var actor)
+                && string.Equals(actor->NameString ?? string.Empty, name, StringComparison.Ordinal)
+                && (result is null || descriptor.ObjectIndex < result.Value.TableIndex))
             {
-                return CreateIdentity(actor, i);
+                result = CreateIdentity(actor, descriptor);
             }
         }
 
-        return null;
+        return result;
     }
 
     private unsafe ActorIdentity? FindActor(nint address, int firstIndex)
     {
         _dalamudUtil.EnsureIsOnFramework();
-        var manager = GameObjectManager.Instance();
-        if (address == nint.Zero || manager == null)
+        if (!_actors.TryResolveDescriptorByAddressOnFrameworkThread(address, out var descriptor))
             return null;
 
-        var objects = manager->Objects.IndexSorted;
-        for (var i = firstIndex;
-             i < Math.Min(GposeIndexUtils.ClientObjectIndexEndExclusive, objects.Length);
-             i++)
-        {
-            var actor = objects[i].Value;
-            if ((nint)actor == address && actor->ObjectKind == NativeObjectKind.Pc)
-                return CreateIdentity(actor, i);
-        }
-
-        return null;
+        return _actors.TryGetLiveActor(descriptor, out var actor)
+            && actor->ObjectKind == NativeObjectKind.Pc
+            && actor->ObjectIndex >= firstIndex
+                ? CreateIdentity(actor, descriptor)
+                : null;
     }
 
     public unsafe nint ResolveAddress(ActorIdentity target)
     {
         _dalamudUtil.EnsureIsOnFramework();
-        var manager = GameObjectManager.Instance();
-        if (manager == null)
-            return nint.Zero;
-
-        var objects = manager->Objects.IndexSorted;
-        if ((uint)target.TableIndex >= (uint)objects.Length)
-            return nint.Zero;
-
-        var candidate = objects[target.TableIndex].Value;
-        if (candidate == null || candidate->ObjectKind != NativeObjectKind.Pc)
-            return nint.Zero;
-
-        var address = (nint)candidate;
-        return address == target.Address ? address : nint.Zero;
+        return _actors.TryGetLiveActor(target.Descriptor, out var actor)
+            && actor->ObjectKind == NativeObjectKind.Pc
+                ? (nint)actor : nint.Zero;
     }
 
     public unsafe bool SetTarget(ActorIdentity target)
     {
+        _dalamudUtil.EnsureIsOnFramework();
+        if (!_dalamudUtil.IsInGpose || !target.Descriptor.IsInGpose)
+            return false;
+
         var address = ResolveAddress(target);
         if (address == nint.Zero)
             return false;
@@ -151,57 +117,15 @@ internal sealed class GposeActorService
         return true;
     }
 
-    private static unsafe void AddActor(GameObject* actor, int tableIndex,
-        List<ActorIdentity> actors, HashSet<nint> addresses)
-    {
-        if (actor == null || actor->ObjectKind != NativeObjectKind.Pc)
-            return;
-
-        var address = (nint)actor;
-        if (addresses.Add(address))
-            actors.Add(CreateIdentity(actor, tableIndex));
-    }
-
-    private static unsafe bool TryCreateTarget(GameObject* actor, out ActorIdentity target)
+    private unsafe bool TryCreateTarget(GameObject* actor, out ActorIdentity target)
     {
         target = default;
-        var manager = GameObjectManager.Instance();
-        if (actor == null || manager == null)
+        if (FindActor((nint)actor, GposeIndexUtils.GposeCameraIndex) is not { } identity)
             return false;
-
-        if (!TryFindTableIndex(actor, out var tableIndex))
-            return false;
-
-        var candidate = manager->Objects.IndexSorted[tableIndex].Value;
-        if (candidate == null || candidate->ObjectKind != NativeObjectKind.Pc)
-            return false;
-
-        target = CreateIdentity(candidate, tableIndex);
+        target = identity;
         return true;
     }
 
-    private static unsafe ActorIdentity CreateIdentity(GameObject* actor, int tableIndex)
-        => new(tableIndex, (nint)actor, actor->NameString ?? string.Empty);
-
-    private static unsafe bool TryFindTableIndex(GameObject* actor, out int tableIndex)
-    {
-        tableIndex = -1;
-        var manager = GameObjectManager.Instance();
-        if (actor == null || manager == null)
-            return false;
-
-        var objects = manager->Objects.IndexSorted;
-        for (var i = GposeIndexUtils.GposeCameraIndex;
-             i < Math.Min(GposeIndexUtils.ClientObjectIndexEndExclusive, objects.Length);
-             i++)
-        {
-            if (objects[i].Value != actor)
-                continue;
-
-            tableIndex = i;
-            return true;
-        }
-
-        return false;
-    }
+    private static unsafe ActorIdentity CreateIdentity(GameObject* actor, ActorObjectService.ActorDescriptor descriptor)
+        => new(descriptor, actor->NameString ?? string.Empty);
 }

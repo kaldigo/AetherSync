@@ -1073,53 +1073,15 @@ public sealed class OptimizationSettingsPanel : IDisposable
 
     private void DrawTextureDownscaleCounters()
     {
-        HashSet<Pair> trackedPairs = new();
-
-        var snapshot = _pairUiService.GetSnapshot();
-
-        foreach (var pair in snapshot.DirectPairs)
-        {
-            trackedPairs.Add(pair);
-        }
-
-        foreach (var group in snapshot.GroupPairs.Values)
-        {
-            foreach (var pair in group)
-            {
-                trackedPairs.Add(pair);
-            }
-        }
-
-        long totalOriginalBytes = 0;
-        long totalEffectiveBytes = 0;
-        var hasData = false;
-
-        foreach (var pair in trackedPairs)
-        {
-            if (!pair.IsVisible)
-                continue;
-
-            var original = pair.LastAppliedApproximateVRAMBytes;
-            var effective = pair.LastAppliedApproximateEffectiveVRAMBytes;
-
-            if (original >= 0)
-            {
-                hasData = true;
-                totalOriginalBytes += original;
-            }
-
-            if (effective >= 0)
-            {
-                hasData = true;
-                totalEffectiveBytes += effective;
-            }
-        }
-
-        if (!hasData)
+        PairPerformanceTotals totals = _pairUiService.GetPerformanceTotals();
+        if (!totals.HasVramData)
         {
             ImGui.TextDisabled("VRAM usage has not been calculated yet.");
             return;
         }
+
+        long totalOriginalBytes = totals.OriginalVramBytes;
+        long totalEffectiveBytes = totals.EffectiveVramBytes;
 
         var savedBytes = Math.Max(0L, totalOriginalBytes - totalEffectiveBytes);
         var originalText = UiSharedService.ByteToString(totalOriginalBytes, addSuffix: true);
@@ -1141,70 +1103,29 @@ public sealed class OptimizationSettingsPanel : IDisposable
 
     private void DrawTriangleDecimationCounters()
     {
-        HashSet<Pair> trackedPairs = new();
-
-        var snapshot = _pairUiService.GetSnapshot();
-
-        foreach (var pair in snapshot.DirectPairs)
+        PairTriangleTotals totals = _pairUiService.GetPerformanceTotals().Triangles;
+        if (totals.Metrics is not { } triangles)
         {
-            trackedPairs.Add(pair);
-        }
-
-        foreach (var group in snapshot.GroupPairs.Values)
-        {
-            foreach (var pair in group)
-            {
-                trackedPairs.Add(pair);
-            }
-        }
-
-        long totalOriginalTris = 0;
-        long totalEffectiveTris = 0;
-        var hasData = false;
-
-        foreach (var pair in trackedPairs)
-        {
-            if (!pair.IsVisible)
-                continue;
-
-            var original = pair.LastAppliedDataTris;
-            var effective = pair.LastAppliedApproximateEffectiveTris;
-
-            if (original >= 0)
-            {
-                hasData = true;
-                totalOriginalTris += original;
-            }
-
-            if (effective >= 0)
-            {
-                hasData = true;
-                totalEffectiveTris += effective;
-            }
-        }
-
-        if (!hasData)
-        {
-            ImGui.TextDisabled("Triangle usage has not been calculated yet.");
+            ImGui.TextDisabled("Active triangle count is not available yet.");
             return;
         }
 
-        var savedTris = Math.Max(0L, totalOriginalTris - totalEffectiveTris);
-        var originalText = UiPerformanceText.FormatTriangleCount(totalOriginalTris, includeSuffix: true);
-        var effectiveText = UiPerformanceText.FormatTriangleCount(totalEffectiveTris, includeSuffix: true);
-        var savedText = UiPerformanceText.FormatTriangleCount(savedTris, includeSuffix: true);
-
-        ImGui.TextUnformatted($"Total triangle usage (original): {originalText}");
-        ImGui.TextUnformatted($"Total triangle usage (effective): {effectiveText}");
-
-        if (savedTris > 0)
+        ImGui.TextUnformatted($"Active mod triangles: {UiPerformanceText.FormatTriangleCount(triangles.Active, includeSuffix: true)}");
+        if (triangles.Saved is { } saved)
         {
-            UiSharedService.ColorText($"Triangles saved by decimation: {savedText}", UIColors.Get("LightlessGreen"));
+            string text = $"Triangles saved by decimation: {UiPerformanceText.FormatTriangleCount(saved, includeSuffix: true)}";
+            if (saved > 0)
+                UiSharedService.ColorText(text, UIColors.Get("LightlessGreen"));
+            else
+                ImGui.TextUnformatted(text);
         }
         else
         {
-            ImGui.TextUnformatted($"Triangles saved by decimation: {savedText}");
+            ImGui.TextDisabled("Decimation savings are currently unavailable.");
         }
+
+        if (totals.PendingPairs > 0)
+            ImGui.TextDisabled($"Pending pairs: {totals.PendingPairs}");
     }
 
 }

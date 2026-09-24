@@ -293,7 +293,6 @@ public sealed class LightFinderSyncshellCardRenderer
         suppressRowClick = true;
         UiSharedService.DrawLightlessTooltip(
             () => DrawTagTooltip(card.Tags, palette.Accent, scale),
-            palette.Accent,
             unscaledFixedWidth: 300f);
     }
 

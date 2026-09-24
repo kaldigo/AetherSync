@@ -105,7 +105,8 @@ public class RedrawManager(
 
         try
         {
-            using var actionCts = CancellationTokenSource.CreateLinkedTokenSource(token, _disposalCts.Token);
+            var disposalToken = _disposalCts.Token;
+            using var actionCts = CancellationTokenSource.CreateLinkedTokenSource(token, disposalToken);
             actionCts.CancelAfter(TimeSpan.FromSeconds(15));
 
             var operationResult = PenumbraRedrawOperationResult.Failed;
@@ -135,9 +136,9 @@ public class RedrawManager(
             }
 
             if (operationResult == PenumbraRedrawOperationResult.Applied
-                && !_disposalCts.Token.IsCancellationRequested)
+                && !disposalToken.IsCancellationRequested)
             {
-                using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(token, _disposalCts.Token);
+                using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(token, disposalToken);
                 bool drawCompleted;
                 using (OperationTimingProfile.MeasureCurrent("redraw.post_wait"))
                 {
@@ -155,9 +156,11 @@ public class RedrawManager(
                 {
                     waitCts.Token.ThrowIfCancellationRequested();
                     logger.LogDebug("[{applicationId}] Redraw draw wait did not complete for {handler}", applicationId, handler);
+                    return PenumbraRedrawOperationResult.Failed;
                 }
             }
 
+            disposalToken.ThrowIfCancellationRequested();
             token.ThrowIfCancellationRequested();
             return operationResult;
         }

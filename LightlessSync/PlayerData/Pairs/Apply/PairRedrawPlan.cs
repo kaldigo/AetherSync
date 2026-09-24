@@ -29,14 +29,16 @@ namespace LightlessSync.PlayerData.Pairs
         }
 
         public static PairRedrawPlan Create(CharacterSyncSnapshot acknowledged, CharacterSyncSnapshot desired,
-            PairApplyChangeSet changeSet)
+            PairApplyChangeSet changeSet, PairChangeType unsettledTypes)
         {
             List<PairPlannedRedraw> entries = [];
             foreach (var (objectKind, changes) in changeSet)
             {
                 if (changes.Has(PairChangeType.ModdedPaths))
                 {
-                    var decision = ResolveModRedrawDecision(acknowledged, desired, objectKind);
+                    var decision = unsettledTypes.Has(PairChangeType.ModdedPaths)
+                        ? PairRedrawDecision.HardRedraw
+                        : ResolveModRedrawDecision(acknowledged, desired, objectKind);
                     if (decision != PairRedrawDecision.None)
                     {
                         entries.Add(new PairPlannedRedraw(objectKind, changes, PairChangeType.ModdedPaths, decision));

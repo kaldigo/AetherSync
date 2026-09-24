@@ -28,9 +28,7 @@ public partial class CompactUi
         var showOfflineInCustomFolders = config.ShowOfflineInCustomFolders;
         var sortKey = CreateAlphabeticalSortKey();
         var options = new PairUiEntryBuildOptions(
-            _playerPerformanceConfig.Current.ShowPerformanceIndicator || UsesPerformanceMetricSort(config.VisiblePairSortMode),
-            config.ShowRecentSoundActivityInPairList,
-            _playerPerformanceConfig.Current.ShowPerformanceIndicator);
+            config.ShowRecentSoundActivityInPairList);
 
         var allEntries = _pairUiEntryFactory.GetEntries(pairSnapshot, options);
 
@@ -254,12 +252,6 @@ public partial class CompactUi
         return taggedGroupIds;
     }
 
-    private static bool UsesPerformanceMetricSort(VisiblePairSortMode sortMode)
-        => sortMode is VisiblePairSortMode.VramUsage
-            or VisiblePairSortMode.EffectiveVramUsage
-            or VisiblePairSortMode.TriangleCount
-            or VisiblePairSortMode.EffectiveTriangleCount;
-
     #endregion
 
     #region Filtering & Sorting
@@ -361,16 +353,13 @@ public partial class CompactUi
         return sortMode switch
         {
             VisiblePairSortMode.VramUsage =>
-                SortVisibleByStatus(entryList, e => SortByMetric(e, x => x.GetVramBytes(preferEffective: false), sortKey)),
+                SortVisibleByStatus(entryList, e => SortByMetric(e, x => _pairUiEntryFactory.GetPerformance(x).State.GetVramBytes(preferEffective: false), sortKey)),
 
             VisiblePairSortMode.EffectiveVramUsage =>
-                SortVisibleByStatus(entryList, e => SortByMetric(e, x => x.GetVramBytes(preferEffective: true), sortKey)),
+                SortVisibleByStatus(entryList, e => SortByMetric(e, x => _pairUiEntryFactory.GetPerformance(x).State.GetVramBytes(preferEffective: true), sortKey)),
 
             VisiblePairSortMode.TriangleCount =>
-                SortVisibleByStatus(entryList, e => SortByMetric(e, x => x.GetTriangleCount(preferEffective: false), sortKey)),
-
-            VisiblePairSortMode.EffectiveTriangleCount =>
-                SortVisibleByStatus(entryList, e => SortByMetric(e, x => x.GetTriangleCount(preferEffective: true), sortKey)),
+                SortVisibleByStatus(entryList, e => SortByMetric(e, x => _pairUiEntryFactory.GetPerformance(x).State.Triangles?.Active ?? -1, sortKey)),
 
             VisiblePairSortMode.Alphabetical =>
                 SortVisibleByStatus(entryList, e => SortAlphabetically(e, descending: false, sortKey)),

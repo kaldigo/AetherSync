@@ -11,6 +11,5 @@ public enum VisiblePairSortMode
     EffectiveVramUsage = 3,
     TriangleCount = 4,
     PreferredDirectPairs = 5,
-    EffectiveTriangleCount = 6,
     RecentSoundActivity = 7,
 }

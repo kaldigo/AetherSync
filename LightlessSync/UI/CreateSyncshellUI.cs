@@ -261,7 +261,7 @@ public class CreateSyncshellUI : WindowMediatorSubscriberBase
                 {
                     ImGui.SetClipboardText(group.Password);
                 }
-                if (ImGui.IsItemHovered()) ImGui.SetTooltip("Copy Password");
+                if (ImGui.IsItemHovered()) UiSharedService.DrawLightlessTooltipText("Copy Password");
             }
         }
 
