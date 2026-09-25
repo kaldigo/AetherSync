@@ -540,99 +540,45 @@ public sealed class TopTabMenu : IDisposable
             return;
         }
 
-        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(10f * scale, 10f * scale)))
-        using (ImRaii.PushStyle(ImGuiStyleVar.WindowRounding, 10f * scale))
-        using (ImRaii.PushStyle(ImGuiStyleVar.PopupRounding, 10f * scale))
-        using (ImRaii.PushColor(ImGuiCol.Border, UIColors.Get("LightlessPurple").WithAlpha(0.45f)))
-        {
-            if (!ImGui.BeginPopup(CompactSidebarPopupId))
-            {
-                TabSelection = SelectedTab.None;
-                return;
-            }
-
-            var availableWidth = UiSharedService.GetWindowContentRegionWidth();
-            var spacingX = ImGui.GetStyle().ItemSpacing.X;
-
-            switch (TabSelection)
-            {
-                case SelectedTab.UserConfig:
-                    DrawSidebarPopupHeader(FontAwesomeIcon.UserCog, "Your User Menu");
-                    DrawUserConfig(availableWidth, spacingX);
-                    break;
-
-            }
-
-            ImGui.EndPopup();
-        }
+        if (!PopupRenderer.Draw(CompactSidebarPopupId, FontAwesomeIcon.UserCog, "Your User Menu", DrawUserPopup))
+            TabSelection = SelectedTab.None;
     }
 
     private float GetSidebarPopupWindowWidth(SelectedTab tab)
     {
         var scale = ImGuiHelpers.GlobalScale;
-        var popupPaddingX = 10f * scale;
         if (tab is SelectedTab.Syncshell or SelectedTab.Individual)
             return MathF.Max(350f * scale, ImGui.CalcTextSize("Animations").X * 4f + 66f * scale);
 
-        var minWindowWidth = 270f * scale;
-        var maxWindowWidth = 520f * scale;
-        var contentWidth = MathF.Max(
-            minWindowWidth - (popupPaddingX * 2f),
-            GetSidebarPopupContentWidth(tab));
-
-        return Math.Clamp(contentWidth + (popupPaddingX * 2f), minWindowWidth, maxWindowWidth);
+        return MathF.Max(270f * scale, ImGui.CalcTextSize("Edit Lightless Profile").X
+            + ImGui.GetTextLineHeight() + 40f * scale);
     }
 
-    private float GetSidebarPopupContentWidth(SelectedTab tab)
+    private void DrawUserPopup()
     {
-        var scale = ImGuiHelpers.GlobalScale;
-        var spacingX = ImGui.GetStyle().ItemSpacing.X;
-
-        return tab switch
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.UserCircle, "Edit Lightless Profile"))
         {
-            SelectedTab.Syncshell => GetTwoColumnPopupRowWidth(
-                spacingX,
-                (FontAwesomeIcon.Plus, "Create new Syncshell"),
-                (FontAwesomeIcon.Users, "Join existing Syncshell")),
-            SelectedTab.UserConfig => MathF.Max(
-                GetTwoColumnPopupRowWidth(
-                    spacingX,
-                    (FontAwesomeIcon.UserCircle, "Edit Lightless Profile"),
-                    (FontAwesomeIcon.PersonCircleQuestion, "Chara Data Analysis")),
-                GetPopupButtonWidth(FontAwesomeIcon.Running, "Character Data Hub")),
-            SelectedTab.Individual => MathF.Max(
-                330f * scale,
-                GetPopupButtonWidth(FontAwesomeIcon.UserPlus, "Add") + spacingX + (190f * scale)),
-            _ => 270f * scale
-        };
-    }
-
-    private float GetTwoColumnPopupRowWidth(
-        float spacingX,
-        (FontAwesomeIcon Icon, string Label) left,
-        (FontAwesomeIcon Icon, string Label) right)
-    {
-        var columnWidth = MathF.Max(
-            GetPopupButtonWidth(left.Icon, left.Label),
-            GetPopupButtonWidth(right.Icon, right.Label));
-        return (columnWidth * 2f) + spacingX;
-    }
-
-    private float GetPopupButtonWidth(FontAwesomeIcon icon, string label)
-        => _uiSharedService.GetIconTextButtonSize(icon, label) + (6f * ImGuiHelpers.GlobalScale);
-
-    private void DrawSidebarPopupHeader(FontAwesomeIcon icon, string title)
-    {
-        using (ImRaii.PushFont(UiBuilder.IconFont))
-        using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessPurpleActive")))
-        {
-            ImGui.TextUnformatted(icon.ToIconString());
+            _lightlessMediator.Publish(new UiToggleMessage(typeof(EditProfileUi)));
+            ImGui.CloseCurrentPopup();
         }
+        _uiSharedService.AttachLightlessTextTooltip("tt_usercfg_profile", ImGui.IsItemHovered(),
+            "Edit your Lightless Profile", delaySeconds: 0.10f);
 
-        ImGui.SameLine(0f, 8f * ImGuiHelpers.GlobalScale);
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted(title);
-        ImGui.Separator();
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.PersonCircleQuestion, "Chara Data Analysis"))
+        {
+            _lightlessMediator.Publish(new UiToggleMessage(typeof(DataAnalysisUi)));
+            ImGui.CloseCurrentPopup();
+        }
+        _uiSharedService.AttachLightlessTextTooltip("tt_usercfg_analysis", ImGui.IsItemHovered(),
+            "View and analyze your generated character data", delaySeconds: 0.10f);
+
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.Running, "Character Data Hub"))
+        {
+            _lightlessMediator.Publish(new UiToggleMessage(typeof(CharaDataHubUi)));
+            ImGui.CloseCurrentPopup();
+        }
+        _uiSharedService.AttachLightlessTextTooltip("tt_usercfg_hub", ImGui.IsItemHovered(),
+            "Open the Character Data Hub", delaySeconds: 0.10f);
     }
 
     private void DrawSidebarPopupButton(
