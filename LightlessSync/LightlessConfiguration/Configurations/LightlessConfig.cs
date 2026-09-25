@@ -19,6 +19,8 @@ public class LightlessConfig : ILightlessConfiguration
     public bool ShowUidInDtrTooltip { get; set; } = true;
     public bool PreferNoteInDtrTooltip { get; set; } = false;
     public bool IsNameplateColorsEnabled { get; set; } = false;
+    public bool OverrideNameplateTextColor { get; set; } = true;
+    public bool OverrideNameplateOutlineColor { get; set; } = true;
     public DtrEntry.Colors NameplateColors { get; set; } = new(Foreground: 0xE69138u, Glow: 0xFFBA47u);
     public Dictionary<string, string> CustomUIColors { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public bool UseColorsInDtr { get; set; } = true;

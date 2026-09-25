@@ -2277,8 +2277,18 @@ public sealed partial class GeneralSettingsTab
         using (ImRaii.Disabled(!nameColorsEnabled))
         {
             ImGui.SetCursorPosX(layout.ContentStartX);
-            if (InputDtrColors("Name color", ref nameColors))
+            var textOverride = _ctx.ConfigService.Current.OverrideNameplateTextColor;
+            var outlineOverride = _ctx.ConfigService.Current.OverrideNameplateOutlineColor;
+            var foreground = nameColors.Foreground;
+            var outline = nameColors.Glow;
+            var changed = DrawNameplateColorOverride("Custom text color", ref textOverride, ref foreground);
+            ImGui.SetCursorPosX(layout.ContentStartX);
+            changed |= DrawNameplateColorOverride("Custom outline color", ref outlineOverride, ref outline);
+            if (changed)
             {
+                nameColors = new(foreground, outline);
+                _ctx.ConfigService.Current.OverrideNameplateTextColor = textOverride;
+                _ctx.ConfigService.Current.OverrideNameplateOutlineColor = outlineOverride;
                 _ctx.ConfigService.Current.NameplateColors = nameColors;
                 _ctx.ConfigService.Save();
                 _ctx.NameplateService.RequestRedraw();
@@ -2429,6 +2439,22 @@ public sealed partial class GeneralSettingsTab
         if (changed)
             colors = new(Vector3ToPackedColor(foregroundColor), Vector3ToPackedColor(glowColor));
 
+        return changed;
+    }
+
+    private static bool DrawNameplateColorOverride(string label, ref bool enabled, ref uint packedColor)
+    {
+        using var id = ImRaii.PushId(label);
+        var changed = ImGui.Checkbox(label, ref enabled);
+        UiSharedService.AttachToolTip("Off: keep the game's color. On: use the selected color.");
+        ImGui.SameLine();
+        using var disabled = ImRaii.Disabled(!enabled);
+        var color = PackedColorToVector3(packedColor);
+        if (ImGui.ColorEdit3("##color", ref color, ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.NoLabel))
+        {
+            packedColor = Vector3ToPackedColor(color);
+            changed = true;
+        }
         return changed;
     }
 
@@ -2640,18 +2666,6 @@ public sealed partial class GeneralSettingsTab
         }
 
         return pressed && !disabled;
-    }
-
-    private static bool InputDtrColors(string label, ref DtrEntry.Colors colors)
-    {
-        using var id = ImRaii.PushId(label);
-        var innerSpacing = ImGui.GetStyle().ItemInnerSpacing.X;
-        var ret = DrawDtrColorEditors(ref colors);
-
-        ImGui.SameLine(0.0f, innerSpacing);
-        ImGui.TextUnformatted(label);
-
-        return ret;
     }
 
     private static DtrEntry.Colors SwapColorChannels(DtrEntry.Colors colors)

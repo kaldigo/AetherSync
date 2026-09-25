@@ -1,6 +1,5 @@
 using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
-using Dalamud.Utility.Signatures;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Component.GUI;
@@ -10,14 +9,10 @@ namespace LightlessSync.Services;
 
 public unsafe sealed class NameplateUpdateHookService : IDisposable
 {
-    private delegate int UpdateNameplateDelegate(RaptureAtkModule* raptureAtkModule, RaptureAtkModule.NamePlateInfo* namePlateInfo,
-        NumberArrayData* numArray, StringArrayData* stringArray, BattleChara* battleChara, int numArrayIndex, int stringArrayIndex);
     public delegate void NameplateUpdatedHandler(RaptureAtkModule* raptureAtkModule, RaptureAtkModule.NamePlateInfo* namePlateInfo,
         NumberArrayData* numArray, StringArrayData* stringArray, BattleChara* battleChara, int numArrayIndex, int stringArrayIndex);
 
-    // Glyceri, Thanks :bow:
-    [Signature("40 53 55 57 41 56 48 81 EC ?? ?? ?? ?? 48 8B 84 24", DetourName = nameof(UpdateNameplateDetour))]
-    private readonly Hook<UpdateNameplateDelegate>? _nameplateHook = null;
+    private readonly Hook<RaptureAtkModule.Delegates.UpdateBattleCharaNameplates> _nameplateHook;
 
     private readonly ILogger<NameplateUpdateHookService> _logger;
 
@@ -25,8 +20,9 @@ public unsafe sealed class NameplateUpdateHookService : IDisposable
     {
         _logger = logger;
 
-        interop.InitializeFromAttributes(this);
-        _nameplateHook?.Enable();
+        _nameplateHook = interop.HookFromAddress<RaptureAtkModule.Delegates.UpdateBattleCharaNameplates>(
+            (nint)RaptureAtkModule.MemberFunctionPointers.UpdateBattleCharaNameplates, UpdateNameplateDetour);
+        _nameplateHook.Enable();
     }
 
     public event NameplateUpdatedHandler? NameplateUpdated;
@@ -47,7 +43,8 @@ public unsafe sealed class NameplateUpdateHookService : IDisposable
             _logger.LogError(e, "Error in NameplateUpdateHookService UpdateNameplateDetour");
         }
 
-        return _nameplateHook!.Original(raptureAtkModule, namePlateInfo, numArray, stringArray, battleChara, numArrayIndex, stringArrayIndex);
+        return _nameplateHook.Original(raptureAtkModule, namePlateInfo, numArray, stringArray, battleChara,
+            numArrayIndex, stringArrayIndex);
     }
 
     public void Dispose()

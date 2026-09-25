@@ -1,247 +1,334 @@
-using Dalamud.Game.NativeWrapper;
 using Dalamud.Game.Text.SeStringHandling;
+using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
 using Dalamud.Utility;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
-using FFXIVClientStructs.FFXIV.Client.Game.Object;
 using FFXIVClientStructs.FFXIV.Client.UI;
+using FFXIVClientStructs.FFXIV.Client.UI.Arrays;
 using FFXIVClientStructs.FFXIV.Component.GUI;
+using InteropGenerator.Runtime;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Services;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Numerics;
-using static LightlessSync.UI.DtrEntry;
 using LSeStringBuilder = Lumina.Text.SeStringBuilder;
-using ClientObjectKind = FFXIVClientStructs.FFXIV.Client.Game.Object.ObjectKind;
 
 namespace LightlessSync.Services;
 
-/// <summary>
-/// NameplateService is used for coloring our nameplates based on the settings of the user.
-/// </summary>
-public unsafe class NameplateService : DisposableMediatorSubscriberBase
+/// <summary> applies paired player nameplate colors </summary>
+public sealed unsafe class NameplateService : DisposableMediatorSubscriberBase
 {
-    private readonly ILogger<NameplateService> _logger;
     private readonly LightlessConfigService _configService;
-    private readonly IClientState _clientState;
-    private readonly IGameGui _gameGui;
-    private readonly PairUiService _pairUiService;
-    private readonly ActorObjectService _actors;
-    private readonly NameplateUpdateHookService _nameplateUpdateHookService;
+    private readonly IClientState           _clientState;
+    private readonly IGameInteropProvider   _interop;
+    private readonly IGameGui               _gameGui;
+    private readonly IFramework             _framework;
+    private readonly PairUiService          _pairs;
+    private readonly ActorObjectService     _actors;
 
-    public NameplateService(ILogger<NameplateService> logger,
-        LightlessConfigService configService,
-        IClientState clientState,
-        IGameGui gameGui,
-        LightlessMediator lightlessMediator,
-        PairUiService pairUiService,
-        NameplateUpdateHookService nameplateUpdateHookService,
-        ActorObjectService actors) : base(logger, lightlessMediator)
+    private readonly HashSet<string> _visibleHashes = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _nextVisibleHashes = new(StringComparer.Ordinal);
+    private readonly NameplateColorEntry?[] _entries = new NameplateColorEntry[50];
+    private Hook<AtkUnitBase.Delegates.OnRequestedUpdate>? _renderHook;
+    private Settings _settings;
+    private bool _rendering;
+    private bool _disposing;
+    private bool _hasStyledNames;
+    private int _pairVersion = -1;
+    private int _redrawRequested;
+    private uint? _textColor;
+    private uint? _outlineColor;
+    private byte[] _colorOpen = [];
+    private byte[] _colorClose = [];
+
+    public NameplateService(ILogger<NameplateService> logger, LightlessConfigService configService,
+        IClientState clientState, IGameInteropProvider interop, IGameGui gameGui, IFramework framework,
+        LightlessMediator mediator, PairUiService pairs, ActorObjectService actors) : base(logger, mediator)
     {
-        _logger = logger;
         _configService = configService;
-        _clientState = clientState;
-        _gameGui = gameGui;
-        _pairUiService = pairUiService;
-        _actors = actors;
-        _nameplateUpdateHookService = nameplateUpdateHookService;
+        _clientState   = clientState;
+        _interop       = interop;
+        _gameGui       = gameGui;
+        _framework     = framework;
+        _pairs         = pairs;
+        _actors        = actors;
 
-        _nameplateUpdateHookService.NameplateUpdated += OnNameplateUpdated;
-        Refresh();
-
-        Mediator.Subscribe<VisibilityChange>(this, (_) => Refresh());
+        _framework.Update += OnFrameworkUpdate;
+        Mediator.Subscribe<VisibilityChange>(this, _ => RequestRedraw());
+        RequestRedraw();
     }
 
-    /// <summary>
-    /// Nameplate update handler, triggered by the signature hook service.
-    /// </summary>
-    private void OnNameplateUpdated(RaptureAtkModule* raptureAtkModule, RaptureAtkModule.NamePlateInfo* namePlateInfo, NumberArrayData* numArray, StringArrayData* stringArray, BattleChara* battleChara, int numArrayIndex, int stringArrayIndex)
+    private bool TryGetLifetime(in NamePlateNumberArray.NamePlateObjectIntArrayData data,
+        in RaptureAtkModule.NamePlateInfo info, out ActorLifetimeHandle? lifetime)
     {
-        try
-        {
-            SetNameplate(namePlateInfo, battleChara);
-        }
-        catch (Exception e)
-        {
-            _logger.LogError(e, "Error in NameplateService OnNameplateUpdated");
-        }
+        lifetime = null;
+        if (_disposing || !_settings.Enabled || data.NamePlateKind != UIObjectKind.PlayerCharacter
+            || !_actors.TryGetTrackedPlayerByOwnerEntityId(data.EntityId, out var descriptor)
+            || !_actors.TryGetLiveActor(descriptor, out var actor)
+            || info.ObjectId.Id != descriptor.GameObjectId
+            || actor->ObjectKind != FFXIVClientStructs.FFXIV.Client.Game.Object.ObjectKind.Pc
+            || !_visibleHashes.Contains(descriptor.HashedContentId))
+            return false;
+        var character = (Character*)actor;
+        if (!AllowsRelationship(character->IsFriend, character->IsPartyMember,
+                _settings.OverrideFriend, _settings.OverrideParty))
+            return false;
+        lifetime = descriptor.Lifetime;
+        return lifetime != null;
     }
 
-    /// <summary>
-    /// Determine if the player should be colored based on conditions (isFriend, IsInParty)
-    /// </summary>
-    /// <param name="character">Player character that will be checked</param>
-    /// <param name="playerHash">Hashed content-id for the target player</param>
-    /// <param name="visibleUserHashes">All visible user hashes in the current snapshot</param>
-    /// <returns>Whether the player should be colored</returns>
-    private bool ShouldColorPlayer(Character* character, string playerHash, HashSet<string> visibleUserHashes)
+    internal static byte[] WrapName(ReadOnlySpan<byte> name, ReadOnlySpan<byte> open, ReadOnlySpan<byte> close)
     {
-        if (string.IsNullOrEmpty(playerHash) || !visibleUserHashes.Contains(playerHash))
+        var result = GC.AllocateArray<byte>(open.Length + name.Length + close.Length + 1, pinned: true);
+        open.CopyTo(result);
+        name.CopyTo(result.AsSpan(open.Length));
+        close.CopyTo(result.AsSpan(open.Length + name.Length));
+        return result;
+    }
+
+    private bool RefreshVisibleHashes()
+    {
+        var version = _pairs.PairStateVersion;
+        _nextVisibleHashes.Clear();
+        foreach (var pair in _pairs.GetSnapshot().PairsByUid.Values)
+        {
+            if (pair.IsVisible && !string.IsNullOrEmpty(pair.Ident))
+                _nextVisibleHashes.Add(pair.Ident);
+        }
+        _pairVersion = version;
+        if (_visibleHashes.SetEquals(_nextVisibleHashes))
             return false;
-
-        var isInParty = character->IsPartyMember;
-        var isFriend = character->IsFriend;
-
-        bool partyColorAllowed = _configService.Current.overridePartyColor && isInParty;
-        bool friendColorAllowed = _configService.Current.overrideFriendColor && isFriend;
-
-        if ((isInParty && !partyColorAllowed) || (isFriend && !friendColorAllowed))
-            return false;
-
+        _visibleHashes.Clear();
+        _visibleHashes.UnionWith(_nextVisibleHashes);
         return true;
     }
 
-    /// <summary>
-    /// Setting up the nameplate of the user to be colored
-    /// </summary>
-    /// <param name="namePlateInfo">Information given from the Signature to be updated</param>
-    /// <param name="battleChara">Character from FF</param>
-    private void SetNameplate(RaptureAtkModule.NamePlateInfo* namePlateInfo, BattleChara* battleChara)
+    internal static bool AllowsRelationship(bool isFriend, bool isParty, bool overrideFriend, bool overrideParty)
+        => (!isFriend || overrideFriend) && (!isParty || overrideParty);
+
+    internal static (SeString Open, SeString Close) CreateColorWrap(uint? text, uint? outline)
     {
-        if (!_configService.Current.IsNameplateColorsEnabled || _clientState.IsPvPExcludingDen)
-            return;
-        if (namePlateInfo == null || battleChara == null)
-            return;
-
-        var gameObject = (GameObject*)battleChara;
-        if (gameObject->ObjectKind != ClientObjectKind.Pc)
-            return;
-
-        var snapshot = _pairUiService.GetSnapshot();
-        var visibleUserHashes = snapshot.PairsByUid.Values
-                    .Where(u => u.IsVisible && !string.IsNullOrEmpty(u.Ident))
-                    .Select(u => u.Ident)
-                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-        if (!_actors.TryGetHashedCidFromAddressSnapshot((nint)battleChara, out var playerHash))
-            return;
-
-        //Check if player should be colored
-        if (!ShouldColorPlayer((Character*)battleChara, playerHash, visibleUserHashes))
-            return;
-
-        var originalName = gameObject->NameString ?? string.Empty;
-
-        //Check if not null of the name
-        if (string.IsNullOrEmpty(originalName))
-            return;
-
-        //Check if any characters/symbols are forbidden
-        if (HasForbiddenSeStringChars(originalName))
-            return;
-
-        //Swap color channels as we store them in BGR format as FF loves that
-        var cfgColors = SwapColorChannels(_configService.Current.NameplateColors);
-        var coloredName = WrapStringInColor(originalName, cfgColors.Glow, cfgColors.Foreground);
-
-        //Replace string of nameplate with our colored one
-        namePlateInfo->Name.SetString(coloredName.EncodeWithNullTerminator());
+        var open = new LSeStringBuilder();
+        var close = new LSeStringBuilder();
+        if (text is { } foreground)
+            open.PushColorRgba(ToColor(foreground));
+        if (outline is { } edge)
+            open.PushEdgeColorRgba(ToColor(edge));
+        if (outline.HasValue)
+            close.PopEdgeColor();
+        if (text.HasValue)
+            close.PopColor();
+        return (open.ToReadOnlySeString().ToDalamudString(), close.ToReadOnlySeString().ToDalamudString());
     }
 
-    /// <summary>
-    /// Converts Uint code to Vector4 as we store Colors in Uint in our config, needed for lumina
-    /// </summary>
-    /// <param name="rgb">Color code</param>
-    /// <returns>Vector4 Color</returns>
-    private static Vector4 RgbUintToVector4(uint rgb)
-    {
-        float r = ((rgb >> 16) & 0xFF) / 255f;
-        float g = ((rgb >> 8) & 0xFF) / 255f;
-        float b = (rgb & 0xFF) / 255f;
-        return new Vector4(r, g, b, 1f);
-    }
+    internal static Vector4 ToColor(uint packed)
+        => new((packed & 0xFF) / 255f, ((packed >> 8) & 0xFF) / 255f, ((packed >> 16) & 0xFF) / 255f, 1f);
 
-    /// <summary>
-    /// Checks if the string has any forbidden characters/symbols as the string builder wouldnt append.
-    /// </summary>
-    /// <param name="s">String that has to be checked</param>
-    /// <returns>Contains forbidden characters/symbols or not</returns>
-    private static bool HasForbiddenSeStringChars(string s)
-    {
-        if (string.IsNullOrEmpty(s))
-            return false;
+    public void RequestRedraw() => Interlocked.Exchange(ref _redrawRequested, 1);
 
-        foreach (var ch in s)
+    private void OnFrameworkUpdate(IFramework framework)
+    {
+        var config = _configService.Current;
+        var settings = new Settings(config.IsNameplateColorsEnabled && !_clientState.IsPvPExcludingDen
+                && (config.OverrideNameplateTextColor || config.OverrideNameplateOutlineColor),
+            config.OverrideNameplateTextColor ? config.NameplateColors.Foreground : null,
+            config.OverrideNameplateOutlineColor ? config.NameplateColors.Glow : null,
+            config.overrideFriendColor, config.overridePartyColor);
+        var changed = settings != _settings;
+        _settings = settings;
+        if (Interlocked.Exchange(ref _redrawRequested, 0) != 0 || _pairVersion != _pairs.PairStateVersion)
+            changed |= RefreshVisibleHashes();
+        if (!_settings.Enabled && !_hasStyledNames)
+            return;
+        if (_renderHook == null)
         {
-            if (ch == '\0' || ch == '\u0002')
-                return true;
+            var addon = _gameGui.GetAddonByName("NamePlate");
+            if (addon.IsNull)
+                return;
+            _renderHook = _interop.HookFromAddress<AtkUnitBase.Delegates.OnRequestedUpdate>(
+                (nint)((AtkUnitBase*)addon.Address)->VirtualTable->OnRequestedUpdate, RenderNames);
+            _renderHook.Enable();
+            changed = true;
         }
-
-        return false;
+        if (changed)
+            RequestNativeUpdate();
     }
 
-    /// <summary>
-    /// Wraps the given string with the given edge and text color.
-    /// </summary>
-    /// <param name="text">String that has to be wrapped</param>
-    /// <param name="edgeColor">Edge(border) color</param>
-    /// <param name="textColor">Text color</param>
-    /// <returns>Color wrapped SeString</returns>
-    public static SeString WrapStringInColor(string text, uint? edgeColor = null, uint? textColor = null)
+    private static void RequestNativeUpdate()
     {
-        if (string.IsNullOrEmpty(text))
-            return SeString.Empty;
-
-        var builder = new LSeStringBuilder();
-
-        if (textColor is uint tc)
-            builder.PushColorRgba(RgbUintToVector4(tc));
-
-        if (edgeColor is uint ec)
-            builder.PushEdgeColorRgba(RgbUintToVector4(ec));
-
-        builder.Append(text);
-
-        if (edgeColor != null)
-            builder.PopEdgeColor();
-
-        if (textColor != null)
-            builder.PopColor();
-
-        return builder.ToReadOnlySeString().ToDalamudString();
+        var stage = AtkStage.Instance();
+        var numbers = stage == null ? null : stage->GetNumberArrayData(NumberArrayType.NamePlate);
+        if (numbers != null && numbers->UpdateState == 0)
+            numbers->UpdateState = 1;
     }
 
-    /// <summary>
-    /// Request redraw of nameplates
-    /// </summary>
-    public void RequestRedraw()
+    private void RenderNames(AtkUnitBase* addon, NumberArrayData** numbers, StringArrayData** strings)
     {
-        Refresh();
-    }
-
-    /// <summary>
-    /// Toggles the refresh of the Nameplate addon
-    /// </summary>
-    protected void Refresh()
-    {
-        AtkUnitBasePtr namePlateAddon = _gameGui.GetAddonByName("NamePlate");
-
-        if (namePlateAddon.IsNull)
+        if (_rendering || (!_settings.Enabled && !_hasStyledNames))
         {
-            _logger.LogInformation("NamePlate addon is null, cannot refresh nameplates.");
+            _renderHook!.Original(addon, numbers, strings);
             return;
         }
-
-        var addonNamePlate = (AddonNamePlate*)namePlateAddon.Address;
-
-        if (addonNamePlate == null)
+        _rendering = true;
+        Span<NameplateStringScope.Change> originals = stackalloc NameplateStringScope.Change[50];
+        var names = strings == null ? null : strings[(int)StringArrayType.NamePlate];
+        var scope = new NameplateStringScope(names == null ? null : names->StringArray, originals);
+        try
         {
-            _logger.LogInformation("addonNamePlate addon is null, cannot refresh nameplates.");
-            return;
+            try
+            {
+                var numeric = numbers == null ? null : numbers[(int)NumberArrayType.NamePlate];
+                var module = RaptureAtkModule.Instance();
+                if (names != null && names->StringArray != null && names->Size >= 50
+                    && numeric != null && numeric->IntArray != null && numeric->Size >= 1056 && module != null)
+                    PrepareNames((NamePlateNumberArray*)numeric->IntArray, names, module, ref scope);
+            }
+            catch (Exception e)
+            {
+                Logger.LogError(e, "Could not prepare nameplate colors");
+            }
+            _renderHook!.Original(addon, numbers, strings);
         }
-            
-        addonNamePlate->DoFullUpdate = 1;
+        finally
+        {
+            scope.Dispose();
+            _rendering = false;
+        }
+    }
+
+    private void PrepareNames(NamePlateNumberArray* numbers, StringArrayData* names, RaptureAtkModule* module,
+        ref NameplateStringScope scope)
+    {
+        if (_textColor != _settings.Text || _outlineColor != _settings.Outline)
+        {
+            var wrap = CreateColorWrap(_settings.Text, _settings.Outline);
+            _colorOpen = wrap.Open.Encode();
+            _colorClose = wrap.Close.Encode();
+            _textColor = _settings.Text;
+            _outlineColor = _settings.Outline;
+        }
+        ulong seen = 0;
+        _hasStyledNames = false;
+        for (var i = 0; i < Math.Clamp(numbers->ActiveNamePlateCount, 0, 50); ++i)
+        {
+            ref var data = ref numbers->ObjectData[i];
+            var slot = data.NamePlateObjectIndex;
+            if ((uint)slot >= 50)
+                continue;
+            seen |= 1UL << slot;
+            var entry = _entries[slot];
+            if (!names->StringArray[i].HasValue
+                || !TryGetLifetime(in data, in module->NamePlateInfoEntries[slot], out var lifetime))
+            {
+                if (entry != null)
+                {
+                    data.UpdateFlags |= 1;
+                    _entries[slot] = null;
+                }
+                continue;
+            }
+            if (entry == null)
+            {
+                entry = new NameplateColorEntry();
+                _entries[slot] = entry;
+            }
+            if (entry.Update(lifetime!, names->StringArray[i].AsSpan(), _textColor, _outlineColor, _colorOpen, _colorClose))
+                data.UpdateFlags |= 1;
+            fixed (byte* styled = entry.Bytes)
+                scope.Replace(i, styled);
+            _hasStyledNames = true;
+        }
+        for (var i = 0; i < 50; ++i)
+        {
+            if ((seen & (1UL << i)) == 0)
+                _entries[i] = null;
+        }
     }
 
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
-            _nameplateUpdateHookService.NameplateUpdated -= OnNameplateUpdated;
+            _framework.Update -= OnFrameworkUpdate;
+            FrameworkThreadUtility.RunDuringShutdown(_framework, () =>
+            {
+                _disposing = true;
+                try
+                {
+                    if (_renderHook != null && _hasStyledNames && !FrameworkUnloadUtility.IsGameFrameworkExiting())
+                    {
+                        var addon = _gameGui.GetAddonByName("NamePlate");
+                        var stage = AtkStage.Instance();
+                        if (!addon.IsNull && stage != null)
+                            RenderNames((AtkUnitBase*)addon.Address, stage->GetNumberArrayData(), stage->GetStringArrayData());
+                    }
+                }
+                finally
+                {
+                    _renderHook?.Dispose();
+                    Array.Clear(_entries);
+                }
+            });
         }
-
         base.Dispose(disposing);
+    }
+
+    private readonly record struct Settings(bool Enabled, uint? Text, uint? Outline, bool OverrideFriend, bool OverrideParty);
+}
+
+internal unsafe ref struct NameplateStringScope(CStringPointer* names, Span<NameplateStringScope.Change> changes)
+{
+    private readonly CStringPointer* _names = names;
+    private readonly Span<Change> _changes = changes;
+    private ulong _replaced;
+
+    internal void Replace(int index, byte* value)
+    {
+        if ((_replaced & (1UL << index)) == 0)
+            _changes[index] = new Change((nint)_names[index].Value, (nint)value);
+        else
+            _changes[index] = _changes[index] with { Replacement = (nint)value };
+        _names[index] = value;
+        _replaced |= 1UL << index;
+    }
+
+    public void Dispose()
+    {
+        for (var i = 0; i < _changes.Length; ++i)
+        {
+            if ((_replaced & (1UL << i)) != 0 && (nint)_names[i].Value == _changes[i].Replacement)
+                _names[i] = (byte*)_changes[i].Original;
+        }
+        _replaced = 0;
+    }
+
+    internal readonly record struct Change(nint Original, nint Replacement);
+}
+
+internal sealed class NameplateColorEntry
+{
+    private ActorLifetimeHandle? _lifetime;
+    private uint? _text;
+    private uint? _outline;
+    private int _nameOffset;
+    private int _nameLength;
+    internal byte[] Bytes { get; private set; } = [];
+
+    internal bool Update(ActorLifetimeHandle lifetime, ReadOnlySpan<byte> name, uint? text, uint? outline,
+        ReadOnlySpan<byte> open, ReadOnlySpan<byte> close)
+    {
+        if (ReferenceEquals(_lifetime, lifetime) && _text == text && _outline == outline
+            && name.SequenceEqual(Bytes.AsSpan(_nameOffset, _nameLength)))
+            return false;
+        Bytes = NameplateService.WrapName(name, open, close);
+        _lifetime = lifetime;
+        _text = text;
+        _outline = outline;
+        _nameOffset = open.Length;
+        _nameLength = name.Length;
+        return true;
     }
 }
