@@ -53,8 +53,7 @@ namespace LightlessSync.PlayerData.Pairs
 
                 PublishTriangles(counts);
                 if (counts != null)
-                    _playerPerformanceService.CheckActiveTriangleUsageThresholds(this, counts.Active,
-                        _triangleSourceState!.TriangleWarningKey);
+                    _playerPerformanceService.CheckActiveTriangleUsageThresholds(this, counts.Active);
             }
         }
 

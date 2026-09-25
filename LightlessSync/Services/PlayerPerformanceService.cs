@@ -28,7 +28,7 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
     private readonly PlayerHeightThresholdService _playerHeightThresholdService;
     private readonly TextureDownscaleService _textureDownscaleService;
     private readonly ConcurrentDictionary<string, bool> _warnedForPlayers = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, (string ModelKey, long WarningLimit, bool WarningEnabled, bool Warn, bool Pause)> _activeTriangleThresholds = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (long WarningLimit, bool WarningEnabled, bool Warn, bool Pause)> _activeTriangleThresholds = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, PlayerHeightThresholdDiagnostic> _heightThresholdDiagnostics = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, long> _pendingHeightAutoPauseUntil = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, DateTime> _autoPauseGraceUntil = new(StringComparer.Ordinal);
@@ -541,8 +541,7 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         }
     }
 
-    internal void CheckActiveTriangleUsageThresholds(IPairPerformanceSubject pairHandler, long? activeTriangles,
-        string modelKey)
+    internal void CheckActiveTriangleUsageThresholds(IPairPerformanceSubject pairHandler, long? activeTriangles)
     {
         if (activeTriangles is not >= 0 || pairHandler.IsPaused)
             return;
@@ -560,9 +559,8 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
 
         _activeTriangleThresholds.TryGetValue(pairHandler.UserData.UID, out var previous);
         bool alreadyWarned = previous.Warn && previous.WarningLimit == warningLimit
-            && previous.WarningEnabled == warningEnabled
-            && string.Equals(previous.ModelKey, modelKey, StringComparison.Ordinal);
-        var next = (modelKey, warningLimit, warningEnabled, alreadyWarned || warn, pause);
+            && previous.WarningEnabled == warningEnabled;
+        var next = (warningLimit, warningEnabled, alreadyWarned || warn, pause);
         if (previous == next)
             return;
 
