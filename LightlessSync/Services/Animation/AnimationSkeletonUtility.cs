@@ -206,6 +206,17 @@ public static class AnimationSkeletonUtility
         return definition with { ResolvedPath = normalizedResolvedPath };
     }
 
+    internal static bool HasSameBoneLayout(SkeletonDefinition expected, SkeletonDefinition actual)
+    {
+        if (expected.BoneCount != actual.BoneCount || expected.IndexToBoneName.Count != actual.IndexToBoneName.Count)
+            return false;
+        foreach (var (index, name) in expected.IndexToBoneName)
+            if (!actual.IndexToBoneName.TryGetValue(index, out var actualName)
+             || !string.Equals(name, actualName, StringComparison.OrdinalIgnoreCase))
+                return false;
+        return true;
+    }
+
     public static void AddDefinitionToBucket(
         SkeletonDefinition definition,
         IDictionary<string, List<SkeletonDefinition>> definitionsByBucket)

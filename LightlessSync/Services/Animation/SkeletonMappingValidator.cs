@@ -54,7 +54,7 @@ internal static unsafe partial class SkeletonMappingValidator
         AnimationSamplingPath Path,
         int TransformCapacity,
         int FloatCapacity,
-        bool UsesSourcePrefix);
+        bool IsMirrored);
 
     private const int MaxNativeShortCount = short.MaxValue;
     private const int StackBoneMapLimit = 512;
@@ -115,11 +115,15 @@ internal static unsafe partial class SkeletonMappingValidator
             return false;
         }
 
+        var referenceBoneCount = boneCount;
+        if (mapper != null && !TryValidateTransformSkeleton(skeleton, out referenceBoneCount, out failure))
+            return false;
+
         var transformSampleCapacity = boneCount;
         if (!TryValidatePartitions(
                 binding,
-                transformSkeleton,
-                boneCount,
+                skeleton,
+                referenceBoneCount,
                 transformSampleCapacity,
                 out var partitions,
                 out failure))
@@ -139,7 +143,7 @@ internal static unsafe partial class SkeletonMappingValidator
                 outputCapacity: transformSampleCapacity,
                 mappedWriteCapacity: SkeletonMappingValidationUtility.GetTransformScratchWriteCapacity(transformSampleCapacity),
                 unmappedSampleCount: transformSampleCount,
-                referenceCount: boneCount,
+                referenceCount: referenceBoneCount,
                 useTrackMap: !partitions.IsPresent,
                 partitions: partitions,
                 trackKind: "transform",
@@ -164,14 +168,21 @@ internal static unsafe partial class SkeletonMappingValidator
             return false;
         }
 
+        if (!sampling.IsMirrored
+         && sampling.Path is AnimationSamplingPath.PredictiveReferencePose or AnimationSamplingPath.QuantizedPacked
+         && transformRequest > referenceBoneCount)
+        {
+            return Fail("packed animation reference transforms", -1, transformRequest, referenceBoneCount, out failure);
+        }
+
         if (sampling.Path == AnimationSamplingPath.PredictiveReferencePose)
         {
             var predictive = (PapHavokRuntimeService.HkaPredictiveCompressedAnimation*)sampledAnimation;
 
-            if (sampling.UsesSourcePrefix)
+            if (sampling.IsMirrored)
             {
                 if (!TryValidatePredictivePartialReferences(predictive->NumBones, predictive->NumFloatSlots,
-                        boneCount, floatSlotCount, out failure))
+                        referenceBoneCount, floatSlotCount, out failure))
                     return false;
 
                 transformRequest = predictive->NumBones;
@@ -184,7 +195,7 @@ internal static unsafe partial class SkeletonMappingValidator
                 return Fail("invalid predictive integer data", out failure);
 
             return TryValidatePredictiveRotationTable(indices, predictive->RotationIndicesOffset,
-                transformRequest, sampling.UsesSourcePrefix, out failure);
+                transformRequest, sampling.IsMirrored, out failure);
         }
 
         return sampling.Path != AnimationSamplingPath.QuantizedPacked
@@ -192,8 +203,8 @@ internal static unsafe partial class SkeletonMappingValidator
                 (NativeQuantizedAnimation*)sampledAnimation,
                 transformRequest,
                 floatRequest,
-                sampling.UsesSourcePrefix,
-                boneCount,
+                sampling.IsMirrored,
+                referenceBoneCount,
                 floatSlotCount,
                 out failure);
     }
@@ -274,8 +285,8 @@ internal static unsafe partial class SkeletonMappingValidator
         if (!SkeletonMappingValidationUtility.TryGetSamplingPath(animation->Type, out var path))
             return Fail("unsupported animation type", -1, (int)animation->Type, 0, out failure);
 
-        var usesSourcePrefix = path == AnimationSamplingPath.Mirrored;
-        if (usesSourcePrefix)
+        var isMirrored = path == AnimationSamplingPath.Mirrored;
+        if (isMirrored)
         {
             sampledAnimation = ((NativeMirroredAnimation*)animation)->Child;
             if (sampledAnimation == null
@@ -295,7 +306,7 @@ internal static unsafe partial class SkeletonMappingValidator
             path,
             sampledAnimation->NumberOfTransformTracks,
             sampledAnimation->NumberOfFloatTracks,
-            usesSourcePrefix);
+            isMirrored);
         return true;
     }
 

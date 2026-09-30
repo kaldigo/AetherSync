@@ -84,17 +84,15 @@ internal static unsafe partial class SkeletonMappingValidator
                 out failure);
         }
 
-        if (sampling.Path == AnimationSamplingPath.QuantizedPacked)
+        if (!sampling.IsMirrored
+         && sampling.Path is AnimationSamplingPath.QuantizedPacked or AnimationSamplingPath.PredictiveReferencePose)
         {
-            return TryValidateQuantizedSampling(
+            return TryValidatePackedSampling(
                 mappedDestinations,
                 weights,
                 outputCapacity,
-                mappedWriteCapacity,
-                unmappedSampleCount,
                 hasMap,
                 partitions,
-                sampling.UsesSourcePrefix,
                 trackKind,
                 out requestedSampleCount,
                 out failure);
@@ -116,41 +114,17 @@ internal static unsafe partial class SkeletonMappingValidator
             out failure);
     }
 
-    private static bool TryValidateQuantizedSampling(
+    private static bool TryValidatePackedSampling(
         ReadOnlySpan<short> mappedDestinations,
         ReadOnlySpan<byte> weights,
         int outputCapacity,
-        int mappedWriteCapacity,
-        int unmappedSampleCount,
         bool hasMap,
         PartitionSampling partitions,
-        bool usesSourcePrefix,
         string trackKind,
         out int requestedSampleCount,
         out SkeletonMappingValidationFailure failure)
     {
         requestedSampleCount = outputCapacity;
-        if (usesSourcePrefix)
-        {
-            requestedSampleCount = unmappedSampleCount;
-            if (hasMap
-             && !SkeletonMappingValidationUtility.TryGetMappedSourceSampleCount(
-                    mappedDestinations,
-                    weights,
-                    outputCapacity,
-                    mappedWriteCapacity,
-                    out requestedSampleCount,
-                    out var invalidIndex))
-            {
-                return Fail(
-                    $"{trackKind} mapped destination",
-                    invalidIndex,
-                    mappedDestinations[invalidIndex],
-                    mappedWriteCapacity,
-                    out failure);
-            }
-        }
-
         failure = default;
         if (weights.IsEmpty)
             return true;
@@ -227,7 +201,8 @@ internal static unsafe partial class SkeletonMappingValidator
             or AnimationSamplingPath.PredictiveReferencePose
                 ? referenceCount
                 : encodedTrackCount;
-        if (!SkeletonMappingValidationUtility.IsSourceSampleCountSafe(
+        if (samplingPath != AnimationSamplingPath.QuantizedPacked
+         && !SkeletonMappingValidationUtility.IsSourceSampleCountSafe(
                 requestedSampleCount,
                 availableSourceCount))
         {
@@ -274,6 +249,8 @@ internal static unsafe partial class SkeletonMappingValidator
             return Fail("invalid binding partition array", out failure);
         if (partitionIndices.Length == 0)
             return true;
+        if (partitionIndices.Length > MaxNativeShortCount)
+            return Fail("binding partition count", -1, partitionIndices.Length, MaxNativeShortCount, out failure);
         if (!TryGetSpan(skeleton->Partitions, out var partitions))
             return Fail("invalid skeleton partition array", out failure);
 

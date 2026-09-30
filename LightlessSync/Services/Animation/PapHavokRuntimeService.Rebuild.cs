@@ -439,18 +439,7 @@ internal sealed partial class PapHavokRuntimeService
                 return null;
             }
 
-            // Cache reference poses for dummy skeleton construction. Used in predictive/quantized anim decompression
-            if (skeleton->ReferencePose.Length > 0
-                && !string.IsNullOrWhiteSpace(identity)
-                && !TryGetCachedReferencePoses(identity, out _))
-            {
-                var poseCount = skeleton->ReferencePose.Length;
-                var poses = new hkQsTransformf[poseCount];
-                new ReadOnlySpan<hkQsTransformf>(skeleton->ReferencePose.Data, poseCount).CopyTo(poses);
-                StoreAccessCachedValue(_skeletonReferencePoseCache, identity, poses, MaxSkeletonReferencePoseCacheEntries);
-            }
-
-            return AnimationSkeletonUtility.CreateSkeletonDefinition(
+            var definition = AnimationSkeletonUtility.CreateSkeletonDefinition(
                 rawName,
                 bucketKey,
                 skeleton,
@@ -458,6 +447,15 @@ internal sealed partial class PapHavokRuntimeService
                 identity,
                 gamePath,
                 resolvedPath);
+            if (definition == null)
+            {
+                failureReason = "Havok skeleton had no usable bone layout";
+                return null;
+            }
+            if (!TryCacheSkeletonReferencePoses(definition.Identity, skeleton, out failureReason))
+                return null;
+
+            return definition;
         }
         catch (Exception ex)
         {
@@ -500,6 +498,93 @@ internal sealed partial class PapHavokRuntimeService
                && referencePoses.Length > 0;
     }
 
+    internal unsafe bool TryCacheSkeletonReferencePoses(string identity, hkaSkeleton* skeleton, out string failureReason)
+    {
+        failureReason = string.Empty;
+        if (skeleton == null
+         || !SkeletonMappingValidator.HasValidArrayShape(skeleton->Bones)
+         || skeleton->Bones.Length is <= 0 or > short.MaxValue
+         || !SkeletonMappingValidator.HasValidArrayShape(skeleton->ReferencePose)
+         || skeleton->ReferencePose.Length < skeleton->Bones.Length
+         || skeleton->ReferencePose.Length > short.MaxValue)
+        {
+            failureReason = "Skeleton reference pose array was invalid";
+            return false;
+        }
+
+        if (!TryGetCachedReferencePoses(identity, out _))
+        {
+            hkQsTransformf[] poses = new ReadOnlySpan<hkQsTransformf>(
+                skeleton->ReferencePose.Data, skeleton->ReferencePose.Length).ToArray();
+            StoreAccessCachedValue(_skeletonReferencePoseCache, identity, poses, MaxSkeletonReferencePoseCacheEntries);
+        }
+        return true;
+    }
+
+    internal static bool TryResolveSkeletonReferenceSource(SkeletonDefinition definition,
+        IReadOnlyCollection<AnimationSkeletonSourceFile> incomingFiles, out AnimationSkeletonSourceFile source)
+    {
+        source = null!;
+        if (AnimationSkeletonUtility.IsVanillaSkeletonIdentity(definition.Identity))
+        {
+            if (string.IsNullOrWhiteSpace(definition.GamePath)
+             || !string.Equals(AnimationSkeletonUtility.BuildVanillaSkeletonIdentity(definition.GamePath),
+                    definition.Identity, StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            source = new(definition.GamePath, string.Empty, null);
+            return true;
+        }
+
+        foreach (var candidate in incomingFiles)
+        {
+            if (!string.IsNullOrWhiteSpace(candidate.ResolvedPath)
+             && AnimationSkeletonUtility.TryBuildIncomingSkeletonIdentity(candidate, out var identity)
+             && string.Equals(identity, definition.Identity, StringComparison.OrdinalIgnoreCase))
+            {
+                source = candidate;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    internal bool TryGetSkeletonReferencePosesOnFrameworkThread(SkeletonDefinition definition,
+        IReadOnlyCollection<AnimationSkeletonSourceFile> incomingFiles, out hkQsTransformf[] poses, out string failureReason)
+    {
+        failureReason = string.Empty;
+        if (TryGetCachedReferencePoses(definition.Identity, out poses))
+            return true;
+
+        if (!TryResolveSkeletonReferenceSource(definition, incomingFiles, out var source))
+        {
+            failureReason = $"Reference pose source for skeleton '{definition.Identity}' was not available";
+            return false;
+        }
+
+        var read = AnimationSkeletonUtility.IsVanillaSkeletonIdentity(definition.Identity)
+            ? TryReadHavokBytesFromGameSklb(source.GamePath, out var bytes, out failureReason)
+            : TryReadHavokBytesFromSklb(source.ResolvedPath, out bytes, out failureReason);
+        if (!read || bytes == null)
+            return false;
+
+        var loaded = ParseSkeletonDefinitionFromHavokBytesOnFrameworkThread(bytes, definition.RawName,
+            definition.Identity, definition.Identity, source.GamePath, source.ResolvedPath, out failureReason);
+        if (loaded == null)
+            return false;
+        if (!AnimationSkeletonUtility.HasSameBoneLayout(definition, loaded))
+        {
+            _skeletonReferencePoseCache.Remove(definition.Identity);
+            failureReason = $"Reference pose skeleton '{definition.Identity}' did not match its cached bone layout";
+            return false;
+        }
+
+        if (TryGetCachedReferencePoses(definition.Identity, out poses))
+            return true;
+        failureReason = $"Reference poses for skeleton '{definition.Identity}' were not available";
+        return false;
+    }
+
     /// <summary>
     /// Reads the local player's base body skeleton reference poses from the live DrawObject
     /// and caches them under the given identity. Skips if already cached. Must run on framework thread.
@@ -528,14 +613,9 @@ internal sealed partial class PapHavokRuntimeService
             return;
 
         var havokSkel = handle->HavokSkeleton;
-        if (havokSkel->ReferencePose.Length <= 0)
-            return;
-
-        var poseCount = havokSkel->ReferencePose.Length;
-        var poses = new hkQsTransformf[poseCount];
-        new ReadOnlySpan<hkQsTransformf>(havokSkel->ReferencePose.Data, poseCount).CopyTo(poses);
-        StoreAccessCachedValue(_skeletonReferencePoseCache, cacheIdentity, poses, MaxSkeletonReferencePoseCacheEntries);
-        _logger.LogDebug("[PapStrip] cached {count} reference poses from local player skeleton (identity={identity})", poseCount, cacheIdentity);
+        if (TryCacheSkeletonReferencePoses(cacheIdentity, havokSkel, out _))
+            _logger.LogDebug("[PapStrip] cached {count} reference poses from local player skeleton (identity={identity})",
+                havokSkel->ReferencePose.Length, cacheIdentity);
     }
 
     private void StoreSkeletonDefinition(SkeletonDefinition definition)
@@ -995,6 +1075,7 @@ internal sealed partial class PapHavokRuntimeService
                             binding,
                             bindingMetadata,
                             targetDefinition,
+                            incomingSklbFiles,
                             stripPlan.KeptTrackIndices,
                             stripPlan.KeptBoneIndices,
                             scope,
@@ -1183,6 +1264,7 @@ internal sealed partial class PapHavokRuntimeService
                             binding,
                             BuildBindingMetadata(binding),
                             new SkeletonDefinition("debug", "debug", "debug", maxBoneCount, "debug", null, null, new(), new()),
+                            [],
                             stripPlan.KeptTrackIndices,
                             stripPlan.KeptBoneIndices,
                             scope,
@@ -1727,6 +1809,7 @@ internal sealed partial class PapHavokRuntimeService
         hkaAnimationBinding* binding,
         PapBindingMetadata bindingMetadata,
         SkeletonDefinition targetDefinition,
+        IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,
         ReadOnlySpan<int> keptTrackIndices,
         ReadOnlySpan<short> keptBoneIndices,
         RebuildScope scope,
@@ -1759,6 +1842,7 @@ internal sealed partial class PapHavokRuntimeService
             animation,
             bindingMetadata,
             targetDefinition,
+            incomingSklbFiles,
             keptTrackIndices,
             keptBoneIndices,
             scope,
@@ -1859,7 +1943,7 @@ internal sealed partial class PapHavokRuntimeService
             }
             if (!SkeletonMappingValidator.TryValidatePredictiveRotationTable(
                     new ReadOnlySpan<ushort>(predictive->IntData.Data, predictive->IntData.Length),
-                    predictive->RotationIndicesOffset, animation->NumberOfTransformTracks, false, out failure))
+                    predictive->RotationIndicesOffset, encodedBones, false, out failure))
             {
                 failureReason = failure.Reason;
                 return false;
@@ -1876,7 +1960,7 @@ internal sealed partial class PapHavokRuntimeService
             ReadOnlySpan<byte> bytes = new(data.Data, data.Length);
             encodedBones = BinaryPrimitives.ReadUInt16LittleEndian(bytes[2..]);
             encodedFloats = BinaryPrimitives.ReadUInt16LittleEndian(bytes[4..]);
-            if (!SkeletonMappingValidator.TryValidateQuantizedData(bytes, animation->NumberOfTransformTracks, 0, out failure))
+            if (!SkeletonMappingValidator.TryValidateQuantizedData(bytes, encodedBones, encodedFloats, out failure))
             {
                 failureReason = failure.Reason;
                 return false;
@@ -1985,6 +2069,7 @@ internal sealed partial class PapHavokRuntimeService
         hkaAnimation* sourceAnimation,
         PapBindingMetadata bindingMetadata,
         SkeletonDefinition targetDefinition,
+        IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,
         ReadOnlySpan<int> keptTrackIndices,
         ReadOnlySpan<short> keptBoneIndices,
         RebuildScope scope,
@@ -2010,9 +2095,9 @@ internal sealed partial class PapHavokRuntimeService
         hkaSkeleton* dummySkeleton = null;
         if (RequiresSkeletonForDecompression(sourceAnimation->Type))
         {
-            if (!TryGetCachedReferencePoses(targetDefinition.Identity, out var targetReferencePoses))
+            if (!TryGetSkeletonReferencePosesOnFrameworkThread(targetDefinition, incomingSklbFiles,
+                    out var targetReferencePoses, out failureReason))
             {
-                failureReason = $"No cached reference poses for skeleton '{targetDefinition.Identity}' (needed for {sourceAnimation->Type} decompression)";
                 _logger.LogDebug("[PapStrip] {reason}", failureReason);
                 return false;
             }
