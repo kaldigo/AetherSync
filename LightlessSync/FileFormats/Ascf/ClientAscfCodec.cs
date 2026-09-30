@@ -45,7 +45,7 @@ internal static class ClientAscfCodec
         CancellationToken token)
     {
         var result = await AscfFileReader
-            .DecodeReadyStreamToRawFilePreferStoredHashesAsync(
+            .DecodeReadyStreamToRawFileAsync(
                 encodedStream,
                 encodedLength: null,
                 outputPath,
@@ -76,7 +76,7 @@ internal static class ClientAscfCodec
         if (format == EncodedFileFormat.Ascf)
         {
             var result = await AscfFileReader
-                .DecodeReadyStreamToRawFilePreferStoredHashesAsync(
+                .DecodeReadyStreamToRawFileAsync(
                     encodedStream,
                     encodedLength,
                     outputPath,
@@ -144,27 +144,12 @@ internal static class ClientAscfCodec
         string expectedHash,
         CancellationToken token)
     {
-        var metadata = await AscfFileReader
-            .ReadMetadataAsync(encodedPath, ClientAscfOptions.Reader, token)
-            .ConfigureAwait(false);
-        if (CanUseStoredHash(expectedHash, metadata.StoredHashes))
-        {
-            var storedResult = await AscfFileReader
-                .DecodeFileToFileWithStoredHashesAsync(encodedPath, outputPath, ClientAscfOptions.Reader, token)
-                .ConfigureAwait(false);
-
-            return new DecodedFile(storedResult.RawSize, ValidateExpectedHash(storedResult.StoredHashes, expectedHash, outputPath));
-        }
-
         var result = await AscfFileReader
             .DecodeFileToRawFileAsync(encodedPath, outputPath, ClientAscfOptions.CreateHashingReader(expectedHash), token)
             .ConfigureAwait(false);
 
         return new DecodedFile(result.RawSize, ValidateExpectedHash(result.Hashes, expectedHash, outputPath));
     }
-
-    private static bool CanUseStoredHash(string expectedHash, AscfRawHashes storedHashes)
-        => storedHashes.HasHash(ClientAscfOptions.GetRawHashAlgorithm(expectedHash));
 
     private static void TryDeleteFile(string path)
     {

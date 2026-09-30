@@ -45,11 +45,9 @@ internal sealed partial class PapHavokRuntimeService
         private bool _disposed;
         private hkResource* _resource;
 
-        /// <summary>
-        /// AllocatedHandles holds memory allocations made when processing _resource.
-        /// Other parts of the code add handles directly, and then we dispose *after* freeing _resource.
-        /// </summary>
-        public List<IntPtr> AllocatedHandles { get; } = [];
+        public PapRebuildAllocations Allocations { get; } = new();
+        private PapAnimationReplacement? _replacements;
+        public PapAnimationReplacement Replacements => _replacements ??= new(AnimationContainer);
         public string TempOutputPath { get; set; } = string.Empty;
 
         /// <summary>
@@ -61,15 +59,19 @@ internal sealed partial class PapHavokRuntimeService
         /// The animation container from the loaded HKX resource. Only valid after TryLoadPapResource.
         /// </summary>
         public hkaAnimationContainer* AnimationContainer { get; private set; }
+        public HashSet<nint> SharedInterleavedAnimations { get; private set; } = [];
+        public PapAnnotationRepair AnnotationRepair { get; } = new();
+
+        public void ApplyReplacements() => _replacements?.Apply(Allocations);
 
         /// <summary>
         /// Loads an HKX resource from PAP bytes, extracts the animation container, and tracks
         /// the resource for cleanup. Combines TryLoadHavokResourceFromBytes +
         /// TryGetHavokAnimationContainer into one call.
         /// </summary>
-        public bool TryLoadPapResource(byte[] papHavokBytes, out string failureReason)
+        public bool TryLoadPapResource(PreparedPapHavok papHavokBytes, out string failureReason)
         {
-            if (!TryLoadHavokResourceFromBytes(papHavokBytes, out _resource, out failureReason))
+            if (!TryLoadPapHavokResourceFromBytes(papHavokBytes, out _resource, out failureReason))
                 return false;
 
             if (!TryGetHavokAnimationContainer(_resource, out var rootContainer, out var animContainer, out failureReason))
@@ -77,6 +79,7 @@ internal sealed partial class PapHavokRuntimeService
 
             RootContainer = rootContainer;
             AnimationContainer = animContainer;
+            SharedInterleavedAnimations = FindSharedInterleavedAnimations(animContainer);
             return true;
         }
 
@@ -86,14 +89,11 @@ internal sealed partial class PapHavokRuntimeService
                 return;
             _disposed = true;
 
+            AnnotationRepair.Dispose();
+            _replacements?.Dispose();
             if (_resource != null)
                 ((hkReferencedObject*)_resource)->RemoveReference();
-
-            foreach (var handle in AllocatedHandles)
-            {
-                if (handle != IntPtr.Zero)
-                    Marshal.FreeHGlobal(handle);
-            }
+            Allocations.Dispose();
 
             DeleteTempFile(TempOutputPath);
         }
@@ -220,6 +220,11 @@ internal sealed partial class PapHavokRuntimeService
     internal unsafe struct HkaPredictiveCompressedAnimation
     {
         [FieldOffset(0x00)] public hkaAnimation Animation;
+        [FieldOffset(0x48)] public hkArray<ushort> IntData;
+        [FieldOffset(0x78)] public int RotationIndicesOffset;
+        [FieldOffset(0x9C)] public int NumBones;
+        [FieldOffset(0xA0)] public int NumFloatSlots;
+        [FieldOffset(0xA4)] public int NumFrames;
         [FieldOffset(0xB0)] public hkaSkeleton* Skeleton;
     }
 
@@ -227,6 +232,7 @@ internal sealed partial class PapHavokRuntimeService
     internal unsafe struct HkaQuantizedCompressedAnimation
     {
         [FieldOffset(0x00)] public hkaAnimation Animation;
+        [FieldOffset(0x38)] public hkArray<byte> Data;
         [FieldOffset(0x50)] public hkaSkeleton* Skeleton;
     }
 
@@ -311,7 +317,14 @@ internal sealed partial class PapHavokRuntimeService
         byte[] sklbBytes;
         try
         {
-            sklbBytes = File.ReadAllBytes(sklbPath);
+            using FileStream stream = File.Open(sklbPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (stream.Length > MaxHavokPayloadBytes)
+            {
+                failureReason = "SKLB exceeds the validation byte budget";
+                return false;
+            }
+            sklbBytes = new byte[(int)stream.Length];
+            stream.ReadExactly(sklbBytes);
         }
         catch (Exception ex)
         {
@@ -322,7 +335,7 @@ internal sealed partial class PapHavokRuntimeService
         return TryReadHavokBytesFromSklbData(sklbBytes, out havokBytes, out failureReason);
     }
 
-    private static bool TryReadHavokBytesFromSklbData(byte[] sklbBytes, out byte[]? havokBytes, out string failureReason)
+    internal static bool TryReadHavokBytesFromSklbData(byte[] sklbBytes, out byte[]? havokBytes, out string failureReason)
     {
         havokBytes = null;
         failureReason = string.Empty;
@@ -333,22 +346,34 @@ internal sealed partial class PapHavokRuntimeService
             return false;
         }
 
-        using var ms = new MemoryStream(sklbBytes, writable: false);
-        using var reader = new BinaryReader(ms);
+        if (sklbBytes.Length > MaxHavokPayloadBytes)
+        {
+            failureReason = "SKLB exceeds the validation byte budget";
+            return false;
+        }
+        if (BinaryPrimitives.ReadUInt32LittleEndian(sklbBytes) != 0x736B6C62)
+        {
+            failureReason = "Invalid SKLB header";
+            return false;
+        }
+        var version = BinaryPrimitives.ReadInt32LittleEndian(sklbBytes.AsSpan(4));
 
-        _ = reader.ReadInt32(); // magic
-        var version = reader.ReadInt32();
-
-        int havokOffset;
+        uint havokOffset;
+        int headerSize;
         if (version is 0x31333030 or 0x31333031)
         {
-            _ = reader.ReadInt32();
-            havokOffset = reader.ReadInt32();
+            headerSize = 16;
+            if (sklbBytes.Length < headerSize)
+            {
+                failureReason = $"SKLB header is truncated ({sklbBytes.Length} bytes)";
+                return false;
+            }
+            havokOffset = BinaryPrimitives.ReadUInt32LittleEndian(sklbBytes.AsSpan(12));
         }
         else if (version is 0x31323030 or 0x31313130 or 0x31313030)
         {
-            _ = reader.ReadInt16();
-            havokOffset = reader.ReadInt16();
+            headerSize = 12;
+            havokOffset = BinaryPrimitives.ReadUInt16LittleEndian(sklbBytes.AsSpan(10));
         }
         else
         {
@@ -356,21 +381,19 @@ internal sealed partial class PapHavokRuntimeService
             return false;
         }
 
-        if (havokOffset <= 0 || havokOffset >= ms.Length)
+        if (havokOffset < headerSize || havokOffset >= sklbBytes.Length)
         {
             failureReason = $"Invalid SKLB HKX offset {havokOffset}";
             return false;
         }
 
-        ms.Position = havokOffset;
-        var bytes = reader.ReadBytes((int)(ms.Length - havokOffset));
-        if (bytes.Length <= 8)
+        if (sklbBytes.Length - havokOffset <= 8)
         {
             failureReason = "SKLB HKX payload is empty";
             return false;
         }
 
-        havokBytes = bytes;
+        havokBytes = sklbBytes.AsSpan((int)havokOffset).ToArray();
         return true;
     }
 
@@ -862,15 +885,14 @@ internal sealed partial class PapHavokRuntimeService
         return results;
     }
 
-    internal unsafe PapHavokRebuildResult TryRebuildPapHavokForIncomingSkeletonOnFrameworkThread(
-        byte[] papHavokBytes,
+    private unsafe PapHavokRebuildResult TryRebuildPapHavokForIncomingSkeletonOnFrameworkThread(
+        PreparedPapHavok papHavokBytes,
         PapMetadata papMetadata,
         IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,
         IReadOnlyCollection<string> fallbackVanillaSkeletonGamePaths,
         string targetSkeletonSignature,
         string hash,
-        bool allowInterleavedTrackStrip,
-        int maxHavokBindingIndex)
+        bool allowInterleavedTrackStrip)
     {
         if (!TryGetTargetSkeletonDefinitions(
                 incomingSklbFiles,
@@ -943,9 +965,7 @@ internal sealed partial class PapHavokRuntimeService
                 if (binding == null)
                     return true;
 
-                var bindingMetadata = bindingIndex < papMetadata.Bindings.Count
-                    ? papMetadata.Bindings[bindingIndex]
-                    : BuildBindingMetadata(binding);
+                var bindingMetadata = BuildBindingMetadata(binding);
 
                 if (!TrySelectTargetSkeletonCached(bindingMetadata, out var targetDefinition, out failureReason))
                     return false;
@@ -972,13 +992,12 @@ internal sealed partial class PapHavokRuntimeService
                     }
 
                     if (!TryStripUnsupportedTracksTargetOnly(
-                            animationContainer,
                             binding,
                             bindingMetadata,
                             targetDefinition,
                             stripPlan.KeptTrackIndices,
                             stripPlan.KeptBoneIndices,
-                            scope.AllocatedHandles,
+                            scope,
                             out failureReason))
                     {
                         return false;
@@ -997,8 +1016,9 @@ internal sealed partial class PapHavokRuntimeService
                 if (string.Equals(currentRawName, targetRawName, StringComparison.OrdinalIgnoreCase))
                     return true;
 
-                var stringHandle = Marshal.StringToHGlobalAnsi(targetRawName);
-                scope.AllocatedHandles.Add(stringHandle);
+                byte[] nameBytes = System.Text.Encoding.UTF8.GetBytes(targetRawName + '\0');
+                nint stringHandle = scope.Allocations.Allocate(nameBytes.Length);
+                Marshal.Copy(nameBytes, 0, stringHandle, nameBytes.Length);
                 binding->OriginalSkeletonName = new hkStringPtr
                 {
                     StringAndFlag = (byte*)stringHandle
@@ -1025,45 +1045,10 @@ internal sealed partial class PapHavokRuntimeService
                 changed |= bindingChanged;
             }
 
-            // Truncate "orphaned" bindings/animations exceeding the PAP entry table.
-            // They can cause crashes in some circumstances.
-            if (maxHavokBindingIndex >= 0)
-            {
-                var requiredBindingCount = maxHavokBindingIndex + 1;
-
-                // Well-formed PAPs *should* keep these in lockstep. But not all do...
-                var bindingsExceed = animContainer->Bindings.Length > requiredBindingCount;
-                var animationsExceed = animContainer->Animations.Length > requiredBindingCount;
-
-                if (bindingsExceed)
-                {
-                    for (int i = requiredBindingCount; i < animContainer->Bindings.Length; i++)
-                    {
-                        var orphanBinding = animContainer->Bindings[i].ptr;
-                        if (orphanBinding != null)
-                            ((hkReferencedObject*)orphanBinding)->RemoveReference();
-                    }
-                    animContainer->Bindings.Length = requiredBindingCount;
-                }
-
-                if (animationsExceed)
-                {
-                    for (int i = requiredBindingCount; i < animContainer->Animations.Length; i++)
-                    {
-                        var orphanAnimation = animContainer->Animations[i].ptr;
-                        if (orphanAnimation != null)
-                            ((hkReferencedObject*)orphanAnimation)->RemoveReference();
-                    }
-                    animContainer->Animations.Length = requiredBindingCount;
-                }
-
-                if (bindingsExceed || animationsExceed)
-                    changed = true;
-            }
-
             if (!changed)
                 return new PapHavokRebuildResult(true, false, null, PapAlreadyFitsIncomingTargetStateReason);
 
+            scope.ApplyReplacements();
             if (!TrySaveHavokContainerToBytes(container, scope.TempOutputPath, out var rebuiltBytes, out var saveReason))
                 return new PapHavokRebuildResult(false, false, null, saveReason);
 
@@ -1075,64 +1060,78 @@ internal sealed partial class PapHavokRuntimeService
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Could not rebuild PAP HKX for incoming target skeleton state {hash}", hash);
-            return new PapHavokRebuildResult(false, false, null, $"Exception during PAP rebuild: {ex.GetType().Name}");
+            return new PapHavokRebuildResult(false, false, null, ex is InvalidDataException ? ex.Message
+                : $"Exception during PAP rebuild: {ex.GetType().Name}");
         }
     }
 
-    internal Task<PapHavokRebuildResult> TryRebuildPapHavokForIncomingSkeletonAsync(
-        byte[] papHavokBytes,
+    internal async Task<PapHavokRebuildResult> TryRebuildPapHavokForIncomingSkeletonAsync(
+        PreparedPapHavok payload,
         PapMetadata papMetadata,
         IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,
         IReadOnlyCollection<string> fallbackVanillaSkeletonGamePaths,
         string targetSkeletonSignature,
         string hash,
         bool allowInterleavedTrackStrip,
-        int maxHavokBindingIndex,
         CancellationToken cancellationToken)
-        => RunOnHavokWorkerAsync(
+    {
+        PapHavokRebuildResult result = await RunOnHavokWorkerAsync(
             () => TryRebuildPapHavokForIncomingSkeletonOnFrameworkThread(
-                papHavokBytes,
+                payload,
                 papMetadata,
                 incomingSklbFiles,
                 fallbackVanillaSkeletonGamePaths,
                 targetSkeletonSignature,
                 hash,
-                allowInterleavedTrackStrip,
-                maxHavokBindingIndex),
+                allowInterleavedTrackStrip),
             cancellationToken,
             $"rebuild PAP HKX {hash}",
-            "penumbra.havok.pap_rebuild");
+            "penumbra.havok.pap_rebuild").ConfigureAwait(false);
+        return await payload.CompleteRebuildAsync(result, cancellationToken).ConfigureAwait(false);
+    }
 
 #if DEBUG
     /// <summary>
     /// Debug tool: reads a PAP from disk, strips all transform tracks referencing bone indices
     /// >= maxBoneCount, recompresses, and writes the result to outputPapPath.
     /// </summary>
-    internal Task<string> DebugStripPapToMaxBoneIndexAsync(
+    internal async Task<string> DebugStripPapToMaxBoneIndexAsync(
         string inputPapPath,
         string outputPapPath,
         int maxBoneCount,
         CancellationToken cancellationToken)
-        => RunOnHavokWorkerAsync(
-            () => DebugStripPapToMaxBoneIndexOnFrameworkThread(inputPapPath, outputPapPath, maxBoneCount),
+    {
+        var input = await Task.Run(() =>
+        {
+            bool read = PapFileUtility.TryReadHavokBytesFromPap(inputPapPath, out byte[]? bytes, out PapFileLayout? layout, out string reason);
+            return (Read: read, Bytes: bytes, Layout: layout, Reason: reason);
+        }, cancellationToken).ConfigureAwait(false);
+        if (!input.Read || input.Bytes == null || input.Layout == null)
+            return $"Failed to read PAP: {input.Reason}";
+        (PreparedPapHavok? payload, AnimationRejection? rejection) = await PreparedPapHavok.CreateAsync(input.Bytes, cancellationToken, input.Layout.MaxHavokBindingIndex).ConfigureAwait(false);
+        if (payload == null)
+            return $"Failed to prepare HKX: {rejection!.Reason}";
+        PapHavokRebuildResult result = await RunOnHavokWorkerAsync(
+            () => DebugStripPapToMaxBoneIndexOnFrameworkThread(payload, maxBoneCount),
             cancellationToken,
             "debug PAP strip",
-            "penumbra.havok.debug_strip");
+            "penumbra.havok.debug_strip").ConfigureAwait(false);
+        result = await payload.CompleteRebuildAsync(result, cancellationToken).ConfigureAwait(false);
+        if (!result.Success || result.HavokBytes == null)
+            return result.Reason;
+        return await Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return PapFileUtility.TryRewritePapWithHavokPayload(input.Layout, result.HavokBytes, outputPapPath, out string reason)
+                ? $"OK: {result.Reason}, written to {outputPapPath}"
+                : $"Failed to write output PAP: {reason}";
+        }, cancellationToken).ConfigureAwait(false);
+    }
 
-    private unsafe string DebugStripPapToMaxBoneIndexOnFrameworkThread(
-        string inputPapPath,
-        string outputPapPath,
+    private unsafe PapHavokRebuildResult DebugStripPapToMaxBoneIndexOnFrameworkThread(
+        PreparedPapHavok papHavokBytes,
         int maxBoneCount)
     {
-        if (!PapFileUtility.TryReadHavokBytesFromPap(inputPapPath, out var papHavokBytes, out var reason))
-            return $"Failed to read PAP: {reason}";
-
-        if (papHavokBytes is not { Length: > 8 })
-            return "PAP HKX payload was empty";
-
-        if (!PapFileUtility.TryReadPapLayout(inputPapPath, out var papLayout, out reason))
-            return $"Failed to read PAP layout: {reason}";
-
         using var scope = new RebuildScope
         {
             TempOutputPath = Path.Combine(Path.GetTempPath(), $"lightless_debug_pap_out_{Guid.NewGuid():N}.hkx"),
@@ -1142,13 +1141,13 @@ internal sealed partial class PapHavokRuntimeService
         {
             TryCacheLocalPlayerReferencePoses("debug");
 
-            if (!scope.TryLoadPapResource(papHavokBytes, out reason))
-                return $"Failed to load HKX: {reason}";
+            if (!scope.TryLoadPapResource(papHavokBytes, out string reason))
+                return new(false, false, null, $"Failed to load HKX: {reason}");
 
             var animContainer = scope.AnimationContainer;
 
             if (animContainer->Bindings.Length <= 0)
-                return "PAP HKX had no animation bindings";
+                return new(false, false, null, "PAP HKX had no animation bindings");
 
             var totalStripped = 0;
             var bindingsProcessed = 0;
@@ -1169,7 +1168,7 @@ internal sealed partial class PapHavokRuntimeService
                         out var stripPlan,
                         out reason))
                 {
-                    return $"Binding {i}: strip plan failed: {reason}";
+                    return new(false, false, null, $"Binding {i}: strip plan failed: {reason}");
                 }
 
                 if (stripPlan is null)
@@ -1181,17 +1180,15 @@ internal sealed partial class PapHavokRuntimeService
                 using (stripPlan)
                 {
                     if (!TryStripUnsupportedTracksTargetOnly(
-                            animContainer,
                             binding,
                             BuildBindingMetadata(binding),
                             new SkeletonDefinition("debug", "debug", "debug", maxBoneCount, "debug", null, null, new(), new()),
                             stripPlan.KeptTrackIndices,
                             stripPlan.KeptBoneIndices,
-                            scope.AllocatedHandles,
-
+                            scope,
                             out reason))
                     {
-                        return $"Binding {i}: strip failed: {reason}";
+                        return new(false, false, null, $"Binding {i}: strip failed: {reason}");
                     }
 
                     totalStripped += stripPlan.RemovedTrackCount;
@@ -1200,20 +1197,15 @@ internal sealed partial class PapHavokRuntimeService
                 bindingsProcessed++;
             }
 
+            scope.ApplyReplacements();
             if (!TrySaveHavokContainerToBytes(scope.RootContainer, scope.TempOutputPath, out var rebuiltBytes, out reason))
-                return $"Failed to save HKX: {reason}";
+                return new(false, false, null, $"Failed to save HKX: {reason}");
 
-            if (rebuiltBytes is not { Length: > 8 })
-                return "Rebuilt HKX payload was empty";
-
-            if (!PapFileUtility.TryRewritePapWithHavokPayload(papLayout, rebuiltBytes, outputPapPath, out reason))
-                return $"Failed to write output PAP: {reason}";
-
-            return $"OK: {bindingsProcessed} binding(s), {totalStripped} track(s) stripped, written to {outputPapPath}";
+            return new(true, true, rebuiltBytes, $"{bindingsProcessed} binding(s), {totalStripped} track(s) stripped");
         }
         catch (Exception ex)
         {
-            return $"Exception: {ex.GetType().Name}: {ex.Message}";
+            return new(false, false, null, $"Exception: {ex.GetType().Name}: {ex.Message}");
         }
     }
 #endif
@@ -1616,7 +1608,7 @@ internal sealed partial class PapHavokRuntimeService
         return $"{sourcePath}|identity={definition.Identity}|bones={definition.BoneCount}";
     }
 
-    private static unsafe PapBindingMetadata BuildBindingMetadata(hkaAnimationBinding* binding)
+    internal static unsafe PapBindingMetadata BuildBindingMetadata(hkaAnimationBinding* binding)
     {
         var rawSkeletonName = binding->OriginalSkeletonName.String ?? string.Empty;
         var animation = binding->Animation.ptr;
@@ -1732,23 +1724,18 @@ internal sealed partial class PapHavokRuntimeService
     }
 
     private unsafe bool TryStripUnsupportedTracksTargetOnly(
-        hkaAnimationContainer* animationContainer,
         hkaAnimationBinding* binding,
         PapBindingMetadata bindingMetadata,
         SkeletonDefinition targetDefinition,
         ReadOnlySpan<int> keptTrackIndices,
         ReadOnlySpan<short> keptBoneIndices,
-        List<IntPtr> allocatedHandles,
+        RebuildScope scope,
         out string failureReason)
     {
-        failureReason = string.Empty;
+        if (!CanStripBindingTracks(binding, scope.SharedInterleavedAnimations, out failureReason))
+            return false;
 
         var animation = binding->Animation.ptr;
-        if (animation == null)
-        {
-            failureReason = "Binding animation pointer was null";
-            return false;
-        }
 
         if (animation->Type == hkaAnimation.AnimationType.InterleavedAnimation)
         {
@@ -1757,6 +1744,7 @@ internal sealed partial class PapHavokRuntimeService
                 animation,
                 keptTrackIndices,
                 keptBoneIndices,
+                scope.AnnotationRepair,
                 out failureReason);
         }
 
@@ -1767,15 +1755,59 @@ internal sealed partial class PapHavokRuntimeService
         }
 
         return TryStripUnsupportedCompressedTracksTargetOnly(
-            animationContainer,
             binding,
             animation,
             bindingMetadata,
             targetDefinition,
             keptTrackIndices,
             keptBoneIndices,
-            allocatedHandles,
+            scope,
             out failureReason);
+    }
+
+    internal static unsafe HashSet<nint> FindSharedInterleavedAnimations(hkaAnimationContainer* container)
+    {
+        Dictionary<nint, nint> owners = [];
+        HashSet<nint> shared = [];
+        for (int i = 0; i < container->Bindings.Length; ++i)
+        {
+            hkaAnimationBinding* binding = container->Bindings[i].ptr;
+            if (binding == null || binding->Animation.ptr == null
+                || binding->Animation.ptr->Type != hkaAnimation.AnimationType.InterleavedAnimation)
+                continue;
+            nint animation = (nint)binding->Animation.ptr;
+            if (owners.TryGetValue(animation, out nint owner) && owner != (nint)binding)
+                shared.Add(animation);
+            else
+                owners[animation] = (nint)binding;
+        }
+        return shared;
+    }
+
+    internal static unsafe bool CanStripBindingTracks(hkaAnimationBinding* binding,
+        IReadOnlySet<nint> sharedInterleavedAnimations, out string failureReason)
+    {
+        failureReason = string.Empty;
+
+        if (binding == null || binding->Animation.ptr == null)
+        {
+            failureReason = "Binding animation pointer was null";
+            return false;
+        }
+
+        if (binding->PartitionIndices.Length != 0)
+        {
+            failureReason = "Track stripping cannot preserve skeleton partition selection";
+            return false;
+        }
+
+        if (sharedInterleavedAnimations.Contains((nint)binding->Animation.ptr))
+        {
+            failureReason = "Track stripping cannot modify an interleaved animation shared by another binding";
+            return false;
+        }
+
+        return true;
     }
 
     private static bool IsTrackStrippableCompressedAnimationType(hkaAnimation.AnimationType animationType)
@@ -1795,6 +1827,75 @@ internal sealed partial class PapHavokRuntimeService
         => animationType is hkaAnimation.AnimationType.PredictiveCompressedAnimation
             or hkaAnimation.AnimationType.QuantizedCompressedAnimation;
 
+    internal static unsafe bool TryGetDecompressionPoseCount(hkaAnimation* animation, int mappedBoneCount,
+        out int poseCount, out string failureReason)
+    {
+        poseCount = 0;
+        failureReason = string.Empty;
+        if (animation == null || mappedBoneCount < 0 || mappedBoneCount > short.MaxValue + 1
+            || animation->NumberOfTransformTracks is < 0 or > short.MaxValue)
+        {
+            failureReason = "Invalid decompression transform counts";
+            return false;
+        }
+        if (animation->NumberOfFloatTracks != 0)
+        {
+            failureReason = "Decompression requires reference floats that are not available";
+            return false;
+        }
+        int encodedBones;
+        int encodedFloats;
+        SkeletonMappingValidationFailure failure;
+        if (animation->Type == hkaAnimation.AnimationType.PredictiveCompressedAnimation)
+        {
+            var predictive = (HkaPredictiveCompressedAnimation*)animation;
+            encodedBones = predictive->NumBones;
+            encodedFloats = predictive->NumFloatSlots;
+            if (predictive->IntData.Length < 0 || predictive->IntData.Length > predictive->IntData.Capacity
+                || predictive->IntData.Length > 0 && predictive->IntData.Data == null)
+            {
+                failureReason = "Invalid predictive decompression integer data";
+                return false;
+            }
+            if (!SkeletonMappingValidator.TryValidatePredictiveRotationTable(
+                    new ReadOnlySpan<ushort>(predictive->IntData.Data, predictive->IntData.Length),
+                    predictive->RotationIndicesOffset, animation->NumberOfTransformTracks, false, out failure))
+            {
+                failureReason = failure.Reason;
+                return false;
+            }
+        }
+        else if (animation->Type == hkaAnimation.AnimationType.QuantizedCompressedAnimation)
+        {
+            hkArray<byte> data = ((HkaQuantizedCompressedAnimation*)animation)->Data;
+            if (data.Length < 40 || data.Length > data.Capacity || data.Data == null)
+            {
+                failureReason = "Invalid quantized decompression data";
+                return false;
+            }
+            ReadOnlySpan<byte> bytes = new(data.Data, data.Length);
+            encodedBones = BinaryPrimitives.ReadUInt16LittleEndian(bytes[2..]);
+            encodedFloats = BinaryPrimitives.ReadUInt16LittleEndian(bytes[4..]);
+            if (!SkeletonMappingValidator.TryValidateQuantizedData(bytes, animation->NumberOfTransformTracks, 0, out failure))
+            {
+                failureReason = failure.Reason;
+                return false;
+            }
+        }
+        else
+        {
+            failureReason = "Animation does not use a decompression reference pose";
+            return false;
+        }
+        if (encodedBones is < 0 or > short.MaxValue || encodedFloats != 0)
+        {
+            failureReason = "Encoded decompression reference counts are not supported";
+            return false;
+        }
+        poseCount = Math.Max(mappedBoneCount, Math.Max(encodedBones, animation->NumberOfTransformTracks));
+        return true;
+    }
+
     /// <summary>
     /// Allocates a minimal native hkaSkeleton with reference poses for decompression
     /// of predictive/quantized animations. Uses the target skeleton's reference poses for shared
@@ -1803,15 +1904,13 @@ internal sealed partial class PapHavokRuntimeService
     private static unsafe hkaSkeleton* AllocateDummySkeleton(
         ReadOnlySpan<hkQsTransformf> targetReferencePoses,
         int animBoneCount,
-        List<IntPtr> allocatedHandles)
+        PapRebuildAllocations allocations)
     {
-        var skeleton = (hkaSkeleton*)Marshal.AllocHGlobal(sizeof(hkaSkeleton));
-        allocatedHandles.Add((IntPtr)skeleton);
+        var skeleton = (hkaSkeleton*)allocations.Allocate(sizeof(hkaSkeleton));
         new Span<byte>(skeleton, sizeof(hkaSkeleton)).Clear();
 
         var poseCount = animBoneCount;
-        var poseArray = (hkQsTransformf*)Marshal.AllocHGlobal(poseCount * sizeof(hkQsTransformf));
-        allocatedHandles.Add((IntPtr)poseArray);
+        var poseArray = (hkQsTransformf*)allocations.Allocate(checked(poseCount * sizeof(hkQsTransformf)));
 
         // Copy target reference poses for shared bones
         var sharedCount = Math.Min(targetReferencePoses.Length, poseCount);
@@ -1882,14 +1981,13 @@ internal sealed partial class PapHavokRuntimeService
     }
 
     private unsafe bool TryStripUnsupportedCompressedTracksTargetOnly(
-        hkaAnimationContainer* animationContainer,
         hkaAnimationBinding* binding,
         hkaAnimation* sourceAnimation,
         PapBindingMetadata bindingMetadata,
         SkeletonDefinition targetDefinition,
         ReadOnlySpan<int> keptTrackIndices,
         ReadOnlySpan<short> keptBoneIndices,
-        List<IntPtr> allocatedHandles,
+        RebuildScope scope,
         out string failureReason)
     {
         failureReason = string.Empty;
@@ -1919,8 +2017,10 @@ internal sealed partial class PapHavokRuntimeService
                 return false;
             }
 
-            // Need to allocate enough bones in the dummy to handle all bone indices in the animation
-            dummySkeleton = AllocateDummySkeleton(targetReferencePoses, bindingMetadata.MaxTransformBoneIndex + 1, allocatedHandles);
+            if (!TryGetDecompressionPoseCount(sourceAnimation, bindingMetadata.MaxTransformBoneIndex + 1,
+                    out int referenceCount, out failureReason))
+                return false;
+            dummySkeleton = AllocateDummySkeleton(targetReferencePoses, referenceCount, scope.Allocations);
 
             if (!TrySetAnimationSkeletonPointer(sourceAnimation, dummySkeleton, _logger))
             {
@@ -1936,14 +2036,18 @@ internal sealed partial class PapHavokRuntimeService
             decompressSuccess = TryDecompressCompressedAnimationToInterleaved(
                 binding,
                 sourceAnimation,
-                allocatedHandles,
+                scope.Allocations,
                 out interleavedAnimation,
                 out failureReason);
         }
         finally
         {
             if (dummySkeleton != null)
+            {
                 ClearAnimationSkeletonPointer(sourceAnimation);
+                scope.Allocations.Release((nint)dummySkeleton->ReferencePose.Data);
+                scope.Allocations.Release((nint)dummySkeleton);
+            }
         }
 
         if (!decompressSuccess)
@@ -1957,6 +2061,7 @@ internal sealed partial class PapHavokRuntimeService
                 (hkaAnimation*)interleavedAnimation,
                 keptTrackIndices,
                 keptBoneIndices,
+                scope.AnnotationRepair,
                 out failureReason))
         {
             _logger.LogDebug("[PapStrip] interleaved track strip failed: {reason}", failureReason);
@@ -1964,38 +2069,51 @@ internal sealed partial class PapHavokRuntimeService
         }
 
         if (!TryReplaceBindingAnimationWithCompressedSalvageOutput(
-                animationContainer,
+                scope.Replacements,
                 binding,
                 sourceAnimation->Type,
                 interleavedAnimation,
-                allocatedHandles,
+                scope.Allocations,
                 out failureReason))
         {
             _logger.LogDebug("[PapStrip] recompression failed: {reason}", failureReason);
             return false;
         }
 
+        if (binding->Animation.ptr != (hkaAnimation*)interleavedAnimation)
+        {
+            if (interleavedAnimation->Animation.AnnotationTracks.Data != null)
+                scope.AnnotationRepair.RestoreLatest((hkaAnimation*)interleavedAnimation);
+            scope.Allocations.Release((nint)interleavedAnimation->Animation.AnnotationTracks.Data);
+            scope.Allocations.Release((nint)interleavedAnimation->Transforms.Data);
+            scope.Allocations.Release((nint)interleavedAnimation->Floats.Data);
+            scope.Allocations.Release((nint)interleavedAnimation);
+        }
+
         return true;
     }
 
-    /// <summary>
-    /// Decompresses a compressed animation (spline, quantized, predictive) to interleaved format
-    /// using the game's native conversion constructor. Does not require a skeleton.
-    /// The output struct uses Marshal-allocated memory tracked via allocatedHandles.
-    /// </summary>
+    /// <summary> converts validated animation data after any required reference pose has been attached </summary>
     private unsafe bool TryDecompressCompressedAnimationToInterleaved(
         hkaAnimationBinding* binding,
         hkaAnimation* sourceAnimation,
-        List<IntPtr> allocatedHandles,
+        PapRebuildAllocations allocations,
         out HkaInterleavedUncompressedAnimation* interleavedAnimation,
         out string failureReason)
     {
         interleavedAnimation = null;
         failureReason = string.Empty;
 
-        if (_havokInterleavedConversionCtor is null)
+        if (!TryGetDecompressedAnimationBytes(sourceAnimation, out long outputBytes, out failureReason))
+            return false;
+
+        allocations.EnsureAvailable(checked(2 * outputBytes
+            + 2L * sizeof(HkaInterleavedUncompressedAnimation)
+            + 2L * sourceAnimation->AnnotationTracks.Length * sizeof(hkaAnnotationTrack)));
+
+        if (_havokInterleavedConversionCtor is null || _havokInterleavedDtor is null)
         {
-            failureReason = "Compressed animation decompression unavailable: conversion constructor was not resolved";
+            failureReason = "Compressed animation decompression unavailable: conversion constructor or destructor was not resolved";
             return false;
         }
 
@@ -2026,15 +2144,16 @@ internal sealed partial class PapHavokRuntimeService
                 return false;
             }
 
-            // Copy Havok-allocated array data into our own Marshal memory so the existing
-            // strip+recompress pipeline can manage it via allocatedHandles.
+            allocations.EnsureAvailable(checked(2 * (48L * transformCount + 4L * floatCount
+                + (long)sourceAnimation->AnnotationTracks.Length * sizeof(hkaAnnotationTrack) + tempSize)));
+
             var transformSpan = new ReadOnlySpan<hkQsTransformf>(tempPtr->Transforms.Data, transformCount);
             var floatSpan = floatCount > 0
                 ? new ReadOnlySpan<float>(tempPtr->Floats.Data, floatCount)
                 : [];
-            var annotationCount = tempPtr->Animation.AnnotationTracks.Length;
+            var annotationCount = sourceAnimation->AnnotationTracks.Length;
             var annotationSpan = annotationCount > 0
-                ? new ReadOnlySpan<hkaAnnotationTrack>(tempPtr->Animation.AnnotationTracks.Data, annotationCount)
+                ? new ReadOnlySpan<hkaAnnotationTrack>(sourceAnimation->AnnotationTracks.Data, annotationCount)
                 : [];
 
             var flags = (uint)binding->TransformTrackToBoneIndices.Flags;
@@ -2044,8 +2163,7 @@ internal sealed partial class PapHavokRuntimeService
             // the native ctor populates MemSizeAndRefCount, which corrupts
             // Havok's serializer if carried over to a non-Havok-managed
             // allocation.
-            interleavedAnimation = (HkaInterleavedUncompressedAnimation*)Marshal.AllocHGlobal(tempSize);
-            allocatedHandles.Add((IntPtr)interleavedAnimation);
+            interleavedAnimation = (HkaInterleavedUncompressedAnimation*)allocations.Allocate(tempSize);
             *interleavedAnimation = default;
 
             interleavedAnimation->Animation.VirtualTable = (hkaAnimation.hkaAnimationVirtualTable*)_havokInterleavedAnimationVtbl;
@@ -2054,9 +2172,9 @@ internal sealed partial class PapHavokRuntimeService
             interleavedAnimation->Animation.NumberOfTransformTracks = tempPtr->Animation.NumberOfTransformTracks;
             interleavedAnimation->Animation.NumberOfFloatTracks = tempPtr->Animation.NumberOfFloatTracks;
             interleavedAnimation->Animation.ExtractedMotion = tempPtr->Animation.ExtractedMotion;
-            interleavedAnimation->Animation.AnnotationTracks = CreateArray(flags, annotationSpan, allocatedHandles);
-            interleavedAnimation->Transforms = CreateArray(flags, transformSpan, allocatedHandles);
-            interleavedAnimation->Floats = CreateArray(flags, floatSpan, allocatedHandles);
+            interleavedAnimation->Animation.AnnotationTracks = CreateArray(flags, annotationSpan, allocations);
+            interleavedAnimation->Transforms = CreateArray(flags, transformSpan, allocations);
+            interleavedAnimation->Floats = CreateArray(flags, floatSpan, allocations);
 
             // Null out ExtractedMotion on the temp before the dtor runs because we've taken
             // ownership of the raw pointer. The dtor calls RemoveReference on hkRefPtr
@@ -2067,7 +2185,8 @@ internal sealed partial class PapHavokRuntimeService
         }
         catch (Exception ex)
         {
-            failureReason = $"Failed to decompress animation via conversion constructor: {ex.GetType().Name}";
+            failureReason = ex is InvalidDataException ? ex.Message
+                : $"Failed to decompress animation via conversion constructor: {ex.GetType().Name}";
             return false;
         }
         finally
@@ -2082,14 +2201,64 @@ internal sealed partial class PapHavokRuntimeService
         }
     }
 
+    internal static unsafe bool CanAllocateDecompressedAnimation(hkaAnimation* animation, out string failureReason)
+        => TryGetDecompressedAnimationBytes(animation, out _, out failureReason);
+
+    internal static unsafe bool TryGetDecompressedAnimationBytes(hkaAnimation* animation, out long outputBytes, out string failureReason)
+    {
+        outputBytes = 0;
+        failureReason = string.Empty;
+        if (animation == null || animation->NumberOfTransformTracks is <= 0 or > short.MaxValue
+            || animation->NumberOfFloatTracks is < 0 or > short.MaxValue)
+        {
+            failureReason = "Invalid decompression track counts";
+            return false;
+        }
+        int frames;
+        switch (animation->Type)
+        {
+            case hkaAnimation.AnimationType.SplineCompressedAnimation:
+                frames = ((HkaSplineCompressedAnimation*)animation)->NumFrames;
+                break;
+            case hkaAnimation.AnimationType.PredictiveCompressedAnimation:
+                frames = ((HkaPredictiveCompressedAnimation*)animation)->NumFrames;
+                break;
+            case hkaAnimation.AnimationType.QuantizedCompressedAnimation:
+                hkArray<byte> data = ((HkaQuantizedCompressedAnimation*)animation)->Data;
+                if (data.Data == null || data.Length < 8 || data.Length > data.Capacity)
+                {
+                    failureReason = "Invalid quantized decompression header";
+                    return false;
+                }
+                frames = BinaryPrimitives.ReadUInt16LittleEndian(new ReadOnlySpan<byte>(data.Data + 6, 2));
+                break;
+            default:
+                failureReason = "Unsupported decompression animation type";
+                return false;
+        }
+        outputBytes = frames * (48L * animation->NumberOfTransformTracks + 4L * animation->NumberOfFloatTracks);
+        if (frames < 2 || outputBytes > MaxHavokPayloadBytes)
+        {
+            failureReason = "Decompressed animation exceeds the supported frame or byte budget";
+            return false;
+        }
+        return true;
+    }
+
+    private static unsafe bool TryLoadPapHavokResourceFromBytes(
+        PreparedPapHavok havokBytes,
+        out hkResource* resource,
+        out string failureReason)
+    {
+        return TryLoadHavokResourceFromBytes(havokBytes.Bytes, out resource, out failureReason);
+    }
+
     private static unsafe bool TryLoadHavokResourceFromBytes(
-        byte[] havokBytes,
+        ReadOnlySpan<byte> havokBytes,
         out hkResource* resource,
         out string failureReason)
     {
         resource = null;
-        failureReason = string.Empty;
-
         if (!TryValidateHavokPayload(havokBytes, out failureReason))
             return false;
 
@@ -2215,69 +2384,23 @@ internal sealed partial class PapHavokRuntimeService
                 return false;
             }
 
-            hkaAnimationContainer* emptyCandidate = null;
-            if (TryFindNamedHavokAnimationContainer(rootContainer, @"Animation Container"u8, out var namedAnimationContainer))
-            {
-                if (namedAnimationContainer->Bindings.Length > 0)
-                {
-                    animationContainer = namedAnimationContainer;
-                    return true;
-                }
-
-                emptyCandidate = namedAnimationContainer;
-            }
-
-            if (TryFindNamedHavokAnimationContainer(rootContainer, @"Merged Animation Container"u8, out namedAnimationContainer))
-            {
-                if (namedAnimationContainer->Bindings.Length > 0)
-                {
-                    animationContainer = namedAnimationContainer;
-                    return true;
-                }
-
-                if (emptyCandidate == null)
-                    emptyCandidate = namedAnimationContainer;
-            }
-
-            if (TryFindNamedHavokAnimationContainer(rootContainer, @"hkaAnimationContainer"u8, out namedAnimationContainer))
-            {
-                if (namedAnimationContainer->Bindings.Length > 0)
-                {
-                    animationContainer = namedAnimationContainer;
-                    return true;
-                }
-
-                if (emptyCandidate == null)
-                    emptyCandidate = namedAnimationContainer;
-            }
-
-            if (emptyCandidate != null)
-            {
-                animationContainer = emptyCandidate;
+            animationContainer = FindHavokAnimationContainer(rootContainer);
+            if (animationContainer != null)
                 return true;
-            }
 
             failureReason = "Havok animation container was missing";
             return false;
         }
     }
 
-    private static unsafe bool TryFindNamedHavokAnimationContainer(
-        hkRootLevelContainer* rootContainer,
-        ReadOnlySpan<byte> containerName,
-        out hkaAnimationContainer* animationContainer)
+    internal static unsafe hkaAnimationContainer* FindHavokAnimationContainer(hkRootLevelContainer* rootContainer)
     {
-        animationContainer = null;
-        fixed (byte* containerNamePtr = containerName)
-        {
-            animationContainer = (hkaAnimationContainer*)rootContainer->findObjectByName(containerNamePtr, null);
-            return animationContainer != null;
-        }
+        return (hkaAnimationContainer*)rootContainer->findObjectByType("hkaAnimationContainer", null);
     }
 
     private unsafe bool TryCreateSplineCompressedAnimation(
         HkaInterleavedUncompressedAnimation* interleavedAnimation,
-        List<IntPtr> allocatedHandles,
+        PapRebuildAllocations allocations,
         out HkaSplineCompressedAnimation* splineAnimation,
         out string failureReason)
     {
@@ -2300,10 +2423,15 @@ internal sealed partial class PapHavokRuntimeService
             *tempPtr = default;
             _havokSplineCtor(tempPtr, interleavedAnimation);
 
+            long outputBytes = checked((long)tempPtr->Data.Length + tempSize
+                + 4L * (tempPtr->BlockOffsets.Length + (long)tempPtr->FloatBlockOffsets.Length
+                    + tempPtr->TransformOffsets.Length + tempPtr->FloatOffsets.Length)
+                + (long)interleavedAnimation->Animation.AnnotationTracks.Length * sizeof(hkaAnnotationTrack));
+            allocations.EnsureAvailable(checked(2 * outputBytes));
+
             // Same as interleaved: must set fields individually to avoid carrying over
             // hkReferencedObject runtime fields from the native ctor.
-            splineAnimation = (HkaSplineCompressedAnimation*)Marshal.AllocHGlobal(tempSize);
-            allocatedHandles.Add((IntPtr)splineAnimation);
+            splineAnimation = (HkaSplineCompressedAnimation*)allocations.Allocate(tempSize);
             *splineAnimation = default;
 
             // Base animation fields
@@ -2315,12 +2443,12 @@ internal sealed partial class PapHavokRuntimeService
             splineAnimation->Animation.ExtractedMotion = tempPtr->Animation.ExtractedMotion;
 
             var flags = (uint)hkArray<byte>.hkArrayFlags.DontDeallocate;
-            var annotationCount = tempPtr->Animation.AnnotationTracks.Length;
+            var annotationCount = interleavedAnimation->Animation.AnnotationTracks.Length;
             splineAnimation->Animation.AnnotationTracks = CreateArray(flags,
                 annotationCount > 0
-                    ? new ReadOnlySpan<hkaAnnotationTrack>(tempPtr->Animation.AnnotationTracks.Data, annotationCount)
+                    ? new ReadOnlySpan<hkaAnnotationTrack>(interleavedAnimation->Animation.AnnotationTracks.Data, annotationCount)
                     : [],
-                allocatedHandles);
+                allocations);
 
             // Spline scalar fields
             splineAnimation->NumFrames = tempPtr->NumFrames;
@@ -2332,17 +2460,17 @@ internal sealed partial class PapHavokRuntimeService
             splineAnimation->FrameDuration = tempPtr->FrameDuration;
             splineAnimation->Endian = tempPtr->Endian;
 
-            // Copy Havok-allocated arrays to Marshal memory
+            // copy native arrays before releasing the compression result and its input buffers
             splineAnimation->BlockOffsets = CreateArray(flags,
-                new ReadOnlySpan<uint>(tempPtr->BlockOffsets.Data, tempPtr->BlockOffsets.Length), allocatedHandles);
+                new ReadOnlySpan<uint>(tempPtr->BlockOffsets.Data, tempPtr->BlockOffsets.Length), allocations);
             splineAnimation->FloatBlockOffsets = CreateArray(flags,
-                new ReadOnlySpan<uint>(tempPtr->FloatBlockOffsets.Data, tempPtr->FloatBlockOffsets.Length), allocatedHandles);
+                new ReadOnlySpan<uint>(tempPtr->FloatBlockOffsets.Data, tempPtr->FloatBlockOffsets.Length), allocations);
             splineAnimation->TransformOffsets = CreateArray(flags,
-                new ReadOnlySpan<uint>(tempPtr->TransformOffsets.Data, tempPtr->TransformOffsets.Length), allocatedHandles);
+                new ReadOnlySpan<uint>(tempPtr->TransformOffsets.Data, tempPtr->TransformOffsets.Length), allocations);
             splineAnimation->FloatOffsets = CreateArray(flags,
-                new ReadOnlySpan<uint>(tempPtr->FloatOffsets.Data, tempPtr->FloatOffsets.Length), allocatedHandles);
+                new ReadOnlySpan<uint>(tempPtr->FloatOffsets.Data, tempPtr->FloatOffsets.Length), allocations);
             splineAnimation->Data = CreateArray(flags,
-                new ReadOnlySpan<byte>(tempPtr->Data.Data, tempPtr->Data.Length), allocatedHandles);
+                new ReadOnlySpan<byte>(tempPtr->Data.Data, tempPtr->Data.Length), allocations);
 
             // Prevent dtor from RemoveReference'ing the motion object we took ownership of
             tempPtr->Animation.ExtractedMotion = default;
@@ -2351,7 +2479,8 @@ internal sealed partial class PapHavokRuntimeService
         }
         catch (Exception ex)
         {
-            failureReason = $"Could not recompress interleaved animation: {ex.GetType().Name}";
+            failureReason = ex is InvalidDataException ? ex.Message
+                : $"Could not recompress interleaved animation: {ex.GetType().Name}";
             return false;
         }
         finally
@@ -2371,87 +2500,6 @@ internal sealed partial class PapHavokRuntimeService
             Marshal.FreeHGlobal((IntPtr)tempPtr);
         }
     }
-
-    private static unsafe bool TryReplaceBindingAnimationReference(
-        hkaAnimationContainer* animationContainer,
-        hkaAnimationBinding* binding,
-        hkaAnimation* replacementAnimation,
-        out string failureReason)
-    {
-        failureReason = string.Empty;
-
-        if (animationContainer == null)
-        {
-            failureReason = "Animation container pointer was null";
-            return false;
-        }
-
-        if (replacementAnimation == null)
-        {
-            failureReason = "Replacement animation pointer was null";
-            return false;
-        }
-
-        var sourceAnimation = binding->Animation.ptr;
-        if (sourceAnimation == null)
-        {
-            failureReason = "Binding animation pointer was null";
-            return false;
-        }
-
-        if (!TryResolveBindingAnimationIndex(animationContainer, sourceAnimation, out var animationIndex, out failureReason))
-            return false;
-
-        if (animationIndex < 0 || animationIndex >= animationContainer->Animations.Length)
-        {
-            failureReason = $"Animation container index {animationIndex} was outside animation array";
-            return false;
-        }
-
-        var animationRef = new hkRefPtr<hkaAnimation>
-        {
-            ptr = replacementAnimation
-        };
-
-        binding->Animation = animationRef;
-        animationContainer->Animations[animationIndex] = animationRef;
-        return true;
-    }
-
-    private static unsafe bool TryResolveBindingAnimationIndex(
-        hkaAnimationContainer* animationContainer,
-        hkaAnimation* sourceAnimation,
-        out int animationIndex,
-        out string failureReason)
-    {
-        animationIndex = -1;
-        failureReason = string.Empty;
-
-        if (animationContainer == null)
-        {
-            failureReason = "Animation container pointer was null";
-            return false;
-        }
-
-        if (sourceAnimation == null)
-        {
-            failureReason = "Binding animation pointer was null";
-            return false;
-        }
-
-        for (int i = 0; i < animationContainer->Animations.Length; i++)
-        {
-            if (animationContainer->Animations[i].ptr != sourceAnimation)
-                continue;
-
-            animationIndex = i;
-            return true;
-        }
-
-        failureReason = "Binding animation pointer was not present in the animation container";
-        return false;
-    }
-
     private static void DeleteTempFile(string? path)
     {
         if (string.IsNullOrWhiteSpace(path))
@@ -2466,6 +2514,7 @@ internal sealed partial class PapHavokRuntimeService
         hkaAnimation* animation,
         ReadOnlySpan<int> keptTrackIndices,
         ReadOnlySpan<short> keptBoneIndices,
+        PapAnnotationRepair annotationRepair,
         out string failureReason)
     {
         failureReason = string.Empty;
@@ -2510,36 +2559,16 @@ internal sealed partial class PapHavokRuntimeService
         var frameCount = interleaved->Transforms.Length / oldTrackCount;
         var compactedTransformCount = frameCount * keptTrackIndices.Length;
 
-        // We're about to remove transforms, which means we need to remove annotation tracks
-        // and partition indices that reference those transforms. There are (possibly) float tracks
-        // after the transform tracks, which our compact functions will move as we remove
-        // annotations tracks/partition indices. But to do so they need to know the boundary
-        // between transforms and floats. To make things easy, we'll *first* remove annotation
-        // tracks and partition indices - so that the boundary between transforms and floats doesn't move.
-        //
-        // TL;DR these need the original layout, so do them first before we mess it up by removing transforms.
-        CompactAnnotationTracksForStrippedTransforms(animation, keptTrackIndices, oldTrackCount);
-        CompactBindingPartitionIndices(binding, keptTrackIndices, oldTrackCount, animation->NumberOfFloatTracks);
+        if (!annotationRepair.TryRemap(animation, keptTrackIndices, oldTrackCount, out failureReason))
+            return false;
 
-        // Finally, the important operation: removing the invalid transform tracks themselves.
-        // We modify the Havok allocated buffers in place. This is a bit tricky, but managing
-        // self-allocated buffers is even trickier here. (We did this previously - it had bugs.)
         var transforms = interleaved->Transforms.Data;
         var compactedIdx = 0;
         for (int frame = 0; frame < frameCount; frame++)
         {
             var frameOffset = frame * oldTrackCount;
             for (int trackIndex = 0; trackIndex < keptTrackIndices.Length; trackIndex++)
-            {
-                // Write to frame*kept + trackIndex, and read from frame*old + keptTrackIndices[trackIndex].
-                //
-                // kept <= old (because we never keep more transforms than exist, lol),
-                // and keptTrackIndices[trackIndex] >= trackIndex because we're keeping a strictly
-                // ascending subset of the original indices.
-                //
-                // So, our write <= read, always, which is why this is safe.
                 transforms[compactedIdx++] = transforms[frameOffset + keptTrackIndices[trackIndex]];
-            }
         }
         interleaved->Transforms.Length = compactedTransformCount;
 
@@ -2553,28 +2582,26 @@ internal sealed partial class PapHavokRuntimeService
     }
 
     private unsafe bool TryReplaceBindingAnimationWithCompressedSalvageOutput(
-        hkaAnimationContainer* animationContainer,
+        PapAnimationReplacement replacements,
         hkaAnimationBinding* binding,
         hkaAnimation.AnimationType sourceAnimationType,
         HkaInterleavedUncompressedAnimation* interleavedAnimation,
-        List<IntPtr> allocatedHandles,
+        PapRebuildAllocations allocations,
         out string failureReason)
     {
         var outputKind = SelectCompressedSalvageOutputKind(sourceAnimationType);
         if (outputKind == CompressedSalvageOutputKind.Spline)
         {
-            if (!TryCreateSplineCompressedAnimation(interleavedAnimation, allocatedHandles, out var splineAnimation, out failureReason))
+            if (!TryCreateSplineCompressedAnimation(interleavedAnimation, allocations, out var splineAnimation, out failureReason))
                 return false;
 
-            return TryReplaceBindingAnimationReference(
-                animationContainer,
+            return replacements.TryReplace(
                 binding,
                 (hkaAnimation*)splineAnimation,
                 out failureReason);
         }
 
-        return TryReplaceBindingAnimationReference(
-            animationContainer,
+        return replacements.TryReplace(
             binding,
             (hkaAnimation*)interleavedAnimation,
             out failureReason);
@@ -2585,90 +2612,10 @@ internal sealed partial class PapHavokRuntimeService
             ? CompressedSalvageOutputKind.Spline
             : CompressedSalvageOutputKind.Interleaved;
 
-    private static unsafe void CompactAnnotationTracksForStrippedTransforms(
-        hkaAnimation* animation,
-        ReadOnlySpan<int> keptTrackIndices,
-        int oldTrackCount)
-    {
-        var annotationTrackCount = animation->AnnotationTracks.Length;
-        if (annotationTrackCount == 0)
-            return;
-
-        // Annotations should either be [transform tracks] or [transform tracks][float tracks].
-        // If it's not those, something is wrong, bail here.
-        if (annotationTrackCount != oldTrackCount
-            && annotationTrackCount != oldTrackCount + animation->NumberOfFloatTracks)
-        {
-            animation->AnnotationTracks.Length = 0;
-            return;
-        }
-
-        // Note: memory leak here. Stripped tracks leak inner allocations.
-        // Avoiding this would be ... complicated. TODO: fix this.
-        // (The amount of memory leaked is very very small.)
-        animation->AnnotationTracks.Length = CompactInPlaceWithFloatTail(
-            animation->AnnotationTracks.Data, keptTrackIndices, oldTrackCount, annotationTrackCount);
-    }
-
-    // In an animation, PartitionIndices[i] is the partition that transform track i belongs to.
-    // This method removes the indices for tracks we're stripping.
-    private static unsafe void CompactBindingPartitionIndices(
-        hkaAnimationBinding* binding,
-        ReadOnlySpan<int> keptTrackIndices,
-        int oldTrackCount,
-        int floatTrackCount)
-    {
-        var partitionCount = binding->PartitionIndices.Length;
-        if (partitionCount == 0)
-            return;
-
-        if (partitionCount != oldTrackCount
-            && partitionCount != oldTrackCount + floatTrackCount)
-        {
-            binding->PartitionIndices.Length = 0;
-            return;
-        }
-
-        binding->PartitionIndices.Length = CompactInPlaceWithFloatTail(
-            binding->PartitionIndices.Data, keptTrackIndices, oldTrackCount, partitionCount);
-    }
-
-    // Compact a [transform-tracks][optional float-tracks] buffer in place by
-    // keeping only transform-track entries at keptIndices and shifting the float
-    // tail down to sit immediately after them. Returns the new length.
-    private static unsafe int CompactInPlaceWithFloatTail<T>(
-        T* data,
-        ReadOnlySpan<int> keptIndices,
-        int oldTrackCount,
-        int totalCount)
-        where T : unmanaged
-    {
-        var idx = 0;
-
-        // Compact [transform-tracks]
-        for (int i = 0; i < keptIndices.Length; i++)
-        {
-            var src = keptIndices[i];
-            if (src != idx)
-                data[idx] = data[src];
-            idx++;
-        }
-
-        // Now move the [optional float-tracks]
-        for (int i = oldTrackCount; i < totalCount; i++)
-        {
-            if (i != idx)
-                data[idx] = data[i];
-            idx++;
-        }
-
-        return idx;
-    }
-
     private static unsafe hkArray<T> CreateArray<T>(
         uint flags,
         ReadOnlySpan<T> data,
-        List<IntPtr> allocatedHandles)
+        PapRebuildAllocations allocations)
         where T : unmanaged
     {
         var count = data.Length;
@@ -2677,8 +2624,7 @@ internal sealed partial class PapHavokRuntimeService
         if (count > 0)
         {
             var elementSize = Marshal.SizeOf<T>();
-            arrayPtr = Marshal.AllocHGlobal((elementSize * count) + 1);
-            allocatedHandles.Add(arrayPtr);
+            arrayPtr = allocations.Allocate(checked(elementSize * count));
 
             var destination = new Span<T>((void*)arrayPtr, count);
             data.CopyTo(destination);
@@ -2706,10 +2652,10 @@ internal sealed partial class PapHavokRuntimeService
 
         try
         {
+            hkResult result = new() { Result = hkResult.hkResultEnum.Failure };
             var rootLevelName = @"hkRootLevelContainer"u8;
             fixed (byte* n1 = rootLevelName)
             {
-                var result = stackalloc hkResult[1];
                 var className = hkBuiltinTypeRegistry.Instance()->GetClassNameRegistry()->GetClassByName(n1);
                 if (className == null)
                 {
@@ -2728,7 +2674,7 @@ internal sealed partial class PapHavokRuntimeService
                         Storage = (int)hkSerializeUtil.SaveOptionBits.Default
                     };
 
-                    hkSerializeUtil.Save(result, container, className, oStream->StreamWriter.ptr, saveOptions);
+                    hkSerializeUtil.Save(&result, container, className, oStream->StreamWriter.ptr, saveOptions);
                 }
                 finally
                 {
@@ -2736,16 +2682,49 @@ internal sealed partial class PapHavokRuntimeService
                 }
             }
 
-            havokBytes = File.ReadAllBytes(outputPath);
-            if (havokBytes.Length > 8)
-                return true;
-
-            failureReason = "Rebuilt Havok payload was empty";
-            return false;
+            return TryReadSavedHavokPayload(outputPath, result.Result, out havokBytes, out failureReason);
         }
         catch (Exception ex)
         {
             failureReason = $"Could not save rebuilt Havok payload: {ex.GetType().Name}";
+            return false;
+        }
+    }
+
+    internal static bool TryReadSavedHavokPayload(string outputPath, hkResult.hkResultEnum saveResult,
+        out byte[]? havokBytes, out string failureReason)
+    {
+        havokBytes = null;
+        failureReason = string.Empty;
+        if (saveResult != hkResult.hkResultEnum.Success)
+        {
+            failureReason = "Havok serialization failed";
+            return false;
+        }
+
+        try
+        {
+            using FileStream stream = File.Open(outputPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            long length = stream.Length;
+            if (length <= 8)
+            {
+                failureReason = "Rebuilt Havok payload was empty";
+                return false;
+            }
+            if (length > AnimationGuardPolicy.MaximumPapBytes)
+            {
+                failureReason = "Rebuilt Havok payload exceeds the validation byte budget";
+                return false;
+            }
+
+            byte[] bytes = new byte[(int)length];
+            stream.ReadExactly(bytes);
+            havokBytes = bytes;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            failureReason = $"Could not read rebuilt Havok payload: {ex.GetType().Name}";
             return false;
         }
     }

@@ -11,6 +11,7 @@ namespace LightlessSync.Services.Animation;
 
 internal sealed partial class PapHavokRuntimeService : IDisposable
 {
+    private const int MaximumWorkerItemsPerUpdate = 128;
     private readonly ILogger<PapHavokRuntimeService> _logger;
     private readonly IFramework _framework;
     private readonly ActorObjectService _actors;
@@ -56,7 +57,7 @@ internal sealed partial class PapHavokRuntimeService : IDisposable
 
     private interface IHavokWorkerItem
     {
-        void Execute();
+        bool TryExecute();
         void Cancel(Exception exception);
     }
 
@@ -70,12 +71,12 @@ internal sealed partial class PapHavokRuntimeService : IDisposable
         long queuedAt,
         ILogger<PapHavokRuntimeService> logger) : IHavokWorkerItem
     {
-        public void Execute()
+        public bool TryExecute()
         {
             if (cancellationToken.IsCancellationRequested)
             {
                 completion.TrySetCanceled(cancellationToken);
-                return;
+                return false;
             }
 
             try
@@ -96,6 +97,7 @@ internal sealed partial class PapHavokRuntimeService : IDisposable
                 logger.LogWarning(ex, "Unhandled exception in Havok worker during {operation}", operationName);
                 completion.TrySetException(ex);
             }
+            return true;
         }
 
         public void Cancel(Exception exception)
@@ -115,11 +117,26 @@ internal sealed partial class PapHavokRuntimeService : IDisposable
         if (Volatile.Read(ref _havokWorkerDisposed) != 0)
             return;
 
-        if (_havokWorkerQueue.TryDequeue(out var item))
-            item.Execute();
+        for (int i = 0; i < MaximumWorkerItemsPerUpdate && Volatile.Read(ref _havokWorkerDisposed) == 0; ++i)
+        {
+            if (!_havokWorkerQueue.TryDequeue(out var item) || item.TryExecute())
+                break;
+        }
     }
 
-    private Task<T> RunOnHavokWorkerAsync<T>(
+    internal Task<string?> ResolveFaceTargetSkeletonGamePathAsync(string? glamourerState, string familyCode,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        string? Resolve() => AnimationTargetUtility.TryGetPrimaryFaceTargetSkeletonGamePath(glamourerState, familyCode, out var path)
+            ? path : null;
+
+        return _framework.IsInFrameworkUpdateThread
+            ? Task.FromResult(Resolve())
+            : _framework.RunOnTick(Resolve, cancellationToken: cancellationToken);
+    }
+
+    internal Task<T> RunOnHavokWorkerAsync<T>(
         Func<T> work,
         CancellationToken cancellationToken,
         string operationName,
@@ -143,6 +160,9 @@ internal sealed partial class PapHavokRuntimeService : IDisposable
                 OperationTimingProfile.Current,
                 OperationTimingProfile.GetTimestamp(),
                 _logger));
+
+            if (Volatile.Read(ref _havokWorkerDisposed) != 0)
+                CancelPendingHavokWork();
         }
         catch (OperationCanceledException ex)
         {
@@ -159,13 +179,22 @@ internal sealed partial class PapHavokRuntimeService : IDisposable
 
         _framework.Update -= HavokWorkerFrameworkUpdate;
 
+#if DEBUG
+        if (DebugStripPapFunc?.Target == this)
+            DebugStripPapFunc = null;
+#endif
+        CancelPendingHavokWork();
+    }
+
+    private void CancelPendingHavokWork()
+    {
         var disposedException = new ObjectDisposedException(nameof(PapHavokRuntimeService));
         while (_havokWorkerQueue.TryDequeue(out var item))
             item.Cancel(disposedException);
     }
 
-    internal unsafe PapHavokParseResult ParseHavokBytesOnFrameworkThread(
-        byte[] havokData,
+    private unsafe PapHavokParseResult ParseHavokBytesOnFrameworkThread(
+        PreparedPapHavok havokData,
         string hash,
         CancellationToken cancellationToken)
     {
@@ -186,7 +215,7 @@ internal sealed partial class PapHavokRuntimeService : IDisposable
         hkResource* resource = null;
         try
         {
-            if (!TryLoadHavokResourceFromBytes(havokData, out resource, out var loadReason))
+            if (!TryLoadPapHavokResourceFromBytes(havokData, out resource, out var loadReason))
                 return new PapHavokParseResult(false, null, loadReason);
 
             if (!TryGetHavokAnimationContainer(resource, out _, out var animContainer, out var containerReason))
@@ -319,15 +348,29 @@ internal sealed partial class PapHavokRuntimeService : IDisposable
             string.Empty);
     }
 
-    public Task<PapHavokParseResult> ParseHavokBytesAsync(
+    public async Task<PapHavokParseResult> ParseHavokBytesAsync(
         byte[] havokData,
         string hash,
-        CancellationToken cancellationToken)
-        => RunOnHavokWorkerAsync(
-            () => ParseHavokBytesOnFrameworkThread(havokData, hash, cancellationToken),
+        CancellationToken cancellationToken,
+        int maximumBindingIndex = -1)
+    {
+        (PreparedPapHavok? payload, AnimationRejection? rejection) = await PreparedPapHavok.CreateAsync(havokData, cancellationToken, maximumBindingIndex).ConfigureAwait(false);
+        if (payload == null)
+            return new(false, null, rejection!.Reason);
+        return await ParsePreparedHavokAsync(payload, hash, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async Task<PapHavokParseResult> ParsePreparedHavokAsync(
+        PreparedPapHavok payload, string hash, CancellationToken cancellationToken)
+    {
+        PapHavokParseResult result = await RunOnHavokWorkerAsync(
+            () => ParseHavokBytesOnFrameworkThread(payload, hash, cancellationToken),
             cancellationToken,
             $"parse PAP HKX {hash}",
-            "penumbra.havok.pap_parse");
+            "penumbra.havok.pap_parse").ConfigureAwait(false);
+        return result.Metadata == null ? result
+            : result with { Metadata = result.Metadata with { RequiresPayloadRepair = payload.RequiresRepair } };
+    }
 
     public Task<SkeletonDefinition?> ParseSkeletonDefinitionFromHavokBytesAsync(
         byte[] havokData,

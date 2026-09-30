@@ -33,7 +33,7 @@ public static class AnimationSkeletonUtility
 
             var resourceHandles = skeleton->SkeletonResourceHandles;
             var partialCount = skeleton->PartialSkeletonCount;
-            if (partialCount <= 0)
+            if (partialCount <= 0 || resourceHandles == null)
                 return null;
 
             for (var i = 0; i < partialCount; i++)
@@ -133,7 +133,8 @@ public static class AnimationSkeletonUtility
         string? gamePath = null,
         string? resolvedPath = null)
     {
-        if (skeleton == null)
+        if (skeleton == null || skeleton->Bones.Data == null || skeleton->Bones.Length <= 0
+            || skeleton->Bones.Length > skeleton->Bones.Capacity)
             return null;
 
         Dictionary<string, ushort> boneNameToIndex = new(StringComparer.OrdinalIgnoreCase);

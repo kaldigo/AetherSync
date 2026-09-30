@@ -117,13 +117,14 @@ internal sealed partial class PairAnimationPolicy
                 if (string.IsNullOrEmpty(papPathSummary))
                     papPathSummary = "<unknown pap path>";
 
-                var papMetadata = await GetPapMetadataByHashAsync(hash, ct).ConfigureAwait(false);
+                var metadataOutcome = await GetPapMetadataByHashAsync(hash, ct).ConfigureAwait(false);
+                var papMetadata = metadataOutcome.Result?.Metadata;
                 if (papMetadata == null || papMetadata.Bindings.Count == 0)
                 {
                     noValidationFailed++;
                     logger.LogWarning(
-                        "Animation PAP could not be parsed for compatibility check; dropping mappings for {papPath}",
-                        papPathSummary);
+                        "Animation PAP could not be parsed for compatibility check; dropping mappings for {papPath}. Reason: {reason}",
+                        papPathSummary, metadataOutcome.FailureReason ?? "PAP has no animation bindings");
                     RemovePapMappingsForHash(hash);
                     continue;
                 }
@@ -188,17 +189,17 @@ internal sealed partial class PairAnimationPolicy
         lightlessMediator.Publish(NotificationAlerts.Resolved(NotificationAlertIds.InvalidSkeletonSetup));
     }
 
-    private async Task<PapMetadata?> GetPapMetadataByHashAsync(string hash, CancellationToken ct)
+    private async Task<PapMetadataLoadOutcome> GetPapMetadataByHashAsync(string hash, CancellationToken ct)
     {
         var papAnimationService = _papAnimationService ?? throw new InvalidOperationException("Outgoing animation policy not configured");
         var fileCacheManager = _fileCacheManager ?? throw new InvalidOperationException("Outgoing animation policy not configured");
 
         if (string.IsNullOrWhiteSpace(hash))
-            return null;
+            return new(null, Error: "PAP content hash is missing");
 
         var normalizedHash = AnimationCacheUtility.NormalizeCacheKey(hash);
         if (string.IsNullOrWhiteSpace(normalizedHash))
-            return null;
+            return new(null, Error: "PAP content hash is missing");
 
         var cacheEntity = fileCacheManager.GetFileCacheByHash(normalizedHash);
         var papPath = cacheEntity?.ResolvedFilepath;

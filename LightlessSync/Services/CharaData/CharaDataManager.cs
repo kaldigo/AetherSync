@@ -1072,23 +1072,17 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
 
             DataApplicationProgress = "Applying Penumbra information";
             penumbraCollection = await _ipcManager.Penumbra.CreateTemporaryCollectionAsync(Logger, metaInfo.Uploader.UID + metaInfo.Id).ConfigureAwait(false);
-            var objectIndex = await _dalamudUtilService
-                .RunOnFrameworkThread(() => tempHandler.GetGameObject()?.ObjectIndex)
-                .ConfigureAwait(false);
-            if (objectIndex == null)
-                throw new InvalidOperationException("GPose target became unavailable before Penumbra application");
-
             var penumbraApplied = await _ipcManager.Penumbra.ApplyTemporaryCollectionStateAsync(
                 Logger,
                 applicationId,
                 new PenumbraTemporaryCollectionState(
                     penumbraCollection,
-                    objectIndex.Value,
+                    actor.TableIndex,
                     Assignment: PenumbraCollectionAssignment.Assign,
                     ModPaths: modPaths,
                     ManipulationData: manipData ?? string.Empty,
                     UpdateState: true),
-                token).ConfigureAwait(false);
+                token, () => _gposeActors.ResolveAddress(actor) == actor.Address && actor.Address != 0).ConfigureAwait(false);
             if (!penumbraApplied)
                 throw new InvalidOperationException("Penumbra temporary collection could not be applied");
 

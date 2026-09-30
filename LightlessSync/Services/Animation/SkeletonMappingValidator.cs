@@ -50,31 +50,6 @@ internal static unsafe partial class SkeletonMappingValidator
         [FieldOffset(0x38)] public hkArray<byte> Data;
     }
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1, Size = 0x28)]
-    private struct NativeQuantizedHeader
-    {
-        public ushort HeaderSize;
-        public ushort SerializedTransformMaskCount;
-        public ushort SerializedFloatMaskCount;
-        public ushort FrameCount;
-        public ushort Unknown08;
-        public ushort Unknown0A;
-        public ushort StaticTranslationCount;
-        public ushort StaticRotationCount;
-        public ushort StaticScaleCount;
-        public ushort StaticFloatCount;
-        public ushort DynamicTranslationCount;
-        public ushort DynamicRotationCount;
-        public ushort DynamicScaleCount;
-        public ushort DynamicFloatCount;
-        public ushort FrameSize;
-        public ushort StaticIndicesOffset;
-        public ushort DynamicIndicesOffset;
-        public ushort StaticValuesOffset;
-        public ushort DynamicOffsetsOffset;
-        public ushort DynamicScalesOffset;
-    }
-
     private readonly record struct SamplingContract(
         AnimationSamplingPath Path,
         int TransformCapacity,
@@ -189,12 +164,102 @@ internal static unsafe partial class SkeletonMappingValidator
             return false;
         }
 
+        if (sampling.Path == AnimationSamplingPath.PredictiveReferencePose)
+        {
+            var predictive = (PapHavokRuntimeService.HkaPredictiveCompressedAnimation*)sampledAnimation;
+
+            if (sampling.UsesSourcePrefix)
+            {
+                if (!TryValidatePredictivePartialReferences(predictive->NumBones, predictive->NumFloatSlots,
+                        boneCount, floatSlotCount, out failure))
+                    return false;
+
+                transformRequest = predictive->NumBones;
+            }
+
+            if (transformRequest == 0)
+                return true;
+
+            if (!TryGetSpan(predictive->IntData, out var indices))
+                return Fail("invalid predictive integer data", out failure);
+
+            return TryValidatePredictiveRotationTable(indices, predictive->RotationIndicesOffset,
+                transformRequest, sampling.UsesSourcePrefix, out failure);
+        }
+
         return sampling.Path != AnimationSamplingPath.QuantizedPacked
             || TryValidateQuantizedData(
                 (NativeQuantizedAnimation*)sampledAnimation,
                 transformRequest,
                 floatRequest,
+                sampling.UsesSourcePrefix,
+                boneCount,
+                floatSlotCount,
                 out failure);
+    }
+
+    internal static bool TryValidatePredictivePartialReferences(int encodedTransformCount, int encodedFloatCount,
+        int referenceTransformCount, int referenceFloatCount, out SkeletonMappingValidationFailure failure)
+    {
+        failure = default;
+
+        if (encodedTransformCount < 0 || encodedTransformCount > referenceTransformCount)
+            return Fail("predictive partial reference transforms", -1, encodedTransformCount, referenceTransformCount, out failure);
+
+        if (encodedFloatCount < 0 || encodedFloatCount > referenceFloatCount)
+            return Fail("predictive partial reference floats", -1, encodedFloatCount, referenceFloatCount, out failure);
+
+        return true;
+    }
+
+    internal static bool TryValidatePredictiveRotationTable(ReadOnlySpan<ushort> data, int offset,
+        int transformRequest, bool partialSampling, out SkeletonMappingValidationFailure failure)
+    {
+        failure = default;
+        if (transformRequest < 0)
+            return Fail("invalid predictive transform request", -1, transformRequest, 0, out failure);
+
+        if (transformRequest == 0)
+            return true;
+
+        if (offset < 0)
+            return Fail("invalid predictive rotation offset", -1, offset, data.Length, out failure);
+
+        long count = (long)data.Length - offset - 8;
+
+        if (count < int.MinValue)
+            return Fail("invalid predictive rotation offset", -1, offset, data.Length, out failure);
+
+        if (count <= 0)
+            return true;
+
+        long allocatedTransforms = partialSampling ? ((long)transformRequest + 3) & ~3L : transformRequest;
+        long bytes = (48 * allocatedTransforms + 127) & ~127L;
+        long capacity = (bytes + 16) / 48;
+        long nativeLimit = 12L * transformRequest;
+        ReadOnlySpan<ushort> indices = data.Slice(offset, (int)count);
+        int i = 0;
+
+        for (; i < (indices.Length & ~3) - 4; i += 4)
+        {
+            if (indices[i + 3] >= nativeLimit)
+                break;
+
+            for (int lane = 0; lane < 4; ++lane)
+                if (indices[i + lane] >= capacity)
+                    return Fail("predictive rotation destination", i + lane, indices[i + lane], (int)capacity, out failure);
+        }
+
+        for (; i < indices.Length; ++i)
+        {
+            if (indices[i] >= nativeLimit)
+                break;
+
+            if (indices[i] >= capacity)
+                return Fail("predictive rotation destination", i, indices[i], (int)capacity, out failure);
+        }
+
+        return true;
     }
 
     private static bool TryGetSamplingContract(
@@ -238,28 +303,63 @@ internal static unsafe partial class SkeletonMappingValidator
         NativeQuantizedAnimation* animation,
         int transformRequest,
         int floatRequest,
+        bool partialSampling,
+        int referenceTransformCount,
+        int referenceFloatCount,
         out SkeletonMappingValidationFailure failure)
     {
         failure = default;
-        if (!TryGetSpan(animation->Data, out var data)
-         || data.Length < sizeof(NativeQuantizedHeader))
+        if (!TryGetSpan(animation->Data, out var data))
         {
             return Fail(
                 "invalid quantized data",
                 -1,
                 animation->Data.Length,
-                sizeof(NativeQuantizedHeader),
+                sizeof(QuantizedAnimationHeader),
                 out failure);
         }
 
-        var header = MemoryMarshal.Read<NativeQuantizedHeader>(data);
+        return partialSampling
+            ? TryValidateQuantizedPartialData(data, referenceTransformCount, referenceFloatCount, out failure)
+            : TryValidateQuantizedData(data, transformRequest, floatRequest, out failure);
+    }
+
+    internal static bool TryValidateQuantizedPartialData(ReadOnlySpan<byte> data, int referenceTransformCount,
+        int referenceFloatCount, out SkeletonMappingValidationFailure failure)
+    {
+        if (data.Length < sizeof(QuantizedAnimationHeader))
+            return Fail("invalid quantized data", -1, data.Length, sizeof(QuantizedAnimationHeader), out failure);
+
+        var header = MemoryMarshal.Read<QuantizedAnimationHeader>(data);
+
+        if (header.SerializedTransformMaskCount > referenceTransformCount)
+            return Fail("quantized partial reference transforms", -1, header.SerializedTransformMaskCount, referenceTransformCount, out failure);
+
+        if (header.SerializedFloatMaskCount > referenceFloatCount)
+            return Fail("quantized partial reference floats", -1, header.SerializedFloatMaskCount, referenceFloatCount, out failure);
+
+        return TryValidateQuantizedData(data, header.SerializedTransformMaskCount, header.SerializedFloatMaskCount, out failure);
+    }
+
+    internal static bool TryValidateQuantizedData(
+        ReadOnlySpan<byte> data,
+        int transformRequest,
+        int floatRequest,
+        out SkeletonMappingValidationFailure failure)
+    {
+        failure = default;
+
+        if (data.Length < sizeof(QuantizedAnimationHeader))
+            return Fail("invalid quantized data", -1, data.Length, sizeof(QuantizedAnimationHeader), out failure);
+
+        var header = MemoryMarshal.Read<QuantizedAnimationHeader>(data);
         if (transformRequest < 0)
             return Fail("invalid quantized transform request", -1, transformRequest, 0, out failure);
         if (floatRequest < 0)
             return Fail("invalid quantized float request", -1, floatRequest, 0, out failure);
 
         var headerSize = header.HeaderSize;
-        if (headerSize < sizeof(NativeQuantizedHeader)
+        if (headerSize < sizeof(QuantizedAnimationHeader)
          || headerSize > data.Length)
         {
             return Fail(
@@ -270,11 +370,7 @@ internal static unsafe partial class SkeletonMappingValidator
                 out failure);
         }
 
-        var hasDynamicFrames = header.DynamicTranslationCount != 0
-                            || header.DynamicRotationCount != 0
-                            || header.DynamicScaleCount != 0
-                            || header.DynamicFloatCount != 0;
-        var minimumFrameCount = hasDynamicFrames ? MinimumDynamicQuantizedFrameCount : 1;
+        var minimumFrameCount = header.HasDynamicFrames ? MinimumDynamicQuantizedFrameCount : 1;
         if (header.FrameCount < minimumFrameCount)
         {
             return Fail(
@@ -298,13 +394,13 @@ internal static unsafe partial class SkeletonMappingValidator
 
         if (!TryValidateQuantizedMaskRange(
                 "transform",
-                sizeof(NativeQuantizedHeader),
+                sizeof(QuantizedAnimationHeader),
                 transformRequest,
                 data.Length,
                 out failure)
          || !TryValidateQuantizedMaskRange(
                 "float",
-                sizeof(NativeQuantizedHeader) + (long)transformRequest,
+                sizeof(QuantizedAnimationHeader) + (long)transformRequest,
                 floatRequest,
                 data.Length,
                 out failure))
@@ -312,22 +408,22 @@ internal static unsafe partial class SkeletonMappingValidator
             return false;
         }
 
-        var staticTransformCount = (long)header.StaticTranslationCount + header.StaticScaleCount;
-        var dynamicTransformCount = (long)header.DynamicTranslationCount + header.DynamicScaleCount;
-        var staticRotationIndices = (long)header.StaticIndicesOffset + 2 * staticTransformCount;
-        var staticFloatIndices = staticRotationIndices + 2L * header.StaticRotationCount;
-        var staticRotationValues = (long)header.StaticValuesOffset + 4 * staticTransformCount;
-        var staticFloatValues = Align16(staticRotationValues + 6L * header.StaticRotationCount);
-        var dynamicRotationIndices = (long)header.DynamicIndicesOffset + 2 * dynamicTransformCount;
-        var dynamicFloatIndices = dynamicRotationIndices + 2L * header.DynamicRotationCount;
-        var dynamicFloatOffsets = Align16((long)header.DynamicOffsetsOffset + 4 * dynamicTransformCount);
-        var dynamicFloatScales = Align16((long)header.DynamicScalesOffset + 4 * dynamicTransformCount);
+        long staticTransformCount = header.StaticTransformCount;
+        long dynamicTransformCount = header.DynamicTransformCount;
+        long staticRotationIndices = header.StaticRotationIndicesOffset;
+        long staticFloatIndices = header.StaticFloatIndicesOffset;
+        long staticRotationValues = header.StaticRotationValuesOffset;
+        long staticFloatValues = header.StaticFloatValuesOffset;
+        long dynamicRotationIndices = header.DynamicRotationIndicesOffset;
+        long dynamicFloatIndices = header.DynamicFloatIndicesOffset;
+        long dynamicFloatOffsets = header.DynamicFloatOffsetsOffset;
+        long dynamicFloatScales = header.DynamicFloatScalesOffset;
         var frameDataSize = 2 * dynamicTransformCount
             + 6L * header.DynamicRotationCount
             + 2L * header.DynamicFloatCount;
 
         if (!HasRange(
-                sizeof(NativeQuantizedHeader),
+                sizeof(QuantizedAnimationHeader),
                 (long)header.SerializedTransformMaskCount + header.SerializedFloatMaskCount,
                 headerSize)
          || !HasRange(header.StaticIndicesOffset, 2 * staticTransformCount, headerSize)
@@ -348,7 +444,6 @@ internal static unsafe partial class SkeletonMappingValidator
             return Fail("invalid quantized table range", -1, headerSize, data.Length, out failure);
         }
 
-        // dynamic scalar channels are the quantized paths that write packed component indices without a native bounds check
         return TryValidateQuantizedIndices(
                 data,
                 header.DynamicIndicesOffset,
@@ -362,7 +457,36 @@ internal static unsafe partial class SkeletonMappingValidator
                 header.DynamicFloatCount,
                 floatRequest,
                 "quantized float component",
-                out failure);
+                out failure)
+            && TryValidateQuantizedRotationBatches(
+                data.Slice((int)staticRotationIndices, 2 * header.StaticRotationCount), transformRequest, out failure)
+            && TryValidateQuantizedRotationBatches(
+                data.Slice((int)dynamicRotationIndices, 2 * header.DynamicRotationCount), transformRequest, out failure);
+    }
+
+    private static bool TryValidateQuantizedRotationBatches(
+        ReadOnlySpan<byte> indices,
+        int transformRequest,
+        out SkeletonMappingValidationFailure failure)
+    {
+        failure = default;
+        long limit = 3L * transformRequest;
+        int count = indices.Length / sizeof(ushort);
+
+        for (int i = 0; i < (count & ~3) - 4; i += 4)
+        {
+            if (BinaryPrimitives.ReadUInt16LittleEndian(indices[(2 * (i + 3))..]) >= limit)
+                break;
+
+            for (int lane = 0; lane < 3; ++lane)
+            {
+                ushort value = BinaryPrimitives.ReadUInt16LittleEndian(indices[(2 * (i + lane))..]);
+                if (value >= limit)
+                    return Fail("quantized rotation destination", i + lane, value, (int)Math.Min(limit, int.MaxValue), out failure);
+            }
+        }
+
+        return true;
     }
 
     private static bool TryValidateQuantizedIndices(
@@ -400,9 +524,6 @@ internal static unsafe partial class SkeletonMappingValidator
             dataLength,
             out failure);
     }
-
-    private static long Align16(long value)
-        => (value + 15) & ~15L;
 
     private static long Align4(long value)
         => (value + 3) & ~3L;

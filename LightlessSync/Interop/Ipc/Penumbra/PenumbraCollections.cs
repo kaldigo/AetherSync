@@ -127,20 +127,6 @@ public sealed class PenumbraCollections(
         return result;
     }
 
-    public async Task<bool> ApplyTemporaryCollectionStateAsync(
-        ILogger logger, Guid applicationId, PenumbraTemporaryCollectionState state)
-    {
-        if (!IsAvailable || state.CollectionId == Guid.Empty)
-        {
-            return false;
-        }
-
-        return await DalamudUtil
-            .RunOnFrameworkThread(() =>
-                ReconcileTemporaryCollectionStateOnFrameworkThread(logger, applicationId, state).Succeeded)
-            .ConfigureAwait(false);
-    }
-
     internal PenumbraTemporaryCollectionApplyResult ReconcileTemporaryCollectionStateOnFrameworkThread(ILogger logger,
         Guid applicationId, PenumbraTemporaryCollectionState state)
     {

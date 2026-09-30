@@ -127,17 +127,22 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
             () => _collections.RemoveTemporaryCollectionOnFrameworkThread(logger, applicationId, handle.CollectionId)));
     }
 
-    public Task<bool> ApplyTemporaryCollectionStateAsync(ILogger logger, Guid applicationId,
-        PenumbraTemporaryCollectionState state)
-    {
-        return _collections.ApplyTemporaryCollectionStateAsync(logger, applicationId, state);
-    }
-
-    public Task<bool> ApplyTemporaryCollectionStateAsync(
+    public async Task<bool> ApplyTemporaryCollectionStateAsync(
         ILogger logger,
-        Guid applicationId, PenumbraTemporaryCollectionState state, CancellationToken cancellationToken)
+        Guid applicationId, PenumbraTemporaryCollectionState state, CancellationToken cancellationToken,
+        Func<bool>? isTargetCurrent = null)
     {
-        return _collections.ApplyTemporaryCollectionStateAsync(logger, applicationId, state).WaitAsync(cancellationToken);
+        if (_runtimeLifetime.Current is not { } session)
+            return false;
+        return await _dalamudUtil.RunOnFrameworkThread(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (isTargetCurrent != null && !isTargetCurrent())
+                return false;
+            var result = _runtimeLifetime.Execute(session,
+                _ => _collections.ReconcileTemporaryCollectionStateOnFrameworkThread(logger, applicationId, state).Succeeded);
+            return result.Completed && result.Value;
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     internal PenumbraRuntimeResult<PenumbraTemporaryCollectionApplyResult>

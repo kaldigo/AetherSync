@@ -42,7 +42,7 @@ internal static class AnimationTargetUtility
         return true;
     }
 
-    public static bool TryGetPrimaryFaceSkeletonGamePath(
+    public static bool TryGetPrimaryFaceTargetSkeletonGamePath(
         string? glamourerStateBase64,
         string familyCode,
         out string gamePath)
@@ -63,10 +63,12 @@ internal static class AnimationTargetUtility
         if (faceValue <= 0)
             return false;
 
-        if (TryResolveHumanFaceSkeletonSetId(familyCode, faceValue, out var faceSkeletonSetId))
-            gamePath = BuildHumanFaceSkeletonGamePath(familyCode, faceSkeletonSetId);
-        else
-            gamePath = BuildHumanFaceSkeletonGamePath(familyCode, faceValue);
+        if (!TryResolveHumanFaceSkeletonSetId(familyCode, faceValue, out var faceSkeletonSetId))
+            return false;
+
+        gamePath = faceSkeletonSetId == 0
+            ? BuildVanillaSkeletonGamePath(familyCode)
+            : BuildHumanFaceSkeletonGamePath(familyCode, faceSkeletonSetId);
 
         return !string.IsNullOrWhiteSpace(gamePath);
     }
@@ -268,20 +270,21 @@ internal static class AnimationTargetUtility
             return false;
         }
 
-        if (estData.Length < sizeof(int))
+        return TryReadFaceSkeletonSetId(estData, raceSexId, (ushort)facePrimaryId, out faceSkeletonSetId);
+    }
+
+    internal static bool TryReadFaceSkeletonSetId(ReadOnlySpan<byte> estData, ushort raceSexId,
+        ushort faceSetId, out int faceSkeletonSetId)
+    {
+        faceSkeletonSetId = 0;
+        if (raceSexId == 0 || faceSetId == 0 || estData.Length < sizeof(int))
             return false;
 
         var entryCount = BinaryPrimitives.ReadInt32LittleEndian(estData);
-        if (entryCount <= 0)
+        if (entryCount < 0 || sizeof(int) + (long)entryCount * (EstControlEntrySize + EstSkeletonEntrySize) > estData.Length)
             return false;
 
-        var controlTableLength = checked(entryCount * EstControlEntrySize);
-        var skeletonTableOffset = checked(sizeof(int) + controlTableLength);
-        var requiredLength = checked(skeletonTableOffset + entryCount * EstSkeletonEntrySize);
-        if (estData.Length < requiredLength)
-            return false;
-
-        var faceSetId = (ushort)facePrimaryId;
+        var skeletonTableOffset = sizeof(int) + entryCount * EstControlEntrySize;
         for (var i = 0; i < entryCount; i++)
         {
             var controlOffset = sizeof(int) + i * EstControlEntrySize;
@@ -292,9 +295,9 @@ internal static class AnimationTargetUtility
 
             var skeletonOffset = skeletonTableOffset + i * EstSkeletonEntrySize;
             faceSkeletonSetId = BinaryPrimitives.ReadUInt16LittleEndian(estData.Slice(skeletonOffset, sizeof(ushort)));
-            return faceSkeletonSetId > 0;
+            return true;
         }
 
-        return false;
+        return true;
     }
 }

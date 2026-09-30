@@ -8,8 +8,6 @@ public static class PapFileUtility
     private const int TransientReadRetryDelayMs = 150;
     private const int SharingViolationHResult = unchecked((int)0x80070020);
     private const int LockViolationHResult = unchecked((int)0x80070021);
-    private const int PapMagic = 0x20706170;
-    private const int PapHeaderSize = 26;
 
     public static byte[]? ReadHavokBytesFromPap(string papPath)
         => TryReadHavokBytesFromPap(papPath, out var bytes, out _)
@@ -35,7 +33,7 @@ public static class PapFileUtility
                 return false;
 
             var sizeLong = (long)papLayout.FooterPosition - papLayout.HavokPosition;
-            if (sizeLong <= 8 || sizeLong > int.MaxValue)
+            if (sizeLong <= 8 || sizeLong > AnimationGuardPolicy.MaximumPapBytes)
             {
                 failureReason = $"Invalid HKX size {sizeLong}";
                 return false;
@@ -43,9 +41,9 @@ public static class PapFileUtility
 
             stream.Position = papLayout.HavokPosition;
             var bytes = reader.ReadBytes((int)sizeLong);
-            if (bytes.Length <= 8)
+            if (bytes.Length != sizeLong)
             {
-                failureReason = "HKX payload is empty";
+                failureReason = "HKX payload is truncated";
                 return false;
             }
 
@@ -78,64 +76,27 @@ public static class PapFileUtility
         papLayout = null!;
         failureReason = string.Empty;
 
-        if (stream.Length < PapHeaderSize)
-        {
-            failureReason = $"PAP header is truncated ({stream.Length} bytes)";
-            return false;
-        }
-
         stream.Position = 0;
-        var magic = reader.ReadInt32();
-        if (magic != PapMagic)
+        Span<byte> bytes = stackalloc byte[PapFileHeader.Size];
+        int read = stream.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
+        AnimationRejection? rejection = PapFileHeader.Read(bytes[..read], stream.Length, out PapFileHeader header);
+        if (rejection != null)
         {
-            failureReason = $"Invalid PAP magic 0x{magic:X8}";
+            failureReason = rejection.Reason;
             return false;
         }
 
-        _ = reader.ReadInt32(); // version
-        var animCount = reader.ReadInt16();
-        _ = reader.ReadInt16(); // model id
-        _ = reader.ReadByte();  // skeleton type
-        _ = reader.ReadByte();  // variant
-        var infoOffset = reader.ReadInt32();
-
-        var havokPosition = reader.ReadInt32();
-        var footerPosition = reader.ReadInt32();
-
-        if (havokPosition <= 0 || havokPosition >= stream.Length)
-        {
-            failureReason = $"Invalid HKX offset {havokPosition}";
-            return false;
-        }
-
-        if (footerPosition <= havokPosition || footerPosition > stream.Length)
-        {
-            failureReason = $"Invalid footer offset {footerPosition}";
-            return false;
-        }
-
-        // Scan PAP entry table for the highest havok_index referenced by any entry.
-        // Each entry is 40 bytes (32 name + 2 type + 2 havok_index + 4 face).
-        const int entrySize = 40;
-        const int havokIndexOffsetInEntry = 34;
+        // find the highest Havok binding index referenced by any PAP entry
         var maxHavokBindingIndex = -1;
-
-        if (animCount > 0)
+        for (var i = 0; i < header.AnimationCount; i++)
         {
-            var entryTableEnd = (long)infoOffset + (long)animCount * entrySize;
-            if (entryTableEnd <= stream.Length)
-            {
-                for (var i = 0; i < animCount; i++)
-                {
-                    stream.Position = infoOffset + (long)i * entrySize + havokIndexOffsetInEntry;
-                    var havokIndex = reader.ReadInt16();
-                    if (havokIndex > maxHavokBindingIndex)
-                        maxHavokBindingIndex = havokIndex;
-                }
-            }
+            stream.Position = PapFileHeader.Size + (i * PapFileHeader.EntrySize) + PapFileHeader.BindingIndexOffset;
+            var havokIndex = reader.ReadInt16();
+            if (havokIndex > maxHavokBindingIndex)
+                maxHavokBindingIndex = havokIndex;
         }
 
-        papLayout = new PapFileLayout(papPath, havokPosition, footerPosition, maxHavokBindingIndex);
+        papLayout = new PapFileLayout(papPath, header.HavokOffset, header.FooterOffset, maxHavokBindingIndex);
         return true;
     }
 
@@ -188,48 +149,46 @@ public static class PapFileUtility
         var havokPosition = sourcePapLayout.HavokPosition;
         var footerPosition = sourcePapLayout.FooterPosition;
         var footerMod = footerPosition % 4;
-        var newFooterPosition = havokPosition + havokBytes.Length;
-        var padBytes = NumberToPad(newFooterPosition, 4, footerMod);
-        var timelinePosition = newFooterPosition + padBytes;
+        string? pendingPath = null;
 
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(outputPapPath) ?? Path.GetTempPath());
+            string destination = Path.GetFullPath(outputPapPath);
+            if (string.Equals(Path.GetFullPath(sourcePapLayout.SourcePath), destination, StringComparison.OrdinalIgnoreCase))
+            {
+                failureReason = "Rebuilt PAP must not replace its source file";
+                return false;
+            }
+            string directory = Path.GetDirectoryName(destination)!;
 
             if (!TryOpenReadStreamWithRetry(sourcePapLayout.SourcePath, out var sourceStream, out failureReason))
                 return false;
 
             using (sourceStream)
             {
-                if (sourceStream.Length < PapHeaderSize)
+                using var reader = new BinaryReader(sourceStream, System.Text.Encoding.UTF8, leaveOpen: true);
+                if (!TryReadPapLayout(reader, sourceStream, sourcePapLayout.SourcePath, out var currentLayout, out failureReason))
+                    return false;
+                if (currentLayout != sourcePapLayout)
                 {
-                    failureReason = $"PAP source file was truncated ({sourceStream.Length} bytes)";
+                    failureReason = "PAP source layout changed before rebuilding";
                     return false;
                 }
 
-                Span<byte> magicBytes = stackalloc byte[sizeof(int)];
-                if (sourceStream.Read(magicBytes) != sizeof(int))
+                long newFooterPosition = (long)havokPosition + havokBytes.Length;
+                int padBytes = (int)((footerMod - newFooterPosition % 4 + 4) % 4);
+                long timelinePosition = newFooterPosition + padBytes;
+                if (timelinePosition + sourceStream.Length - footerPosition > AnimationGuardPolicy.MaximumPapBytes)
                 {
-                    failureReason = "Could not read PAP magic";
-                    return false;
-                }
-
-                var magic = BitConverter.ToInt32(magicBytes);
-                if (magic != PapMagic)
-                {
-                    failureReason = $"Invalid PAP magic 0x{magic:X8}";
-                    return false;
-                }
-
-                if (havokPosition <= 0 || footerPosition <= havokPosition || footerPosition > sourceStream.Length)
-                {
-                    failureReason = $"Invalid PAP offsets (hkx={havokPosition}, footer={footerPosition})";
+                    failureReason = "Rebuilt PAP exceeds the validation byte budget";
                     return false;
                 }
 
                 sourceStream.Position = 0;
 
-                using var outputStream = File.Open(outputPapPath, FileMode.Create, FileAccess.Write, FileShare.Read);
+                Directory.CreateDirectory(directory);
+                pendingPath = Path.Combine(directory, $".lightless-pap-{Guid.NewGuid():N}.tmp");
+                using var outputStream = File.Open(pendingPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
                 using var writer = new BinaryWriter(outputStream);
 
                 CopyStreamRange(sourceStream, outputStream, havokPosition);
@@ -243,14 +202,26 @@ public static class PapFileUtility
                 writer.Flush();
 
                 outputStream.Position = 22;
-                writer.Write(timelinePosition);
+                writer.Write((int)timelinePosition);
                 writer.Flush();
             }
+
+            File.Move(pendingPath, destination, overwrite: true);
+            pendingPath = null;
         }
         catch (Exception ex)
         {
             failureReason = $"Could not write rebuilt PAP file: {ex.GetType().Name}";
             return false;
+        }
+        finally
+        {
+            if (pendingPath != null)
+            {
+                try { File.Delete(pendingPath); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
         }
 
         return true;
@@ -329,6 +300,4 @@ public static class PapFileUtility
         }
     }
 
-    private static int NumberToPad(int position, int multiple, int mod = 0)
-        => position % multiple == mod ? 0 : (mod - (position % multiple) + multiple) % multiple;
 }

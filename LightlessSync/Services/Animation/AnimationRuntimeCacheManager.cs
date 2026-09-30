@@ -3,7 +3,6 @@ using System.Text.Json;
 using LightlessSync.LightlessConfiguration;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using ClientFramework = FFXIVClientStructs.FFXIV.Client.System.Framework.Framework;
 using Task = System.Threading.Tasks.Task;
 
 namespace LightlessSync.Services.Animation;
@@ -47,7 +46,7 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
         ILogger<AnimationRuntimeCacheManager> logger,
         LightlessConfigService configService,
         AnimationCacheMutationService mutationService)
-        : this(logger, configService.ConfigurationDirectory, mutationService, ResolveGameDataVersion())
+        : this(logger, configService.ConfigurationDirectory, mutationService, AnimationCacheUtility.ResolveGameDataVersion())
     {
     }
 
@@ -71,7 +70,7 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
         if (_papMetadata.TryGetValue(normalizedHash, out var cachedEntry))
         {
             TouchPapMetadataOnRead(normalizedHash, cachedEntry);
-            metadata = ToPapMetadata(cachedEntry);
+            metadata = cachedEntry.ToMetadata();
             return true;
         }
 
@@ -82,16 +81,16 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
     public void UpsertPapMetadata(string hash, CachedPapMetadataCacheEntry entry, bool persistMutation = true)
     {
         var normalizedHash = AnimationCacheUtility.NormalizeCacheKey(hash);
-        if (string.IsNullOrWhiteSpace(normalizedHash))
+        if (string.IsNullOrWhiteSpace(normalizedHash) || entry.Revision != CachedPapMetadataCacheEntry.CurrentRevision)
             return;
 
-        var clonedEntry = ClonePapMetadataEntry(entry);
+        var clonedEntry = entry.Copy();
         clonedEntry.LastSeenUtc = DateTime.UtcNow;
         lock (_mutationLock)
         {
             _papMetadata[normalizedHash] = clonedEntry;
             if (persistMutation)
-                _mutationService.AppendUpsertPapMetadata(normalizedHash, ClonePapMetadataEntry(clonedEntry));
+                _mutationService.AppendUpsertPapMetadata(normalizedHash, clonedEntry.Copy());
 
             MarkMutationPersisted();
         }
@@ -228,7 +227,7 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
             foreach (var (hash, entry) in loadedSnapshot.PapMetadata)
             {
                 var normalizedHash = AnimationCacheUtility.NormalizeCacheKey(hash);
-                if (string.IsNullOrWhiteSpace(normalizedHash))
+                if (string.IsNullOrWhiteSpace(normalizedHash) || entry.Revision != CachedPapMetadataCacheEntry.CurrentRevision)
                     continue;
 
                 _papMetadata[normalizedHash] = NormalizePapMetadataEntry(entry);
@@ -328,7 +327,10 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
         switch (mutation.Type)
         {
             case AnimationCacheMutationType.UpsertPapMetadata when mutation.PapMetadata != null:
-                _papMetadata[normalizedKey] = NormalizePapMetadataEntry(mutation.PapMetadata);
+                if (mutation.PapMetadata.Revision == CachedPapMetadataCacheEntry.CurrentRevision)
+                    _papMetadata[normalizedKey] = NormalizePapMetadataEntry(mutation.PapMetadata);
+                else
+                    _papMetadata.TryRemove(normalizedKey, out _);
                 break;
             case AnimationCacheMutationType.DeletePapMetadata:
                 _papMetadata.TryRemove(normalizedKey, out _);
@@ -447,7 +449,7 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
                 GameDataVersion = _currentGameDataVersion,
                 PapMetadata = _papMetadata.ToDictionary(
                     static kvp => kvp.Key,
-                    static kvp => ClonePapMetadataEntry(kvp.Value),
+                    static kvp => kvp.Value.Copy(),
                     StringComparer.OrdinalIgnoreCase),
                 SkeletonCapabilities = _skeletonCapabilities.ToDictionary(
                     static kvp => kvp.Key,
@@ -579,58 +581,6 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
     private static FileStream OpenSnapshotReadStream(string path)
         => new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 64 * 1024, FileOptions.SequentialScan);
 
-    private static CachedPapMetadataCacheEntry ClonePapMetadataEntry(CachedPapMetadataCacheEntry entry)
-        => new()
-        {
-            Bindings =
-            [
-                .. entry.Bindings.Select(static binding => new CachedPapBindingMetadataCacheEntry
-                {
-                    RawSkeletonName = binding.RawSkeletonName,
-                    NormalizedSkeletonName = binding.NormalizedSkeletonName,
-                    TransformTrackCount = binding.TransformTrackCount,
-                    MaxTransformBoneIndex = binding.MaxTransformBoneIndex,
-                    TransformBoneIndices = [.. binding.TransformBoneIndices],
-                    HasNegativeTransformBoneIndices = binding.HasNegativeTransformBoneIndices,
-                    HasPartitionIndices = binding.HasPartitionIndices,
-                    HasAnnotationTracks = binding.HasAnnotationTracks,
-                    AnimationType = binding.AnimationType,
-                    IsCompressed = binding.IsCompressed,
-                })
-            ],
-            MaxTransformBoneIndex = entry.MaxTransformBoneIndex,
-            HasCompressedBindings = entry.HasCompressedBindings,
-            HasAnnotationTracks = entry.HasAnnotationTracks,
-            HasPartitionIndices = entry.HasPartitionIndices,
-            LastSeenUtc = entry.LastSeenUtc,
-        };
-
-    private static PapMetadata ToPapMetadata(CachedPapMetadataCacheEntry entry)
-    {
-        var bindings = new PapBindingMetadata[entry.Bindings.Count];
-        for (var i = 0; i < entry.Bindings.Count; i++)
-        {
-            var binding = entry.Bindings[i];
-            bindings[i] = new PapBindingMetadata(
-                binding.RawSkeletonName,
-                binding.NormalizedSkeletonName,
-                binding.TransformTrackCount,
-                binding.MaxTransformBoneIndex,
-                [.. binding.TransformBoneIndices],
-                binding.HasNegativeTransformBoneIndices,
-                binding.HasPartitionIndices,
-                binding.HasAnnotationTracks,
-                binding.AnimationType,
-                binding.IsCompressed);
-        }
-
-        return new PapMetadata(
-            bindings,
-            entry.MaxTransformBoneIndex,
-            entry.HasCompressedBindings,
-            entry.HasAnnotationTracks,
-            entry.HasPartitionIndices);
-    }
 
     private static CachedSkeletonCapabilityCacheEntry CloneSkeletonCapabilityEntry(CachedSkeletonCapabilityCacheEntry entry)
         => new()
@@ -676,12 +626,4 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
         return ShouldIgnorePersistedVanillaSkeletons(mutation.GameDataVersion);
     }
 
-    private static unsafe string ResolveGameDataVersion()
-    {
-        var framework = ClientFramework.Instance();
-        if (framework == null)
-            return string.Empty;
-
-        return AnimationCacheUtility.NormalizeGameDataVersion(framework->GameVersionString);
-    }
 }

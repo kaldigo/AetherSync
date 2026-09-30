@@ -60,6 +60,12 @@ public static partial class PapValidationUtility
         if (mode == AnimationValidationMode.Off)
             return true;
 
+        if (metadata.RequiresPayloadRepair)
+        {
+            reason = "PAP payload requires repair before playback";
+            return false;
+        }
+
         if (targetSkeletons.Ordered.Count == 0)
         {
             reason = "No target skeletons were available";

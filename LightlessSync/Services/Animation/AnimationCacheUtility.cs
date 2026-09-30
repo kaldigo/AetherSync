@@ -17,6 +17,12 @@ internal static class AnimationCacheUtility
     public static string NormalizeGameDataVersion(string? gameDataVersion)
         => string.IsNullOrWhiteSpace(gameDataVersion) ? string.Empty : gameDataVersion.Trim();
 
+    internal static unsafe string ResolveGameDataVersion()
+    {
+        var framework = FFXIVClientStructs.FFXIV.Client.System.Framework.Framework.Instance();
+        return framework == null ? string.Empty : NormalizeGameDataVersion(framework->GameVersionString);
+    }
+
     public static string HashSignature(StringBuilder builder)
         => HashSignature(builder.ToString());
 

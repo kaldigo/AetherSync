@@ -1564,7 +1564,7 @@ public partial class CompactUi
         };
         if (visible && !ownPaused)
             content.Text(pair.PlayerName);
-        AppendPairRelationshipInfo(content, pair.IndividualPairStatus, pair.HasTemporaryConnection);
+        AppendPairRelationshipInfo(content, pair.IndividualPairStatus, pair.TemporarySources);
 
         AppendCompactPairModInfo(content, pair.IsPaired,
             pair.GetDisplayRuntimeState(includePerformanceMetrics: true, includeSoundActivity: false));
@@ -1582,14 +1582,18 @@ public partial class CompactUi
         return content;
     }
 
-    internal static void AppendPairRelationshipInfo(TooltipContent content, IndividualPairStatus status, bool temporary)
+    internal static void AppendPairRelationshipInfo(TooltipContent content, IndividualPairStatus status, TemporarySyncSource temporarySources)
     {
         if (status == IndividualPairStatus.OneSided)
             content.Text("User has not added you back");
         else if (status == IndividualPairStatus.Bidirectional)
             content.Text("You are directly Paired");
-        if (temporary)
-            content.Text("You are temporarily paired");
+        if (temporarySources != TemporarySyncSource.None)
+            content.Text(temporarySources switch
+            {
+                TemporarySyncSource.Party => "You are temporarily paired (Party Sync)",
+                _ => "You are temporarily paired",
+            });
     }
 
     internal static void AppendCompactPairModInfo(TooltipContent content, bool isPaired, PairDisplayRuntimeState metrics)

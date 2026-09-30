@@ -83,6 +83,8 @@ internal sealed partial class PairHandler
             using var applyProfile = host._applyMetricsTracker.BeginProfile(applicationBase);
             var applyStarted = false;
             var redrawScopeStarted = false;
+            CancellationTokenSource? papPrewarmCancellation = null;
+            Task papPrewarmTask = Task.CompletedTask;
             try
             {
                 LastApplyAttemptAt = DateTime.UtcNow;
@@ -132,7 +134,8 @@ internal sealed partial class PairHandler
                 }
 
                 preparationToken.ThrowIfCancellationRequested();
-                QueuePapMetadataPrewarm(preparedState.ModdedPaths, host._disposeCancellationTokenSource.Token);
+                papPrewarmCancellation = CancellationTokenSource.CreateLinkedTokenSource(liveApplyToken);
+                papPrewarmTask = StartPapMetadataPrewarm(preparedState.ModdedPaths, papPrewarmCancellation.Token);
 
                 var candidate = await PreparePlayerApplyCandidateAsync(plan, result, liveApplyToken)
                     .ConfigureAwait(false);
@@ -177,6 +180,13 @@ internal sealed partial class PairHandler
             }
             finally
             {
+                if (papPrewarmCancellation != null)
+                {
+                    papPrewarmCancellation.Cancel();
+                    await papPrewarmTask.ConfigureAwait(false);
+                    papPrewarmCancellation.Dispose();
+                }
+
                 if (redrawScopeStarted && !applyStarted)
                 {
                     host._pairRedrawManager.AbortPlayerScope();
@@ -462,7 +472,7 @@ internal sealed partial class PairHandler
             return false;
         }
 
-        private void QueuePapMetadataPrewarm(IReadOnlyDictionary<(string GamePath, string? Hash), string> moddedPaths,
+        private Task StartPapMetadataPrewarm(IReadOnlyDictionary<(string GamePath, string? Hash), string> moddedPaths,
             CancellationToken token)
         {
             Dictionary<string, string>? papPathsByHash = null;
@@ -482,10 +492,10 @@ internal sealed partial class PairHandler
 
             if (papPathsByHash is null)
             {
-                return;
+                return Task.CompletedTask;
             }
 
-            _ = PrewarmPapMetadataAsync(papPathsByHash, token);
+            return PrewarmPapMetadataAsync(papPathsByHash, token);
         }
 
         private async Task PrewarmPapMetadataAsync(IReadOnlyDictionary<string, string> papPathsByHash,

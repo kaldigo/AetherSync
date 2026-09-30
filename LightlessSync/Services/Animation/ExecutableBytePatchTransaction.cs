@@ -11,6 +11,8 @@ internal sealed class ExecutableBytePatchTransaction(
     Func<nint, byte> readByte,
     Action<nint, byte> writeByte)
 {
+    private readonly bool[] _attemptedWrites = new bool[patches.Count];
+
     public bool IsInstalled { get; private set; }
     public bool RequiresRestoration { get; private set; }
 
@@ -31,12 +33,14 @@ internal sealed class ExecutableBytePatchTransaction(
         RequiresRestoration = true;
         try
         {
-            foreach (var patch in patches)
+            for (var index = 0; index < patches.Count; index++)
             {
+                var patch = patches[index];
                 var current = readByte(patch.Address);
                 if (current != patch.OriginalValue)
                     throw UnexpectedByte(patch, patch.OriginalValue, current);
 
+                _attemptedWrites[index] = true;
                 writeByte(patch.Address, patch.ReplacementValue);
                 current = readByte(patch.Address);
                 if (current != patch.ReplacementValue)
@@ -78,23 +82,38 @@ internal sealed class ExecutableBytePatchTransaction(
     private int RestoreOwnedBytes()
     {
         var conflicts = 0;
-        foreach (var patch in patches)
+        List<Exception>? failures = null;
+        for (var index = 0; index < patches.Count; index++)
         {
-            var current = readByte(patch.Address);
-            if (current == patch.OriginalValue)
+            if (!_attemptedWrites[index])
                 continue;
 
-            if (current != patch.ReplacementValue)
+            var patch = patches[index];
+            try
             {
-                conflicts++;
-                continue;
-            }
+                var current = readByte(patch.Address);
+                if (current == patch.ReplacementValue)
+                {
+                    writeByte(patch.Address, patch.OriginalValue);
+                    current = readByte(patch.Address);
+                    if (current != patch.OriginalValue)
+                        throw UnexpectedByte(patch, patch.OriginalValue, current);
+                }
+                else if (current != patch.OriginalValue)
+                {
+                    conflicts++;
+                }
 
-            writeByte(patch.Address, patch.OriginalValue);
-            current = readByte(patch.Address);
-            if (current != patch.OriginalValue)
-                throw UnexpectedByte(patch, patch.OriginalValue, current);
+                _attemptedWrites[index] = false;
+            }
+            catch (Exception ex)
+            {
+                (failures ??= []).Add(ex);
+            }
         }
+
+        if (failures is not null)
+            throw new AggregateException("Could not restore executable byte patches", failures);
 
         return conflicts;
     }
