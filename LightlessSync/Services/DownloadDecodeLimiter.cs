@@ -43,11 +43,16 @@ public sealed class DownloadDecodeLimiter : IDisposable
     internal ValueTask<IAsyncDisposable> AcquireContextAsync(CancellationToken token)
         => _contexts.AcquireAsync(token);
 
-    public async ValueTask<IAsyncDisposable> AcquireAsync(CancellationToken token)
+    public ValueTask<IAsyncDisposable> AcquireAsync(CancellationToken token)
+        => OperationTimingProfile.Current is { } profile
+            ? AcquireProfiledAsync(token, profile)
+            : _limiter.AcquireAsync(token);
+
+    private async ValueTask<IAsyncDisposable> AcquireProfiledAsync(CancellationToken token, OperationTimingProfile profile)
     {
         var waitStarted = OperationTimingProfile.GetTimestamp();
         IAsyncDisposable lease = await _limiter.AcquireAsync(token).ConfigureAwait(false);
-        OperationTimingProfile.Current?.RecordElapsed("download.decode_limiter_wait", waitStarted);
+        profile.RecordElapsed("download.decode_limiter_wait", waitStarted);
         return lease;
     }
 

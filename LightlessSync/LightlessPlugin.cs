@@ -273,7 +273,7 @@ internal class LightlessPlugin(
                 return;
             }
 
-            while (!await dalamudUtil.GetIsPlayerPresentAsync().ConfigureAwait(false))
+            while (!await dalamudUtil.GetIsPlayerPresentAsync(cancellationToken).ConfigureAwait(false))
             {
                 await Task.Delay(100, cancellationToken).ConfigureAwait(false);
             }

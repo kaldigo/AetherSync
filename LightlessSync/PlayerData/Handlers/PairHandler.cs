@@ -210,7 +210,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         {
             var renderedPartials = await _dalamudUtil
                                        .RunOnFrameworkAsync(() =>
-                                           AnimationSkeletonUtility.GetRenderedPartialSkeletons(handler))
+                                           AnimationSkeletonUtility.GetRenderedPartialSkeletons(handler),
+                                           _disposeCancellationTokenSource.Token)
                                        .ConfigureAwait(false) ??
                                    [];
 
@@ -323,7 +324,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         _ownedObjectSyncCoordinator = new PairOwnedObjectSyncCoordinator(_ownedObjectHandlers, IsBlacklisted);
         _modAssetPreparer = new PairModAssetPreparer(Logger, Mediator, _downloadManager, fileDbManager, assetResolver,
             _playerPerformanceService, assetOptimizationScheduler, playerPerformanceConfigService, _lightlessConfigService,
-            _textureDownscaleService, _characterSyncAlgebra, _pairProcessingLimiter, this,
+            _textureDownscaleService, _pairProcessingLimiter, this,
             _disposeCancellationTokenSource.Token);
         _visibleReplacement = new PairPlayerReplacementWorker(CleanupVisibleReplacementAsync,
             DispatchVisibleReplacementAsync, BindLatestPlayerReplacement, CompleteVisibleReplacement,
@@ -599,7 +600,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         {
             var beforeManipulation = _integrationApplyRunner.HasBeforePenumbraManipulationWork(customizationChanges)
                 ? await _dalamudUtil.RunOnFrameworkAsync(() =>
-                        _integrationApplyRunner.ExecuteBeforePenumbraManipulationOnFrameworkThread(targetContext))
+                        _integrationApplyRunner.ExecuteBeforePenumbraManipulationOnFrameworkThread(targetContext),
+                        targetContext.CancellationToken)
                     .ConfigureAwait(false)
                 : PairIntegrationApplyReport.Empty;
             if (!beforeManipulation.AllowsCharacterCommit)
@@ -607,7 +609,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 return beforeManipulation;
             }
 
-            _pairRedrawManager.CaptureHardRedrawBaselineBeforeManipulationIfQueued(handler);
             var manipulation = await _penumbraIntegration.ApplyManipulationAsync(targetContext, GetRuntimeKey())
                 .ConfigureAwait(false);
             var manipulationStep = new PairIntegrationApplyStepReport(PairChangeType.Manipulation, manipulation);
@@ -621,7 +622,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             var afterManipulation = hasAfterManipulationWork
                 ? await _dalamudUtil.RunOnFrameworkAsync(() =>
                         _integrationApplyRunner.ExecutePlayerAfterPenumbraManipulationOnFrameworkThread(targetContext,
-                            pulsarPreparation))
+                            pulsarPreparation), targetContext.CancellationToken)
                     .ConfigureAwait(false)
                 : PairIntegrationApplyReport.Empty;
             return new PairIntegrationApplyReport(
@@ -629,7 +630,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         }
 
         return await _dalamudUtil.RunOnFrameworkAsync(() =>
-                _integrationApplyRunner.ExecutePlayerAllOnFrameworkThread(targetContext, pulsarPreparation))
+                _integrationApplyRunner.ExecutePlayerAllOnFrameworkThread(targetContext, pulsarPreparation),
+                targetContext.CancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -653,11 +655,12 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
     protected override void Dispose(bool disposing)
     {
+        Task cancellationCompletion = Task.CompletedTask;
         if (disposing)
         {
             _ = _cleanupQuiescenceGate.BeginTerminalQuiescence();
             Volatile.Write(ref _disposing, 1);
-            _disposeCancellationTokenSource.Cancel();
+            cancellationCompletion = _disposeCancellationTokenSource.CancelAsync();
             _ = _visibleReplacement.StopAsync();
         }
 
@@ -668,7 +671,9 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             Task cleanupTask;
             try
             {
-                cleanupTask = RunTerminalCleanupAsync(_retirementReason, _retirementCancellationToken);
+                cleanupTask = ShutdownSequence.RunAsync(
+                    () => cancellationCompletion,
+                    () => RunTerminalCleanupAsync(_retirementReason, _retirementCancellationToken));
             }
             catch (Exception exception)
             {
@@ -719,13 +724,15 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         await _visibleReplacement.StopAsync().ConfigureAwait(false);
         try
         {
-            _ownedObjectSyncCoordinator.Dispose();
+            await _ownedObjectSyncCoordinator.RetireAsync(_retirementReason, false, CancellationToken.None)
+                .ConfigureAwait(false);
         }
         catch (Exception exception)
         {
             Logger.LogDebug(exception, "Owned-object retirement failed for {handler}", GetLogIdentifier());
         }
 
+        _ownedObjectSyncCoordinator.Dispose();
         CurrentGameObjectHandler?.Dispose();
         CurrentGameObjectHandler = null;
         PlayerName = null;
@@ -978,8 +985,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
     internal void RouteDelayedFrameworkUpdate()
     {
-        RefreshTriangles();
-
         if (_dalamudUtil.IsZoning)
         {
             return;
@@ -1321,7 +1326,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         // Check cancellation in the framework callback before validating the target.
         // Once validated, finish the synchronous IPC and receipt update together.
         return await _dalamudUtil
-            .RunOnFrameworkAsync(() => ExecutePlayerTargetEffectOnFrameworkThread(target, action, cancellationToken, false))
+            .RunOnFrameworkAsync(() => ExecutePlayerTargetEffectOnFrameworkThread(target, action, cancellationToken, false),
+                cancellationToken)
             .ConfigureAwait(false);
     }
 

@@ -61,8 +61,14 @@ namespace LightlessSync.WebAPI.SignalR
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0)
                 return;
-            _lifetime.Cancel();
-            _lifetime.Dispose();
+            try
+            {
+                _lifetime.Cancel();
+            }
+            finally
+            {
+                _lifetime.Dispose();
+            }
         }
     }
 }

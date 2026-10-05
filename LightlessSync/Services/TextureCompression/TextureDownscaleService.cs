@@ -32,8 +32,6 @@ public sealed partial class TextureDownscaleService : IDisposable
         TextureScheduleDecisionKind Kind,
         string Reason);
 
-    private const int DefaultTargetMaxDimension = 2048;
-    private const int MaxSupportedTargetDimension = 8192;
     private const int BlockMultiple = 4;
 
     private readonly ILogger<TextureDownscaleService> _logger;
@@ -45,7 +43,7 @@ public sealed partial class TextureDownscaleService : IDisposable
     private readonly TextureProcessingQueue _processingQueue;
     private readonly AssetReadinessService _assetReadinessService;
 
-    private readonly TaskRegistry<string> _downscaleDeduplicator = new();
+    private readonly TaskRegistry<TextureDownscaleTaskKey> _downscaleDeduplicator = new();
     private readonly ProcessedAssetPathTracker _downscaledPaths = new("downscaled");
     private readonly ConcurrentDictionary<string, byte> _suppressedHashes = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, long> _outputVersions = new(StringComparer.OrdinalIgnoreCase);
@@ -57,7 +55,8 @@ public sealed partial class TextureDownscaleService : IDisposable
     private readonly OptimizationQueueThresholdService _optimizationQueueThresholdService;
     private readonly AdjustableConcurrencyLimiter _downscaleLimiter;
     private readonly AdjustableConcurrencyLimiter _compressionLimiter;
-    private readonly ByteBudgetLimiter _memoryLimiter = new(TextureProcessingMemory.BudgetBytes);
+    private readonly TextureProcessingMemory _memoryLimiter;
+    private readonly record struct TextureDownscaleTaskKey(string Hash, string OutputIdentity);
 
     public TextureDownscaleService(
         ILogger<TextureDownscaleService> logger,
@@ -68,7 +67,8 @@ public sealed partial class TextureDownscaleService : IDisposable
         TextureMetadataHelper textureMetadataHelper,
         TextureProcessingQueue processingQueue,
         AssetReadinessService assetReadinessService,
-        OptimizationQueueThresholdService optimizationQueueThresholdService)
+        OptimizationQueueThresholdService optimizationQueueThresholdService,
+        TextureProcessingMemory memoryLimiter)
     {
         _logger = logger;
         _configService = configService;
@@ -79,6 +79,7 @@ public sealed partial class TextureDownscaleService : IDisposable
         _processingQueue = processingQueue;
         _assetReadinessService = assetReadinessService;
         _optimizationQueueThresholdService = optimizationQueueThresholdService;
+        _memoryLimiter = memoryLimiter;
         _configuredCacheRoot = configService.Current.CacheFolder;
         _cacheRoot = FileCacheKey.NormalizePath(_configuredCacheRoot);
         _sizeCache = new TextureSizeCache(ResolveEffectiveSize);
@@ -229,18 +230,38 @@ public sealed partial class TextureDownscaleService : IDisposable
             return;
         }
 
-        if (_downscaleDeduplicator.TryGetExisting(hash, out _))
+        Xubc7DownscaleOutput? capturedOutput = null;
+        if (TextureDerivedCacheService.IsXubc7Path(filePath))
+        {
+            try
+            {
+                var kind = mapKindFactory();
+                capturedOutput = CaptureXubc7DownscaleOutput(hash, filePath, kind);
+                if (!capturedOutput.HasValue)
+                    return;
+                mapKindFactory = () => kind;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to determine texture map kind for {Hash}; skipping downscale", hash);
+                return;
+            }
+        }
+
+        var taskKey = new TextureDownscaleTaskKey(hash, capturedOutput?.CacheKey ?? hash);
+        if (_downscaleDeduplicator.TryGetExisting(taskKey, out _))
         {
             _logger.LogTrace("Skipping downscale schedule for {Hash}; texture job is already active.", hash);
             return;
         }
 
-        _downscaleDeduplicator.GetOrStart(hash, () => ExecuteScheduledDownscaleAsync(
+        _downscaleDeduplicator.GetOrStart(taskKey, () => ExecuteScheduledDownscaleAsync(
             hash,
             filePath,
             gamePath,
             mapKindFactory,
-            preserveOriginal,
+            preserveOriginal || TextureDerivedCacheService.IsXubc7Path(filePath),
+            capturedOutput,
             cancellationToken,
             priority));
     }
@@ -305,12 +326,12 @@ public sealed partial class TextureDownscaleService : IDisposable
         var mapKindKnown = mapKind != TextureMapKind.Unknown;
         var needsMipTrim = mapKindKnown
             && !isIndexTexture
-            && performanceConfig.EnableNonIndexTextureMipTrim
+            && performanceConfig.EnableTextureDownscale
             && headerInfo.MipLevels > 1
             && (!onlyDownscaleUncompressed || !IsBlockCompressedFormat(headerInfo.Format))
             && ShouldTrimDimensions(headerInfo.Width, headerInfo.Height, headerInfo.Depth == 0 ? 1 : headerInfo.Depth, targetMaxDimension);
         var needsIndexDownscale = isIndexTexture
-            && performanceConfig.EnableIndexTextureDownscale
+            && performanceConfig.EnableTextureDownscale
             && (headerInfo.Width > targetMaxDimension || headerInfo.Height > targetMaxDimension)
             && (!onlyDownscaleUncompressed || !IsBlockCompressedFormat(headerInfo.Format));
         var needsAutoCompress = TextureCompressionCapabilities.SupportsBlockCompressedDimensions(headerInfo.Width, headerInfo.Height)
@@ -360,6 +381,7 @@ public sealed partial class TextureDownscaleService : IDisposable
         string? gamePath,
         Func<TextureMapKind> mapKindFactory,
         bool preserveOriginal,
+        Xubc7DownscaleOutput? capturedOutput,
         CancellationToken cancellationToken,
         AssetProcessingPriority priority)
     {
@@ -389,7 +411,7 @@ public sealed partial class TextureDownscaleService : IDisposable
                 return;
             }
 
-            await DownscaleInternalAsync(hash, filePath, gamePath, mapKind, preserveOriginal, token).ConfigureAwait(false);
+            await DownscaleInternalAsync(hash, filePath, gamePath, mapKind, preserveOriginal, token, capturedOutput).ConfigureAwait(false);
         }, cancellationToken, $"Downscale {hash}", priority).ConfigureAwait(false);
     }
 
@@ -577,6 +599,25 @@ public sealed partial class TextureDownscaleService : IDisposable
         }
 
         bool cleared = _downscaledPaths.TryClear(hash, deleteFile, TryDelete, () => GetExistingDownscaledPath(hash));
+        _downscaledPaths.Remove(hash);
+        cleared |= _downscaledPaths.RemoveByKeyPrefix(Xubc7TextureCacheKey.GetOptimizedVariantPrefix(hash));
+        if (deleteFile)
+        {
+            try
+            {
+                foreach (var path in EnumerateDownscaledCachePaths(GetCacheRoot(), hash).ToArray())
+                {
+                    cleared |= File.Exists(path);
+                    TryDelete(path);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogTrace(ex, "Failed to enumerate downscaled textures for {Hash}", hash);
+                _fileCacheManager.ReportCacheInventoryDirty();
+            }
+        }
+
         _sizeCache.InvalidateHash(hash);
         return cleared;
     }
@@ -588,22 +629,15 @@ public sealed partial class TextureDownscaleService : IDisposable
             return Task.CompletedTask;
         }
 
-        var pending = new List<Task>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var hash in hashes)
         {
-            if (string.IsNullOrEmpty(hash) || !seen.Add(hash))
-            {
-                continue;
-            }
-
-            if (_downscaleDeduplicator.TryGetExisting(hash, out var job))
-            {
-                pending.Add(job);
-            }
+            if (!string.IsNullOrEmpty(hash))
+                seen.Add(hash);
         }
 
+        var pending = _downscaleDeduplicator.GetExistingTasks(key => seen.Contains(key.Hash));
         if (pending.Count == 0)
         {
             return Task.CompletedTask;

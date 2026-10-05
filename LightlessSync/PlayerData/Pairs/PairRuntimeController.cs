@@ -107,34 +107,28 @@ internal sealed class PairRuntimeController(
 
     public bool TryLeaseCachedPlayer(out PairRuntimeLease lease)
     {
-        var slot = Volatile.Read(ref _currentSlot);
-        if (slot is not { Ready: true })
+        lock (_lock)
         {
-            lease = default;
-            return false;
-        }
+            if (_currentSlot is not { Ready: true } slot)
+            {
+                lease = default;
+                return false;
+            }
 
-        if (Interlocked.Increment(ref slot.LeaseCount) == 1)
-        {
-            slot.Idle.Reset();
-        }
+            if (++slot.LeaseCount == 1)
+                slot.Idle.Reset();
 
-        if (!slot.Ready || !ReferenceEquals(Volatile.Read(ref _currentSlot), slot))
-        {
-            ReleaseLease(slot);
-            lease = default;
-            return false;
+            lease = new PairRuntimeLease(this, slot, slot.Handler, slot.ActivatedAt);
+            return true;
         }
-
-        lease = new PairRuntimeLease(this, slot, slot.Handler, slot.ActivatedAt);
-        return true;
     }
 
     internal void ReleaseLease(object slotToken)
     {
-        if (slotToken is PairRuntimeSlot slot && Interlocked.Decrement(ref slot.LeaseCount) == 0)
+        lock (_lock)
         {
-            slot.Idle.Set();
+            if (slotToken is PairRuntimeSlot slot && --slot.LeaseCount == 0)
+                slot.Idle.Set();
         }
     }
 
@@ -194,6 +188,7 @@ internal sealed class PairRuntimeController(
                 if (retirementBoundary.IsCompletedSuccessfully)
                 {
                     slot = new PairRuntimeSlot(createHandler());
+                    slot.LifecycleGate.Wait();
                     _currentSlot = slot;
                 }
             }
@@ -242,9 +237,9 @@ internal sealed class PairRuntimeController(
 
     private async Task<bool> InitializeCachedPlayerAsync(PairRuntimeSlot slot, CancellationToken cancellationToken)
     {
-        await slot.LifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             lock (_lock)
             {
                 if (!ReferenceEquals(_currentSlot, slot))
@@ -259,7 +254,8 @@ internal sealed class PairRuntimeController(
         }
         finally
         {
-            slot.LifecycleGate.Release();
+            lock (_lock)
+                slot.LifecycleGate.Release();
         }
     }
 
@@ -303,9 +299,11 @@ internal sealed class PairRuntimeController(
         }
         finally
         {
-            slot.LifecycleGate.Release();
-            slot.LifecycleGate.Dispose();
-            slot.Idle.Dispose();
+            lock (_lock)
+            {
+                slot.LifecycleGate.Dispose();
+                slot.Idle.Dispose();
+            }
         }
     }
 }

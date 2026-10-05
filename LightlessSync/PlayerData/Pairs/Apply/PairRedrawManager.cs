@@ -57,16 +57,15 @@ internal sealed class PairRedrawManager(
         }
     }
 
-    public void CaptureHardRedrawBaselineBeforePenumbraIfQueued(GameObjectHandler handler)
-        => CaptureHardRedrawBaselineIfQueued(handler, PairHardRedrawBaselinePhase.BeforePenumbra);
+    public void CaptureHardRedrawBaselineBeforeMutationIfQueued(PairTarget target, PairChangeType cause)
+        => CaptureHardRedrawBaselineIfQueued(target.Address, target.ObjectIndex, cause switch
+        {
+            PairChangeType.ModdedPaths => PairHardRedrawBaselinePhase.BeforePenumbra,
+            PairChangeType.Manipulation => PairHardRedrawBaselinePhase.BeforeManipulation,
+            _ => PairHardRedrawBaselinePhase.BeforeCustomization
+        });
 
-    public void CaptureHardRedrawBaselineBeforeCustomizationIfQueued(GameObjectHandler handler)
-        => CaptureHardRedrawBaselineIfQueued(handler, PairHardRedrawBaselinePhase.BeforeCustomization);
-
-    public void CaptureHardRedrawBaselineBeforeManipulationIfQueued(GameObjectHandler handler)
-        => CaptureHardRedrawBaselineIfQueued(handler, PairHardRedrawBaselinePhase.BeforeManipulation);
-
-    private void CaptureHardRedrawBaselineIfQueued(GameObjectHandler handler, PairHardRedrawBaselinePhase phase)
+    private void CaptureHardRedrawBaselineIfQueued(nint address, int objectIndex, PairHardRedrawBaselinePhase phase)
     {
         lock (_lock)
         {
@@ -76,7 +75,7 @@ internal sealed class PairRedrawManager(
             }
         }
 
-        var baseline = redrawEventTracker.CaptureBaseline(handler);
+        var baseline = redrawEventTracker.CaptureBaseline(address, objectIndex);
         lock (_lock)
         {
             if (_playerState.ShouldCaptureBaseline(phase))
@@ -358,7 +357,7 @@ internal sealed class PairRedrawManager(
             {
                 var executed = targetContext.ExecuteOnValidatedTarget(action, token, out var actionSucceeded);
                 return executed && actionSucceeded;
-            })
+            }, token)
             .ConfigureAwait(false);
         if (!succeeded)
         {

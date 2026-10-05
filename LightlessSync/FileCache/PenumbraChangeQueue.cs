@@ -23,6 +23,9 @@ namespace LightlessSync.FileCache
     {
         private const int DiagnosticScopeLimit = 100;
         private const int DiagnosticFailureLimit = 10;
+        private const int InvalidNameHResult = unchecked((int)0x8007007B);
+        private const int BadPathnameHResult = unchecked((int)0x800700A1);
+        private const int NoUnicodeTranslationHResult = unchecked((int)0x80070459);
         private static readonly TimeSpan ChangeDelay = TimeSpan.FromSeconds(1);
         private static readonly TimeSpan[] ScopeRetryDelays = [TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(2)];
         private static readonly TimeSpan[] RootRetryDelays = [TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(10)];
@@ -303,7 +306,8 @@ namespace LightlessSync.FileCache
             => first is null || second < first ? second : first;
 
         private static bool CanRetry(Exception? error)
-            => error is null or IOException and not PathTooLongException;
+            => error is null || error is IOException and not PathTooLongException
+                && error.HResult is not (InvalidNameHResult or BadPathnameHResult or NoUnicodeTranslationHResult);
 
         private static bool ScheduleRetry(ScopeState state, TimeSpan[] delays, DateTimeOffset now)
         {

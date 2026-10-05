@@ -46,7 +46,8 @@ internal sealed class PairAssetResolver
     }
 
     public PairAssetResolutionSession CreateResolutionSession(Guid applicationBase, CharacterSyncSnapshot desiredSnapshot,
-        IReadOnlySet<string> originalTextureHashes, IReadOnlySet<string> originalModelHashes)
+        IReadOnlySet<string> originalTextureHashes, IReadOnlySet<string> originalModelHashes,
+        bool allowTextureDownscale = true)
     {
         using var profile = LightlessProfiler.Measure(ProfileZone.PairAssetPlan);
         var stopwatch = OperationTimingProfile.StartStopwatch();
@@ -90,7 +91,10 @@ internal sealed class PairAssetResolver
             .OrderBy(static item => item.Sequence)
             .ToList();
 
-        var session = new PairAssetResolutionSession(applicationBase, workItems, originalTextureHashes, originalModelHashes);
+        var session = new PairAssetResolutionSession(applicationBase, workItems, originalTextureHashes, originalModelHashes)
+        {
+            AllowTextureDownscale = allowTextureDownscale,
+        };
 
         _logger.LogDebug(
             "[BASE-{appBase}] Prepared asset resolution plan in {time}ms, work items: {count}, hashes: {hashCount}",
@@ -111,6 +115,7 @@ internal sealed class PairAssetResolver
         var forbiddenHashes = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
         var hasMigrationChanges = 0;
         var hasInvalidatedHashChanges = 0;
+        var xubc7OutputSettings = _textureDownscaleService.CaptureXubc7OutputSettings(session.AllowTextureDownscale);
 
         try
         {
@@ -135,6 +140,11 @@ internal sealed class PairAssetResolver
                     {
                         using var workerProfile = LightlessProfiler.Measure(ProfileZone.PairAssetResolutionWorker);
                         var hash = group[0].Hash;
+                        var gamePaths = session.DownloadRepresentativesByHash[hash].GamePaths;
+                        var xubc7OutputPolicy = session.OriginalTextureHashes.Contains(hash)
+                            ? Xubc7TextureOutputPolicy.Full
+                            : _textureDownscaleService.ResolveXubc7OutputPolicy(
+                                xubc7OutputSettings, gamePaths);
                         var hashState = session.PassCache.GetHashResolutionState(hash);
                         hashState.BeginResolutionPass();
                         var sourcePath = ResolveGroupSourcePath(session.PassCache, hashState, hash, group,
@@ -153,7 +163,7 @@ internal sealed class PairAssetResolver
                             if (string.IsNullOrWhiteSpace(itemSourcePath))
                             {
                                 hashState.UpdateSourcePath(string.Empty);
-                                if (!TryResolveDerivedTexturePath(hash, item, out itemSourcePath))
+                                if (!TryResolveDerivedTexturePath(hash, item, xubc7OutputPolicy, out itemSourcePath))
                                 {
                                     if (!TryResolveActualCachePath(hashState, hash, item, out itemSourcePath))
                                     {
@@ -173,7 +183,8 @@ internal sealed class PairAssetResolver
                             using (LightlessProfiler.Measure(ProfileZone.PairAssetPreferredPath))
                             {
                                 resolvedPath = ResolvePreferredPath(session.PassCache, hashState, hash, itemSourcePath, item,
-                                    useOriginalAsset, out isMissing);
+                                    useOriginalAsset, xubc7OutputPolicy, session.AllowTextureDownscale,
+                                    gamePaths, out isMissing);
                             }
 
                             if (isMissing && TryResolveActualCachePath(hashState, hash, item, out var fallbackPath))
@@ -183,7 +194,8 @@ internal sealed class PairAssetResolver
                                 using (LightlessProfiler.Measure(ProfileZone.PairAssetFallbackPath))
                                 {
                                     resolvedPath = ResolvePreferredPath(session.PassCache, hashState, hash, fallbackPath,
-                                        item, useOriginalAsset, out isMissing);
+                                        item, useOriginalAsset, xubc7OutputPolicy, session.AllowTextureDownscale,
+                                        gamePaths, out isMissing);
                                 }
                             }
 
@@ -243,25 +255,14 @@ internal sealed class PairAssetResolver
             return sourcePath;
         }
 
-        lock (passCache.GetHashLock(hash))
-        {
-            fileCache = GetCachedFileCacheByHash(passCache, hash);
-            sourcePath = ResolveSourcePath(hashState, fileCache);
-            if (!RequiresExtensionMigration(fileCache))
-            {
-                hashState.UpdateSourcePath(sourcePath);
-                return sourcePath;
-            }
+        var extension = group.Find(static item => item.NeedsResolution)?.GamePathExtensionWithoutDot ?? string.Empty;
 
-            var extension = group.Find(static item => item.NeedsResolution)?.GamePathExtensionWithoutDot ?? string.Empty;
-
-            Interlocked.Exchange(ref hasMigrationChanges, 1);
-            fileCache = _fileDbManager.MigrateFileHashToExtension(fileCache, extension);
-            passCache.UpdatePrimaryFileCache(hash, fileCache);
-            sourcePath = fileCache.ResolvedFilepath;
-            hashState.UpdateSourcePath(sourcePath);
-            return sourcePath;
-        }
+        Interlocked.Exchange(ref hasMigrationChanges, 1);
+        fileCache = _fileDbManager.MigrateFileHashToExtension(fileCache, extension);
+        passCache.UpdatePrimaryFileCache(hash, fileCache);
+        sourcePath = fileCache.ResolvedFilepath;
+        hashState.UpdateSourcePath(sourcePath);
+        return sourcePath;
     }
 
     private static string ResolveSourcePath(PairAssetHashResolutionState hashState, FileCacheEntity? fileCache)
@@ -347,6 +348,9 @@ internal sealed class PairAssetResolver
         PairAssetHashResolutionState hashState,
         string hash,
         string originalPath, PairAssetResolutionWorkItem item, bool useOriginalAsset,
+        Xubc7TextureOutputPolicy xubc7OutputPolicy,
+        bool allowDownscale,
+        IEnumerable<string> gamePaths,
         out bool isMissing)
     {
         isMissing = false;
@@ -356,7 +360,7 @@ internal sealed class PairAssetResolver
             return originalPath;
         }
 
-        var preferredPathKey = BuildPreferredResolvedPathKey(item, useOriginalAsset);
+        var preferredPathKey = BuildPreferredResolvedPathKey(item, useOriginalAsset, xubc7OutputPolicy);
         if (hashState.TryGetLivePreferredResolvedPath(preferredPathKey, out var cachedPreferredPath))
         {
             return cachedPreferredPath;
@@ -376,8 +380,14 @@ internal sealed class PairAssetResolver
 
         if (item.IsTexturePath)
         {
-            var textureSourcePath = _textureDerivedCacheService.GetPreferredPath(hash, originalPath);
-            var preferredPath = _textureDownscaleService.GetPreferredPath(hash, textureSourcePath);
+            var textureSourcePath = _textureDerivedCacheService.GetPreferredPath(hash, originalPath, xubc7OutputPolicy);
+            if (!_textureDerivedCacheService.IsCompatibleSourcePath(hash, textureSourcePath, xubc7OutputPolicy))
+            {
+                isMissing = true;
+                return string.Empty;
+            }
+
+            var preferredPath = _textureDownscaleService.GetPreferredPath(hash, textureSourcePath, gamePaths, allowDownscale);
             if (!File.Exists(preferredPath))
             {
                 isMissing = true;
@@ -543,10 +553,11 @@ internal sealed class PairAssetResolver
     private bool TryResolveDerivedTexturePath(
         string hash,
         PairAssetResolutionWorkItem item,
+        Xubc7TextureOutputPolicy policy,
         out string resolvedPath)
     {
         resolvedPath = string.Empty;
-        if (!item.IsTexturePath || !_textureDerivedCacheService.TryGetExistingXubc7Path(hash, out var derivedPath))
+        if (!item.IsTexturePath || !_textureDerivedCacheService.TryGetExistingXubc7Path(hash, policy, out var derivedPath))
         {
             return false;
         }
@@ -586,11 +597,12 @@ internal sealed class PairAssetResolver
         return true;
     }
 
-    private static string BuildPreferredResolvedPathKey(PairAssetResolutionWorkItem item, bool useOriginalAsset)
+    private static string BuildPreferredResolvedPathKey(
+        PairAssetResolutionWorkItem item, bool useOriginalAsset, Xubc7TextureOutputPolicy policy)
         => useOriginalAsset
             ? $"original|{item.GamePath}"
             : item.IsTexturePath
-                ? "texture|derived"
+                ? $"texture|derived|{policy.MaxDimension}"
                 : item.IsModelPath
                     ? $"model|{item.GamePath}"
                     : $"other|{item.GamePath}";

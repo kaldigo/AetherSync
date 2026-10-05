@@ -136,7 +136,7 @@ internal sealed class GposeUserWorldState
         }
 
         var coordinates = await dalamud.RunOnFrameworkThread(() =>
-            MapUtil.WorldToMap(new Vector2(data.PositionX, data.PositionY), mapData.Map)).ConfigureAwait(false);
+            MapUtil.WorldToMap(new Vector2(data.PositionX, data.PositionZ), mapData.Map)).ConfigureAwait(false);
 
         var descriptor = BuildDescriptor(dalamud, data, mapData.MapName, coordinates);
         CommitDescriptor(revision, descriptor, mapData.Map);

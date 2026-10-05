@@ -200,7 +200,7 @@ public sealed class SettingsContext
                && rectMin.Y <= clipMax.Y;
     }
 
-    private bool IsSearchHighlightTarget(string targetKey)
+    internal bool IsSearchHighlightTarget(string targetKey)
         => _searchHighlightRemainingSeconds > 0f
            && string.Equals(_searchHighlightTargetKey, targetKey, StringComparison.Ordinal);
 }

@@ -66,8 +66,8 @@ public class ServerConfigurationManager
     {
         get
         {
-            EnsureMainExists();
-            return _configService.Current.ServerStorage[CurrentServerIndex];
+            int serverIndex = CurrentServerIndex;
+            return _configService.Current.ServerStorage[serverIndex];
         }
     }
     public bool SendCensusData
@@ -82,6 +82,8 @@ public class ServerConfigurationManager
             _configService.Save();
         }
     }
+
+    public bool SetupPending => _lightlessConfigService.Current.SetupPending;
 
     public bool ShownCensusPopup
     {
@@ -1235,14 +1237,14 @@ public class ServerConfigurationManager
     public Task<ProviderCapability> CheckDiscordOAuth(string serverUri)
         => CheckOAuthEndpointAsync(serverUri, LightlessAuth.GetDiscordOAuthEndpointFullPath, "Discord Auth");
 
-    public Task<string?> GetDiscordOAuthToken(string serverUri, CancellationToken token, OAuth2UrlHandling urlHandling = OAuth2UrlHandling.OpenBrowser)
-        => GetOAuthTokenAsync(serverUri, TimeSpan.FromSeconds(60), OAuth2Provider.Discord, token, urlHandling);
+    public Task<string?> GetDiscordOAuthToken(string serverUri, CancellationToken token, OAuth2UrlHandling urlHandling = OAuth2UrlHandling.OpenBrowser, Action<string>? onUrlReady = null)
+        => GetOAuthTokenAsync(serverUri, TimeSpan.FromSeconds(60), OAuth2Provider.Discord, token, urlHandling, onUrlReady);
 
     public Task<ProviderCapability> CheckXIVAuthOAuth(string serverUri)
         => CheckOAuthEndpointAsync(serverUri, LightlessAuth.GetXIVAuthEndpointFullPath, "XIVAuth");
 
-    public Task<string?> GetXIVAuthOAuthToken(string serverUri, CancellationToken token, OAuth2UrlHandling urlHandling = OAuth2UrlHandling.OpenBrowser)
-        => GetOAuthTokenAsync(serverUri, TimeSpan.FromSeconds(120), OAuth2Provider.XIVAuth, token, urlHandling);
+    public Task<string?> GetXIVAuthOAuthToken(string serverUri, CancellationToken token, OAuth2UrlHandling urlHandling = OAuth2UrlHandling.OpenBrowser, Action<string>? onUrlReady = null)
+        => GetOAuthTokenAsync(serverUri, TimeSpan.FromSeconds(120), OAuth2Provider.XIVAuth, token, urlHandling, onUrlReady);
 
     private async Task<ProviderCapability> CheckOAuthEndpointAsync(string serverUri, Func<Uri, Uri> endpointFactory, string providerName)
     {
@@ -1308,7 +1310,8 @@ public class ServerConfigurationManager
         TimeSpan timeout,
         OAuth2Provider provider,
         CancellationToken token,
-        OAuth2UrlHandling urlHandling)
+        OAuth2UrlHandling urlHandling,
+        Action<string>? onUrlReady)
     {
         string providerName = provider.DisplayName();
         using CancellationTokenSource timeOutCts = new(timeout);
@@ -1321,6 +1324,7 @@ public class ServerConfigurationManager
                 return null;
             route = login.Route;
             linkedCts.Token.ThrowIfCancellationRequested();
+            onUrlReady?.Invoke(login.BrowserUri);
             if (urlHandling == OAuth2UrlHandling.CopyToClipboard)
                 await _dalamudUtil.RunOnFrameworkThread(() => ImGui.SetClipboardText(login.BrowserUri), linkedCts.Token).ConfigureAwait(false);
             else

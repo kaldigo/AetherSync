@@ -1,3 +1,4 @@
+using LightlessSync.Utils;
 using System.Runtime.ExceptionServices;
 
 namespace LightlessSync.WebAPI.Files;
@@ -61,18 +62,20 @@ internal sealed class ProgressiveDownloadPipeline
         BeginFinish();
         Volatile.Write(ref _producerFailure, producerFailure);
         _stream.Complete(producerFailure);
-        await _cancellationTokenSource.CancelAsync().ConfigureAwait(false);
+        await ShutdownSequence.RunAsync(_cancellationTokenSource.CancelAsync, async () =>
+            {
+                try
+                {
+                    await FinishAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    // consumer failures are restored below after resources are released
+                }
 
-        try
-        {
-            await FinishAsync().ConfigureAwait(false);
-        }
-        catch
-        {
-            // consumer failures are restored below after resources are released
-        }
-
-        _consumerFailure?.Throw();
+                _consumerFailure?.Throw();
+            })
+            .ConfigureAwait(false);
     }
 
     private async Task ConsumeAsync(

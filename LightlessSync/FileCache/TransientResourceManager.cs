@@ -395,13 +395,21 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
             EnsureCaptureCurrent(objectKind, captureStamp);
             if (TransientResources.TryGetValue(objectKind, out var set))
             {
-                foreach (var file in set.Where(staticPaths.Contains))
+                List<string>? removedPaths = Logger.IsEnabled(LogLevel.Debug) ? [] : null;
+                var removed = set.RemoveWhere(path =>
                 {
-                    Logger.LogTrace("Removing From Transient: {file}", file);
-                }
+                    if (!staticPaths.Contains(path))
+                    {
+                        return false;
+                    }
 
-                var removed = set.RemoveWhere(staticPaths.Contains);
-                Logger.LogDebug("Removed {removed} previously existing transient paths", removed);
+                    removedPaths?.Add(path);
+                    return true;
+                });
+                if (removed > 0)
+                {
+                    LogRemovedTransientPaths(objectKind, "transient", removedPaths);
+                }
             }
 
             lock (_semiTransientResourcesLock)
@@ -413,15 +421,14 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
                 {
                     foreach (var file in semiset.Where(staticPaths.Contains))
                     {
-                        Logger.LogTrace("Removing From SemiTransient: {file}", file);
                         removedSemiTransientPaths.Add(file);
                     }
 
                     var removed = semiset.RemoveWhere(staticPaths.Contains);
-                    Logger.LogDebug("Removed {removed} previously existing semi transient paths", removed);
                     reloadSemiTransient = removed > 0;
                     if (reloadSemiTransient)
                     {
+                        LogRemovedTransientPaths(objectKind, "semi transient", removedSemiTransientPaths);
                         if (objectKind == ObjectKind.MinionOrMount && _activeMinionOrMountIdentity is { } activeIdentity)
                         {
                             playerConfig.RemoveMinionOrMountPaths(ToPersistentIdentity(activeIdentity),
@@ -451,6 +458,20 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         }
 
         EnsureCaptureCurrent(objectKind, captureStamp);
+    }
+
+    private void LogRemovedTransientPaths(ObjectKind objectKind, string source, List<string>? paths)
+    {
+        if (paths is null || !Logger.IsEnabled(LogLevel.Debug))
+        {
+            return;
+        }
+
+        foreach (var batch in paths.Chunk(32))
+        {
+            Logger.LogDebug("Removed {count} {source} paths for {objectKind}: {paths}",
+                batch.Length, source, objectKind, string.Join(", ", batch));
+        }
     }
 
     protected override void Dispose(bool disposing)
@@ -1111,31 +1132,22 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         }
 
         var alreadyTransient = transientContains || semiTransientContains;
-        if (transientContains || semiTransientContains)
+        if (!alreadyTransient && !IsTransientRecording && isAdded)
         {
-            if (!IsTransientRecording)
-                Logger.LogTrace("Not adding {replacedPath} => {filePath}, Reason: Transient: {contains}, SemiTransient: {contains2}", replacedGamePath, filePath,
-                    transientContains, semiTransientContains);
-        }
-        else
-        {
-            if (!IsTransientRecording && isAdded)
-            {
-                Logger.LogDebug("Adding {replacedGamePath} for {gameObject} ({filePath})", replacedGamePath, owner?.ToString() ?? gameObjectAddress.ToString("X"), filePath);
-                Mediator.Publish(new TransientResourceChangedMessage(objectKind));
-            }
+            Logger.LogDebug("Adding {replacedGamePath} for {gameObject} ({filePath})", replacedGamePath, owner?.ToString() ?? gameObjectAddress.ToString("X"), filePath);
+            Mediator.Publish(new TransientResourceChangedMessage(objectKind));
         }
 
         if (owner != null && IsTransientRecording)
         {
             lock (_recordedTransientsLock)
             {
-                _recordedTransients.Add(
+                if (_recordedTransients.Add(
                     new TransientRecord(owner, replacedGamePath, filePath, alreadyTransient, captureStamp)
                     {
                         AddTransient = !alreadyTransient
-                    });
-                PublishRecordedTransientsSnapshotUnsafe();
+                    }))
+                    PublishRecordedTransientsSnapshotUnsafe();
             }
         }
     }
@@ -1241,8 +1253,11 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
                     continue;
                 }
 
-                existingRecord.AddTransient = addTransient;
-                PublishRecordedTransientsSnapshotUnsafe();
+                if (existingRecord.AddTransient != addTransient)
+                {
+                    existingRecord.AddTransient = addTransient;
+                    PublishRecordedTransientsSnapshotUnsafe();
+                }
                 break;
             }
         }
@@ -1269,7 +1284,7 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
 
     public ValueProgress<TimeSpan> RecordTimeRemaining { get; } = new();
 
-    internal record TransientRecord(
+    internal sealed record TransientRecord(
         GameObjectHandler Owner,
         string GamePath,
         string FilePath,
@@ -1277,6 +1292,14 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         MinionOrMountCaptureStamp? CaptureStamp)
     {
         public bool AddTransient { get; set; }
+
+        public bool Equals(TransientRecord? other)
+            => other is not null && Owner == other.Owner && string.Equals(GamePath, other.GamePath, StringComparison.Ordinal)
+             && string.Equals(FilePath, other.FilePath, StringComparison.Ordinal) && AlreadyTransient == other.AlreadyTransient
+             && CaptureStamp == other.CaptureStamp;
+
+        public override int GetHashCode()
+            => HashCode.Combine(Owner, GamePath, FilePath, AlreadyTransient, CaptureStamp);
     }
 
     private void PublishSemiTransientSnapshotUnsafe()

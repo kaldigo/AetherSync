@@ -608,7 +608,9 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
 
         try
         {
-            var location = _dalamudUtilService.GetMapData();
+            var location = await _dalamudUtilService.RunOnFrameworkThread(_dalamudUtilService.GetMapData).ConfigureAwait(false);
+            if (location.ServerId == 0 || !_chatEnabled || !_isLoggedIn || !_apiController.IsConnected)
+                return;
             var territoryId = (ushort)location.TerritoryId;
             var worldId = (ushort)location.ServerId;
 
@@ -631,12 +633,7 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
                 return;
             }
 
-            var descriptor = await BuildZoneDescriptorAsync(definition.Value).ConfigureAwait(false);
-            if (descriptor is null)
-            {
-                await LeaveCurrentZoneAsync(force, territoryId, worldId).ConfigureAwait(false);
-                return;
-            }
+            var descriptor = definition.Value.Descriptor with { WorldId = worldId };
 
             bool shouldForceSend;
             ChatMessageEntry? zoneSeparatorEntry = null;
@@ -645,13 +642,13 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
             {
                 var state = EnsureZoneStateLocked();
                 state.DisplayName = definition.Value.DisplayName;
-                state.Descriptor = descriptor.Value;
+                state.Descriptor = descriptor;
                 state.IsConnected = _chatEnabled && _isConnected;
                 state.IsAvailable = _chatEnabled;
                 state.StatusText = _chatEnabled ? null : "Chat services disabled";
 
                 var previousDescriptor = _lastZoneDescriptor;
-                var zoneChanged = previousDescriptor.HasValue && !ChannelDescriptorsMatch(previousDescriptor.Value, descriptor.Value);
+                var zoneChanged = previousDescriptor.HasValue && !ChannelDescriptorsMatch(previousDescriptor.Value, descriptor);
 
                 _activeChannelKey = ZoneChannelKey;
                 shouldForceSend = force || !previousDescriptor.HasValue || zoneChanged;
@@ -669,7 +666,7 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
             }
 
             PublishChannelListChanged();
-            await SendPresenceAsync(descriptor.Value, territoryId, isActive: true, force: shouldForceSend).ConfigureAwait(false);
+            await SendPresenceAsync(descriptor, territoryId, isActive: true, force: shouldForceSend).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -727,20 +724,6 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
         if (descriptor.HasValue)
         {
             await SendPresenceAsync(descriptor.Value, territoryId, isActive: false, force: force).ConfigureAwait(false);
-        }
-    }
-
-    private async Task<ChatChannelDescriptor?> BuildZoneDescriptorAsync(ZoneChannelDefinition definition)
-    {
-        try
-        {
-            var worldId = (ushort)_dalamudUtilService.GetWorldId();
-            return definition.Descriptor with { WorldId = worldId };
-        }
-        catch (Exception ex)
-        {
-            Logger.LogDebug(ex, "Failed to obtain world id for zone chat");
-            return null;
         }
     }
 
@@ -1706,9 +1689,12 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
         }
     }
 
-    private static bool TryBuildRestoredMessage(string channelKey, PersistedChatMessage persistedMessage, [NotNullWhen(true)] out ChatMessageEntry? restoredMessage)
+    internal static bool TryBuildRestoredMessage(string channelKey, PersistedChatMessage? persistedMessage, [NotNullWhen(true)] out ChatMessageEntry? restoredMessage)
     {
         restoredMessage = null;
+        if (persistedMessage is null)
+            return false;
+
         string messageText = persistedMessage.Message;
         DateTime sentAtUtc = persistedMessage.SentAtUtc;
         if (string.IsNullOrWhiteSpace(messageText) && persistedMessage.LegacyPayload is { } legacy)

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Services;
@@ -10,7 +11,6 @@ public sealed class AssetProcessingQueue : IDisposable
     private const int LogThresholdMs = 500;
     private const int WarnThresholdMs = 5000;
     private static readonly TimeSpan WorkerRestartDelay = TimeSpan.FromMilliseconds(500);
-    private static readonly TimeSpan WorkerJoinTimeout = TimeSpan.FromSeconds(2);
 
     private readonly Queue<WorkItem> _foregroundQueue = [];
     private readonly Queue<WorkItem> _backgroundQueue = [];
@@ -21,6 +21,7 @@ public sealed class AssetProcessingQueue : IDisposable
     private readonly Lock _workerGate = new();
     private readonly CancellationTokenSource _disposeCts = new();
     private readonly Dictionary<int, WorkerRegistration> _workers = [];
+    private Task? _shutdownTask;
     private int _activeWorkers;
     private int _disposeState;
     private int _nextWorkerIndex;
@@ -75,7 +76,6 @@ public sealed class AssetProcessingQueue : IDisposable
     public void UpdateWorkerCount(int workerCount)
     {
         var resolvedWorkerCount = Math.Max(1, workerCount);
-        List<WorkerRegistration>? workersToStop = null;
 
         lock (_workerGate)
         {
@@ -105,19 +105,8 @@ public sealed class AssetProcessingQueue : IDisposable
                 return;
             }
 
-            workersToStop = runningWorkers
-                .Take(runningWorkers.Count - resolvedWorkerCount)
-                .ToList();
-        }
-
-        if (workersToStop is null)
-        {
-            return;
-        }
-
-        foreach (var worker in workersToStop)
-        {
-            worker.StopSource.Cancel();
+            for (int index = 0; index < runningWorkers.Count - resolvedWorkerCount; ++index)
+                runningWorkers[index].StopSource.Cancel();
         }
     }
 
@@ -201,15 +190,17 @@ public sealed class AssetProcessingQueue : IDisposable
                 }
 
                 var startTimestamp = Stopwatch.GetTimestamp();
+                using CancellationTokenSource workCancellation = CancellationTokenSource.CreateLinkedTokenSource(item.Token, _disposeCts.Token);
                 Interlocked.Increment(ref _activeWorkers);
                 try
                 {
-                    item.Work!(item.Token).GetAwaiter().GetResult();
+                    workCancellation.Token.ThrowIfCancellationRequested();
+                    item.Work!(workCancellation.Token).GetAwaiter().GetResult();
                     item.Completion.TrySetResult(null);
                 }
                 catch (OperationCanceledException ex)
                 {
-                    var canceledToken = ex.CancellationToken.IsCancellationRequested ? ex.CancellationToken : item.Token;
+                    var canceledToken = ex.CancellationToken.IsCancellationRequested ? ex.CancellationToken : workCancellation.Token;
                     item.Completion.TrySetCanceled(canceledToken);
                 }
                 catch (Exception ex)
@@ -271,51 +262,55 @@ public sealed class AssetProcessingQueue : IDisposable
         }
     }
 
-    public void Dispose()
+    public Task ShutdownAsync()
     {
-        List<WorkItem> pending;
         lock (_queueGate)
         {
-            if (Interlocked.Exchange(ref _disposeState, 1) != 0)
-                return;
+            if (_shutdownTask is not null)
+                return _shutdownTask;
 
-            pending = [.. _foregroundQueue, .. _backgroundQueue];
+            Interlocked.Exchange(ref _disposeState, 1);
+            List<WorkItem> pending = [.. _foregroundQueue, .. _backgroundQueue];
             _foregroundQueue.Clear();
             _backgroundQueue.Clear();
+            return _shutdownTask = Task.Run(() => StopWorkersAsync(pending));
         }
-
-        _disposeCts.Cancel();
-        foreach (var item in pending)
-        {
-            item.CancelQueued(_disposeCts.Token);
-            item.DisposeCancellation();
-        }
-
-        List<Thread> workers;
-        lock (_workerGate)
-        {
-            workers = _workers.Values.Select(static worker => worker.Thread).ToList();
-        }
-
-        var allStopped = true;
-        foreach (var worker in workers)
-        {
-            if (worker.Join(WorkerJoinTimeout))
-            {
-                continue;
-            }
-
-            allStopped = false;
-            _logger.LogWarning("Asset queue {Queue} worker {Worker} did not stop within {TimeoutMs}ms. Keeping backing queue alive to avoid disposing during active work.",
-                _name, worker.Name, WorkerJoinTimeout.TotalMilliseconds);
-        }
-
-        if (!allStopped)
-            return;
-
-        _disposeCts.Dispose();
-        _workAvailable.Dispose();
     }
+
+    private async Task StopWorkersAsync(List<WorkItem> pending)
+    {
+        try
+        {
+            await ShutdownSequence.RunAsync(_disposeCts.CancelAsync, () =>
+            {
+                foreach (WorkItem item in pending)
+                {
+                    item.CancelQueued(_disposeCts.Token);
+                    item.DisposeCancellation();
+                }
+
+                return Task.CompletedTask;
+            }, () =>
+            {
+                List<Thread> workers;
+                lock (_workerGate)
+                    workers = _workers.Values.Select(static worker => worker.Thread).ToList();
+
+                foreach (Thread worker in workers)
+                    worker.Join();
+
+                return Task.CompletedTask;
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            _disposeCts.Dispose();
+            _workAvailable.Dispose();
+        }
+    }
+
+    public void Dispose()
+        => ShutdownAsync().GetAwaiter().GetResult();
 
     private readonly record struct WorkerRegistration(
         int WorkerIndex,

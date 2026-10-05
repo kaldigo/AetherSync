@@ -13,7 +13,7 @@ internal sealed class AnimationRuntimeCacheSnapshot
 
 internal sealed class CachedPapMetadataCacheEntry
 {
-    internal const int CurrentRevision = 2;
+    internal const int CurrentRevision = 3;
     public int Revision { get; set; }
     public bool RequiresPayloadRepair { get; set; }
     public List<CachedPapBindingMetadataCacheEntry> Bindings { get; set; } = [];

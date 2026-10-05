@@ -4,8 +4,10 @@ using FFXIVClientStructs.Havok.Common.Serialize.Resource;
 using LightlessSync.PlayerData.Factories;
 using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Diagnostics;
+using LightlessSync.Services.Diagnostics.Profiling;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 
 namespace LightlessSync.Services.Animation;
 
@@ -79,8 +81,10 @@ internal sealed partial class PapHavokRuntimeService : IDisposable
                 return false;
             }
 
+            long startedAt = OperationTimingProfile.GetTimestamp();
             try
             {
+                using var nativeProfile = LightlessProfiler.Measure(ProfileZone.HavokWorkerExecute);
                 using var profileActivation = OperationTimingProfile.Activate(profile);
                 profile?.RecordElapsed($"{profileBucket}.queue", queuedAt);
                 using (profile?.Measure($"{profileBucket}.execute") ?? default)
@@ -96,6 +100,16 @@ internal sealed partial class PapHavokRuntimeService : IDisposable
             {
                 logger.LogWarning(ex, "Unhandled exception in Havok worker during {operation}", operationName);
                 completion.TrySetException(ex);
+            }
+            finally
+            {
+                double elapsedMs = Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
+                if (elapsedMs >= 50)
+                {
+                    logger.LogDebug(
+                        "Slow Havok work on framework during {Operation}: {ExecutionMs:0.###}ms execution, {QueueMs:0.###}ms queue wait",
+                        operationName, elapsedMs, Stopwatch.GetElapsedTime(queuedAt, startedAt).TotalMilliseconds);
+                }
             }
             return true;
         }
@@ -252,59 +266,18 @@ internal sealed partial class PapHavokRuntimeService : IDisposable
                     continue;
                 }
 
-                HashSet<ushort> transformBoneIndices = [];
-                var usableTrackCount = 0;
-                var rejectedForBinding = 0;
-                var bindingMaxIndex = -1;
-                var hasNegativeTransformBoneIndices = false;
-                var animation = binding->Animation.ptr;
-                var animationType = animation != null ? animation->Type.ToString() : "Unknown";
-                var isCompressed = animation != null && IsTrackStrippableCompressedAnimationType(animation->Type);
-                var bindingHasAnnotationTracks = animation != null && animation->AnnotationTracks.Length > 0;
-                var bindingHasPartitionIndices = binding->PartitionIndices.Length > 0;
-
-                for (var boneIdx = 0; boneIdx < boneTransform.Length; boneIdx++)
-                {
-                    var rawIndex = (int)boneTransform[boneIdx];
-                    if (rawIndex < 0)
-                    {
-                        hasNegativeTransformBoneIndices = true;
-                        rejectedForBinding++;
-                        continue;
-                    }
-
-                    if ((uint)rawIndex > ushort.MaxValue)
-                    {
-                        rejectedForBinding++;
-                        continue;
-                    }
-
-                    transformBoneIndices.Add((ushort)rawIndex);
-                    usableTrackCount++;
-                    bindingMaxIndex = Math.Max(bindingMaxIndex, rawIndex);
-                }
-
-                if (usableTrackCount > 0)
+                PapBindingMetadata metadata = BuildBindingMetadata(binding, rawSkeletonName ?? string.Empty,
+                    out int rejectedForBinding);
+                if (metadata.TransformBoneIndices.Count > 0)
                     usableBindings++;
                 else
                     unusableTransformTracks++;
 
-                maxTransformBoneIndex = Math.Max(maxTransformBoneIndex, bindingMaxIndex);
-                hasCompressedBindings |= isCompressed;
-                hasAnnotationTracks |= bindingHasAnnotationTracks;
-                hasPartitionIndices |= bindingHasPartitionIndices;
-
-                bindingMetadata.Add(new PapBindingMetadata(
-                    rawSkeletonName ?? string.Empty,
-                    AnimationSkeletonUtility.NormalizeSkeletonName(rawSkeletonName),
-                    boneTransform.Length,
-                    bindingMaxIndex,
-                    [.. transformBoneIndices.Order()],
-                    hasNegativeTransformBoneIndices,
-                    bindingHasPartitionIndices,
-                    bindingHasAnnotationTracks,
-                    animationType,
-                    isCompressed));
+                maxTransformBoneIndex = Math.Max(maxTransformBoneIndex, metadata.MaxTransformBoneIndex);
+                hasCompressedBindings |= metadata.IsCompressed;
+                hasAnnotationTracks |= metadata.HasAnnotationTracks;
+                hasPartitionIndices |= metadata.HasPartitionIndices;
+                bindingMetadata.Add(metadata);
 
                 if (rejectedForBinding <= 0)
                     continue;
@@ -372,88 +345,81 @@ internal sealed partial class PapHavokRuntimeService : IDisposable
             : result with { Metadata = result.Metadata with { RequiresPayloadRepair = payload.RequiresRepair } };
     }
 
-    public Task<SkeletonDefinition?> ParseSkeletonDefinitionFromHavokBytesAsync(
-        byte[] havokData,
-        string rawName,
-        string hashTag,
-        string? identity,
-        string? gamePath,
-        string? resolvedPath,
-        CancellationToken cancellationToken)
-        => RunOnHavokWorkerAsync(
-            () => ParseSkeletonDefinitionFromHavokBytesOnFrameworkThread(
-                havokData, rawName, hashTag, identity, gamePath, resolvedPath, out _),
-            cancellationToken,
-            $"parse skeleton definition {hashTag}",
-            "penumbra.havok.sklb_parse");
-
-    public Task<PapValidationResult> ValidatePapAgainstTargetSkeletonsAsync(
+    public async Task<PapValidationResult> ValidatePapAgainstTargetSkeletonsAsync(
         PapMetadata papMetadata,
         IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,
         IReadOnlyCollection<string> fallbackVanillaSkeletonGamePaths,
         string targetSkeletonSignature,
         AnimationValidationMode mode,
         CancellationToken cancellationToken)
-        => RunOnHavokWorkerAsync(
-            () => ValidatePapAgainstTargetSkeletonsOnFrameworkThread(
-                papMetadata,
-                incomingSklbFiles,
-                fallbackVanillaSkeletonGamePaths,
-                targetSkeletonSignature,
-                mode),
+    {
+        var snapshot = await RunOnHavokWorkerAsync(
+            () => GetTargetSkeletonDefinitionsOnFrameworkThread(1, incomingSklbFiles,
+                fallbackVanillaSkeletonGamePaths, targetSkeletonSignature),
             cancellationToken,
             "validate PAP target skeletons",
-            "penumbra.havok.pap_validate");
+            "penumbra.havok.pap_validate").ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (snapshot.Definitions == null)
+            return new(false, snapshot.FailureReason);
 
-    public Task<IReadOnlyList<PapValidationResult>> ValidatePapsAgainstTargetSkeletonsAsync(
+        using (OperationTimingProfile.MeasureCurrent("penumbra.pap_validate.match"))
+        {
+            bool valid = PapValidationUtility.IsPapCompatibleWithTargetSkeletons(papMetadata, snapshot.Definitions,
+                mode, out var reason);
+            cancellationToken.ThrowIfCancellationRequested();
+            return valid
+                ? new(true, string.Empty)
+                : new(false, reason);
+        }
+    }
+
+    public async Task<IReadOnlyList<PapValidationResult>> ValidatePapsAgainstTargetSkeletonsAsync(
         IReadOnlyList<PapMetadata> papMetadataEntries,
         IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,
         IReadOnlyCollection<string> fallbackVanillaSkeletonGamePaths,
         string targetSkeletonSignature,
         AnimationValidationMode mode,
         CancellationToken cancellationToken)
-        => RunOnHavokWorkerAsync(
-            () => ValidatePapsAgainstTargetSkeletonsOnFrameworkThread(
-                papMetadataEntries,
-                incomingSklbFiles,
-                fallbackVanillaSkeletonGamePaths,
-                targetSkeletonSignature,
-                mode),
+    {
+        var snapshot = await RunOnHavokWorkerAsync(
+            () => GetTargetSkeletonDefinitionsOnFrameworkThread(papMetadataEntries.Count, incomingSklbFiles,
+                fallbackVanillaSkeletonGamePaths, targetSkeletonSignature),
             cancellationToken,
             "validate PAP target skeleton batch",
-            "penumbra.havok.pap_validate");
+            "penumbra.havok.pap_validate").ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (papMetadataEntries.Count == 0)
+            return Array.Empty<PapValidationResult>();
+        if (snapshot.Definitions == null)
+            return CreateRepeatedResult(new PapValidationResult(false, snapshot.FailureReason), papMetadataEntries.Count);
 
-    public Task<PapTargetFitResult> CheckPapFitsTargetSkeletonsAsync(
-        PapMetadata papMetadata,
-        IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,
-        IReadOnlyCollection<string> fallbackVanillaSkeletonGamePaths,
-        string targetSkeletonSignature,
-        CancellationToken cancellationToken)
-        => RunOnHavokWorkerAsync(
-            () => CheckPapFitsTargetSkeletonsOnFrameworkThread(
-                papMetadata,
-                incomingSklbFiles,
-                fallbackVanillaSkeletonGamePaths,
-                targetSkeletonSignature),
-            cancellationToken,
-            "check PAP target skeleton fit",
-            "penumbra.havok.pap_fit");
+        using (OperationTimingProfile.MeasureCurrent("penumbra.pap_validate.match"))
+            return ValidatePapsAgainstTargetSkeletons(papMetadataEntries, snapshot.Definitions, mode, cancellationToken);
+    }
 
-    public Task<IReadOnlyList<PapTargetFitResult>> CheckPapsFitTargetSkeletonsAsync(
+    public async Task<IReadOnlyList<PapTargetFitResult>> CheckPapsFitTargetSkeletonsAsync(
         IReadOnlyList<PapMetadata> papMetadataEntries,
         IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,
         IReadOnlyCollection<string> fallbackVanillaSkeletonGamePaths,
         string targetSkeletonSignature,
         CancellationToken cancellationToken)
-        => RunOnHavokWorkerAsync(
-            () => CheckPapsFitTargetSkeletonsOnFrameworkThread(
-                papMetadataEntries,
-                incomingSklbFiles,
-                fallbackVanillaSkeletonGamePaths,
-                targetSkeletonSignature),
+    {
+        var snapshot = await RunOnHavokWorkerAsync(
+            () => GetTargetSkeletonDefinitionsOnFrameworkThread(papMetadataEntries.Count, incomingSklbFiles,
+                fallbackVanillaSkeletonGamePaths, targetSkeletonSignature),
             cancellationToken,
             "check PAP target skeleton fit batch",
-            "penumbra.havok.pap_fit");
+            "penumbra.havok.pap_fit").ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (papMetadataEntries.Count == 0)
+            return Array.Empty<PapTargetFitResult>();
+        if (snapshot.Definitions == null)
+            return CreateRepeatedResult(new PapTargetFitResult(false, snapshot.FailureReason), papMetadataEntries.Count);
+
+        using (OperationTimingProfile.MeasureCurrent("penumbra.pap_fit.match"))
+            return CheckPapsFitTargetSkeletons(papMetadataEntries, snapshot.Definitions, cancellationToken);
+    }
 
     private static string BuildPapParseFailureReason(
         int nullBindings,

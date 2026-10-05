@@ -23,7 +23,7 @@ internal sealed class CharacterSyncPatch(IEnumerable<KeyValuePair<CharacterField
 
     public int Count => _values.Count;
 
-    internal IEnumerable<KeyValuePair<CharacterFieldKey, CharacterFieldValue>> Values => _values;
+    internal ImmutableDictionary<CharacterFieldKey, CharacterFieldValue> Values => _values;
     internal IEnumerable<CharacterFieldKey> Fields => _values.Keys;
 
     internal bool Contains(CharacterFieldKey field)

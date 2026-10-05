@@ -4,6 +4,7 @@ using LightlessSync.API.Dto.CharaData;
 using LightlessSync.API.Dto.User;
 using LightlessSync.Services.Mediator;
 using LightlessSync.WebAPI;
+using LightlessSync.WebAPI.SignalR;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Primitives;
@@ -12,14 +13,29 @@ namespace LightlessSync.Services
 {
     public class LocationShareService : DisposableMediatorSubscriberBase
     {
+        private const int LocationRetryDelayMilliseconds = 5000;
         private readonly record struct LocationCacheEntry(LocationInfo Location, DateTimeOffset ExpiresAt);
 
         private readonly DalamudUtilService _dalamudUtilService;
         private readonly ApiController _apiController;
         private readonly IMemoryCache _locations = new MemoryCache(new MemoryCacheOptions());
         private readonly IMemoryCache _sharingStatus = new MemoryCache(new MemoryCacheOptions());
+        private readonly Lock _locationUpdateLock = new();
         private CancellationTokenSource _resetToken = new();
+        private TaskCompletionSource? _locationPush;
+        private bool _locationPushRequested;
+        private long _nextLocationPush;
+        private bool _disposed;
         private uint? _lastSentInstanceId;
+
+        private CancellationToken ResetToken
+        {
+            get
+            {
+                lock (_locationUpdateLock)
+                    return _disposed ? new CancellationToken(true) : _resetToken.Token;
+            }
+        }
 
         public LocationShareService(ILogger<LocationShareService> logger, LightlessMediator mediator, DalamudUtilService dalamudUtilService, ApiController apiController) : base(logger, mediator)
         {
@@ -29,16 +45,27 @@ namespace LightlessSync.Services
 
             Mediator.Subscribe<DisconnectedMessage>(this, (msg) =>
             {
-                _lastSentInstanceId = null;
-                var resetToken = Interlocked.Exchange(ref _resetToken, new());
+                CancellationTokenSource resetToken;
+                lock (_locationUpdateLock)
+                {
+                    if (_disposed)
+                        return;
+                    _lastSentInstanceId = null;
+                    _locationPushRequested = false;
+                    _nextLocationPush = 0;
+                    resetToken = _resetToken;
+                    _resetToken = new();
+                }
                 resetToken.Cancel();
                 resetToken.Dispose();
                 NotifyStateChanged();
             });
             Mediator.Subscribe<ConnectedMessage>(this, (msg) =>
             {
+                lock (_locationUpdateLock)
+                    _nextLocationPush = 0;
                 PushLocation();
-                _ = RequestAllLocation(_resetToken.Token);
+                _ = RequestAllLocation(ResetToken);
             } );
             Mediator.Subscribe<LocationSharingMessage>(this, UpdateLocationList);
             Mediator.Subscribe<ZoneSwitchEndMessage>(this, _ => PushLocation());
@@ -48,26 +75,109 @@ namespace LightlessSync.Services
         private void PushLocation()
             => _ = PushLocationAsync();
 
-        private async Task PushLocationAsync()
+        private Task PushLocationAsync()
         {
-            var mapData = _dalamudUtilService.GetMapData();
-            _lastSentInstanceId = mapData.InstanceId;
+            TaskCompletionSource request;
+            CancellationToken resetToken;
+            lock (_locationUpdateLock)
+            {
+                if (_disposed)
+                    return Task.CompletedTask;
+
+                _locationPushRequested = true;
+                if (_locationPush is { } active)
+                    return active.Task;
+                if (Environment.TickCount64 < _nextLocationPush)
+                    return Task.CompletedTask;
+
+                request = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                _locationPush = request;
+                resetToken = _resetToken.Token;
+            }
+
+            _ = PushPendingLocationsAsync(resetToken, request);
+            return request.Task;
+        }
+
+        private async Task PushPendingLocationsAsync(CancellationToken resetToken, TaskCompletionSource request)
+        {
+            ApiConnectionSession? session = null;
+            bool succeeded = false;
             try
             {
-                await _apiController.UpdateLocation(new LocationDto(new UserData(_apiController.UID, _apiController.DisplayName), mapData)).ConfigureAwait(false);
+                while (true)
+                {
+                    lock (_locationUpdateLock)
+                    {
+                        if (!IsCurrentResetToken(resetToken))
+                            return;
+                        _locationPushRequested = false;
+                    }
+
+                    var mapData = await _dalamudUtilService.RunOnFrameworkThread(_dalamudUtilService.GetMapData, resetToken).ConfigureAwait(false);
+                    if (resetToken.IsCancellationRequested || mapData.ServerId == 0)
+                        return;
+
+                    session = _apiController.ConnectionSession;
+                    if (session is null)
+                        return;
+                    var user = session.Connection.User;
+                    bool sent = await _apiController.UpdateLocation(session,
+                        new LocationDto(new UserData(user.UID, user.AliasOrUID), mapData), resetToken).ConfigureAwait(false);
+
+                    lock (_locationUpdateLock)
+                    {
+                        if (!IsCurrentResetToken(resetToken)
+                            || session.Lifetime.IsCancellationRequested || !sent)
+                            return;
+
+                        _lastSentInstanceId = mapData.InstanceId;
+                        _nextLocationPush = 0;
+                        succeeded = true;
+                        if (!_locationPushRequested)
+                            return;
+                        succeeded = false;
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (resetToken.IsCancellationRequested || session?.Lifetime.IsCancellationRequested == true)
+            {
             }
             catch (Exception ex)
             {
-                Logger.LogWarning(ex, "Could not update shared location");
+                if (!resetToken.IsCancellationRequested && session?.Lifetime.IsCancellationRequested != true)
+                    Logger.LogWarning(ex, "Could not update shared location");
+            }
+            finally
+            {
+                lock (_locationUpdateLock)
+                {
+                    if (IsCurrentResetToken(resetToken) && !succeeded)
+                    {
+                        _locationPushRequested = true;
+                        _nextLocationPush = Environment.TickCount64 + LocationRetryDelayMilliseconds;
+                    }
+                    if (ReferenceEquals(_locationPush, request))
+                        _locationPush = null;
+                }
+                request.TrySetResult();
             }
         }
 
+        /// <summary> checks the location lifetime while holding _locationUpdateLock </summary>
+        private bool IsCurrentResetToken(CancellationToken resetToken)
+            => !_disposed && !resetToken.IsCancellationRequested && resetToken == _resetToken.Token;
+
         private void CheckInstanceChange()
         {
-            if (_lastSentInstanceId is not { } lastInstance) return;
-            if (_dalamudUtilService.IsZoning || !_dalamudUtilService.IsLoggedIn) return;
-
-            if (_dalamudUtilService.GetCurrentInstanceId() == lastInstance) return;
+            if (_dalamudUtilService.IsZoning || !_dalamudUtilService.IsLoggedIn || !_apiController.IsConnected) return;
+            uint instance = _dalamudUtilService.GetCurrentInstanceId();
+            lock (_locationUpdateLock)
+            {
+                if (_disposed || _locationPush is not null || Environment.TickCount64 < _nextLocationPush
+                    || (!_locationPushRequested && _lastSentInstanceId == instance))
+                    return;
+            }
 
             PushLocation();
         }
@@ -89,12 +199,14 @@ namespace LightlessSync.Services
         }
 
         private void AddLocationInfo(string uid, LocationInfo location, DateTimeOffset expireAt)
-            => AddLocationInfo(uid, location, expireAt, _resetToken.Token);
+            => AddLocationInfo(uid, location, expireAt, ResetToken);
 
         private async Task RequestAllLocation(CancellationToken resetToken)
         {
             try
             {
+                if (resetToken.IsCancellationRequested)
+                    return;
                 var (data, status) = await _apiController.RequestAllLocationInfo().ConfigureAwait(false);
                 if (resetToken.IsCancellationRequested)
                 {
@@ -128,7 +240,7 @@ namespace LightlessSync.Services
         }
 
         private void AddStatus(string uid, DateTimeOffset expireAt)
-            => AddStatus(uid, expireAt, _resetToken.Token);
+            => AddStatus(uid, expireAt, ResetToken);
 
         private void AddStatus(string uid, DateTimeOffset expireAt, CancellationToken resetToken)
         {
@@ -250,8 +362,16 @@ namespace LightlessSync.Services
 
         protected override void Dispose(bool disposing)
         {
-            _resetToken.Cancel();
-            _resetToken.Dispose();
+            CancellationTokenSource resetToken;
+            lock (_locationUpdateLock)
+            {
+                if (_disposed)
+                    return;
+                _disposed = true;
+                resetToken = _resetToken;
+            }
+            resetToken.Cancel();
+            resetToken.Dispose();
             _locations.Dispose();
             _sharingStatus.Dispose();
             base.Dispose(disposing);

@@ -339,6 +339,12 @@ public sealed partial class CacheMonitor
             Interlocked.Add(ref _totalFiles, inventory.Entries.Count);
             var result = _fileCacheManager.ReconcileCacheDirectory(policy, inventory.Entries, cancellationToken);
             Interlocked.Add(ref _currentFileProgress, inventory.Entries.Count);
+            if (result.HasDeferredFiles)
+            {
+                FileInventoryFailure first = result.DeferredFiles[0];
+                Logger.LogWarning(first.Error, "Cache reconciliation could not index {Count} files; first path {Path}",
+                    result.Deferred, first.Path);
+            }
             return ReconciliationRunResult.ForScope(inventory.Entries.Count, result);
         }
     }

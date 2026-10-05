@@ -150,7 +150,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         notification.IsAnimatingOut = true;
     }
 
-    public void ShowPairRequestNotification(string senderName, string senderId, Action onAccept, Action onDecline)
+    public void ShowPairRequestNotification(string senderName, string senderId, Action onAccept, Action onDecline, Action onBlacklist)
     {
         var location = GetNotificationLocation(NotificationType.PairRequest);
 
@@ -169,7 +169,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
                 Type = NotificationType.PairRequest,
                 Duration = TimeSpan.FromSeconds(_configService.Current.PairRequestDurationSeconds),
                 SoundEffectId = GetSoundEffectId(NotificationType.PairRequest, null),
-                Actions = CreatePairRequestActions(senderName, senderId, onAccept, onDecline),
+                Actions = CreatePairRequestActions(onAccept, onDecline, onBlacklist),
             };
 
             if (notification.SoundEffectId.HasValue)
@@ -184,10 +184,9 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
     }
 
     private List<LightlessNotificationAction> CreatePairRequestActions(
-        string senderName,
-        string senderId,
         Action onAccept,
-        Action onDecline)
+        Action onDecline,
+        Action onBlacklist)
     {
         return new List<LightlessNotificationAction>
     {
@@ -228,14 +227,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
             IsDestructive = true,
             OnClick = (n) =>
             {
-                _logger.LogInformation("Pair request blacklisted: {SenderName} ({SenderId})", senderName, senderId);
-
-                _ = _blacklistService.TryBlockCIDAsync(senderId);
-
-                onDecline();
-
-                Mediator.Publish(new RefreshUiMessage());
-
+                onBlacklist();
                 DismissNotification(n);
             },
         },
@@ -692,15 +684,17 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
             return;
         }
 
-        var request = _pairRequestService.RegisterIncomingRequest(msg.HashedCid, msg.Message);
+        if (_pairRequestService.RegisterIncomingRequest(msg.HashedCid, msg.Message) is not { } request)
+            return;
         var senderName = string.IsNullOrEmpty(request.DisplayName) ? "Unknown User" : request.DisplayName;
 
         _shownPairRequestNotifications.Add(request.HashedCid);
         ShowPairRequestNotification(
             senderName,
             request.HashedCid,
-            onAccept: () => _pairRequestService.AcceptPairRequest(request.HashedCid, senderName),
-            onDecline: () => _pairRequestService.DeclinePairRequest(request.HashedCid, senderName));
+            onAccept: () => _ = _pairRequestService.AcceptPairRequestAsync(request),
+            onDecline: () => _pairRequestService.DeclinePairRequest(request),
+            onBlacklist: () => _ = _pairRequestService.BlacklistPairRequestAsync(request));
     }
 
     private bool IsBlacklistedPairRequest(string hashedCid)

@@ -1,7 +1,9 @@
-using System.Globalization;
-using System.Text.Json;
 using LightlessSync.LightlessConfiguration;
 using Microsoft.Extensions.Logging;
+using System.Buffers;
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
 
 namespace LightlessSync.Services.Animation;
 
@@ -26,6 +28,8 @@ internal sealed class AnimationCacheMutationService
 {
     private const int MutationLogVersion = 1;
     private const string MutationLogVersionHeaderPrefix = "#lightless-animation-cache-mutation-version:";
+    private static readonly byte[] MutationLogHeaderBytes = Encoding.UTF8.GetBytes(BuildMutationLogVersionHeader() + Environment.NewLine);
+    private static readonly byte[] NewLineBytes = Encoding.UTF8.GetBytes(Environment.NewLine);
 
     private readonly Lock _ioLock = new();
     private readonly ILogger<AnimationCacheMutationService> _logger;
@@ -155,15 +159,26 @@ internal sealed class AnimationCacheMutationService
                 if (!string.IsNullOrWhiteSpace(directory) && !Directory.Exists(directory))
                     Directory.CreateDirectory(directory);
 
-                var line = JsonSerializer.Serialize(record, AnimationCacheUtility.MutationWriteJsonSerializerOptions);
-                if (!File.Exists(_mutationLogPath))
+                byte[] json = JsonSerializer.SerializeToUtf8Bytes(record, AnimationCacheUtility.MutationWriteJsonSerializerOptions);
+                bool exists = File.Exists(_mutationLogPath);
+                int prefixLength = exists ? 0 : MutationLogHeaderBytes.Length;
+                int frameLength = prefixLength + json.Length + NewLineBytes.Length;
+                byte[] line = ArrayPool<byte>.Shared.Rent(frameLength);
+                try
                 {
-                    var header = BuildMutationLogVersionHeader();
-                    File.WriteAllText(_mutationLogPath, header + Environment.NewLine + line + Environment.NewLine);
-                    return;
-                }
+                    if (!exists)
+                        MutationLogHeaderBytes.CopyTo(line.AsSpan());
+                    json.CopyTo(line.AsSpan(prefixLength));
+                    NewLineBytes.CopyTo(line.AsSpan(prefixLength + json.Length));
 
-                File.AppendAllText(_mutationLogPath, line + Environment.NewLine);
+                    using FileStream stream = new(_mutationLogPath, exists ? FileMode.Append : FileMode.Create,
+                        FileAccess.Write, FileShare.Read, bufferSize: 1);
+                    stream.Write(line.AsSpan(0, frameLength));
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(line);
+                }
             }
             catch (Exception ex)
             {

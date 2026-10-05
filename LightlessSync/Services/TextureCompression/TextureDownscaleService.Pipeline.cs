@@ -17,7 +17,8 @@ public sealed partial class TextureDownscaleService
         string? gamePath,
         TextureMapKind mapKind,
         bool preserveOriginal,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Xubc7DownscaleOutput? capturedOutput = null)
     {
         var queuedSourcePath = sourcePath;
         TexHeaderInfo? headerInfo = null;
@@ -25,7 +26,6 @@ public sealed partial class TextureDownscaleService
         int targetMaxDimension = 0;
         bool onlyDownscaleUncompressed = false;
         bool? isIndexTexture = null;
-        await using var downscaleLease = await _downscaleLimiter.AcquireAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -70,6 +70,13 @@ public sealed partial class TextureDownscaleService
             }
 
             sourcePath = mutableSourcePath;
+            if (capturedOutput.HasValue
+                && (!TextureDerivedCacheService.TryGetOutputPolicy(hash, sourcePath, out var sourcePolicy)
+                    || sourcePolicy != capturedOutput.Value.SourcePolicy))
+            {
+                _logger.LogDebug("Skipping downscale for {Hash}; captured XUBC7 source is no longer available", hash);
+                return;
+            }
 
             headerInfo = TryReadTexHeader(sourcePath, out var header)
                 ? header
@@ -80,12 +87,27 @@ public sealed partial class TextureDownscaleService
                 return;
             }
 
+            var reuseDestination = Path.Combine(GetDownscaledDirectory(), $"{capturedOutput?.CacheKey ?? hash}.tex");
+            if (File.Exists(reuseDestination)
+                && TryReadTexHeader(reuseDestination, out var reuseHeader)
+                && reuseHeader.IsSupported2D
+                && IsBlockCompressedFormat(reuseHeader.Format)
+                && (string.Equals(sourcePath, reuseDestination, StringComparison.OrdinalIgnoreCase)
+                    || IsCurrentDownscaledTexture(sourcePath, reuseDestination, mapKind, capturedOutput: capturedOutput)))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                destination = reuseDestination;
+                RegisterDownscaledTexture(hash, sourcePath, destination, preserveOriginal, outputChanged: false);
+                return;
+            }
+
             await using var memoryLease = await _memoryLimiter
                 .AcquireAsync(EstimateTextureWorkingSetBytes(sourcePath, headerInfo), cancellationToken)
                 .ConfigureAwait(false);
+            await using var downscaleLease = await _downscaleLimiter.AcquireAsync(cancellationToken).ConfigureAwait(false);
             var performanceConfig = _playerPerformanceConfigService.Current;
-            targetMaxDimension = ResolveTargetMaxDimension();
-            onlyDownscaleUncompressed = performanceConfig.OnlyDownscaleUncompressedTextures;
+            targetMaxDimension = capturedOutput?.MaxDimension ?? ResolveTargetMaxDimension();
+            onlyDownscaleUncompressed = capturedOutput?.UncompressedOnly ?? performanceConfig.OnlyDownscaleUncompressedTextures;
 
             if (onlyDownscaleUncompressed && !headerInfo.HasValue)
             {
@@ -93,19 +115,39 @@ public sealed partial class TextureDownscaleService
                 return;
             }
 
-            destination = Path.Combine(GetDownscaledDirectory(), $"{hash}.tex");
+            destination = Path.Combine(GetDownscaledDirectory(), $"{capturedOutput?.CacheKey ?? hash}.tex");
             if (File.Exists(destination))
             {
-                await FinalizeDownscaledDestinationAsync(
-                        hash,
-                        sourcePath,
-                        destination,
-                        mapKind,
-                        gamePath,
-                        preserveOriginal,
-                        registerDownscaledPath: true,
-                        cancellationToken)
-                    .ConfigureAwait(false);
+                if (string.Equals(sourcePath, destination, StringComparison.OrdinalIgnoreCase)
+                    || IsCurrentDownscaledTexture(sourcePath, destination, mapKind, capturedOutput: capturedOutput))
+                {
+                    await ReuseDownscaledDestinationAsync(
+                            hash,
+                            sourcePath,
+                            destination,
+                            mapKind,
+                            gamePath,
+                            preserveOriginal,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                    return;
+                }
+
+                if (capturedOutput.HasValue)
+                {
+                    _downscaledPaths.Remove(capturedOutput.Value.CacheKey);
+                    TryDelete(destination);
+                }
+                else
+                {
+                    TryClearDownscaledTexture(hash, deleteFile: true);
+                }
+            }
+
+            if (!(capturedOutput?.EnableDownscale ?? performanceConfig.EnableTextureDownscale))
+            {
+                _logger.LogTrace("Skipping texture downscale for {Hash}; feature disabled.", hash);
+                await TryAutoCompressAsync(hash, sourcePath, gamePath, mapKind, headerInfo, cancellationToken, preserveOriginal).ConfigureAwait(false);
                 return;
             }
 
@@ -120,53 +162,49 @@ public sealed partial class TextureDownscaleService
             isIndexTexture = indexTexture;
             if (!indexTexture)
             {
-                if (performanceConfig.EnableNonIndexTextureMipTrim)
+                var trimmedScratch = TryCreateTrimmedScratch(
+                        hash,
+                        sourcePath,
+                        targetMaxDimension,
+                        onlyDownscaleUncompressed,
+                        out var trimSourceFormat,
+                        out var restoredMipLevels,
+                        headerInfo,
+                        cancellationToken);
+                if (trimmedScratch != null)
                 {
-                    var trimmedScratch = TryCreateTrimmedScratch(
-                            hash,
-                            sourcePath,
-                            targetMaxDimension,
-                            onlyDownscaleUncompressed,
-                            headerInfo,
-                            cancellationToken);
-                    if (trimmedScratch != null)
+                    using (trimmedScratch)
                     {
-                        using (trimmedScratch)
+                        TextureCompressionTarget? trimCompressionTarget = null;
+                        if (trimSourceFormat.IsCompressed() && !trimmedScratch.Meta.Format.IsCompressed()
+                            && TryResolveCompressionTarget(headerInfo, trimSourceFormat, out var trimReencodeTarget))
                         {
-                            if (await TryFinalizeDownscaledScratchAsync(
-                                    hash,
-                                    sourcePath,
-                                    destination,
-                                    mapKind,
-                                    gamePath,
-                                    preserveOriginal,
-                                    headerInfo,
-                                    trimmedScratch.Meta.Format,
-                                    trimmedScratch,
-                                    cancellationToken).ConfigureAwait(false))
-                            {
-                                return;
-                            }
+                            trimCompressionTarget = trimReencodeTarget;
                         }
-
-                        await TryAutoCompressAsync(hash, sourcePath, gamePath, mapKind, headerInfo, cancellationToken, preserveOriginal).ConfigureAwait(false);
-                        return;
+                        if (await TryFinalizeDownscaledScratchAsync(
+                                hash,
+                                sourcePath,
+                                destination,
+                                mapKind,
+                                gamePath,
+                                preserveOriginal,
+                                headerInfo,
+                                trimSourceFormat,
+                                trimmedScratch,
+                                cancellationToken,
+                                trimCompressionTarget,
+                                preferredCompressionIncludeMipMaps: false,
+                                restoredMipLevels).ConfigureAwait(false))
+                        {
+                            return;
+                        }
                     }
-                }
 
-                if (!performanceConfig.EnableNonIndexTextureMipTrim)
-                {
-                    _logger.LogTrace("Skipping mip trim for non-index texture {Hash}; feature disabled.", hash);
+                    await TryAutoCompressAsync(hash, sourcePath, gamePath, mapKind, headerInfo, cancellationToken, preserveOriginal).ConfigureAwait(false);
+                    return;
                 }
 
                 _logger.LogTrace("Skipping downscale for non-index texture {Hash}; no mip reduction required.", hash);
-                await TryAutoCompressAsync(hash, sourcePath, gamePath, mapKind, headerInfo, cancellationToken, preserveOriginal).ConfigureAwait(false);
-                return;
-            }
-
-            if (!performanceConfig.EnableIndexTextureDownscale)
-            {
-                _logger.LogTrace("Skipping downscale for index texture {Hash}; feature disabled.", hash);
                 await TryAutoCompressAsync(hash, sourcePath, gamePath, mapKind, headerInfo, cancellationToken, preserveOriginal).ConfigureAwait(false);
                 return;
             }
@@ -313,27 +351,16 @@ public sealed partial class TextureDownscaleService
         }
     }
 
-    private async Task FinalizeDownscaledDestinationAsync(
+    internal async Task ReuseDownscaledDestinationAsync(
         string hash,
         string sourcePath,
         string destination,
         TextureMapKind mapKind,
         string? gamePath,
         bool preserveOriginal,
-        bool registerDownscaledPath,
-        CancellationToken cancellationToken,
-        bool runAutoCompress = true)
+        CancellationToken cancellationToken)
     {
-        if (registerDownscaledPath)
-        {
-            RegisterDownscaledTexture(hash, sourcePath, destination, preserveOriginal);
-        }
-
-        if (!runAutoCompress)
-        {
-            return;
-        }
-
+        RegisterDownscaledTexture(hash, sourcePath, destination, preserveOriginal, outputChanged: false);
         await TryAutoCompressAsync(hash, destination, gamePath, mapKind, null, cancellationToken, preserveOriginal).ConfigureAwait(false);
     }
 

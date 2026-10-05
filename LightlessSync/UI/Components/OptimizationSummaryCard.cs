@@ -1,5 +1,4 @@
 using Dalamud.Bindings.ImGui;
-using LightlessSync.UI.Tooltips;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
@@ -10,6 +9,7 @@ using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Optimization;
 using LightlessSync.UI.Services;
 using LightlessSync.UI.Style;
+using LightlessSync.UI.Tooltips;
 using LightlessSync.UtilsEnum.Enum;
 using LightlessSync.WebAPI.Files;
 using System.Globalization;
@@ -18,7 +18,7 @@ using System.Runtime.InteropServices;
 
 namespace LightlessSync.UI.Components;
 
-public sealed class OptimizationSummaryCard : IDisposable
+public sealed class OptimizationSummaryCard
 {
     private readonly UiSharedService _uiSharedService;
     private readonly PlayerPerformanceConfigService _playerPerformanceConfig;
@@ -54,7 +54,6 @@ public sealed class OptimizationSummaryCard : IDisposable
         _optimizationSettingsPanel = new OptimizationSettingsPanel(uiSharedService, playerPerformanceConfig, pairUiService);
     }
 
-    public void Dispose() => _optimizationSettingsPanel.Dispose();
 
     public bool Draw(DownloadSummary downloadSummary = default)
     {
@@ -427,19 +426,9 @@ public sealed class OptimizationSummaryCard : IDisposable
     }
 
     private static OptimizationStatus GetTextureOptimizationStatus(PlayerPerformanceConfig config)
-    {
-        bool trimEnabled = config.EnableNonIndexTextureMipTrim;
-        bool downscaleEnabled = config.EnableIndexTextureDownscale;
-
-        if (!trimEnabled && !downscaleEnabled)
-        {
-            return OptimizationStatus.Off;
-        }
-
-        return trimEnabled && downscaleEnabled
+        => PairOptimizationService.IsTextureOptimizationEnabled(config)
             ? OptimizationStatus.On
-            : OptimizationStatus.Partial;
-    }
+            : OptimizationStatus.Off;
 
     private static OptimizationStatus GetModelOptimizationStatus(PlayerPerformanceConfig config)
     {
@@ -472,11 +461,10 @@ public sealed class OptimizationSummaryCard : IDisposable
     private static void AddTextureOptimizationStatusRows(TooltipContent content, PlayerPerformanceConfig config)
     {
         content
-            .Row("Trim mip levels", FormatOnOff(config.EnableNonIndexTextureMipTrim), tone: OnOffTone(config.EnableNonIndexTextureMipTrim))
-            .Row("Downscale index textures", FormatOnOff(config.EnableIndexTextureDownscale), tone: OnOffTone(config.EnableIndexTextureDownscale))
+            .Row("Downscale oversized textures", FormatOnOff(config.EnableTextureDownscale), tone: OnOffTone(config.EnableTextureDownscale))
+            .Row("Compress uncompressed textures", FormatOnOff(config.EnableUncompressedTextureCompression), tone: OnOffTone(config.EnableUncompressedTextureCompression))
             .Row("Max dimension", config.TextureDownscaleMaxDimension.ToString(CultureInfo.InvariantCulture))
             .Row("Only downscale uncompressed", FormatOnOff(config.OnlyDownscaleUncompressedTextures), tone: OnOffTone(config.OnlyDownscaleUncompressedTextures))
-            .Row("Compress uncompressed textures", FormatOnOff(config.EnableUncompressedTextureCompression), tone: OnOffTone(config.EnableUncompressedTextureCompression))
             .Row("Skip auto-compress mipmaps", FormatOnOff(config.SkipUncompressedTextureCompressionMipMaps), tone: OnOffTone(config.SkipUncompressedTextureCompressionMipMaps))
             .Row("Keep original textures", FormatOnOff(config.KeepOriginalTextureFiles), tone: OnOffTone(config.KeepOriginalTextureFiles))
             .Row("Skip preferred pairs", FormatOnOff(config.SkipTextureDownscaleForPreferredPairs), tone: OnOffTone(config.SkipTextureDownscaleForPreferredPairs));
@@ -753,22 +741,22 @@ public sealed class OptimizationSummaryCard : IDisposable
         }
 
         var scale = ImGuiHelpers.GlobalScale;
-        ImGui.SetNextWindowSize(new Vector2(680f * scale, 640f * scale), ImGuiCond.Appearing);
+        ImGui.SetNextWindowSize(new Vector2(620f * scale, 700f * scale), ImGuiCond.FirstUseEver);
 
-        if (ImGui.BeginPopupModal(OptimizationPopupId, ref _optimizationPopupOpen, UiSharedService.PopupWindowFlags))
+        ImGui.SetNextWindowSizeConstraints(new Vector2(440, 360) * scale, new Vector2(1200, 1200) * scale);
+        using ImRaii.PopupDisposable popup = ImRaii.PopupModal(OptimizationPopupId, ref _optimizationPopupOpen, UiSharedService.PopupWindowFlags & ~ImGuiWindowFlags.NoResize);
+        if (popup)
         {
             DrawOptimizationPopupHeader();
             ImGui.Separator();
             ImGui.Dummy(new Vector2(0f, 4f * scale));
-            using (var child = ImRaii.Child("optimization-popup-body", new Vector2(0f, 0f), false, ImGuiWindowFlags.AlwaysVerticalScrollbar))
+            using (var child = ImRaii.Child("optimization-popup-body", new Vector2(0f, 0f), false))
             {
                 if (child)
                 {
                     _optimizationSettingsPanel.DrawPopup(_optimizationPopupSection);
                 }
             }
-
-            ImGui.EndPopup();
         }
     }
 

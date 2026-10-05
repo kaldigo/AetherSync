@@ -1,3 +1,4 @@
+using LightlessSync.Platform;
 using Microsoft.Win32.SafeHandles;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -6,6 +7,47 @@ namespace LightlessSync.Utils;
 
 public static class CachePathUtils
 {
+    internal static string ResolveDirectory(string path, IPlatformPaths paths, IUnixCommandRunner commands)
+    {
+        if (!paths.SupportsUnix)
+        {
+            if (!TryResolvePath(path, out string canonical))
+                throw new IOException("Could not resolve directory path");
+            return canonical;
+        }
+
+        UnixCommandResult result = commands.Run("realpath", ["-e", "-z", "--", paths.ToUnixPath(path)],
+            timeout: TimeSpan.FromSeconds(5));
+        result.EnsureSuccess();
+        string resolved = result.StandardOutput;
+        if (resolved.Length < 2 || resolved[0] != '/' || resolved[^1] != '\0'
+            || resolved.AsSpan(0, resolved.Length - 1).Contains('\0'))
+            throw new IOException("Invalid canonical directory path");
+        return resolved[..^1];
+    }
+
+    internal static bool AreCanonicalPathsOverlapping(string first, string second, bool unix)
+    {
+        StringComparison comparison = unix ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        char separator = unix ? '/' : Path.DirectorySeparatorChar;
+        return IsPathUnderCore(first, second, comparison, separator)
+            || IsPathUnderCore(second, first, comparison, separator);
+    }
+
+    internal static bool IsDirectoryWritable(string path)
+    {
+        try
+        {
+            using FileStream probe = new(Path.Combine(path, Path.GetRandomFileName()),
+                FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
+            return true;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
     public static bool IsCacheManagedPath(string? path, string? cacheFolder)
         => IsPathUnder(path, cacheFolder);
 
@@ -14,7 +56,7 @@ public static class CachePathUtils
         string? cacheFolder,
         string? disallowedRoot)
     {
-        if (!TryResolveMutationPath(path, cacheFolder, out var resolvedPath, out var resolvedCacheFolder))
+        if (!TryResolveMutationPath(path, cacheFolder, out _, out var resolvedCacheFolder))
         {
             // not inside lightless cache directory
             return false;
@@ -26,21 +68,11 @@ public static class CachePathUtils
             return true;
         }
 
-        var disallowedForCheck = TryResolvePath(disallowedRoot, out var resolvedDisallowedRoot)
-            ? resolvedDisallowedRoot
-            : disallowedRoot;
+        if (!TryResolvePath(disallowedRoot, out string resolvedDisallowedRoot))
+            return false;
 
-        if (IsPathUnder(resolvedPath, disallowedForCheck))
-        {
-            // path is inside penumbra dir...
-            // so it's only okay if it's *also* inside our cache dir
-            // (this means the cache dir is inside the penumbra dir)
-            return IsPathUnder(resolvedPath, resolvedCacheFolder);
-        }
-
-        // path is in the lightless cache dir (first check)
-        // and not in the penumbra dir, so it's okay
-        return true;
+        return !IsPathUnder(resolvedCacheFolder, resolvedDisallowedRoot)
+            && !IsPathUnder(resolvedDisallowedRoot, resolvedCacheFolder);
     }
 
     public static bool TryResolveMutationPath(
@@ -57,29 +89,39 @@ public static class CachePathUtils
             return false;
         }
 
-        var normalizedPath = NormalizePath(path);
-        var normalizedCacheFolder = NormalizePath(cacheFolder);
-        if (!IsPathUnderCore(normalizedPath, normalizedCacheFolder))
+        try
+        {
+            var normalizedPath = NormalizePath(path);
+            var normalizedCacheFolder = NormalizePath(cacheFolder);
+            if (!IsPathUnderCore(normalizedPath, normalizedCacheFolder))
+            {
+                return false;
+            }
+
+            if (HasReparsePointUnderRoot(normalizedPath, normalizedCacheFolder))
+            {
+                return false;
+            }
+
+            if (!TryGetResolvedPath(normalizedPath, out string candidatePath))
+            {
+                return false;
+            }
+
+            if (!TryGetResolvedPath(normalizedCacheFolder, out string candidateRoot))
+            {
+                return false;
+            }
+
+            if (!IsPathUnderCore(candidatePath, candidateRoot)) return false;
+            resolvedPath = candidatePath;
+            resolvedCacheFolder = candidateRoot;
+            return true;
+        }
+        catch (Exception exception) when (exception is ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException)
         {
             return false;
         }
-
-        if (HasReparsePointUnderRoot(normalizedPath, normalizedCacheFolder))
-        {
-            return false;
-        }
-
-        if (!TryGetResolvedPath(normalizedPath, out resolvedPath))
-        {
-            return false;
-        }
-
-        if (!TryGetResolvedPath(normalizedCacheFolder, out resolvedCacheFolder))
-        {
-            return false;
-        }
-
-        return IsPathUnderCore(resolvedPath, resolvedCacheFolder);
     }
 
     public static bool TryResolvePath(string? path, out string resolvedPath)
@@ -90,7 +132,14 @@ public static class CachePathUtils
             return false;
         }
 
-        return TryGetResolvedPath(NormalizePath(path), out resolvedPath);
+        try
+        {
+            return TryGetResolvedPath(NormalizePath(path), out resolvedPath);
+        }
+        catch (Exception exception) when (exception is ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return false;
+        }
     }
 
     public static bool IsPathUnder(string? path, string? directory)
@@ -102,10 +151,8 @@ public static class CachePathUtils
 
         try
         {
-            var fullPath = NormalizePath(path)
-                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            var fullDirectory = NormalizePath(directory)
-                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string fullPath = Path.TrimEndingDirectorySeparator(NormalizePath(path));
+            string fullDirectory = Path.TrimEndingDirectorySeparator(NormalizePath(directory));
             return IsPathUnderCore(fullPath, fullDirectory);
         }
         catch
@@ -119,13 +166,14 @@ public static class CachePathUtils
             .Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
 
     private static bool IsPathUnderCore(string fullPath, string fullDirectory)
-    {
-        if (string.Equals(fullPath, fullDirectory, StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
+        => IsPathUnderCore(fullPath, fullDirectory, StringComparison.OrdinalIgnoreCase, Path.DirectorySeparatorChar);
 
-        return fullPath.StartsWith(fullDirectory + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    private static bool IsPathUnderCore(string fullPath, string fullDirectory, StringComparison comparison, char separator)
+    {
+        string path = fullPath.TrimEnd(separator);
+        string directory = fullDirectory.TrimEnd(separator);
+        return string.Equals(path, directory, comparison)
+            || path.StartsWith(directory + separator, comparison);
     }
 
     private static bool HasReparsePointUnderRoot(string fullPath, string fullRoot)
@@ -193,7 +241,7 @@ public static class CachePathUtils
     private static bool TryResolveFromNearestExistingAncestor(string fullPath, out string resolvedPath)
     {
         resolvedPath = string.Empty;
-        var current = fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string current = Path.TrimEndingDirectorySeparator(fullPath);
         if (string.IsNullOrWhiteSpace(current))
         {
             return false;

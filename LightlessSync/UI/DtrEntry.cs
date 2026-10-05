@@ -228,7 +228,7 @@ public sealed class DtrEntry : IDisposable, IHostedService
 
             try
             {
-                await UpdateAsync(cancellationToken).ConfigureAwait(false);
+                await _dalamudUtilService.RunOnFrameworkThread(Update, cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -236,7 +236,8 @@ public sealed class DtrEntry : IDisposable, IHostedService
             }
             catch (Exception ex)
             {
-                HideLightfinderEntry();
+                await _dalamudUtilService.RunOnFrameworkThread(HideLightfinderEntry, cancellationToken)
+                    .ConfigureAwait(false);
                 var now = DateTime.UtcNow;
                 if (now >= _nextUpdateErrorLog)
                 {
@@ -247,7 +248,7 @@ public sealed class DtrEntry : IDisposable, IHostedService
         }
     }
 
-    private async Task UpdateAsync(CancellationToken cancellationToken)
+    private void Update()
     {
         var config = _configService.Current;
 
@@ -264,7 +265,7 @@ public sealed class DtrEntry : IDisposable, IHostedService
             HideStatusEntry();
 
         if (config.ShowLightfinderInDtr)
-            await UpdateLightfinderEntryAsync(config, cancellationToken).ConfigureAwait(false);
+            UpdateLightfinderEntry(config);
         else
             HideLightfinderEntry();
     }
@@ -331,13 +332,12 @@ public sealed class DtrEntry : IDisposable, IHostedService
         }
     }
 
-    private async Task UpdateLightfinderEntryAsync(LightlessConfig config, CancellationToken cancellationToken)
+    private void UpdateLightfinderEntry(LightlessConfig config)
     {
         IReadOnlyList<LightFinderPlayer> nearbyPlayers = [];
         if (_broadcastService.IsBroadcasting && config.LightfinderDtrDisplayMode == LightfinderDtrDisplayMode.NearbyBroadcasts)
         {
-            nearbyPlayers = await _dalamudUtilService.RunOnFrameworkThread(
-                () => _lightFinderPlayerService.GetNearbyPlayers(), cancellationToken).ConfigureAwait(false);
+            nearbyPlayers = _lightFinderPlayerService.GetNearbyPlayers();
         }
 
         var lightfinderEntry = _lightfinderEntry.Value;

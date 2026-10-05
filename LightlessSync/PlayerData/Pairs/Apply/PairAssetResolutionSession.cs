@@ -21,13 +21,6 @@ internal sealed class PairAssetResolutionPassCache
         new(StringComparer.OrdinalIgnoreCase);
     public ConcurrentDictionary<string, IReadOnlyList<FileCacheEntity>> AllFileCachesByHash { get; } = new(StringComparer.OrdinalIgnoreCase);
     public ConcurrentDictionary<string, PairAssetHashResolutionState> HashResolutionStates { get; } = new(StringComparer.OrdinalIgnoreCase);
-    public ConcurrentDictionary<string, Lock> HashLocks { get; } = new(StringComparer.OrdinalIgnoreCase);
-
-    public Lock GetHashLock(string hash)
-    {
-        return HashLocks.GetOrAdd(hash, static _ => new Lock());
-    }
-
     public PairAssetHashResolutionState GetHashResolutionState(string hash)
         => HashResolutionStates.GetOrAdd(hash, static _ => new PairAssetHashResolutionState());
 
@@ -278,6 +271,7 @@ internal sealed class PairAssetResolutionSession
     public List<PairAssetResolutionWorkItem> HashlessWorkItems { get; }
     public IReadOnlySet<string> OriginalTextureHashes { get; }
     public IReadOnlySet<string> OriginalModelHashes { get; }
+    public bool AllowTextureDownscale { get; init; } = true;
 
     public bool ShouldUseOriginalAsset(PairAssetResolutionWorkItem workItem)
     {
@@ -408,7 +402,7 @@ internal sealed class PairAssetResolutionSession
             return;
         }
 
-        if (status == PairAssetResolutionStatus.Missing)
+        if (status is PairAssetResolutionStatus.Pending or PairAssetResolutionStatus.Missing)
         {
             counters.MissingCount += delta;
         }

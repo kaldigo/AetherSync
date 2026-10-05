@@ -12,6 +12,7 @@ using LightlessSync.Services.TextureCompression;
 using LightlessSync.WebAPI.Files;
 using LightlessSync.WebAPI.Files.Models;
 using Microsoft.Extensions.Logging;
+using System.Collections.Immutable;
 
 namespace LightlessSync.PlayerData.Pairs
 {
@@ -27,13 +28,12 @@ namespace LightlessSync.PlayerData.Pairs
         PlayerPerformanceConfigService playerPerformanceConfigService,
         LightlessConfigService lightlessConfigService,
         TextureDownscaleService textureDownscaleService,
-        CharacterSyncAlgebra characterSyncAlgebra,
         PairProcessingLimiter pairProcessingLimiter,
         IPairPerformanceSubject performanceSubject,
         CancellationToken pairLifetimeToken)
     {
-        public async Task<PairAssetPreparationOutcome> PrepareAsync(PlayerRealizationPlan plan, GameObjectHandler? handler,
-            CancellationToken cancellationToken)
+        public async Task<PairAssetPreparationOutcome> PrepareAsync(PlayerRealizationPlan plan,
+            GameObjectHandler? handler, CancellationToken cancellationToken)
         {
             var applicationBase = plan.ApplicationBase;
             var moddedPaths = new Dictionary<(string GamePath, string? Hash), string>();
@@ -49,7 +49,6 @@ namespace LightlessSync.PlayerData.Pairs
                 return new PairAssetsReady(plan.DesiredSnapshot, moddedPaths, PairPostApplyOptimization.Empty);
             }
 
-            var compatibilityData = characterSyncAlgebra.ExportFull(plan.DesiredSnapshot);
             var ownerKey = GetOwnerKey(performanceSubject);
             var priority = GetDownloadPriority(performanceSubject);
             var optimizationPolicy = CaptureOptimizationPolicy(performanceSubject);
@@ -59,7 +58,7 @@ namespace LightlessSync.PlayerData.Pairs
                 plan.DesiredSnapshot, performanceSubject.ShouldUseOriginalModel);
 
             var resolutionSession = assetResolver.CreateResolutionSession(applicationBase, plan.DesiredSnapshot,
-                originalTextureHashes, originalModelHashes);
+                originalTextureHashes, originalModelHashes, optimizationPolicy.OptimizeTextures);
             var cachedTransfers = new Dictionary<string, DownloadFileTransfer>(StringComparer.OrdinalIgnoreCase);
             List<FileReplacementData> pendingReplacements = [];
             var resolveAttempts = 0;
@@ -106,7 +105,8 @@ namespace LightlessSync.PlayerData.Pairs
                 using (OperationTimingProfile.MeasureCurrent("download.prepare"))
                 {
                     preparation = await downloadManager
-                        .PrepareDownloadsAsync(handler, pendingReplacements, cachedTransfers, cancellationToken, ownerKey)
+                        .PrepareDownloadsAsync(handler, pendingReplacements, cachedTransfers, cancellationToken, ownerKey,
+                            optimizationPolicy.OptimizeTextures, originalTextureHashes)
                         .ConfigureAwait(false);
                 }
 
@@ -155,7 +155,7 @@ namespace LightlessSync.PlayerData.Pairs
                     }
                 }
 
-                if (!playerPerformanceService.ComputeAndAutoPauseOnVRAMUsageThresholds(performanceSubject, compatibilityData,
+                if (!playerPerformanceService.ComputeAndAutoPauseOnVRAMUsageThresholds(performanceSubject, plan.DesiredSnapshot,
                         transfers, false))
                 {
                     downloadManager.ClearCharacterDownloads(ownerKey);
@@ -177,7 +177,8 @@ namespace LightlessSync.PlayerData.Pairs
                             pendingReplacements,
                             transfers,
                             cancellationToken,
-                            true, true, ownerKey, priority)
+                            true, true, ownerKey, priority,
+                            preparation.Xubc7OutputPolicies, preparation.OriginalTextureHashes)
                         .ConfigureAwait(false);
                     if (downloadResult.FailureKind == DownloadExecutionFailureKind.StorageUnavailable)
                     {
@@ -201,8 +202,7 @@ namespace LightlessSync.PlayerData.Pairs
             }
 
             var preparedSnapshot = ProjectRealizedFiles(plan.DesiredSnapshot, moddedPaths);
-            var preparedCompatibilityData = characterSyncAlgebra.ExportFull(preparedSnapshot);
-            var scheduled = ScheduleAssetOptimization(preparedCompatibilityData, optimizationPolicy, originalTextureHashes,
+            var scheduled = ScheduleAssetOptimization(preparedSnapshot, optimizationPolicy, originalTextureHashes,
                 originalModelHashes, pairLifetimeToken);
             if (scheduled.TextureHashes.Count > 0 && optimizationPolicy.WaitForTexturesBeforeApply)
             {
@@ -225,7 +225,6 @@ namespace LightlessSync.PlayerData.Pairs
                 }
 
                 preparedSnapshot = ProjectRealizedFiles(plan.DesiredSnapshot, moddedPaths);
-                preparedCompatibilityData = characterSyncAlgebra.ExportFull(preparedSnapshot);
             }
 
             var postApplyOptimization = PairPostApplyOptimization.From(
@@ -234,7 +233,7 @@ namespace LightlessSync.PlayerData.Pairs
             using (OperationTimingProfile.MeasureCurrent("download.thresholds"))
             {
                 performanceCheck = playerPerformanceService
-                    .EvaluatePerformanceThresholds(performanceSubject, preparedCompatibilityData, cancellationToken);
+                    .EvaluatePerformanceThresholds(performanceSubject, preparedSnapshot, cancellationToken, moddedPaths);
             }
 
             return performanceCheck.Allowed
@@ -244,33 +243,76 @@ namespace LightlessSync.PlayerData.Pairs
                     "Auto pause triggered by performance thresholds");
         }
 
-        private static CharacterSyncSnapshot ProjectRealizedFiles(CharacterSyncSnapshot desired,
+        internal static CharacterSyncSnapshot ProjectRealizedFiles(CharacterSyncSnapshot desired,
             IReadOnlyDictionary<(string GamePath, string? Hash), string> moddedPaths)
         {
-            var builder = new CharacterSyncBuilder(desired);
+            CharacterSyncBuilder? builder = null;
             foreach (var objectKind in PairTrackedObjectKinds.All)
             {
-                List<FileReplacementData> realized = [];
-                foreach (var replacement in desired.GetFiles(API.Data.Enum.PairChangeType.ModdedPaths, objectKind))
+                ImmutableArray<NormalizedFileReplacement> files =
+                    desired.GetFiles(API.Data.Enum.PairChangeType.ModdedPaths, objectKind);
+                ImmutableArray<NormalizedFileReplacement>.Builder? realized = null;
+                for (int index = 0; index < files.Length; index++)
                 {
-                    var lookupHash = replacement.FileSwapPath.Length > 0 ? null : replacement.Hash;
-                    var gamePaths = replacement.GamePaths.Where(path => moddedPaths.ContainsKey((path, lookupHash)))
-                        .ToArray();
-                    if (gamePaths.Length == 0)
+                    NormalizedFileReplacement replacement = files[index];
+                    string? lookupHash = replacement.FileSwapPath.Length > 0 ? null : replacement.Hash;
+                    int firstMissing = 0;
+                    while (firstMissing < replacement.GamePaths.Length
+                        && moddedPaths.ContainsKey((replacement.GamePaths[firstMissing], lookupHash)))
                     {
+                        firstMissing++;
+                    }
+
+                    if (replacement.GamePaths.Length > 0 && firstMissing == replacement.GamePaths.Length)
+                    {
+                        realized?.Add(replacement);
                         continue;
                     }
 
-                    realized.Add(new FileReplacementData
+                    if (realized is null)
                     {
-                        Hash = replacement.Hash, FileSwapPath = replacement.FileSwapPath, GamePaths = gamePaths
-                    });
+                        realized = ImmutableArray.CreateBuilder<NormalizedFileReplacement>(files.Length);
+                        for (int previous = 0; previous < index; previous++)
+                        {
+                            realized.Add(files[previous]);
+                        }
+                    }
+
+                    ImmutableArray<string>.Builder? gamePaths = null;
+                    if (firstMissing > 0)
+                    {
+                        gamePaths = ImmutableArray.CreateBuilder<string>();
+                        for (int pathIndex = 0; pathIndex < firstMissing; pathIndex++)
+                        {
+                            gamePaths.Add(replacement.GamePaths[pathIndex]);
+                        }
+                    }
+
+                    for (int pathIndex = firstMissing + 1; pathIndex < replacement.GamePaths.Length; pathIndex++)
+                    {
+                        string gamePath = replacement.GamePaths[pathIndex];
+                        if (moddedPaths.ContainsKey((gamePath, lookupHash)))
+                        {
+                            gamePaths ??= ImmutableArray.CreateBuilder<string>();
+                            gamePaths.Add(gamePath);
+                        }
+                    }
+
+                    if (gamePaths is not null)
+                    {
+                        realized.Add(new NormalizedFileReplacement(replacement.Hash, replacement.FileSwapPath,
+                            gamePaths.ToImmutable()));
+                    }
                 }
 
-                builder.SetFiles(API.Data.Enum.PairChangeType.ModdedPaths, objectKind, realized);
+                if (realized is not null)
+                {
+                    builder ??= new CharacterSyncBuilder(desired);
+                    builder.SetFiles(API.Data.Enum.PairChangeType.ModdedPaths, objectKind, realized.ToImmutable());
+                }
             }
 
-            return builder.Build();
+            return builder?.Build() ?? desired;
         }
 
         private static TimeSpan ResolveWaitTimeout(DownloadPreparationWaitReason reason, int noProgressAttempts)
@@ -290,7 +332,7 @@ namespace LightlessSync.PlayerData.Pairs
             };
         }
 
-        private PairAssetOptimizationScheduleResult ScheduleAssetOptimization(CharacterData data,
+        private PairAssetOptimizationScheduleResult ScheduleAssetOptimization(CharacterSyncSnapshot snapshot,
             AssetOptimizationPolicy policy, IReadOnlySet<string> originalTextureHashes,
             IReadOnlySet<string> originalModelHashes, CancellationToken cancellationToken)
         {
@@ -299,7 +341,7 @@ namespace LightlessSync.PlayerData.Pairs
                 return PairAssetOptimizationScheduleResult.Empty;
             }
 
-            var targets = assetOptimizationScheduler.CollectTargets(data, policy.OptimizeTextures, policy.OptimizeModels);
+            var targets = assetOptimizationScheduler.CollectTargets(snapshot, policy.OptimizeTextures, policy.OptimizeModels);
             return assetOptimizationScheduler.Schedule(targets, policy.OptimizeTextures, policy.OptimizeModels, false,
                 originalTextureHashes.Contains, originalModelHashes.Contains, AssetProcessingPriority.Foreground,
                 cancellationToken);

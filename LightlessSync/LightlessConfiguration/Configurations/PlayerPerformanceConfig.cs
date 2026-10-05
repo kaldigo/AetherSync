@@ -1,4 +1,5 @@
 using LightlessSync.Services;
+using System.Text.Json.Serialization;
 
 namespace LightlessSync.LightlessConfiguration.Configurations;
 
@@ -9,7 +10,7 @@ namespace LightlessSync.LightlessConfiguration.Configurations;
 /// </summary>
 public class PlayerPerformanceConfig : ILightlessConfiguration
 {
-    public int Version { get; set; } = 1;
+    public int Version { get; set; } = 2;
     public bool ShowPerformanceIndicator { get; set; } = true;
     public bool ShowPerformanceUsageNextToName { get; set; } = false;
     public bool WarnOnExceedingThresholds { get; set; } = true;
@@ -34,8 +35,7 @@ public class PlayerPerformanceConfig : ILightlessConfiguration
     public bool PauseInInstanceDuty { get; set; } = false;
     public bool PauseWhilePerforming { get; set; } = true;
     public bool PauseInCombat { get; set; } = true;
-    public bool EnableNonIndexTextureMipTrim { get; set; } = TextureOptimizationDefaults.EnableNonIndexTextureMipTrim;
-    public bool EnableIndexTextureDownscale { get; set; } = TextureOptimizationDefaults.EnableIndexTextureDownscale;
+    public bool EnableTextureDownscale { get; set; } = TextureOptimizationDefaults.EnableTextureDownscale;
     public int TextureDownscaleMaxDimension { get; set; } = TextureOptimizationDefaults.TextureDownscaleMaxDimension;
     public bool OnlyDownscaleUncompressedTextures { get; set; } = TextureOptimizationDefaults.OnlyDownscaleUncompressedTextures;
     public bool EnableUncompressedTextureCompression { get; set; } = TextureOptimizationDefaults.EnableUncompressedTextureCompression;
@@ -60,6 +60,14 @@ public class PlayerPerformanceConfig : ILightlessConfiguration
     public bool ModelDecimationAllowTail { get; set; } = ModelDecimationDefaults.AllowTail;
     public bool ModelDecimationAllowClothing { get; set; } = ModelDecimationDefaults.AllowClothing;
     public bool ModelDecimationAllowAccessories { get; set; } = ModelDecimationDefaults.AllowAccessories;
+
+    [JsonPropertyName("EnableNonIndexTextureMipTrim")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? LegacyNonIndexTextureMipTrim { get; set; }
+
+    [JsonPropertyName("EnableIndexTextureDownscale")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? LegacyIndexTextureDownscale { get; set; }
 
     // Auto-pause related settings and data structures for tracking auto-paused players and their history
     public int AutoPauseExpirationHours { get; set; } = 0;

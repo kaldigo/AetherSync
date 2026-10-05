@@ -5,11 +5,11 @@ using System.Runtime.Intrinsics.X86;
 
 namespace LightlessSync.Services.Animation;
 
-internal ref struct SplinePayloadValidator(ReadOnlySpan<byte> bytes, int nativeReadableBytes = -1, float frameDuration = 1,
+internal ref struct SplinePayloadValidator(ReadOnlySpan<byte> bytes, long nativeReadableBytes = -1, float frameDuration = 1,
     int remainingWork = 2_000_000, float maximumLocalFrame = 0)
 {
     private readonly ReadOnlySpan<byte> _bytes = bytes;
-    private readonly int _nativeReadableBytes = nativeReadableBytes < 0 ? bytes.Length : nativeReadableBytes;
+    private readonly long _nativeReadableBytes = nativeReadableBytes < 0 ? bytes.Length : nativeReadableBytes;
     private readonly float _frameDuration = frameDuration;
     private readonly float _maximumLocalFrame = maximumLocalFrame;
     private int _at;
@@ -28,6 +28,7 @@ internal ref struct SplinePayloadValidator(ReadOnlySpan<byte> bytes, int nativeR
     {
         int padding = 0;
         int work = workBudget;
+        long nativeReadableBytes = data.Length > 8192 ? (long)data.Length + 16 : data.Length;
         SplinePayloadValidator reader = default;
         int lastSampleBlock = maximumSampleFrame > 0 ? Math.Min((maximumSampleFrame - 1) / frameStride, blocks - 1) : 0;
 
@@ -40,7 +41,7 @@ internal ref struct SplinePayloadValidator(ReadOnlySpan<byte> bytes, int nativeR
                 int maximumLocalFrame = block < lastSampleBlock ? frameStride
                     : block == lastSampleBlock ? maximumSampleFrame - block * frameStride : 0;
                 float maximumPosition = maximumLocalFrame > 0 ? (float)(maximumLocalFrame - 1) + 1f : 0f;
-                reader = new(data.Slice(start, end - start), data.Length - start, frameDuration, work, maximumPosition);
+                reader = new(data.Slice(start, end - start), nativeReadableBytes - start, frameDuration, work, maximumPosition);
 
                 if ((start & 3) != 0) throw reader.Unsupported("Unaligned spline block is not supported");
 

@@ -367,6 +367,7 @@ internal sealed partial class PairHandler
                     token.ThrowIfCancellationRequested();
                     if (TryCreateAttempt(out var active, out var retryAt))
                     {
+                        _host.NotifyPerformanceMetricsChanged();
                         PairPlayerRealizationResult result;
                         try
                         {
@@ -552,6 +553,7 @@ internal sealed partial class PairHandler
                 return;
             }
 
+            _host.NotifyPerformanceMetricsChanged();
             if (postApplyOptimization is { } work)
             {
                 SchedulePostApplyOptimizationReapply(work);

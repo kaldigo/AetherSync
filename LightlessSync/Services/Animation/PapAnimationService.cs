@@ -61,22 +61,27 @@ internal sealed class PapAnimationService
         CancellationToken cancellationToken)
         => _papHavokRuntimeService.ResolveFaceTargetSkeletonGamePathAsync(glamourerState, familyCode, cancellationToken);
 
-    public async Task<PapHavokParseResult> ParseHavokBytesAsync(
+    public Task<PapHavokParseResult> ParseHavokBytesAsync(
         byte[] havokData,
         string hash,
         CancellationToken cancellationToken)
-        => await _papHavokRuntimeService.ParseHavokBytesAsync(havokData, hash, cancellationToken).ConfigureAwait(false);
+        => _papHavokRuntimeService.ParseHavokBytesAsync(havokData, hash, cancellationToken);
 
-    public async Task<PapHavokRebuildResult> TryRebuildPapHavokForIncomingSkeletonAsync(
+    public Task<PapHavokRebuildResult> TryRebuildPapHavokForIncomingSkeletonAsync(
         PreparedPapHavok payload,
         PapMetadata papMetadata,
+        PapTargetFitResult targetFit,
         IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,
         IReadOnlyCollection<string> fallbackVanillaSkeletonGamePaths,
         string targetSkeletonSignature,
         string hash,
         bool allowInterleavedTrackStrip,
         CancellationToken cancellationToken)
-        => await _papHavokRuntimeService.TryRebuildPapHavokForIncomingSkeletonAsync(
+    {
+        if (targetFit.Fits)
+            return payload.CompleteRebuildAsync(new(true, false, null, targetFit.Reason), cancellationToken);
+
+        return _papHavokRuntimeService.TryRebuildPapHavokForIncomingSkeletonAsync(
             payload,
             papMetadata,
             incomingSklbFiles,
@@ -84,74 +89,56 @@ internal sealed class PapAnimationService
             targetSkeletonSignature,
             hash,
             allowInterleavedTrackStrip,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken);
+    }
 
-    public async Task<PapValidationResult> ValidatePapAgainstTargetSkeletonsAsync(
+    public Task<PapValidationResult> ValidatePapAgainstTargetSkeletonsAsync(
         PapMetadata papMetadata,
         IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,
         IReadOnlyCollection<string> fallbackVanillaSkeletonGamePaths,
         string targetSkeletonSignature,
         AnimationValidationMode mode,
         CancellationToken cancellationToken)
-        => await _papHavokRuntimeService.ValidatePapAgainstTargetSkeletonsAsync(
+        => _papHavokRuntimeService.ValidatePapAgainstTargetSkeletonsAsync(
             papMetadata,
             incomingSklbFiles,
             fallbackVanillaSkeletonGamePaths,
             targetSkeletonSignature,
             mode,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken);
 
-    public async Task<IReadOnlyList<PapValidationResult>> ValidatePapsAgainstTargetSkeletonsAsync(
+    public Task<IReadOnlyList<PapValidationResult>> ValidatePapsAgainstTargetSkeletonsAsync(
         IReadOnlyList<PapMetadata> papMetadataEntries,
         IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,
         IReadOnlyCollection<string> fallbackVanillaSkeletonGamePaths,
         string targetSkeletonSignature,
         AnimationValidationMode mode,
         CancellationToken cancellationToken)
-        => await _papHavokRuntimeService.ValidatePapsAgainstTargetSkeletonsAsync(
+        => _papHavokRuntimeService.ValidatePapsAgainstTargetSkeletonsAsync(
             papMetadataEntries,
             incomingSklbFiles,
             fallbackVanillaSkeletonGamePaths,
             targetSkeletonSignature,
             mode,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken);
 
-    public async Task<SkeletonDefinition?> ParseSkeletonDefinitionFromHavokBytesAsync(
-        byte[] havokData,
-        string rawName,
-        string hashTag,
-        string? identity,
-        string? gamePath,
-        string? resolvedPath,
+    public Task<ushort[]?> GetIncomingSkeletonReportBoneIndicesAsync(
+        AnimationSkeletonSourceFile source,
         CancellationToken cancellationToken)
-        => await _papHavokRuntimeService.ParseSkeletonDefinitionFromHavokBytesAsync(
-            havokData, rawName, hashTag, identity, gamePath, resolvedPath, cancellationToken).ConfigureAwait(false);
+        => _papHavokRuntimeService.GetIncomingSkeletonReportBoneIndicesAsync(source, cancellationToken);
 
-    public async Task<PapTargetFitResult> CheckPapFitsTargetSkeletonsAsync(
-        PapMetadata papMetadata,
-        IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,
-        IReadOnlyCollection<string> fallbackVanillaSkeletonGamePaths,
-        string targetSkeletonSignature,
-        CancellationToken cancellationToken)
-        => await _papHavokRuntimeService.CheckPapFitsTargetSkeletonsAsync(
-            papMetadata,
-            incomingSklbFiles,
-            fallbackVanillaSkeletonGamePaths,
-            targetSkeletonSignature,
-            cancellationToken).ConfigureAwait(false);
-
-    public async Task<IReadOnlyList<PapTargetFitResult>> CheckPapsFitTargetSkeletonsAsync(
+    public Task<IReadOnlyList<PapTargetFitResult>> CheckPapsFitTargetSkeletonsAsync(
         IReadOnlyList<PapMetadata> papMetadataEntries,
         IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,
         IReadOnlyCollection<string> fallbackVanillaSkeletonGamePaths,
         string targetSkeletonSignature,
         CancellationToken cancellationToken)
-        => await _papHavokRuntimeService.CheckPapsFitTargetSkeletonsAsync(
+        => _papHavokRuntimeService.CheckPapsFitTargetSkeletonsAsync(
             papMetadataEntries,
             incomingSklbFiles,
             fallbackVanillaSkeletonGamePaths,
             targetSkeletonSignature,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken);
 
     public static bool IsPapCompatibleWithTargetSkeletons(
         PapMetadata metadata,
@@ -180,11 +167,11 @@ internal sealed class PapAnimationService
         out string failureReason)
         => PapFileUtility.TryRewritePapWithHavokPayload(sourcePapLayout, havokBytes, outputPapPath, out failureReason);
 
-    public async Task<PapMetadataLoadOutcome> GetOrParsePapMetadataAsync(
+    public Task<PapMetadataLoadOutcome> GetOrParsePapMetadataAsync(
         string hash,
         string? papPath,
         CancellationToken cancellationToken)
-        => await GetOrParsePapMetadataCoreAsync(hash, papPath, cancellationToken, includeParseArtifacts: false).ConfigureAwait(false);
+        => GetOrParsePapMetadataCoreAsync(hash, papPath, cancellationToken, includeParseArtifacts: false);
 
     public async Task<PapMetadataLoadOutcome> GetOrParsePapMetadataForRebuildAsync(
         string hash,
@@ -224,7 +211,8 @@ internal sealed class PapAnimationService
             return new(new(storedMetadata, null, null));
         }
 
-        var inflightResult = await TryJoinInflightPapMetadataParseAsync(normalizedHash, cancellationToken).ConfigureAwait(false);
+        var inflightResult = await AnimationInflightUtility.TryJoinAsync(_papMetadataInflight, normalizedHash,
+            cancellationToken).ConfigureAwait(false);
         if (inflightResult.Joined)
         {
             OperationTimingProfile.CountCurrent("penumbra.pap_metadata.inflight_join");
@@ -248,7 +236,9 @@ internal sealed class PapAnimationService
         }
 
         OperationTimingProfile.CountCurrent("penumbra.pap_metadata.fresh_parse");
-        var parsedMetadata = await WaitForPapMetadataParseAsync(normalizedHash, papPath, cancellationToken).ConfigureAwait(false);
+        var parsedMetadata = await AnimationInflightUtility.GetOrStartAsync(_papMetadataInflight, normalizedHash,
+            operationToken => ParsePapMetadataWithHavokAsync(normalizedHash, papPath, operationToken),
+            cancellationToken).ConfigureAwait(false);
         return ToLoadOutcome(parsedMetadata, includeParseArtifacts);
     }
 
@@ -256,21 +246,6 @@ internal sealed class PapAnimationService
         => includeParseArtifacts || outcome.Result is not { } result
             ? outcome
             : outcome with { Result = result with { Payload = null, Layout = null } };
-
-    private async Task<(bool Joined, PapMetadataLoadOutcome Result)> TryJoinInflightPapMetadataParseAsync(
-        string normalizedHash,
-        CancellationToken cancellationToken)
-        => await AnimationInflightUtility.TryJoinAsync(_papMetadataInflight, normalizedHash, cancellationToken).ConfigureAwait(false);
-
-    private async Task<PapMetadataLoadOutcome> WaitForPapMetadataParseAsync(
-        string normalizedHash,
-        string papPath,
-        CancellationToken cancellationToken)
-        => await AnimationInflightUtility.GetOrStartAsync(
-            _papMetadataInflight,
-            normalizedHash,
-            operationToken => ParsePapMetadataWithHavokAsync(normalizedHash, papPath, operationToken),
-            cancellationToken).ConfigureAwait(false);
 
     private async Task<PapMetadataLoadOutcome> ParsePapMetadataWithHavokAsync(
         string normalizedHash,
@@ -307,7 +282,7 @@ internal sealed class PapAnimationService
         using (OperationTimingProfile.MeasureCurrent("penumbra.pap_hkx_parse"))
         {
             AnimationRejection? rejection;
-            (payload, rejection) = await PreparedPapHavok.CreateAsync(
+            (payload, rejection) = await PreparedPapHavok.CreateOwnedAsync(
                 readSuccess.Bytes, cancellationToken, readSuccess.Layout.MaxHavokBindingIndex).ConfigureAwait(false);
             if (rejection != null)
             {
@@ -335,7 +310,7 @@ internal sealed class PapAnimationService
         PapMetadata storedMetadata;
         using (OperationTimingProfile.MeasureCurrent("penumbra.pap_metadata_store"))
         {
-            storedMetadata = StorePapMetadata(normalizedHash, parseResult.Metadata, saveToDisk: true);
+            storedMetadata = StoreOwnedPapMetadata(normalizedHash, parseResult.Metadata, saveToDisk: true);
             StorePapParseArtifact(normalizedHash, storedMetadata, payload!, readSuccess.Layout);
         }
         return new(new(storedMetadata, payload!, readSuccess.Layout));
@@ -415,12 +390,11 @@ internal sealed class PapAnimationService
         }
     }
 
-    private PapMetadata StorePapMetadata(string normalizedHash, PapMetadata papMetadata, bool saveToDisk)
+    private PapMetadata StoreOwnedPapMetadata(string normalizedHash, PapMetadata papMetadata, bool saveToDisk)
     {
-        var normalizedMetadata = NormalizePapMetadata(papMetadata);
-        StorePapMetadataInMemory(normalizedHash, normalizedMetadata);
-        _animationRuntimeCacheManager.UpsertPapMetadata(normalizedHash, CachedPapMetadataCacheEntry.FromMetadata(normalizedMetadata), persistMutation: saveToDisk);
-        return normalizedMetadata;
+        StorePapMetadataInMemory(normalizedHash, papMetadata);
+        _animationRuntimeCacheManager.UpsertPapMetadata(normalizedHash, CachedPapMetadataCacheEntry.FromMetadata(papMetadata), persistMutation: saveToDisk);
+        return papMetadata;
     }
 
     private void StorePapMetadataInMemory(string normalizedHash, PapMetadata papMetadata)
@@ -500,13 +474,5 @@ internal sealed class PapAnimationService
         if (_papParseArtifactCache.Remove(normalizedHash, out var entry))
             _papParseArtifactCacheBytes = Math.Max(0, _papParseArtifactCacheBytes - entry.Payload.Bytes.Length);
     }
-
-    private static PapMetadata NormalizePapMetadata(PapMetadata papMetadata)
-        => papMetadata with
-        {
-            Bindings = papMetadata.Bindings
-                .Select(static binding => binding with { TransformBoneIndices = [.. binding.TransformBoneIndices] })
-                .ToArray(),
-        };
 
 }

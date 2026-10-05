@@ -19,7 +19,7 @@ internal abstract class CharacterFieldDefinition(
     int debounceMilliseconds = 0,
     bool canApplyBeforeBaseline = false)
 {
-    private static readonly ImmutableArray<ObjectKind> PlayerOnly = [ObjectKind.Player];
+    private static readonly IReadOnlyList<ObjectKind> PlayerOnly = ImmutableArray.Create(ObjectKind.Player);
 
     public PairChangeType Type { get; } = type;
     public int DebounceMilliseconds { get; } = debounceMilliseconds;

@@ -20,8 +20,9 @@ internal sealed class UiDerivedListCache<TKey, TItem>
             return _items;
         }
 
+        IReadOnlyList<TItem> items = build();
         _key = key;
-        _items = build();
+        _items = items;
         _hasValue = true;
         return _items;
     }

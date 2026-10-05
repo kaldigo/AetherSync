@@ -57,7 +57,7 @@ public static class ManagedAssetPathUtils
                 return resolvedPath;
             }
 
-            if (attempt >= retryDelays.Count)
+            if (attempt + 1 >= attempts || attempt >= retryDelays.Count)
             {
                 continue;
             }
@@ -66,6 +66,19 @@ public static class ManagedAssetPathUtils
         }
 
         return null;
+    }
+
+    internal static IEnumerable<string> EnumerateTextureCachePaths(string directory, string hash, string variantPrefix)
+    {
+        yield return Path.Combine(directory, hash + ".tex");
+        if (!Directory.Exists(directory))
+            yield break;
+
+        foreach (string path in Directory.EnumerateFiles(directory, variantPrefix + "*.tex", SearchOption.TopDirectoryOnly))
+        {
+            if (Path.GetFileName(path).StartsWith(variantPrefix, StringComparison.OrdinalIgnoreCase))
+                yield return path;
+        }
     }
 
     private static bool TryNormalizeExtension(string extension, out string normalizedExtension)

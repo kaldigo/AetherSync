@@ -205,21 +205,10 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         }
     }
 
-    private readonly record struct CharacterDataPerformanceDataView(CharacterData CharacterData) : IPlayerPerformanceDataView
+    private readonly record struct CharacterDataPerformanceDataView(PlayerPerformanceService Service,
+        CharacterData CharacterData) : IPlayerPerformanceDataView
     {
-        public string? ReplacementSetCacheKey => TryGetDataHash(CharacterData);
-
-        public bool TryGetFileReplacements(API.Data.Enum.ObjectKind objectKind, out IReadOnlyList<FileReplacementData>? replacements)
-        {
-            if (CharacterData.FileReplacements.TryGetValue(objectKind, out var list))
-            {
-                replacements = list;
-                return true;
-            }
-
-            replacements = null;
-            return false;
-        }
+        public IReadOnlyList<string> PlayerTextureHashes => Service.GetPlayerTextureHashes(CharacterData);
     }
 
     private readonly record struct HeightThresholdPolicySnapshot(
@@ -282,11 +271,13 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
     }
 
     internal PlayerPerformanceCheckResult EvaluatePerformanceThresholds(IPairPerformanceSubject pairHandler,
-        IPlayerPerformanceDataView dataView, CancellationToken cancellationToken)
+        IPlayerPerformanceDataView dataView, CancellationToken cancellationToken,
+        IReadOnlyDictionary<(string GamePath, string? Hash), string>? resolvedPaths = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var config = _playerPerformanceConfigService.Current;
-        var (vramUsage, effectiveVramUsage) = MeasureVramUsage(pairHandler, dataView, [], true);
+        var (vramUsage, effectiveVramUsage) = MeasureVramUsage(pairHandler, dataView, [], true, resolvedPaths);
+        cancellationToken.ThrowIfCancellationRequested();
         if (!ApplyVramAutoPauseThreshold(pairHandler, vramUsage))
         {
             return new PlayerPerformanceCheckResult(false,
@@ -335,8 +326,17 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
     internal PlayerPerformanceCheckResult EvaluatePerformanceThresholds(IPairPerformanceSubject pairHandler,
         CharacterData characterData, CancellationToken cancellationToken)
     {
-        return EvaluatePerformanceThresholds(pairHandler, new CharacterDataPerformanceDataView(characterData),
+        return EvaluatePerformanceThresholds(pairHandler, new CharacterDataPerformanceDataView(this, characterData),
             cancellationToken);
+    }
+
+    internal PlayerPerformanceCheckResult EvaluatePerformanceThresholds(IPairPerformanceSubject pairHandler,
+        CharacterData characterData, IReadOnlyDictionary<(string GamePath, string? Hash), string> resolvedPaths,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(resolvedPaths);
+        return EvaluatePerformanceThresholds(pairHandler, new CharacterDataPerformanceDataView(this, characterData),
+            cancellationToken, resolvedPaths);
     }
 
     internal async Task<HeightThresholdCheckOutcome> CheckHeightUsageThresholdsAsync(
@@ -631,7 +631,7 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
     {
         return ComputeAndAutoPauseOnVRAMUsageThresholds(
             pairHandler,
-            new CharacterDataPerformanceDataView(charaData),
+            new CharacterDataPerformanceDataView(this, charaData),
             toDownloadFiles,
             commitMetrics);
     }
@@ -655,17 +655,20 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
     }
 
     private (long Original, long Effective) MeasureVramUsage(IPairPerformanceSubject pairHandler,
-        IPlayerPerformanceDataView dataView, List<DownloadFileTransfer> toDownloadFiles, bool allowDiskFallback)
+        IPlayerPerformanceDataView dataView, List<DownloadFileTransfer> toDownloadFiles, bool allowDiskFallback,
+        IReadOnlyDictionary<(string GamePath, string? Hash), string>? resolvedPaths = null)
     {
         using var profile = LightlessProfiler.Measure(ProfileZone.PairPerformanceVram);
-        if (!TryGetPlayerReplacements(dataView, out var playerReplacements))
+        IReadOnlyList<string> moddedTextureHashes = dataView.PlayerTextureHashes;
+        if (moddedTextureHashes.Count == 0)
         {
             return (0, 0);
         }
 
-        var moddedTextureHashes = GetPlayerTextureHashes(dataView, playerReplacements);
         var pendingRawSizes = BuildDownloadRawSizeLookup(toDownloadFiles);
-        return CalculateVramUsage(pairHandler, moddedTextureHashes, pendingRawSizes, allowDiskFallback);
+        var resolvedSizes = allowDiskFallback && resolvedPaths is not null
+            ? GetResolvedTextureSizes(moddedTextureHashes, resolvedPaths) : null;
+        return CalculateVramUsage(pairHandler, moddedTextureHashes, pendingRawSizes, allowDiskFallback, resolvedSizes);
     }
 
     private bool ApplyVramAutoPauseThreshold(IPairPerformanceSubject pairHandler, long vramUsage)
@@ -752,22 +755,14 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         cache[key] = values;
     }
 
-    private static bool TryGetPlayerReplacements(IPlayerPerformanceDataView dataView, out IReadOnlyList<FileReplacementData> playerReplacements)
+    private string[] GetPlayerTextureHashes(CharacterData characterData)
     {
-        if (dataView.TryGetFileReplacements(API.Data.Enum.ObjectKind.Player, out var replacements)
-            && replacements is not null)
+        if (!characterData.FileReplacements.TryGetValue(API.Data.Enum.ObjectKind.Player, out var playerReplacements))
         {
-            playerReplacements = replacements;
-            return true;
+            return [];
         }
 
-        playerReplacements = Array.Empty<FileReplacementData>();
-        return false;
-    }
-
-    private string[] GetPlayerTextureHashes(IPlayerPerformanceDataView dataView, IReadOnlyList<FileReplacementData> playerReplacements)
-    {
-        var dataHash = dataView.ReplacementSetCacheKey;
+        var dataHash = TryGetDataHash(characterData);
         if (!string.IsNullOrWhiteSpace(dataHash) && _playerTextureHashesByDataHash.TryGetValue(dataHash, out var cached))
         {
             return cached;
@@ -792,7 +787,8 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         IPairPerformanceSubject pairHandler,
         IReadOnlyList<string> textureHashes,
         IReadOnlyDictionary<string, long> pendingRawSizes,
-        bool allowDiskFallback)
+        bool allowDiskFallback,
+        IReadOnlyDictionary<string, long>? resolvedSizes)
     {
         long originalTotal = 0;
         long effectiveTotal = 0;
@@ -803,7 +799,8 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
                 pairHandler,
                 hash,
                 pendingRawSizes,
-                allowDiskFallback);
+                allowDiskFallback,
+                resolvedSizes);
 
             if (fileSize <= 0)
             {
@@ -821,7 +818,8 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         IPairPerformanceSubject pairHandler,
         string hash,
         IReadOnlyDictionary<string, long> pendingRawSizes,
-        bool allowDiskFallback)
+        bool allowDiskFallback,
+        IReadOnlyDictionary<string, long>? resolvedSizes)
     {
         long originalSize = 0;
         if (pendingRawSizes.TryGetValue(hash, out var rawSize) && rawSize > 0)
@@ -834,18 +832,15 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
             originalSize = sizeInfo.Original;
         }
 
-        var fileEntry = _fileCacheManager.GetFileCacheByHash(hash);
-        if (fileEntry is null)
+        FileCacheEntity? fileEntry = null;
+        if (originalSize <= 0)
         {
-            return (originalSize, originalSize);
+            fileEntry = _fileCacheManager.GetFileCacheByHash(hash);
+            if (fileEntry is not null && fileEntry.Size > 0)
+                originalSize = fileEntry.Size.Value;
         }
 
-        if (originalSize <= 0 && fileEntry.Size > 0)
-        {
-            originalSize = fileEntry.Size.Value;
-        }
-
-        if (originalSize <= 0 && allowDiskFallback)
+        if (originalSize <= 0 && allowDiskFallback && fileEntry is not null)
         {
             FileInfo info = new(fileEntry.ResolvedFilepath);
             if (info.Exists)
@@ -860,10 +855,60 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
             return (0, 0);
         }
 
-        long effectiveSize = allowDiskFallback && !pairHandler.ShouldUseOriginalTexture(hash)
-            ? _textureDownscaleService.GetEffectiveSize(hash, fileEntry, originalSize)
-            : originalSize;
+        long effectiveSize = originalSize;
+        if (allowDiskFallback && !pairHandler.ShouldUseOriginalTexture(hash))
+        {
+            if (resolvedSizes is not null)
+            {
+                if (resolvedSizes.TryGetValue(hash, out long resolvedSize) && resolvedSize > 0)
+                    effectiveSize = resolvedSize;
+            }
+            else
+            {
+                fileEntry ??= _fileCacheManager.GetFileCacheByHash(hash);
+                if (fileEntry is not null)
+                    effectiveSize = _textureDownscaleService.GetEffectiveSize(hash, fileEntry, originalSize);
+            }
+        }
         return (originalSize, effectiveSize);
+    }
+
+    private Dictionary<string, long> GetResolvedTextureSizes(
+        IReadOnlyList<string> textureHashes,
+        IReadOnlyDictionary<(string GamePath, string? Hash), string> resolvedPaths)
+    {
+        Dictionary<string, long> sizes = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, long> pathSizes = new(StringComparer.Ordinal);
+        foreach (string hash in textureHashes)
+            sizes[hash] = 0;
+
+        foreach (var (key, path) in resolvedPaths)
+        {
+            if (string.IsNullOrWhiteSpace(key.Hash) || !AssetPathClassifier.IsTexturePath(key.GamePath)
+                || string.IsNullOrWhiteSpace(path) || !sizes.TryGetValue(key.Hash, out long current))
+                continue;
+
+            if (!pathSizes.TryGetValue(path, out long length))
+            {
+                try
+                {
+                    FileInfo info = new(path);
+                    length = info.Exists ? info.Length : 0;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Logger.LogTrace(ex, "Failed to read resolved texture size for {Hash}", key.Hash);
+                }
+                pathSizes[path] = length;
+            }
+
+            if (length > 0)
+            {
+                sizes[key.Hash] = Math.Max(current, length);
+            }
+        }
+
+        return sizes;
     }
 
     private static bool IsIgnoredPlayer(PlayerPerformanceConfig config, IPairPerformanceSubject pairHandler)

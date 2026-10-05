@@ -117,11 +117,11 @@ internal sealed class GposeLobbyPublisher
 
             try
             {
-                var player = await _dalamud.GetPlayerCharacterAsync().ConfigureAwait(false);
-                if (player == null)
+                var localActor = await _gposeActors.GetLocalActorAsync().ConfigureAwait(false);
+                if (localActor is not { } actor)
                     continue;
 
-                var address = await ResolveMirrorAddressAsync(player.Name.TextValue).ConfigureAwait(false);
+                var address = await _gposeActors.ResolveAddressAsync(actor).ConfigureAwait(false);
                 if (address == nint.Zero)
                     continue;
 
@@ -180,27 +180,41 @@ internal sealed class GposeLobbyPublisher
 
     private async Task<WorldData?> CaptureWorldAsync(bool isInGpose)
     {
-        var player = await _dalamud.GetPlayerCharacterAsync().ConfigureAwait(false);
-        if (player == null)
-            return null;
-
-        WorldData world;
         if (isInGpose)
         {
-            var address = await ResolveMirrorAddressAsync(player.Name.TextValue).ConfigureAwait(false);
+            var localActor = await _gposeActors.GetLocalActorAsync().ConfigureAwait(false);
+            if (localActor is not { } actor)
+                return null;
+
+            var address = await _gposeActors.ResolveAddressAsync(actor).ConfigureAwait(false);
             if (address == nint.Zero)
                 return null;
 
-            world = await _brio.GetTransformAsync(address).ConfigureAwait(false);
+            var world = await _brio.GetTransformAsync(address).ConfigureAwait(false);
+            if (world == default)
+                return null;
+
+            world.LocationInfo = await _dalamud.RunOnFrameworkThread(_dalamud.GetMapData).ConfigureAwait(false);
+            return world.LocationInfo.ServerId == 0 ? null : world;
         }
-        else
+
+        return await _dalamud.RunOnFrameworkThread<WorldData?>(() =>
         {
+            var location = _dalamud.GetMapData();
+            if (location.ServerId == 0)
+                return null;
+
+            var player = _dalamud.GetPlayerCharacter();
+            if (player == null || _dalamud.IsInGpose)
+                return null;
+
+            var position = player.Position;
             var rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY, player.Rotation);
-            world = new WorldData
+            return new WorldData
             {
-                PositionX = player.Position.X,
-                PositionY = player.Position.Y,
-                PositionZ = player.Position.Z,
+                PositionX = position.X,
+                PositionY = position.Y,
+                PositionZ = position.Z,
                 RotationX = rotation.X,
                 RotationY = rotation.Y,
                 RotationZ = rotation.Z,
@@ -208,19 +222,9 @@ internal sealed class GposeLobbyPublisher
                 ScaleX = 1,
                 ScaleY = 1,
                 ScaleZ = 1,
+                LocationInfo = location,
             };
-        }
-
-        world.LocationInfo = _dalamud.GetMapData();
-        return world;
-    }
-
-    private async Task<nint> ResolveMirrorAddressAsync(string playerName)
-    {
-        var actor = await _gposeActors.FindGposeMirrorAsync(playerName).ConfigureAwait(false);
-        return actor == null
-            ? nint.Zero
-            : await _gposeActors.ResolveAddressAsync(actor.Value).ConfigureAwait(false);
+        }).ConfigureAwait(false);
     }
 
     private async Task RunAsync(GposeLobbySession session, Func<Task> operation, string name)

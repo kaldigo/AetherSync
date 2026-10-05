@@ -2,6 +2,7 @@ using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
 using FFXIVClientStructs.FFXIV.Client.System.Resource.Handle;
 using LightlessSync.FileFormats;
 using LightlessSync.PlayerData.Pairs;
+using System.Buffers;
 using System.Text;
 
 namespace LightlessSync.Services
@@ -35,13 +36,13 @@ namespace LightlessSync.Services
         }
 
         internal unsafe bool TryRead(CharacterBase* character, IReadOnlyDictionary<string, ModelTriangleSource> sources,
-            out PairTriangleMetrics? counts)
+            LoadedModelTriangleMetadata metadata, out PairTriangleMetrics? counts)
         {
             counts = null;
             _modelIndex = 0;
             long active = 0;
             long? original = 0;
-            if (!TryAddModels(character, sources, ref active, ref original))
+            if (!TryAddModels(character, sources, metadata, ref active, ref original))
                 return false;
 
             int children = 0;
@@ -55,7 +56,7 @@ namespace LightlessSync.Services
 
                 CharacterBase* attached = (CharacterBase*)child;
                 if (attached->GetModelType() == CharacterBase.ModelType.Weapon
-                    && !TryAddModels(attached, sources, ref active, ref original))
+                    && !TryAddModels(attached, sources, metadata, ref active, ref original))
                     return false;
             }
 
@@ -85,7 +86,7 @@ namespace LightlessSync.Services
         }
 
         private unsafe bool TryAddModels(CharacterBase* character, IReadOnlyDictionary<string, ModelTriangleSource> sources,
-            ref long active, ref long? original)
+            LoadedModelTriangleMetadata metadata, ref long active, ref long? original)
         {
             if (character->SlotCount is <= 0 or > 64
                 || (character->SlotCount > 0 && character->Models == null)
@@ -110,7 +111,8 @@ namespace LightlessSync.Services
                     length, resource->FileName.Length, (nint)character);
                 uint mask = model->EnabledAttributeIndexMask;
                 ModelSample sample;
-                if (_modelIndex < _models.Count && _models[_modelIndex].State == state)
+                if (_modelIndex < _models.Count && _models[_modelIndex].State == state
+                    && _models[_modelIndex].Counts is not null)
                 {
                     sample = _models[_modelIndex];
                     if (sample.Mask != mask)
@@ -121,7 +123,7 @@ namespace LightlessSync.Services
                 }
                 else
                 {
-                    sample = ReadModel(resource, sources, state, mask);
+                    sample = ReadModel(resource, sources, metadata, state, mask);
                     if (_modelIndex < _models.Count)
                         _models[_modelIndex] = sample;
                     else
@@ -141,15 +143,13 @@ namespace LightlessSync.Services
         }
 
         private static unsafe ModelSample ReadModel(ModelResourceHandle* resource,
-            IReadOnlyDictionary<string, ModelTriangleSource> sources, ModelState state, uint mask)
+            IReadOnlyDictionary<string, ModelTriangleSource> sources, LoadedModelTriangleMetadata metadata, ModelState state, uint mask)
         {
             string path = NormalizePath(Encoding.UTF8.GetString(resource->FileName.AsSpan()));
             if (!sources.TryGetValue(path, out ModelTriangleSource source))
                 return new ModelSample(state, mask, path, null, null, PairTriangleMetrics.Empty);
 
-            ModelTriangleData? data = null;
-            if (resource->ModelData != null && state.Length is > 0 and <= int.MaxValue)
-                ModelTriangleReader.TryReadRuntime(new ReadOnlySpan<byte>(resource->ModelData, (int)state.Length), out data);
+            metadata.TryRead(state.Resource, state.Data, state.ResourceId, state.Length, out ModelTriangleData? data);
 
             return new ModelSample(state, mask, path, data, source, CountModel(data, source, mask));
         }
@@ -166,6 +166,98 @@ namespace LightlessSync.Services
                 : source.Value.Original is { } baseline && baseline.HasSameAttributes(data) ? baseline.CountActive(mask)
                 : null;
             return new PairTriangleMetrics(active, original >= active ? original : null);
+        }
+    }
+
+    internal sealed class LoadedModelTriangleMetadata : IDisposable
+    {
+        private const int MaxEntries = 256;
+        private const int MaxMetadataBytes = 16 * 1024 * 1024;
+        private const int MaxMetadataSampleBytes = MaxMetadataBytes / MaxEntries;
+
+        private readonly Dictionary<(nint Resource, nint Data, uint Id, ulong Length), MetadataSample?> _samples = [];
+        private int _metadataBytes;
+
+        private readonly record struct MetadataSample(byte[] Bytes, int Length, ModelTriangleData Data);
+
+        internal void Clear()
+        {
+            foreach (MetadataSample? sample in _samples.Values)
+            {
+                if (sample.HasValue)
+                    ArrayPool<byte>.Shared.Return(sample.Value.Bytes);
+            }
+
+            _samples.Clear();
+            _metadataBytes = 0;
+        }
+
+        public void Dispose()
+        {
+            Clear();
+        }
+
+        internal unsafe bool TryRead(nint resource, nint data, uint id, ulong length, out ModelTriangleData? result)
+        {
+            result = null;
+
+            if (data == nint.Zero || length is 0 or > int.MaxValue)
+                return false;
+
+            ReadOnlySpan<byte> runtime = new((void*)data, (int)length);
+            (nint Resource, nint Data, uint Id, ulong Length) key = (resource, data, id, length);
+
+            if (!_samples.TryGetValue(key, out MetadataSample? cached))
+            {
+                bool parsed = ModelTriangleReader.TryReadRuntime(runtime, out result);
+                if (parsed && _samples.Count < MaxEntries)
+                    _samples.Add(key, null);
+                return parsed;
+            }
+
+            if (cached is MetadataSample sample)
+            {
+                if (runtime[..sample.Length].SequenceEqual(sample.Bytes.AsSpan(0, sample.Length)))
+                {
+                    result = sample.Data;
+                    return true;
+                }
+
+                _samples[key] = null;
+                _metadataBytes -= sample.Bytes.Length;
+                ArrayPool<byte>.Shared.Return(sample.Bytes);
+            }
+
+            if (_metadataBytes >= MaxMetadataBytes)
+                return ModelTriangleReader.TryReadRuntime(runtime, out result);
+
+            if (!ModelTriangleReader.TryGetRuntimeMetadataLength(runtime, out int metadataLength))
+                return false;
+
+            if (metadataLength > MaxMetadataSampleBytes || metadataLength > MaxMetadataBytes - _metadataBytes)
+                return ModelTriangleReader.TryReadRuntime(runtime, out result);
+
+            byte[] bytes = ArrayPool<byte>.Shared.Rent(metadataLength);
+            bool retained = false;
+            try
+            {
+                if (bytes.Length > MaxMetadataSampleBytes || bytes.Length > MaxMetadataBytes - _metadataBytes)
+                    return ModelTriangleReader.TryReadRuntime(runtime, out result);
+
+                runtime[..metadataLength].CopyTo(bytes);
+                if (!ModelTriangleReader.TryReadRuntime(bytes.AsSpan(0, metadataLength), out result))
+                    return false;
+
+                _samples[key] = new MetadataSample(bytes, metadataLength, result!);
+                _metadataBytes += bytes.Length;
+                retained = true;
+                return true;
+            }
+            finally
+            {
+                if (!retained)
+                    ArrayPool<byte>.Shared.Return(bytes);
+            }
         }
     }
 

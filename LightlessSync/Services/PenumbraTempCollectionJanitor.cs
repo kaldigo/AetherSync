@@ -137,7 +137,7 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
     {
         if (_inactiveCollections.Remove(id, out var collection))
         {
-            collection.ModState.Dispose();
+            collection.DisposeSources();
         }
     }
 
@@ -169,17 +169,22 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
         var id = collection.CollectionId;
         if (id == Guid.Empty)
         {
-            collection.ModState.Dispose();
+            collection.DisposeSources();
             return;
         }
 
         lock (_stateLock)
         {
-            _activeCollections.Remove(id);
-            if (_inactiveCollections.TryGetValue(id, out var previous)
-                && !ReferenceEquals(previous.ModState, collection.ModState))
+            if (Volatile.Read(ref _cleanupResourcesDisposed) != 0)
             {
-                previous.ModState.Dispose();
+                collection.DisposeSources();
+                return;
+            }
+
+            _activeCollections.Remove(id);
+            if (_inactiveCollections.TryGetValue(id, out var previous))
+            {
+                previous.DisposeSources(collection);
             }
             _inactiveCollections[id] = collection;
         }
@@ -560,6 +565,15 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
         if (Interlocked.Exchange(ref _cleanupResourcesDisposed, 1) != 0)
         {
             return;
+        }
+
+        lock (_stateLock)
+        {
+            foreach (PairPenumbraSessionSnapshot collection in _inactiveCollections.Values)
+            {
+                collection.DisposeSources();
+            }
+            _inactiveCollections.Clear();
         }
 
         _cleanupLock.Dispose();

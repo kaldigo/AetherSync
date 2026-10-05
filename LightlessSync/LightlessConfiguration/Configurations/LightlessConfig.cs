@@ -13,6 +13,7 @@ namespace LightlessSync.LightlessConfiguration.Configurations;
 public class LightlessConfig : ILightlessConfiguration
 {
     public bool AcceptedAgreement { get; set; } = false;
+    public bool SetupPending { get; set; }
     public string CacheFolder { get; set; } = string.Empty;
     public bool DisableOptionalPluginWarnings { get; set; } = false;
     public bool EnableDtrEntry { get; set; } = false;

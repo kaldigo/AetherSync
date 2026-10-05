@@ -1,4 +1,5 @@
 using LightlessSync.FileCache;
+using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.Utils;
 using Lumina.Data.Files;
 using Microsoft.Extensions.Logging;
@@ -74,13 +75,7 @@ public sealed partial class TextureDownscaleService
 
     private int ResolveTargetMaxDimension()
     {
-        var configured = _playerPerformanceConfigService.Current.TextureDownscaleMaxDimension;
-        if (configured <= 0)
-        {
-            return DefaultTargetMaxDimension;
-        }
-
-        return Math.Clamp(configured, BlockMultiple, MaxSupportedTargetDimension);
+        return TextureOptimizationDefaults.ResolveMaxDimension(_playerPerformanceConfigService.Current.TextureDownscaleMaxDimension);
     }
 
     internal readonly struct TexHeaderInfo
@@ -164,13 +159,22 @@ public sealed partial class TextureDownscaleService
         return false;
     }
 
-    private void RegisterDownscaledTexture(string hash, string sourcePath, string destination, bool preserveOriginal)
+    private void RegisterDownscaledTexture(string hash, string sourcePath, string destination, bool preserveOriginal, bool outputChanged = true)
     {
-        _downscaledPaths.Track(hash, destination);
+        var outputKey = Path.GetFileNameWithoutExtension(destination);
+        var key = outputKey.StartsWith(Xubc7TextureCacheKey.GetOptimizedPrefix(hash), StringComparison.OrdinalIgnoreCase) ? outputKey : hash;
+        _downscaledPaths.Track(key, destination);
         _sizeCache.InvalidateHash(hash);
         _fileCacheManager.ReportCachePathAddedOrUpdated(destination);
-        _outputVersions.AddOrUpdate(hash, 1, static (_, version) => version + 1);
-        _logger.LogDebug("Downscaled texture {Hash} -> {Path}", hash, destination);
+        if (outputChanged)
+        {
+            _outputVersions.AddOrUpdate(hash, 1, static (_, version) => version + 1);
+            _logger.LogDebug("Downscaled texture {Hash} -> {Path}", hash, destination);
+        }
+        else
+        {
+            _logger.LogTrace("Reusing optimized texture {Hash} -> {Path}", hash, destination);
+        }
 
         if (preserveOriginal)
         {
@@ -212,7 +216,7 @@ public sealed partial class TextureDownscaleService
                 return false;
             }
 
-            if (!destination.StartsWith(cacheFolder, StringComparison.OrdinalIgnoreCase))
+            if (!CachePathUtils.IsCacheManagedPath(destination, cacheFolder))
             {
                 return false;
             }

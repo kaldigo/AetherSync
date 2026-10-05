@@ -1,10 +1,14 @@
 namespace LightlessSync.Services.TextureCompression;
 
-internal static class TextureProcessingMemory
+public sealed class TextureProcessingMemory
 {
-    public const long BudgetBytes = 512L * 1024 * 1024;
+    internal const long BudgetBytes = 512L * 1024 * 1024;
+    private readonly ByteBudgetLimiter _limiter = new(BudgetBytes);
 
-    public static long EstimateWorkingSetBytes(int width, int height, int depth, long sourceBytes)
+    internal ValueTask<IAsyncDisposable> AcquireAsync(long bytes, CancellationToken token)
+        => _limiter.AcquireAsync(bytes, token);
+
+    internal static long EstimateWorkingSetBytes(int width, int height, int depth, long sourceBytes)
     {
         if (width <= 0 || height <= 0 || depth <= 0)
         {

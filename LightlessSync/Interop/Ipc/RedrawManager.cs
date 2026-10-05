@@ -21,18 +21,21 @@ public class RedrawManager(
     ActorDrawReadinessService actorDrawReadiness)
 {
     private readonly SemaphoreSlim _redrawSemaphore = new(2, 2);
+    private readonly Lock _disposalLock = new();
     private CancellationTokenSource _disposalCts = new();
 
     public async Task RunWithRedrawSlotAsync(Func<CancellationToken, Task> action, CancellationToken token)
     {
+        using var cancellation = CreateRedrawCancellation(token);
         using (OperationTimingProfile.MeasureCurrent("redraw.slot_wait"))
         {
-            await _redrawSemaphore.WaitAsync(token).ConfigureAwait(false);
+            await _redrawSemaphore.WaitAsync(cancellation.Token).ConfigureAwait(false);
         }
 
         try
         {
-            await action(token).ConfigureAwait(false);
+            cancellation.Token.ThrowIfCancellationRequested();
+            await action(cancellation.Token).ConfigureAwait(false);
         }
         finally
         {
@@ -43,14 +46,16 @@ public class RedrawManager(
     public async Task<TResult> RunWithRedrawSlotAsync<TResult>(Func<CancellationToken, Task<TResult>> action,
         CancellationToken token)
     {
+        using var cancellation = CreateRedrawCancellation(token);
         using (OperationTimingProfile.MeasureCurrent("redraw.slot_wait"))
         {
-            await _redrawSemaphore.WaitAsync(token).ConfigureAwait(false);
+            await _redrawSemaphore.WaitAsync(cancellation.Token).ConfigureAwait(false);
         }
 
         try
         {
-            return await action(token).ConfigureAwait(false);
+            cancellation.Token.ThrowIfCancellationRequested();
+            return await action(cancellation.Token).ConfigureAwait(false);
         }
         finally
         {
@@ -105,7 +110,8 @@ public class RedrawManager(
 
         try
         {
-            var disposalToken = _disposalCts.Token;
+            using var disposalCancellation = CreateRedrawCancellation(token);
+            var disposalToken = disposalCancellation.Token;
             using var actionCts = CancellationTokenSource.CreateLinkedTokenSource(token, disposalToken);
             actionCts.CancelAfter(TimeSpan.FromSeconds(15));
 
@@ -172,6 +178,21 @@ public class RedrawManager(
 
     internal void Cancel()
     {
-        _disposalCts = _disposalCts.CancelRecreate();
+        CancellationTokenSource previous;
+        lock (_disposalLock)
+        {
+            previous = _disposalCts;
+            _disposalCts = new CancellationTokenSource();
+        }
+
+        previous.CancelDispose();
+    }
+
+    private CancellationTokenSource CreateRedrawCancellation(CancellationToken token)
+    {
+        lock (_disposalLock)
+        {
+            return CancellationTokenSource.CreateLinkedTokenSource(token, _disposalCts.Token);
+        }
     }
 }

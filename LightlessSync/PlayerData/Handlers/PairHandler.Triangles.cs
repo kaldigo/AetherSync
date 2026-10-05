@@ -22,14 +22,15 @@ namespace LightlessSync.PlayerData.Pairs
                 ? Volatile.Read(ref _triangles)
                 : null;
 
-        private void RefreshTriangles()
+        internal bool RefreshTriangles(LoadedModelTriangleMetadata metadata)
         {
             bool invalidated = Interlocked.Exchange(ref _trianglesInvalidated, 0) != 0;
             long now = Environment.TickCount64;
             if (!invalidated && now < Volatile.Read(ref _nextTriangleSample))
-                return;
+                return false;
 
             Volatile.Write(ref _nextTriangleSample, now + 1000);
+            bool sampled = false;
             PairTriangleMetrics? counts = null;
             lock (_realizationTargetGate)
             {
@@ -46,7 +47,8 @@ namespace LightlessSync.PlayerData.Pairs
                     && _actorObjectService.TryGetObjectRuntimeStateOnFrameworkThread(target.Address, out var state)
                     && state.IsReady)
                 {
-                    counts = ReadTriangles(target.Address, session);
+                    sampled = true;
+                    counts = ReadTriangles(target.Address, session, metadata);
                     if (!ReferenceEquals(session, _penumbraSession.Current))
                         counts = null;
                 }
@@ -55,9 +57,11 @@ namespace LightlessSync.PlayerData.Pairs
                 if (counts != null)
                     _playerPerformanceService.CheckActiveTriangleUsageThresholds(this, counts.Active);
             }
+            return sampled;
         }
 
-        private unsafe PairTriangleMetrics? ReadTriangles(nint address, PairPenumbraSessionSnapshot session)
+        private unsafe PairTriangleMetrics? ReadTriangles(nint address, PairPenumbraSessionSnapshot session,
+            LoadedModelTriangleMetadata metadata)
         {
             if (!ReferenceEquals(_triangleSourceState, session.ModState))
             {
@@ -90,7 +94,7 @@ namespace LightlessSync.PlayerData.Pairs
             if (actor->DrawObject == null || actor->DrawObject->Object.GetObjectType() != ObjectType.CharacterBase)
                 return null;
 
-            return _triangleReader.TryRead((CharacterBase*)actor->DrawObject, _triangleModelSources, out PairTriangleMetrics? counts)
+            return _triangleReader.TryRead((CharacterBase*)actor->DrawObject, _triangleModelSources, metadata, out PairTriangleMetrics? counts)
                 ? counts
                 : null;
         }

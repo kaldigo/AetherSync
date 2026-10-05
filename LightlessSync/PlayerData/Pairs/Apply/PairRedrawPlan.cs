@@ -14,6 +14,8 @@ namespace LightlessSync.PlayerData.Pairs
     /// <summary>Redraws required by one player apply plan.</summary>
     internal sealed record PairRedrawPlan(ImmutableArray<PairPlannedRedraw> Entries)
     {
+        private const int SmallReplacementComparisonLimit = 64;
+
         public PairChangeType GetChangesRequiringRedraw(ObjectKind objectKind)
         {
             var changes = PairChangeType.None;
@@ -60,22 +62,123 @@ namespace LightlessSync.PlayerData.Pairs
         {
             var previousReplacements = acknowledged.GetFiles(PairChangeType.ModdedPaths, objectKind);
             var desiredReplacements = desired.GetFiles(PairChangeType.ModdedPaths, objectKind);
-            var changedEntries = previousReplacements
-                .Where(previous => !desiredReplacements.Any(previous.SemanticallyEquals))
-                .Concat(desiredReplacements.Where(current => !previousReplacements.Any(current.SemanticallyEquals)))
-                .ToArray();
-
-            if (PairRedrawPathRules.HasFullRedrawPath(changedEntries))
+            if (CharacterFieldValue.From(previousReplacements)
+                .SemanticallyEquals(CharacterFieldValue.From(desiredReplacements)))
             {
-                return PairRedrawDecision.HardRedraw;
+                return PairRedrawDecision.SoftReapply;
             }
 
-            if (objectKind == ObjectKind.Player && PairRedrawPathRules.HasTextureOrMaterialOnlyPath(changedEntries))
+            bool onlyTextureOrMaterialPaths = objectKind == ObjectKind.Player;
+            bool hasChangedPath = false;
+            if (previousReplacements.IsEmpty || desiredReplacements.IsEmpty)
             {
-                return PairRedrawDecision.DeferredSoftReapply;
+                foreach (NormalizedFileReplacement changed in previousReplacements.IsEmpty
+                    ? desiredReplacements : previousReplacements)
+                {
+                    if (InspectChangedPaths(changed, ref onlyTextureOrMaterialPaths, ref hasChangedPath))
+                    {
+                        return PairRedrawDecision.HardRedraw;
+                    }
+                }
+            }
+            else
+            {
+                HashSet<NormalizedFileReplacement>? matches = previousReplacements.Length + (long)desiredReplacements.Length
+                    <= SmallReplacementComparisonLimit ? null : new(
+                        Math.Max(previousReplacements.Length, desiredReplacements.Length),
+                        FileReplacementSemanticComparer.Instance);
+                if (InspectUnmatchedPaths(previousReplacements, desiredReplacements, matches,
+                        ref onlyTextureOrMaterialPaths, ref hasChangedPath) ||
+                    InspectUnmatchedPaths(desiredReplacements, previousReplacements, matches,
+                        ref onlyTextureOrMaterialPaths, ref hasChangedPath))
+                {
+                    return PairRedrawDecision.HardRedraw;
+                }
             }
 
-            return PairRedrawDecision.SoftReapply;
+            return onlyTextureOrMaterialPaths && hasChangedPath
+                ? PairRedrawDecision.DeferredSoftReapply
+                : PairRedrawDecision.SoftReapply;
+        }
+
+        private static bool InspectUnmatchedPaths(ImmutableArray<NormalizedFileReplacement> candidates,
+            ImmutableArray<NormalizedFileReplacement> other, HashSet<NormalizedFileReplacement>? matches,
+            ref bool onlyTextureOrMaterialPaths, ref bool hasChangedPath)
+        {
+            if (matches is not null)
+            {
+                matches.Clear();
+                foreach (NormalizedFileReplacement replacement in other)
+                {
+                    matches.Add(replacement);
+                }
+            }
+
+            foreach (NormalizedFileReplacement candidate in candidates)
+            {
+                bool matched = matches is not null ? matches.Contains(candidate) : HasMatchingReplacement(candidate, other);
+                if (!matched && InspectChangedPaths(candidate, ref onlyTextureOrMaterialPaths, ref hasChangedPath))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool HasMatchingReplacement(NormalizedFileReplacement candidate,
+            ImmutableArray<NormalizedFileReplacement> replacements)
+        {
+            foreach (NormalizedFileReplacement replacement in replacements)
+            {
+                if (candidate.SemanticallyEquals(replacement))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static bool InspectChangedPaths(NormalizedFileReplacement changed,
+            ref bool onlyTextureOrMaterialPaths, ref bool hasChangedPath)
+        {
+            foreach (string path in changed.GamePaths)
+            {
+                if (PairRedrawPathRules.IsFullRedrawPath(path))
+                {
+                    return true;
+                }
+
+                hasChangedPath = true;
+                if (onlyTextureOrMaterialPaths && !PairRedrawPathRules.IsTextureOrMaterialPath(path))
+                {
+                    onlyTextureOrMaterialPaths = false;
+                }
+            }
+
+            return false;
+        }
+
+        private sealed class FileReplacementSemanticComparer : IEqualityComparer<NormalizedFileReplacement>
+        {
+            public static readonly FileReplacementSemanticComparer Instance = new();
+
+            public bool Equals(NormalizedFileReplacement? left, NormalizedFileReplacement? right)
+            {
+                return ReferenceEquals(left, right) || left is not null && right is not null && left.SemanticallyEquals(right);
+            }
+
+            public int GetHashCode(NormalizedFileReplacement replacement)
+            {
+                HashCode hash = new();
+                hash.Add(replacement.Hash, StringComparer.Ordinal);
+                hash.Add(replacement.FileSwapPath, StringComparer.Ordinal);
+                foreach (string gamePath in replacement.GamePaths.AsSpan())
+                {
+                    hash.Add(gamePath, StringComparer.Ordinal);
+                }
+
+                return hash.ToHashCode();
+            }
         }
     }
 }

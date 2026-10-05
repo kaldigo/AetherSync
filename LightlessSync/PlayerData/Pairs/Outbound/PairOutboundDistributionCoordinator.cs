@@ -173,13 +173,9 @@ internal sealed class PairOutboundDistributionCoordinator : IDisposable
         _observations.ObservationChanged -= QueueObservation;
         _sessionSource.Unsubscribe(QueueConnectionSession);
         _commands.Writer.TryComplete();
-        await _lifetime.CancelAsync().ConfigureAwait(false);
         try
         {
-            await _runTask.ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
-        {
+            await ShutdownSequence.CancelAndDrainAsync(_lifetime, _runTask).ConfigureAwait(false);
         }
         finally
         {
@@ -326,7 +322,8 @@ internal sealed class PairOutboundDistributionCoordinator : IDisposable
 
     private async Task<bool> TryAdvanceConvergenceAsync(CancellationToken cancellationToken)
     {
-        if (_session is not { } session || _desired is not { } desired || _eligible.Count == 0)
+        if (_session is not { } session || session.Lifetime.IsCancellationRequested ||
+            _desired is not { } desired || _eligible.Count == 0)
         {
             return false;
         }

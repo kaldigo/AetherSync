@@ -1,4 +1,3 @@
-using Dalamud.Game.ClientState.Objects.Types;
 using K4os.Compression.LZ4.Legacy;
 using LightlessSync.API.Data;
 using LightlessSync.API.Dto.CharaData;
@@ -271,22 +270,17 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
     {
         AttachingPoseTask = Task.Run(async () =>
         {
-            ICharacter? playerChar = await _dalamudUtilService.GetPlayerCharacterAsync().ConfigureAwait(false);
-            if (playerChar == null) return;
-            var address = playerChar.Address;
-            if (_dalamudUtilService.IsInGpose)
-            {
-                var mirror = await _gposeActors.FindGposeMirrorAsync(playerChar.Name.TextValue).ConfigureAwait(false);
-                if (mirror is not { } actor) return;
-                address = await _gposeActors.ResolveAddressAsync(actor).ConfigureAwait(false);
-            }
+            var localActor = await _gposeActors.GetLocalActorAsync().ConfigureAwait(false);
+            if (localActor is not { } actor) return;
+            var address = await _gposeActors.ResolveAddressAsync(actor).ConfigureAwait(false);
             if (address == nint.Zero) return;
             var worldData = await _ipcManager.Brio.GetTransformAsync(address).ConfigureAwait(false);
             if (worldData == default) return;
 
             Logger.LogTrace("Attaching World data {data}", worldData);
 
-            worldData.LocationInfo = _dalamudUtilService.GetMapData();
+            worldData.LocationInfo = await _dalamudUtilService.RunOnFrameworkThread(_dalamudUtilService.GetMapData).ConfigureAwait(false);
+            if (worldData.LocationInfo.ServerId == 0) return;
 
             Logger.LogTrace("World data serialized: {data}", worldData);
 
@@ -933,12 +927,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
 
         UiBlockingComputation = DataApplicationTask = Task.Run(async () =>
         {
-            var player = await _dalamudUtilService.GetPlayerCharacterAsync().ConfigureAwait(false);
-            if (player == null) return;
-
-            var actor = _dalamudUtilService.IsInGpose
-                ? await _gposeActors.FindGposeMirrorAsync(player.Name.TextValue).ConfigureAwait(false)
-                : await _gposeActors.FindActorAsync(player.Address).ConfigureAwait(false);
+            var actor = await _gposeActors.GetLocalActorAsync().ConfigureAwait(false);
             if (actor is { } target)
                 await DownloadAndApplyDataAsync(target, downloadDto, metaInfoDto).ConfigureAwait(false);
         });
@@ -948,15 +937,9 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
     {
         AttachingPoseTask = Task.Run(async () =>
         {
-            ICharacter? playerChar = await _dalamudUtilService.GetPlayerCharacterAsync().ConfigureAwait(false);
-            if (playerChar == null) return;
-            var address = playerChar.Address;
-            if (_dalamudUtilService.IsInGpose)
-            {
-                var mirror = await _gposeActors.FindGposeMirrorAsync(playerChar.Name.TextValue).ConfigureAwait(false);
-                if (mirror is not { } actor) return;
-                address = await _gposeActors.ResolveAddressAsync(actor).ConfigureAwait(false);
-            }
+            var localActor = await _gposeActors.GetLocalActorAsync().ConfigureAwait(false);
+            if (localActor is not { } actor) return;
+            var address = await _gposeActors.ResolveAddressAsync(actor).ConfigureAwait(false);
             if (address == nint.Zero) return;
             var poseData = await _ipcManager.Brio.GetPoseAsync(address).ConfigureAwait(false);
             if (poseData == null) return;
@@ -1281,12 +1264,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
 
     private async Task<bool> IsLocalPlayerActor(ActorIdentity target)
     {
-        var player = await _dalamudUtilService.GetPlayerCharacterAsync().ConfigureAwait(false);
-        if (player == null) return false;
-
-        var localActor = _dalamudUtilService.IsInGpose
-            ? await _gposeActors.FindGposeMirrorAsync(player.Name.TextValue).ConfigureAwait(false)
-            : await _gposeActors.FindActorAsync(player.Address).ConfigureAwait(false);
+        var localActor = await _gposeActors.GetLocalActorAsync().ConfigureAwait(false);
         return localActor is { } actor
             && actor.TableIndex == target.TableIndex
             && actor.Address == target.Address;

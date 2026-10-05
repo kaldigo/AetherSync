@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -27,7 +28,23 @@ internal static class AnimationCacheUtility
         => HashSignature(builder.ToString());
 
     public static string HashSignature(string value)
-        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
+    {
+        int byteCount = Encoding.UTF8.GetByteCount(value);
+        byte[]? rentedBytes = byteCount > 1024 ? ArrayPool<byte>.Shared.Rent(byteCount) : null;
+        Span<byte> utf8Bytes = rentedBytes is null ? stackalloc byte[byteCount] : rentedBytes;
+        try
+        {
+            int written = Encoding.UTF8.GetBytes(value, utf8Bytes);
+            Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
+            SHA256.HashData(utf8Bytes[..written], digest);
+            return Convert.ToHexString(digest);
+        }
+        finally
+        {
+            if (rentedBytes is not null)
+                ArrayPool<byte>.Shared.Return(rentedBytes);
+        }
+    }
 
     public static string BuildIncomingSkeletonSourceSignature(
         IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,

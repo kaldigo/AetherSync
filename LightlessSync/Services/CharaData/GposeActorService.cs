@@ -21,6 +21,20 @@ internal sealed class GposeActorService
     public Task<ActorIdentity?> GetTargetAsync()
         => _dalamudUtil.RunOnFrameworkThread(GetTarget);
 
+    public Task<ActorIdentity?> GetLocalActorAsync()
+        => _dalamudUtil.RunOnFrameworkThread(GetLocalActor);
+
+    private unsafe ActorIdentity? GetLocalActor()
+    {
+        _dalamudUtil.EnsureIsOnFramework();
+        if (!_actors.TryGetLiveLocalPlayer(out var player))
+            return null;
+
+        return _dalamudUtil.IsInGpose
+            ? FindGposeMirror(player->NameString ?? string.Empty)
+            : FindActor((nint)player, 0);
+    }
+
     public unsafe ActorIdentity? GetTarget()
     {
         _dalamudUtil.EnsureIsOnFramework();

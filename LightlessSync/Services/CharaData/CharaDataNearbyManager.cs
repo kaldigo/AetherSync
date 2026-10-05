@@ -25,6 +25,7 @@ public sealed class CharaDataNearbyManager : DisposableMediatorSubscriberBase
     private readonly CharaDataConfigService _charaDataConfigService;
     private readonly Dictionary<UserData, List<CharaDataMetaInfoExtendedDto>> _metaInfoCache = [];
     private readonly VfxSpawnManager _vfxSpawnManager;
+    private bool _computeNearbyData;
     private Task? _filterEntriesRunningTask;
     private (Guid VfxId, PoseEntryExtended Pose)? _hoveredVfx = null;
     private DateTime _lastExecutionTime = DateTime.UtcNow;
@@ -43,11 +44,24 @@ public sealed class CharaDataNearbyManager : DisposableMediatorSubscriberBase
         mediator.Subscribe<GposeStartMessage>(this, (_) => ClearAllVfx());
     }
 
-    public bool ComputeNearbyData { get; set; } = false;
+    public bool ComputeNearbyData
+    {
+        get => _computeNearbyData;
+        set
+        {
+            _computeNearbyData = value;
+            if (!value)
+                SetHoveredVfx(null);
+        }
+    }
 
     public IDictionary<PoseEntryExtended, NearbyCharaDataEntry> NearbyData => _nearbyData;
 
     public string UserNoteFilter { get; set; } = string.Empty;
+
+    private bool CanShowWisps => _dalamudUtilService.IsLoggedIn && !_dalamudUtilService.IsZoning
+        && !_dalamudUtilService.IsInGpose && !_dalamudUtilService.IsInCombat
+        && !_dalamudUtilService.IsPerforming && !_dalamudUtilService.IsInInstance;
 
     public void UpdateSharedData(Dictionary<string, CharaDataMetaInfoExtendedDto?> newData)
     {
@@ -70,27 +84,18 @@ public sealed class CharaDataNearbyManager : DisposableMediatorSubscriberBase
 
     internal void SetHoveredVfx(PoseEntryExtended? hoveredPose)
     {
-        if (hoveredPose == null && _hoveredVfx == null)
+        if (hoveredPose != null && !CanShowWisps)
+            hoveredPose = null;
+
+        if (hoveredPose == _hoveredVfx?.Pose)
             return;
 
-        if (hoveredPose == null)
-        {
-            _vfxSpawnManager.DespawnObject(_hoveredVfx!.Value.VfxId);
-            _hoveredVfx = null;
-            return;
-        }
+        if (_hoveredVfx is { } previous)
+            _vfxSpawnManager.DespawnObject(previous.VfxId);
+        _hoveredVfx = null;
 
-        if (_hoveredVfx == null)
+        if (hoveredPose != null)
         {
-            var vfxGuid = _vfxSpawnManager.SpawnObject(hoveredPose.Position, hoveredPose.Rotation, Vector3.One * 4, 1, 0.2f, 0.2f, 1f);
-            if (vfxGuid != null)
-                _hoveredVfx = (vfxGuid.Value, hoveredPose);
-            return;
-        }
-
-        if (hoveredPose != _hoveredVfx!.Value.Pose)
-        {
-            _vfxSpawnManager.DespawnObject(_hoveredVfx.Value.VfxId);
             var vfxGuid = _vfxSpawnManager.SpawnObject(hoveredPose.Position, hoveredPose.Rotation, Vector3.One * 4, 1, 0.2f, 0.2f, 1f);
             if (vfxGuid != null)
                 _hoveredVfx = (vfxGuid.Value, hoveredPose);
@@ -169,11 +174,25 @@ public sealed class CharaDataNearbyManager : DisposableMediatorSubscriberBase
 
     private void ClearAllVfx()
     {
+        SetHoveredVfx(null);
+        ClearPoseVfx();
+    }
+
+    private void ClearPoseVfx()
+    {
         foreach (var vfx in _poseVfx)
         {
             _vfxSpawnManager.DespawnObject(vfx.Value);
         }
         _poseVfx.Clear();
+    }
+
+    internal bool MatchesUserFilter(UserData user)
+    {
+        return string.IsNullOrWhiteSpace(UserNoteFilter)
+            || (user.Alias?.Contains(UserNoteFilter, StringComparison.OrdinalIgnoreCase) ?? false)
+            || user.UID.Contains(UserNoteFilter, StringComparison.OrdinalIgnoreCase)
+            || (_serverConfigurationManager.GetNoteForUid(user.UID)?.Contains(UserNoteFilter, StringComparison.OrdinalIgnoreCase) ?? false);
     }
 
     private async Task FilterEntriesAsync(Vector3 cameraPos, Vector3 cameraLookAt)
@@ -184,7 +203,10 @@ public sealed class CharaDataNearbyManager : DisposableMediatorSubscriberBase
         var ownLocation = _dalamudUtilService.GetMapData();
         var player = await _dalamudUtilService.GetPlayerCharacterAsync().ConfigureAwait(false);
         if (player == null)
+        {
+            ClearAllVfx();
             return;
+        }
 
         var currentServer = player.CurrentWorld;
         var playerPos = player.Position;
@@ -195,13 +217,15 @@ public sealed class CharaDataNearbyManager : DisposableMediatorSubscriberBase
         bool onlyCurrentServer = _charaDataConfigService.Current.NearbyOwnServerOnly;
         bool showOwnData = _charaDataConfigService.Current.NearbyShowOwnData;
 
-        // initial filter on name
-        foreach (var data in _metaInfoCache.Where(d => (string.IsNullOrWhiteSpace(UserNoteFilter)
-            || ((d.Key.Alias ?? string.Empty).Contains(UserNoteFilter, StringComparison.OrdinalIgnoreCase)
-            || d.Key.UID.Contains(UserNoteFilter, StringComparison.OrdinalIgnoreCase)
-            || (_serverConfigurationManager.GetNoteForUid(UserNoteFilter) ?? string.Empty).Contains(UserNoteFilter, StringComparison.OrdinalIgnoreCase))))
-            .ToDictionary(k => k.Key, k => k.Value))
+        KeyValuePair<UserData, List<CharaDataMetaInfoExtendedDto>>[] entries;
+        lock (_sharedDataUpdateLock)
+            entries = _metaInfoCache.ToArray();
+
+        foreach (var data in entries)
         {
+            if (!MatchesUserFilter(data.Key))
+                continue;
+
             // filter all poses based on territory, that always must be correct
             foreach (var pose in data.Value.Where(v => v.HasPoses && v.HasWorldData && (showOwnData || !v.IsOwnData))
                 .SelectMany(k => k.PoseExtended)
@@ -234,7 +258,7 @@ public sealed class CharaDataNearbyManager : DisposableMediatorSubscriberBase
             }
         }
 
-        if (_charaDataConfigService.Current.NearbyDrawWisps && !_dalamudUtilService.IsInGpose && !_dalamudUtilService.IsInCombat && !_dalamudUtilService.IsPerforming && !_dalamudUtilService.IsInInstance)
+        if (_charaDataConfigService.Current.NearbyDrawWisps && CanShowWisps)
             await _dalamudUtilService.RunOnFrameworkThread(() => ManageWispsNearby(previousPoses)).ConfigureAwait(false);
     }
 
@@ -242,23 +266,31 @@ public sealed class CharaDataNearbyManager : DisposableMediatorSubscriberBase
     {
         if (_lastExecutionTime.AddSeconds(0.5) > DateTime.UtcNow) return;
         _lastExecutionTime = DateTime.UtcNow;
-        if (!ComputeNearbyData && !_charaDataConfigService.Current.NearbyShowAlways)
+        if (!_dalamudUtilService.IsLoggedIn || _dalamudUtilService.IsZoning
+            || (!ComputeNearbyData && !_charaDataConfigService.Current.NearbyShowAlways))
         {
-            if (_nearbyData.Any())
-                _nearbyData.Clear();
-            if (_poseVfx.Any())
-                ClearAllVfx();
+            _nearbyData.Clear();
+            ClearAllVfx();
             return;
         }
 
-        if (!_charaDataConfigService.Current.NearbyDrawWisps || _dalamudUtilService.IsInGpose || _dalamudUtilService.IsInCombat || _dalamudUtilService.IsPerforming || _dalamudUtilService.IsInInstance)
+        if (!CanShowWisps)
             ClearAllVfx();
+        else if (!_charaDataConfigService.Current.NearbyDrawWisps)
+            ClearPoseVfx();
 
-        var camera = CameraManager.Instance()->CurrentCamera;
+        var cameraManager = CameraManager.Instance();
+        var camera = cameraManager == null ? null : cameraManager->CurrentCamera;
+        if (camera == null)
+        {
+            _nearbyData.Clear();
+            ClearAllVfx();
+            return;
+        }
         Vector3 cameraPos = new(camera->Position.X, camera->Position.Y, camera->Position.Z);
         Vector3 lookAt = new(camera->LookAtVector.X, camera->LookAtVector.Y, camera->LookAtVector.Z);
 
-        if (_filterEntriesRunningTask?.IsCompleted ?? true && _dalamudUtilService.IsLoggedIn)
+        if (_filterEntriesRunningTask?.IsCompleted ?? true)
             _filterEntriesRunningTask = FilterEntriesAsync(cameraPos, lookAt);
     }
 

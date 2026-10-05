@@ -16,6 +16,8 @@ public sealed class AdjustableConcurrencyLimiter : IDisposable
     private int _currentLimit;
     private int _pendingReductions;
     private int _disposeState;
+    private int _pendingWaits;
+    private bool _disposeCancellationCompleted;
 
     public AdjustableConcurrencyLimiter(ILogger logger, string name, int initialLimit, int hardLimit = 64)
     {
@@ -34,47 +36,66 @@ public sealed class AdjustableConcurrencyLimiter : IDisposable
 
     internal void ResetMetrics() => _metrics.Reset();
 
-    public async ValueTask<IAsyncDisposable> AcquireAsync(CancellationToken token)
+    public ValueTask<IAsyncDisposable> AcquireAsync(CancellationToken token)
     {
-        if (IsDisposed)
+        long waitStarted = Stopwatch.GetTimestamp();
+        lock (_limitLock)
         {
-            return NoopReleaser.Instance;
-        }
+            if (IsDisposed)
+                return new ValueTask<IAsyncDisposable>(NoopReleaser.Instance);
 
+            try
+            {
+                if (_semaphore.Wait(0, token))
+                    return new ValueTask<IAsyncDisposable>(FinishAcquisition(waitStarted));
+
+                ++_pendingWaits;
+                return WaitForSlotAsync(token, waitStarted);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                return ValueTask.FromCanceled<IAsyncDisposable>(token);
+            }
+        }
+    }
+
+    private async ValueTask<IAsyncDisposable> WaitForSlotAsync(CancellationToken token, long waitStarted)
+    {
         CancellationTokenSource? linkedTokenSource = null;
-        var waitStarted = Stopwatch.GetTimestamp();
         try
         {
             linkedTokenSource = CancellationTokenSource.CreateLinkedTokenSource(token, _disposeCts.Token);
-            if (!await _semaphore.WaitAsync(0, linkedTokenSource.Token).ConfigureAwait(false))
+            _metrics.EnterQueue();
+            try
             {
-                _metrics.EnterQueue();
-                try
-                {
-                    await _semaphore.WaitAsync(linkedTokenSource.Token).ConfigureAwait(false);
-                }
-                finally
-                {
-                    _metrics.LeaveQueue();
-                }
+                await _semaphore.WaitAsync(linkedTokenSource.Token).ConfigureAwait(false);
             }
+            finally
+            {
+                _metrics.LeaveQueue();
+            }
+
+            return FinishAcquisition(waitStarted);
         }
         catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested && !token.IsCancellationRequested)
-        {
-            return NoopReleaser.Instance;
-        }
-        catch (ObjectDisposedException) when (IsDisposed)
         {
             return NoopReleaser.Instance;
         }
         finally
         {
             linkedTokenSource?.Dispose();
+            lock (_limitLock)
+            {
+                --_pendingWaits;
+                DisposeResourcesIfIdle();
+            }
         }
+    }
 
+    private IAsyncDisposable FinishAcquisition(long waitStarted)
+    {
         if (IsDisposed)
         {
-            TryReleaseSemaphore();
             return NoopReleaser.Instance;
         }
 
@@ -141,8 +162,20 @@ public sealed class AdjustableConcurrencyLimiter : IDisposable
         }
 
         _disposeCts.Cancel();
-        _disposeCts.Dispose();
-        _semaphore.Dispose();
+        lock (_limitLock)
+        {
+            _disposeCancellationCompleted = true;
+            DisposeResourcesIfIdle();
+        }
+    }
+
+    private void DisposeResourcesIfIdle()
+    {
+        if (_disposeCancellationCompleted && _pendingWaits == 0)
+        {
+            _disposeCts.Dispose();
+            _semaphore.Dispose();
+        }
     }
 
     private bool IsDisposed

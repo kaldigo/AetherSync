@@ -5,14 +5,13 @@ using LightlessSync.API.Dto;
 using LightlessSync.API.Dto.CharaData;
 using LightlessSync.API.Dto.CommunityBoard;
 using LightlessSync.API.Dto.Group;
-using LightlessSync.API.Dto.User;
-using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Interop.Ipc.Framework;
+using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.PlayerData.Pairs;
+using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Chat;
 using LightlessSync.Services.Events;
-using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Images;
 using LightlessSync.UI.Models;
 using LightlessSync.UtilsEnum.Enum;
@@ -119,7 +118,24 @@ public record PetNamesMessage(string PetNicknamesData) : MessageBase;
 
 public record PulsarChangedMessage(PulsarPlayerData? PlayerData) : MessageBase;
 public record TrackedModResourceObservedMessage(ObjectKind ObjectKind, string GamePath, string FilePath, bool IsTransientManaged) : MessageBase;
-public record TrackedModStateChangedMessage(ObjectKind ObjectKind) : MessageBase;
+public enum TrackedModStateChangeReason
+{
+    MissingBaseline,
+    MissingHash,
+    MappingChanged,
+}
+public sealed record TrackedModStateChangedMessage(ObjectKind ObjectKind, TrackedModStateChangeReason Reason, string GamePath, string FilePath) : MessageBase
+{
+    public bool Equals(TrackedModStateChangedMessage? other)
+    {
+        return other is not null && ObjectKind == other.ObjectKind;
+    }
+
+    public override int GetHashCode()
+    {
+        return ObjectKind.GetHashCode();
+    }
+}
 public record TransientResourceChangedMessage(ObjectKind ObjectKind) : MessageBase;
 public record HaltScanMessage(string Source) : SameThreadMessage;
 public enum NotificationDelivery
@@ -248,7 +264,7 @@ public record PairProcessingLimitChangedMessage : SameThreadMessage;
 public record PairDataChangedMessage : MessageBase;
 public record PairRemovedMessage(UserData UserData) : SameThreadMessage;
 public record HeightThresholdPolicyChangedMessage : MessageBase;
-public record PairPerformanceMetricsChangedMessage : MessageBase;
+public record PairPerformanceMetricsChangedMessage : SameThreadMessage;
 public record SoundActivityChangedMessage : MessageBase;
 public record CensusUpdateMessage(byte Gender, byte RaceId, byte TribeId) : MessageBase;
 public record TargetPairMessage(Pair Pair) : MessageBase;

@@ -156,15 +156,23 @@ internal sealed class CharacterSyncAlgebra
     public ImmutableArray<CharacterFieldKey> GetChangedFields(CharacterSyncSnapshot baseline,
         CharacterSyncSnapshot target)
     {
-        return ReferenceEquals(baseline, target)
-            ? []
-            :
-            [
-                .. _fields.SelectMany(field =>
-                    field.ObjectKinds
-                        .Where(kind => !field.GetValue(baseline, kind).SemanticallyEquals(field.GetValue(target, kind)))
-                        .Select(kind => new CharacterFieldKey(field.Type, kind)))
-            ];
+        if (ReferenceEquals(baseline, target))
+        {
+            return [];
+        }
+
+        ImmutableArray<CharacterFieldKey>.Builder? changed = null;
+        foreach (CharacterFieldKey key in Fields)
+        {
+            CharacterFieldDefinition field = _fieldsByType[key.Type];
+            if (!field.GetValue(baseline, key.ObjectKind).SemanticallyEquals(field.GetValue(target, key.ObjectKind)))
+            {
+                changed ??= ImmutableArray.CreateBuilder<CharacterFieldKey>();
+                changed.Add(key);
+            }
+        }
+
+        return changed?.ToImmutable() ?? [];
     }
 
     public PairVisualDeltaDto CreateSparseVisualDelta(CharacterSyncSnapshot source,
@@ -216,7 +224,7 @@ internal sealed class CharacterSyncAlgebra
             return (baseline, PairChangeType.None);
         }
 
-        var builder = new CharacterSyncBuilder(baseline);
+        CharacterSyncBuilder? builder = null;
         var changed = PairChangeType.None;
         foreach (var (key, value) in patch.Values)
         {
@@ -227,11 +235,12 @@ internal sealed class CharacterSyncAlgebra
                 continue;
             }
 
+            builder ??= new CharacterSyncBuilder(baseline);
             field.SetValue(builder, objectKind, value);
             changed |= field.Type;
         }
 
-        return changed == PairChangeType.None ? (baseline, PairChangeType.None) : (builder.Build(), changed);
+        return builder is null ? (baseline, PairChangeType.None) : (builder.Build(), changed);
     }
 
     /// <summary>
@@ -250,17 +259,24 @@ internal sealed class CharacterSyncAlgebra
             return false;
         }
 
-        foreach (var field in _fields.Where(field => (types & field.Type) != PairChangeType.None))
+        foreach (CharacterFieldDefinition field in _fields)
         {
+            if ((types & field.Type) == PairChangeType.None)
+            {
+                continue;
+            }
+
             // Files are unique in that they're realized all together through one player-owned Penumbra collection,
             // even for pets, minions, and the like.
             // So we need to check all object kinds to see if the *player* ObjectKind realization is superseded.
             if (field.IsFile)
             {
-                if (PairTrackedObjectKinds.All.Any(objectKind =>
-                        !field.GetValue(current, objectKind).SemanticallyEquals(field.GetValue(baseline, objectKind))))
+                foreach (ObjectKind objectKind in PairTrackedObjectKinds.All)
                 {
-                    return true;
+                    if (!field.GetValue(current, objectKind).SemanticallyEquals(field.GetValue(baseline, objectKind)))
+                    {
+                        return true;
+                    }
                 }
             }
             else

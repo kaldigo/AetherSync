@@ -27,7 +27,6 @@ public sealed class TopTabMenu : IDisposable
     private readonly ApiController                  _apiController;
     private readonly LightlessMediator              _lightlessMediator;
     private readonly PairRequestService             _pairRequestService;
-    private readonly BlacklistService               _blacklistService;
     private readonly LightFinderService             _lightFinderService;
     private readonly LightFinderScannerService      _lightFinderScannerService;
     private readonly ITextureProvider               _textureProvider;
@@ -44,7 +43,6 @@ public sealed class TopTabMenu : IDisposable
     private readonly Func<bool>                     _isIntonerInstalled;
     private readonly Func<CompactUiSidebarPosition> _getCompactSidebarPosition;
 
-    private readonly HashSet<string> _pendingPairRequestActions = new(StringComparer.Ordinal);
     private readonly HashSet<string> _nearbySyncshellBuffer = new(StringComparer.Ordinal);
     private readonly DotBackdropRenderer _filterInputDotRenderer = new();
     private readonly DotBackdropRenderer _filterButtonDotRenderer = new();
@@ -68,7 +66,6 @@ public sealed class TopTabMenu : IDisposable
         PairRequestService pairRequestService,
         LightFinderService lightFinderService,
         LightFinderScannerService lightFinderScannerService,
-        BlacklistService blacklistService,
         ChatConfigService chatConfigService,
         LightlessConfigService configService,
         ITextureProvider textureProvider,
@@ -87,7 +84,6 @@ public sealed class TopTabMenu : IDisposable
         _uiSharedService            = uiSharedService;
         _lightFinderService         = lightFinderService;
         _lightFinderScannerService  = lightFinderScannerService;
-        _blacklistService           = blacklistService;
         _chatConfigService          = chatConfigService;
         _configService              = configService;
         _globalModFilterUi          = new GlobalModFilterUi(uiSharedService, configService, lightlessMediator);
@@ -874,13 +870,12 @@ public sealed class TopTabMenu : IDisposable
     {
         using var id = ImRaii.PushId(request.HashedCid);
 
-        var label = string.IsNullOrEmpty(request.DisplayName) ? request.HashedCid : request.DisplayName;
-        var inFlight = _pendingPairRequestActions.Contains(request.HashedCid);
+        var inFlight = _pairRequestService.IsHandlingRequest(request);
 
         using (ImRaii.Disabled(inFlight))
         {
             if (_uiSharedService.IconButton(FontAwesomeIcon.Check))
-                _ = AcceptPairRequestAsync(request);
+                _ = _pairRequestService.AcceptPairRequestAsync(request);
 
             var acceptHovered = ImGui.IsItemHovered();
             _uiSharedService.AttachLightlessTextTooltip("tt_accept", acceptHovered, "Accept request", delaySeconds: 0.05f);
@@ -888,7 +883,7 @@ public sealed class TopTabMenu : IDisposable
             ImGui.SameLine();
 
             if (_uiSharedService.IconButton(FontAwesomeIcon.Times))
-                RejectPairRequest(request.HashedCid, label);
+                _pairRequestService.DeclinePairRequest(request);
 
             var declineHovered = ImGui.IsItemHovered();
             _uiSharedService.AttachLightlessTextTooltip("tt_decline", declineHovered, "Decline request", delaySeconds: 0.05f);
@@ -896,17 +891,7 @@ public sealed class TopTabMenu : IDisposable
             ImGui.SameLine();
 
             if (_uiSharedService.IconButton(FontAwesomeIcon.Ban))
-            {
-                _ = _blacklistService.TryBlockCIDAsync(request.HashedCid);
-
-                _pairRequestService.RemoveRequest(request.HashedCid);
-
-                _lightlessMediator.Publish(new NotificationMessage(
-                    "User blacklisted",
-                    $"Blacklisted {label}. Future pair requests will be ignored.",
-                    NotificationType.Info,
-                    TimeSpan.FromSeconds(3)));
-            }
+                _ = _pairRequestService.BlacklistPairRequestAsync(request);
 
             var blHovered = ImGui.IsItemHovered();
             _uiSharedService.AttachLightlessTextTooltip("tt_blacklist", blHovered, "Blacklist + decline", delaySeconds: 0.05f);
@@ -927,51 +912,6 @@ public sealed class TopTabMenu : IDisposable
         }
 
         return $"{delta.Seconds}s ago";
-    }
-
-    private async Task AcceptPairRequestAsync(PairRequestService.PairRequestDisplay request)
-    {
-        if (!_pendingPairRequestActions.Add(request.HashedCid))
-        {
-            return;
-        }
-
-        try
-        {
-            await _apiController.TryPairWithContentId(request.HashedCid).ConfigureAwait(false);
-            _pairRequestService.RemoveRequest(request.HashedCid);
-
-            var display = string.IsNullOrEmpty(request.DisplayName) ? request.HashedCid : request.DisplayName;
-            _lightlessMediator.Publish(new NotificationMessage(
-                "Pair request accepted",
-                $"Sent a pair request back to {display}.",
-                NotificationType.Info,
-                TimeSpan.FromSeconds(3)));
-        }
-        catch (Exception ex)
-        {
-            _lightlessMediator.Publish(new NotificationMessage(
-                "Failed to accept pair request",
-                ex.Message,
-                NotificationType.Error,
-                TimeSpan.FromSeconds(5)));
-        }
-        finally
-        {
-            _pendingPairRequestActions.Remove(request.HashedCid);
-        }
-    }
-
-    private void RejectPairRequest(string hashedCid, string playerName)
-    {
-        if (!_pairRequestService.RemoveRequest(hashedCid))
-        {
-            return;
-        }
-
-        _lightlessMediator.Publish(new NotificationMessage("Pair request declined", "Declined " + playerName + "'s pending pair request.",
-            NotificationType.Info,
-            TimeSpan.FromSeconds(3)));
     }
 
     private void DrawFilter(float availableWidth, float spacingX)

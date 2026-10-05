@@ -1,8 +1,9 @@
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Hosting;
 
 namespace LightlessSync.Services;
 
-public sealed class TextureProcessingQueue : IDisposable
+public sealed class TextureProcessingQueue : IHostedService, IDisposable
 {
     private readonly AssetProcessingQueue _queue;
     private readonly OptimizationQueueThresholdService _optimizationQueueThresholdService;
@@ -23,6 +24,12 @@ public sealed class TextureProcessingQueue : IDisposable
 
     public AssetProcessingQueueMetrics GetMetrics()
         => _queue.GetMetrics();
+
+    public Task StartAsync(CancellationToken cancellationToken)
+        => Task.CompletedTask;
+
+    public Task StopAsync(CancellationToken cancellationToken)
+        => _queue.ShutdownAsync();
 
     public void Dispose()
     {

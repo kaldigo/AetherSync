@@ -22,12 +22,10 @@ internal sealed class PairOwnedObjectSyncCoordinator(IReadOnlyDictionary<ObjectK
         }
     }
 
-    public async Task RetireAsync(string reason, bool restoreExternalState, CancellationToken cancellationToken)
+    public Task RetireAsync(string reason, bool restoreExternalState, CancellationToken cancellationToken)
     {
-        foreach (var handler in handlers.Values)
-        {
-            await handler.RetireAsync(reason, restoreExternalState, cancellationToken).ConfigureAwait(false);
-        }
+        return Task.WhenAll(handlers.Values.Select(handler =>
+            handler.RetireAsync(reason, restoreExternalState, cancellationToken)));
     }
 
     public void Reset()

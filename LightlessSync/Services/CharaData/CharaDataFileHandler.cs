@@ -23,7 +23,6 @@ internal sealed class CharaDataFileHandler
 {
     private const int McdfCopyBufferSize = 81920;
 
-    private readonly DalamudUtilService _dalamudUtilService;
     private readonly FileCacheManager _fileCacheManager;
     private readonly FileDownloadManager _fileDownloadManager;
     private readonly FileUploadManager _fileUploadManager;
@@ -36,14 +35,13 @@ internal sealed class CharaDataFileHandler
     private readonly NotificationService _notificationService;
 
     public CharaDataFileHandler(ILogger<CharaDataFileHandler> logger, FileDownloadManager fileDownloadManager, FileUploadManager fileUploadManager, FileCacheManager fileCacheManager,
-        DalamudUtilService dalamudUtilService, GposeActorService gposeActors, GameObjectHandlerFactory gameObjectHandlerFactory,
+        GposeActorService gposeActors, GameObjectHandlerFactory gameObjectHandlerFactory,
         PlayerDataFactory playerDataFactory, CharacterSyncAlgebra syncAlgebra, NotificationService notificationService)
     {
         _fileDownloadManager = fileDownloadManager;
         _logger = logger;
         _fileUploadManager = fileUploadManager;
         _fileCacheManager = fileCacheManager;
-        _dalamudUtilService = dalamudUtilService;
         _gposeActors = gposeActors;
         _gameObjectHandlerFactory = gameObjectHandlerFactory;
         _playerDataFactory = playerDataFactory;
@@ -89,13 +87,7 @@ internal sealed class CharaDataFileHandler
 
     public async Task<CharacterData?> CreatePlayerData()
     {
-        var chara = await _dalamudUtilService.GetPlayerCharacterAsync().ConfigureAwait(false);
-        if (chara == null)
-            return null;
-
-        var actor = _dalamudUtilService.IsInGpose
-            ? await _gposeActors.FindGposeMirrorAsync(chara.Name.TextValue).ConfigureAwait(false)
-            : await _gposeActors.FindActorAsync(chara.Address).ConfigureAwait(false);
+        var actor = await _gposeActors.GetLocalActorAsync().ConfigureAwait(false);
         if (actor == null)
             return null;
 
@@ -304,7 +296,7 @@ internal sealed class CharaDataFileHandler
 
             int fileIndex = 0;
             long totalBytesWritten = 0;
-            long totalBytesToWrite = output.CharaFileData.Files.Sum(f => f.Length);
+            long totalBytesToWrite = output.CharaFileData.Files.Sum(f => (long)f.Length);
             var fileWriteStopwatch = System.Diagnostics.Stopwatch.StartNew();
             const long updateIntervalMs = 1000;
 

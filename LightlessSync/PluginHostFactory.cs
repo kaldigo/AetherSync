@@ -126,6 +126,7 @@ internal static class PluginHostFactory
         services.AddSingleton<LightlessMediator>();
         services.AddSingleton<IPlatformPaths>(_ => new PlatformPaths(Dalamud.Utility.Util.IsWine()));
         services.AddSingleton<IUnixCommandRunner, UnixCommandRunner>();
+        services.AddSingleton<CacheFolderValidator>();
         services.AddSingleton<IPlatformFileSystem, PlatformFileSystem>();
         services.AddSingleton<FileCacheMutationService>();
         services.AddSingleton<FileCacheHashService>();
@@ -180,6 +181,7 @@ internal static class PluginHostFactory
         services.AddSingleton<TextureProcessingQueue>();
         services.AddSingleton<ModelProcessingQueue>();
         services.AddSingleton<TextureCompressionService>();
+        services.AddSingleton<TextureProcessingMemory>();
         services.AddSingleton<Xubc7TextureDecodePipeline>();
         services.AddSingleton<TextureDerivedCacheService>();
         services.AddSingleton<TextureDownscaleService>();
@@ -552,6 +554,10 @@ internal static class PluginHostFactory
 #endif
         // begin cache loading before synchronous hook initialization
         services.AddHostedService(sp => sp.GetRequiredService<FileCacheManager>());
+        services.AddHostedService(sp => sp.GetRequiredService<TextureProcessingQueue>());
+        services.AddHostedService(sp => sp.GetRequiredService<ModelProcessingQueue>());
+        services.AddHostedService(sp => sp.GetRequiredService<FileDownloadManager>());
+        services.AddHostedService(sp => sp.GetRequiredService<PairOptimizationService>());
         services.AddHostedService(sp => sp.GetRequiredService<ConfigurationSaveService>());
         // Stable actor visibility includes draw-link eligibility, so establish that
         // requirement before the actor snapshot owner begins publishing observations.

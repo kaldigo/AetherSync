@@ -49,7 +49,18 @@ internal sealed class PreparedPapHavok
             return Task.FromResult<(PreparedPapHavok?, AnimationRejection?)>((null,
                 new(AnimationRejectionKind.LimitExceeded, "Havok payload exceeds the validation byte budget")));
 
-        byte[] owned = source.ToArray();
+        return CreateOwnedAsync(source.ToArray(), cancellationToken, maximumBindingIndex);
+    }
+
+    internal static Task<(PreparedPapHavok? Payload, AnimationRejection? Rejection)> CreateOwnedAsync(
+        byte[] owned, CancellationToken cancellationToken, int maximumBindingIndex = -1)
+    {
+        if (cancellationToken.IsCancellationRequested)
+            return Task.FromCanceled<(PreparedPapHavok?, AnimationRejection?)>(cancellationToken);
+
+        if (owned.Length > AnimationGuardPolicy.MaximumPapBytes)
+            return Task.FromResult<(PreparedPapHavok?, AnimationRejection?)>((null,
+                new(AnimationRejectionKind.LimitExceeded, "Havok payload exceeds the validation byte budget")));
 
         return Task.Run<(PreparedPapHavok?, AnimationRejection?)>(() =>
         {

@@ -73,16 +73,23 @@ internal static class Xubc7NativeModule
     }
 
     public static unsafe bool TryTranscodeKtx2ToBc7(
-        byte[] ktx2,
+        ReadOnlySpan<byte> ktx2,
+        out Xubc7Bc7Buffer? buffer,
+        out string? failureReason)
+        => TryTranscodeKtx2ToBc7(ktx2, 0, out buffer, out failureReason);
+
+    public static unsafe bool TryTranscodeKtx2ToBc7(
+        ReadOnlySpan<byte> ktx2,
+        int firstMip,
         out Xubc7Bc7Buffer? buffer,
         out string? failureReason)
     {
         buffer = null;
         failureReason = null;
 
-        if (ktx2.Length == 0)
+        if (ktx2.Length == 0 || firstMip is < 0 or >= MaxTexMipLevels)
         {
-            failureReason = "XUBC7 KTX2 payload is empty.";
+            failureReason = "Invalid XUBC7 input or mip range.";
             return false;
         }
 
@@ -104,6 +111,7 @@ internal static class Xubc7NativeModule
                 result = nativeBindings.TranscodeKtx2ToBc7(
                     ktx2Data,
                     (UIntPtr)ktx2.Length,
+                    (uint)firstMip,
                     DefaultBc7TranscodeFlags,
                     out outputData,
                     out outputSize,
@@ -191,7 +199,7 @@ internal static class Xubc7NativeModule
             var getVersion = Marshal.GetDelegateForFunctionPointer<LightlessXubc7GetVersionDelegate>(
                 NativeLibrary.GetExport(libraryHandle, "LightlessXubc7_GetVersion"));
             var transcodeKtx2ToBc7 = Marshal.GetDelegateForFunctionPointer<LightlessXubc7TranscodeKtx2ToBc7Delegate>(
-                NativeLibrary.GetExport(libraryHandle, "LightlessXubc7_TranscodeKtx2ToBc7"));
+                NativeLibrary.GetExport(libraryHandle, "LightlessXubc7_TranscodeKtx2MipRangeToBc7"));
             var freeBuffer = Marshal.GetDelegateForFunctionPointer<LightlessXubc7FreeBufferDelegate>(
                 NativeLibrary.GetExport(libraryHandle, "LightlessXubc7_FreeBuffer"));
             var getLastError = Marshal.GetDelegateForFunctionPointer<LightlessXubc7GetLastErrorDelegate>(
@@ -339,6 +347,7 @@ internal static class Xubc7NativeModule
     internal unsafe delegate int LightlessXubc7TranscodeKtx2ToBc7Delegate(
         byte* ktx2Data,
         UIntPtr ktx2Size,
+        uint firstMip,
         uint flags,
         out nint outputData,
         out UIntPtr outputSize,

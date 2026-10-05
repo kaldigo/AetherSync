@@ -9,6 +9,14 @@ using System.Collections.Concurrent;
 
 namespace LightlessSync.FileCache;
 
+public enum CacheScanState
+{
+    Idle,
+    WaitingForInitialization,
+    Paused,
+    Running,
+}
+
 public sealed partial class CacheMonitor : DisposableMediatorSubscriberBase, IHostedService
 {
     private const int PenumbraReconciliationWorkerCount = 2;
@@ -89,6 +97,23 @@ public sealed partial class CacheMonitor : DisposableMediatorSubscriberBase, IHo
         Mediator.Subscribe<PenumbraDirectoryChangedMessage>(this, message => HandlePenumbraDirectoryChanged(message.ModDirectory));
     }
 
+    public bool HasPendingScan => ScanState != CacheScanState.Idle;
+
+    public CacheScanState ScanState
+    {
+        get
+        {
+            lock (_scanLock)
+            {
+                if (!_scanWorkerRunning && !_reconciliationRequests.HasPending)
+                    return CacheScanState.Idle;
+                if (!_fileCacheManager.IsInitialized)
+                    return CacheScanState.WaitingForInitialization;
+                return HasActiveScanHalt() ? CacheScanState.Paused : CacheScanState.Running;
+            }
+        }
+    }
+
     public long CurrentFileProgress => Interlocked.Read(ref _currentFileProgress);
     public long FileCacheDriveFree => _cacheSizeTracker.FileCacheDriveFree;
     public long FileCacheSize => _cacheSizeTracker.FileCacheSize;
@@ -124,6 +149,42 @@ public sealed partial class CacheMonitor : DisposableMediatorSubscriberBase, IHo
 
     public void InvokeScan()
         => RequestReconciliation(ReconciliationTarget.All, ReconciliationReason.Manual);
+
+    public bool TryChangeCacheFolder(string folder, out string? error)
+    {
+        error = "Wait for the current file scan to finish before changing the cache folder.";
+        if (!_monitoringLock.TryEnter()) return false;
+        try
+        {
+            lock (_watcherLock)
+            lock (_scanLock)
+            {
+                if (_disposeState != 0 || _scanWorkerRunning || _reconciliationRequests.HasPending)
+                    return false;
+                if (LightlessWatcher is not null && Directory.Exists(_lightlessWatcherPath))
+                {
+                    error = "Stop monitoring before changing the cache folder.";
+                    return false;
+                }
+                if (!Directory.Exists(folder))
+                {
+                    error = "The selected folder is no longer available. Choose another folder.";
+                    return false;
+                }
+
+                StopMonitoring();
+                _configService.Current.CacheFolder = folder;
+                _configService.Current.InitialScanComplete = false;
+                _configService.Save();
+                error = null;
+                return true;
+            }
+        }
+        finally
+        {
+            _monitoringLock.Exit();
+        }
+    }
 
     public void RecalculateFileCacheSize(CancellationToken token)
         => _cacheSizeTracker.RecalculateFileCacheSize(token);
@@ -224,23 +285,26 @@ public sealed partial class CacheMonitor : DisposableMediatorSubscriberBase, IHo
 
     private void StartWatchersIfReady(string? penumbraPath = null)
     {
-        if (!_fileCacheManager.IsInitialized || !_configService.Current.HasValidSetup())
+        lock (_monitoringLock)
         {
-            return;
-        }
+            if (_disposeState != 0 || !_fileCacheManager.IsInitialized || !_configService.Current.HasValidStorage())
+            {
+                return;
+            }
 
-        StartLightlessWatcher(_configService.Current.CacheFolder);
-        var resolvedPenumbraPath = penumbraPath ?? _ipcManager.Penumbra.ModDirectory;
-        if (_ipcManager.Penumbra.APIAvailable && !string.IsNullOrEmpty(resolvedPenumbraPath))
-        {
-            StartPenumbraWatcher(resolvedPenumbraPath);
-            RequestStartupAudit();
-            return;
-        }
+            StartLightlessWatcher(_configService.Current.CacheFolder);
+            var resolvedPenumbraPath = penumbraPath ?? _ipcManager.Penumbra.ModDirectory;
+            if (_ipcManager.Penumbra.APIAvailable && !string.IsNullOrEmpty(resolvedPenumbraPath))
+            {
+                StartPenumbraWatcher(resolvedPenumbraPath);
+                RequestStartupAudit();
+                return;
+            }
 
-        if (penumbraPath is not null || PenumbraWatcher is not null)
-        {
-            StartPenumbraWatcher(null);
+            if (penumbraPath is not null || PenumbraWatcher is not null)
+            {
+                StartPenumbraWatcher(null);
+            }
         }
     }
 

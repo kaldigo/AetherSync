@@ -28,7 +28,6 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
     private readonly string _currentGameDataVersion;
     private readonly Lock _mutationLock = new();
     private readonly Lock _snapshotLock = new();
-    private readonly SemaphoreSlim _checkpointSemaphore = new(1, 1);
     private readonly Timer _checkpointTimer;
     private readonly ConcurrentDictionary<string, CachedPapMetadataCacheEntry> _papMetadata = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, CachedSkeletonCapabilityCacheEntry> _skeletonCapabilities = new(StringComparer.OrdinalIgnoreCase);
@@ -90,7 +89,7 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
         {
             _papMetadata[normalizedHash] = clonedEntry;
             if (persistMutation)
-                _mutationService.AppendUpsertPapMetadata(normalizedHash, clonedEntry.Copy());
+                _mutationService.AppendUpsertPapMetadata(normalizedHash, clonedEntry);
 
             MarkMutationPersisted();
         }
@@ -171,7 +170,7 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
         {
             _skeletonCapabilities[normalizedIdentity] = clonedEntry;
             if (persistMutation)
-                _mutationService.AppendUpsertSkeletonCapability(normalizedIdentity, CloneSkeletonCapabilityEntry(clonedEntry), _currentGameDataVersion);
+                _mutationService.AppendUpsertSkeletonCapability(normalizedIdentity, clonedEntry, _currentGameDataVersion);
 
             MarkMutationPersisted();
         }
@@ -195,25 +194,40 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
-        LoadSnapshotAndReplayMutations();
-        _checkpointTimer.Change(CheckpointIntervalMs, CheckpointIntervalMs);
+        lock (_snapshotLock)
+        {
+            if (_disposed)
+                return Task.CompletedTask;
+
+            LoadSnapshotAndReplayMutations();
+            _checkpointTimer.Change(CheckpointIntervalMs, CheckpointIntervalMs);
+        }
         return Task.CompletedTask;
     }
 
-    public async Task StopAsync(CancellationToken cancellationToken)
+    public Task StopAsync(CancellationToken cancellationToken)
     {
-        _checkpointTimer.Change(Timeout.Infinite, Timeout.Infinite);
-        await TryCheckpointAsync(cancellationToken, force: true).ConfigureAwait(false);
+        lock (_snapshotLock)
+        {
+            if (_disposed)
+                return Task.CompletedTask;
+
+            _checkpointTimer.Change(Timeout.Infinite, Timeout.Infinite);
+            TryCheckpoint(cancellationToken, force: true);
+        }
+        return Task.CompletedTask;
     }
 
     public void Dispose()
     {
-        if (_disposed)
-            return;
+        lock (_snapshotLock)
+        {
+            if (_disposed)
+                return;
 
-        _disposed = true;
-        _checkpointTimer.Dispose();
-        _checkpointSemaphore.Dispose();
+            _disposed = true;
+            _checkpointTimer.Dispose();
+        }
     }
 
     private void LoadSnapshotAndReplayMutations()
@@ -227,7 +241,7 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
             foreach (var (hash, entry) in loadedSnapshot.PapMetadata)
             {
                 var normalizedHash = AnimationCacheUtility.NormalizeCacheKey(hash);
-                if (string.IsNullOrWhiteSpace(normalizedHash) || entry.Revision != CachedPapMetadataCacheEntry.CurrentRevision)
+                if (string.IsNullOrWhiteSpace(normalizedHash) || entry is null || entry.Revision != CachedPapMetadataCacheEntry.CurrentRevision)
                     continue;
 
                 _papMetadata[normalizedHash] = NormalizePapMetadataEntry(entry);
@@ -236,7 +250,7 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
             foreach (var (identity, entry) in loadedSnapshot.SkeletonCapabilities)
             {
                 var normalizedIdentity = AnimationCacheUtility.NormalizeCacheKey(identity);
-                if (string.IsNullOrWhiteSpace(normalizedIdentity))
+                if (string.IsNullOrWhiteSpace(normalizedIdentity) || entry is null)
                     continue;
 
                 if (ignorePersistedVanillaSkeletons && AnimationSkeletonUtility.IsVanillaSkeletonIdentity(normalizedIdentity))
@@ -346,7 +360,17 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
 
     private void CheckpointTimerCallback(object? state)
     {
-        _ = TryCheckpointAsync(CancellationToken.None, force: false);
+        if (!_snapshotLock.TryEnter())
+            return;
+
+        try
+        {
+            TryCheckpoint(CancellationToken.None, force: false);
+        }
+        finally
+        {
+            _snapshotLock.Exit();
+        }
     }
 
     private void MarkMutationPersisted()
@@ -374,33 +398,29 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
         }
     }
 
-    private async Task TryCheckpointAsync(CancellationToken cancellationToken, bool force)
+    private void TryCheckpoint(CancellationToken cancellationToken, bool force)
     {
-        if (!_checkpointDirty && !force)
-            return;
-
-        if (!force)
+        lock (_snapshotLock)
         {
-            var now = DateTime.UtcNow;
-            var mutationCount = Interlocked.Read(ref _mutationCountSinceCheckpoint);
-            var enoughMutations = mutationCount >= CheckpointMutationThreshold;
-            var staleCheckpoint = (now - _lastCheckpointUtc) >= CheckpointStaleness;
-            var canAttempt = (now - _lastCheckpointAttemptUtc) >= CheckpointAttemptInterval;
-            if (!canAttempt || (!enoughMutations && !staleCheckpoint))
-                return;
-        }
-
-        _lastCheckpointAttemptUtc = DateTime.UtcNow;
-        await _checkpointSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            if (!_checkpointDirty && !force)
+            if (_disposed || (!_checkpointDirty && !force))
                 return;
 
-            var (snapshot, snapshotMutationVersion) = CaptureCheckpoint();
-
-            lock (_snapshotLock)
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!force)
             {
+                var now = DateTime.UtcNow;
+                var mutationCount = Interlocked.Read(ref _mutationCountSinceCheckpoint);
+                var enoughMutations = mutationCount >= CheckpointMutationThreshold;
+                var staleCheckpoint = (now - _lastCheckpointUtc) >= CheckpointStaleness;
+                var canAttempt = (now - _lastCheckpointAttemptUtc) >= CheckpointAttemptInterval;
+                if (!canAttempt || (!enoughMutations && !staleCheckpoint))
+                    return;
+            }
+
+            _lastCheckpointAttemptUtc = DateTime.UtcNow;
+            try
+            {
+                var (snapshot, snapshotMutationVersion) = CaptureCheckpoint();
                 var directory = Path.GetDirectoryName(_snapshotPath);
                 if (!string.IsNullOrWhiteSpace(directory) && !Directory.Exists(directory))
                     Directory.CreateDirectory(directory);
@@ -424,17 +444,12 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
                     File.Copy(_snapshotPath, _snapshotBakPath, overwrite: true);
 
                 File.Move(tempPath, _snapshotPath, overwrite: true);
+                TryFinalizeCheckpoint(snapshotMutationVersion);
             }
-
-            TryFinalizeCheckpoint(snapshotMutationVersion);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to checkpoint animation runtime cache");
-        }
-        finally
-        {
-            _checkpointSemaphore.Release();
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to checkpoint animation runtime cache");
+            }
         }
     }
 

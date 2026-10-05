@@ -128,6 +128,8 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
                 {
                     targetExecution = context.ExecuteOnValidatedTarget(target =>
                     {
+                        context.CaptureRedrawBaseline(target,
+                            replaceModPaths ? PairChangeType.ModdedPaths : PairChangeType.Manipulation);
                         runtimeResult = realization.ReconcileOnFrameworkThread(
                             snapshot.Handle, context.ApplicationId, state);
                         return runtimeResult.Completed &&

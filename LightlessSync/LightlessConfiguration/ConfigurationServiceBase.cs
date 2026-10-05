@@ -99,8 +99,8 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
         List<FileInfo> existingBackups;
         try
         {
-            var configName = Path.GetFileNameWithoutExtension(ConfigurationName);
-            existingBackups = new DirectoryInfo(configBackupFolder).EnumerateFiles(configName + "*")
+            existingBackups = new DirectoryInfo(configBackupFolder)
+                .EnumerateFiles(ConfigurationSaveService.GetBackupSearchPattern(ConfigurationName))
                 .OrderByDescending(file => file.LastWriteTimeUtc)
                 .ToList();
         }

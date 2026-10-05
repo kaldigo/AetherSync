@@ -21,6 +21,9 @@ internal sealed class ApiConnectionSession
 {
     private readonly HubConnection _hub;
     private readonly CancellationTokenSource _lifetimeCts = new();
+    private readonly CancellationToken _lifetime;
+    private readonly Lock _endLock = new();
+    private Task? _endTask;
 
     internal ApiConnectionSession(
         HubConnection hub,
@@ -31,6 +34,7 @@ internal sealed class ApiConnectionSession
         ServiceRoute route)
     {
         _hub = hub;
+        _lifetime = _lifetimeCts.Token;
         ServiceUri = serviceUri;
         Connection = connection;
         Server = server;
@@ -43,7 +47,15 @@ internal sealed class ApiConnectionSession
     internal ServerStorage Server { get; }
     internal JwtIdentifier Identifier { get; }
     internal ServiceRoute Route { get; }
-    public CancellationToken Lifetime => _lifetimeCts.Token;
+    public CancellationToken Lifetime => _lifetime;
+
+    internal async Task SendAsync(string methodName, object?[] args, CancellationToken cancellationToken)
+    {
+        using var invocationCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, Lifetime);
+        await _hub.SendCoreAsync(methodName, args, invocationCts.Token)
+            .WaitAndObserveAsync(invocationCts.Token)
+            .ConfigureAwait(false);
+    }
 
     internal async Task InvokeAsync(string methodName, object?[] args, CancellationToken cancellationToken)
     {
@@ -61,5 +73,25 @@ internal sealed class ApiConnectionSession
             .ConfigureAwait(false);
     }
 
-    internal void End() => _lifetimeCts.Cancel();
+    /// <summary> ends the session immediately and completes after its cancellation callbacks finish </summary>
+    /// <returns> callback completion to await outside connection locks </returns>
+    internal Task End()
+    {
+        lock (_endLock)
+        {
+            return _endTask ??= EndAsync();
+        }
+    }
+
+    private async Task EndAsync()
+    {
+        try
+        {
+            await _lifetimeCts.CancelAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _lifetimeCts.Dispose();
+        }
+    }
 }

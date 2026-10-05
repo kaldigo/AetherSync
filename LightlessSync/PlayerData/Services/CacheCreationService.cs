@@ -74,7 +74,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase, I
         Mediator.Subscribe<ZoneSwitchEndMessage>(this, _ => HandleZoneSwitchEnd());
         Mediator.Subscribe<HaltCharaDataCreation>(this, message => HandleHaltCharaDataCreation(message.Resume));
         Mediator.Subscribe<PairOutboundStateSeedRequestedMessage>(this, HandlePairOutboundStateSeedRequested);
-        Mediator.Subscribe<TrackedModStateChangedMessage>(this, message => HandleTrackedModStateChanged(message.ObjectKind));
+        Mediator.Subscribe<TrackedModStateChangedMessage>(this, HandleTrackedModStateChanged);
         integrationRegistry.SubscribeLocalCapture(
             new LocalChangeSubscriptionContext(this, HandleCaptureSlotInvalidated));
 
@@ -115,15 +115,14 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase, I
         RequestFullCapture(PairTrackedObjectKinds.All, message.Reason, message.Delay);
     }
 
-    private void HandleTrackedModStateChanged(ObjectKind objectKind)
+    private void HandleTrackedModStateChanged(TrackedModStateChangedMessage message)
     {
         if (_isZoning)
         {
             return;
         }
 
-        Logger.LogDebug("Observed transient mod mapping changed for {objectKind}; refreshing canonical state", objectKind);
-        RequestImmediateFullCapture(ObjectKindSet.From(objectKind), $"observed transient mod mapping {objectKind}");
+        RequestFullCapture(ObjectKindSet.From(message.ObjectKind), reason: null, TimeSpan.Zero, message);
     }
 
     private void HandleCaptureSlotInvalidated(LocalCaptureSlot _)
@@ -181,6 +180,10 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase, I
         catch (Exception exception)
         {
             Logger.LogWarning(exception, "Source update worker failed during cache creation shutdown");
+        }
+        finally
+        {
+            LogModRefreshRequests(_captureActorState.TakeModRefreshRequests(), "shutdown");
         }
     }
 
@@ -457,6 +460,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase, I
     {
         if (attempt.Kind == LocalCaptureActorAttemptKind.Full)
         {
+            LogModRefreshRequests(attempt.ModRefreshRequests, "capture");
             if (_isZoning || _haltCharaDataCreation)
             {
                 // Resume/zone-end will wake us up again when necessary
@@ -495,6 +499,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase, I
 
             CommitFullOutboundCapture(capture, attempt.FullCaptureKinds);
             _captureActorState.CompleteFull(attempt, true, DateTimeOffset.UtcNow);
+            Logger.LogDebug("Cache creation complete");
         }
         catch (Exception exception)
         {
@@ -510,18 +515,9 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase, I
                 "Error during cache creation processing; retaining the last good snapshot and retrying in {retryDelay}",
                 retryDelay);
         }
-        finally
-        {
-            Logger.LogDebug("Cache creation complete");
-        }
     }
 
     private void RequestImmediateFullCapture(IEnumerable<ObjectKind> objectKinds, string reason)
-    {
-        RequestFullCapture(objectKinds, reason, TimeSpan.Zero);
-    }
-
-    private void RequestImmediateFullCapture(ObjectKindSet objectKinds, string reason)
     {
         RequestFullCapture(objectKinds, reason, TimeSpan.Zero);
     }
@@ -531,7 +527,8 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase, I
         RequestFullCapture(ObjectKindSet.From(objectKinds), reason, delay);
     }
 
-    private void RequestFullCapture(ObjectKindSet refreshKinds, string reason, TimeSpan delay)
+    private void RequestFullCapture(ObjectKindSet refreshKinds, string? reason, TimeSpan delay,
+        TrackedModStateChangedMessage? modRefresh = null)
     {
         if (IsDisposed)
         {
@@ -543,12 +540,35 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase, I
             return;
         }
 
-        Logger.LogTrace("Queueing full capture for {reason} in {delay} ({objectKinds})", reason, delay,
-            string.Join(", ", refreshKinds));
+        if (reason is not null)
+        {
+            Logger.LogTrace("Queueing full capture for {reason} in {delay} ({objectKinds})", reason, delay,
+                string.Join(", ", refreshKinds));
+        }
         var dueAt = DateTimeOffset.UtcNow.Add(delay > TimeSpan.Zero ? delay : TimeSpan.Zero);
-        _captureActorState.InvalidateFull(refreshKinds, dueAt);
+        var firstRequest = _captureActorState.InvalidateFull(refreshKinds, dueAt, modRefresh?.Reason);
+        if (firstRequest && modRefresh is not null)
+        {
+            Logger.LogDebug("Queued observed mod refresh for {objectKind}: {reason}, {gamePath} => {filePath}",
+                modRefresh.ObjectKind, modRefresh.Reason, modRefresh.GamePath, modRefresh.FilePath);
+        }
 
         _captureWorker.Signal();
+    }
+
+    private void LogModRefreshRequests(LocalModRefreshRequests requests, string stage)
+    {
+        if (requests.IsEmpty || !Logger.IsEnabled(LogLevel.Debug))
+        {
+            return;
+        }
+
+        Logger.LogDebug(
+            "Observed mod refresh requests at {stage}: missing baseline={baselineCount} ({baselineKinds}), " +
+            "missing hash={hashCount} ({hashKinds}), mapping changed={mappingCount} ({mappingKinds})",
+            stage, requests.MissingBaselineCount, string.Join(", ", requests.MissingBaselineKinds),
+            requests.MissingHashCount, string.Join(", ", requests.MissingHashKinds),
+            requests.MappingChangedCount, string.Join(", ", requests.MappingChangedKinds));
     }
 
     private void PublishLocalOutboundStateCommitted(IReadOnlyCollection<ObjectKind> changedObjectKinds,

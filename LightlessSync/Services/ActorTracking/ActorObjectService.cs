@@ -353,8 +353,10 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
         return TryResolveDescriptorByAddressInternal(address, out descriptor);
     }
 
-    public async Task<(bool Success, ActorDescriptor Descriptor)> TryResolveDescriptorByAddressAsync(nint address)
+    public async Task<(bool Success, ActorDescriptor Descriptor)> TryResolveDescriptorByAddressAsync(nint address,
+        CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (address == nint.Zero)
         {
             return (false, default);
@@ -370,7 +372,7 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
         {
             var success = TryResolveDescriptorByAddressInternal(address, out var candidate);
             return (success, candidate);
-        }, (false, default)).ConfigureAwait(false);
+        }, (false, default), cancellationToken).ConfigureAwait(false);
     }
 
     public bool TryGetOwnedObject(LightlessObjectKind kind, out nint address)
@@ -430,8 +432,10 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
         return TryGetObjectRuntimeStateInternal(address, out state);
     }
 
-    public async Task<(bool Success, ObjectRuntimeState State)> TryGetObjectRuntimeStateAsync(nint address)
+    public async Task<(bool Success, ObjectRuntimeState State)> TryGetObjectRuntimeStateAsync(nint address,
+        CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (address == nint.Zero)
         {
             return (false, default);
@@ -447,7 +451,7 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
         {
             var success = TryGetObjectRuntimeStateInternal(address, out var candidate);
             return (success, candidate);
-        }, (false, default(ObjectRuntimeState))).ConfigureAwait(false);
+        }, (false, default(ObjectRuntimeState)), cancellationToken).ConfigureAwait(false);
     }
 
     public bool IsLocalOwnerEntity(uint ownerEntityId)
@@ -1698,8 +1702,10 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
         }, false);
     }
 
-    private Task<T> RunTrackingWorkOnFrameworkThread<T>(Func<T> action, T expiredResult)
+    private Task<T> RunTrackingWorkOnFrameworkThread<T>(Func<T> action, T expiredResult,
+        CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         long generation;
         lock (_trackingWorkLock)
         {
@@ -1708,11 +1714,19 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
             generation = _trackingGeneration;
         }
 
-        return _framework.RunOnFrameworkThread(() =>
+        T RunTrackingWork()
         {
+            cancellationToken.ThrowIfCancellationRequested();
             lock (_trackingWorkLock)
                 return !_trackingStopped && generation == _trackingGeneration ? action() : expiredResult;
-        });
+        }
+
+        if (_framework.IsInFrameworkUpdateThread)
+            return Task.FromResult(RunTrackingWork());
+
+        return cancellationToken.CanBeCanceled
+            ? _framework.RunOnTick(RunTrackingWork, cancellationToken: cancellationToken)
+            : _framework.RunOnFrameworkThread(RunTrackingWork);
     }
 
     private void ClearTrackingState(bool stop = false)

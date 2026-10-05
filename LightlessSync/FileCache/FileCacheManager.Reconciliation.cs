@@ -199,17 +199,20 @@ public sealed partial class FileCacheManager
                 error = exception;
             }
 
-            return IsInventoryFileMissing(path)
+            bool missing = IsInventoryFileMissing(path, out Exception? pathError);
+            error ??= pathError;
+            return missing
                 ? InventoryEntryCreation.Unchanged
                 : InventoryEntryCreation.Deferred;
         }
     }
 
-    private bool TryRemoveInventoryEntry(FileCacheEntity entry, bool requireMissingSource)
+    private bool TryRemoveInventoryEntry(FileCacheEntity entry, bool requireMissingSource, out Exception? error)
     {
+        error = null;
         lock (GetKeyStripe(_pathLocks, entry.PrefixedFilePath))
         {
-            if (requireMissingSource && !IsInventoryFileMissing(entry.ResolvedFilepath))
+            if (requireMissingSource && !IsInventoryFileMissing(entry.ResolvedFilepath, out error))
             {
                 return false;
             }
@@ -291,18 +294,19 @@ public sealed partial class FileCacheManager
         bool requireMissingSource = true,
         Exception? error = null)
     {
-        if (TryRemoveInventoryEntry(entry, requireMissingSource))
+        if (TryRemoveInventoryEntry(entry, requireMissingSource, out Exception? pathError))
         {
             removed++;
         }
         else
         {
-            failures.Add(new(entry.ResolvedFilepath, error));
+            failures.Add(new(entry.ResolvedFilepath, error ?? pathError));
         }
     }
 
-    private static bool IsInventoryFileMissing(string path)
+    private static bool IsInventoryFileMissing(string path, out Exception? error)
     {
+        error = null;
         try
         {
             _ = File.GetAttributes(path);
@@ -314,12 +318,13 @@ public sealed partial class FileCacheManager
         }
         catch (Exception exception) when (IsUnavailableInventoryFileException(exception))
         {
+            error = exception;
             return false;
         }
     }
 
     private static bool IsUnavailableInventoryFileException(Exception exception)
-        => exception is IOException or UnauthorizedAccessException;
+        => exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException;
 
     private enum InventoryEntryCreation
     {

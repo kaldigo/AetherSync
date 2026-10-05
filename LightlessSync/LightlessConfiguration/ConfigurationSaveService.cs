@@ -16,6 +16,9 @@ public class ConfigurationSaveService : IHostedService
     private Task? _saveTask;
     public const string BackupFolder = "config_backup";
 
+    internal static string GetBackupSearchPattern(string configurationName)
+        => Path.GetFileNameWithoutExtension(configurationName) + ".*" + Path.GetExtension(configurationName);
+
     public ConfigurationSaveService(ILogger<ConfigurationSaveService> logger, IEnumerable<IConfigService<ILightlessConfiguration>> configs)
     {
         foreach (var config in configs)
@@ -107,7 +110,7 @@ public class ConfigurationSaveService : IHostedService
                 File.Copy(config.ConfigurationPath, backupPath, overwrite: true);
                 File.SetLastWriteTimeUtc(backupPath, DateTime.UtcNow);
 
-                var existingConfigs = new DirectoryInfo(configBackupFolder).EnumerateFiles(configName + "*" + configExtension)
+                var existingConfigs = new DirectoryInfo(configBackupFolder).EnumerateFiles(GetBackupSearchPattern(config.ConfigurationName))
                     .OrderByDescending(c => c.LastWriteTime).ToList();
                 foreach (var oldBackup in existingConfigs.Skip(10))
                 {

@@ -23,6 +23,7 @@ namespace LightlessSync.FileCache
             {
                 result["scan"] = new Dictionary<string, object?>
                 {
+                    ["state"] = ScanState.ToString(),
                     ["isRunning"] = IsScanRunning,
                     ["fullScanRunning"] = _scanWorkerRunning,
                     ["watcherBatchesProcessing"] = Volatile.Read(ref _watcherProcessing),

@@ -88,6 +88,9 @@ public partial class ApiController
         await _lightlessHub!.SendAsync(nameof(TryPairWithContentId), otherCid).ConfigureAwait(false);
     }
 
+    internal Task TryPairWithContentId(ApiConnectionSession session, string otherCid, CancellationToken cancellationToken)
+        => session.InvokeAsync(nameof(TryPairWithContentId), [otherCid], cancellationToken);
+
     public async Task UpdateChatPresence(ChatPresenceUpdateDto presence)
     {
         if (!IsConnected || _lightlessHub is null) return;
@@ -676,10 +679,18 @@ public partial class ApiController
         return true;
     }
 
-    public async Task UpdateLocation(LocationDto locationDto, bool offline = false)
+    public Task UpdateLocation(LocationDto locationDto, bool offline = false)
     {
-        if (!IsConnected) return;
-        await _lightlessHub!.SendAsync(nameof(UpdateLocation), locationDto, offline).ConfigureAwait(false);
+        ApiConnectionSession? session = ConnectionSession;
+        return session is null ? Task.CompletedTask : UpdateLocation(session, locationDto, CancellationToken.None, offline);
+    }
+
+    internal async Task<bool> UpdateLocation(ApiConnectionSession session, LocationDto locationDto,
+        CancellationToken cancellationToken, bool offline = false)
+    {
+        if (!IsConnected || !IsCurrentConnectionSession(session)) return false;
+        await session.SendAsync(nameof(UpdateLocation), [locationDto, offline], cancellationToken).ConfigureAwait(false);
+        return !cancellationToken.IsCancellationRequested && IsCurrentConnectionSession(session);
     }
     public async Task<(List<LocationWithTimeDto>, List<SharingStatusDto>)> RequestAllLocationInfo()
     {

@@ -1,6 +1,7 @@
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Services;
+using LightlessSync.WebAPI.SignalR;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Services;
@@ -9,6 +10,7 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
 {
     private readonly DalamudUtilService _dalamudUtil;
     private readonly PairUiService _pairUiService;
+    private readonly BlacklistService _blacklistService;
     private readonly Lazy<WebAPI.ApiController> _apiController;
     private readonly Lock _syncRoot = new();
     private readonly List<PairRequestEntry> _requests = [];
@@ -21,12 +23,17 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
         LightlessMediator mediator,
         DalamudUtilService dalamudUtil,
         PairUiService pairUiService,
+        BlacklistService blacklistService,
         Lazy<WebAPI.ApiController> apiController)
         : base(logger, mediator)
     {
         _dalamudUtil = dalamudUtil;
         _pairUiService = pairUiService;
+        _blacklistService = blacklistService;
         _apiController = apiController;
+
+        Mediator.Subscribe<DisconnectedMessage>(this, _ => ClearRequests());
+        Mediator.Subscribe<ActiveServerChangedMessage>(this, _ => ClearRequests());
 
         Mediator.Subscribe<DelayedFrameworkUpdateMessage>(this, _ =>
         {
@@ -43,18 +50,20 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
         });
     }
 
-    public PairRequestDisplay RegisterIncomingRequest(string hashedCid, string messageTemplate)
+    public PairRequestDisplay? RegisterIncomingRequest(string hashedCid, string messageTemplate)
     {
-        if (string.IsNullOrWhiteSpace(hashedCid))
-        {
-            hashedCid = string.Empty;
-        }
+        ApiConnectionSession? session = _apiController.Value.ConnectionSession;
+        if (string.IsNullOrWhiteSpace(hashedCid) || session is null || session.Lifetime.IsCancellationRequested)
+            return null;
 
         messageTemplate ??= string.Empty;
 
-        PairRequestEntry entry = new(hashedCid, messageTemplate, DateTime.UtcNow);
+        PairRequestEntry entry = new(hashedCid, messageTemplate, DateTime.UtcNow, session);
         lock (_syncRoot)
         {
+            if (!ReferenceEquals(session, _apiController.Value.ConnectionSession) || session.Lifetime.IsCancellationRequested)
+                return null;
+
             CleanupExpiredUnsafe();
             var index = _requests.FindIndex(r => string.Equals(r.HashedCid, hashedCid, StringComparison.Ordinal));
 
@@ -128,11 +137,25 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
         }
     }
 
+    public bool RemoveRequest(PairRequestDisplay request)
+    {
+        lock (_syncRoot)
+        {
+            if (_requests.RemoveAll(entry => entry.Id == request.Id) == 0)
+                return false;
+
+            _displayNameCache.Remove(request.HashedCid);
+        }
+
+        Mediator.Publish(new PairRequestsUpdatedMessage());
+        return true;
+    }
+
     private PairRequestDisplay ToDisplay(PairRequestEntry entry)
     {
         var displayName = ResolveDisplayName(entry.HashedCid);
         var message = FormatMessage(entry.MessageTemplate, displayName);
-        return new PairRequestDisplay(entry.HashedCid, displayName, message, entry.ReceivedAt);
+        return new PairRequestDisplay(entry.HashedCid, displayName, message, entry.ReceivedAt) { Id = entry.Id };
     }
 
     private PairRequestDisplay ToDisplayOffThread(PairRequestEntry entry)
@@ -141,7 +164,7 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
         var displayName = ResolveDisplayNameOffThread(entry.HashedCid);
         var message = FormatMessage(entry.MessageTemplate, displayName);
 
-        return new PairRequestDisplay(entry.HashedCid, displayName, message, entry.ReceivedAt);
+        return new PairRequestDisplay(entry.HashedCid, displayName, message, entry.ReceivedAt) { Id = entry.Id };
     }
 
     private string ResolveDisplayNameOffThread(string hashedCid)
@@ -163,22 +186,11 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
 
         if (string.IsNullOrEmpty(immediateName))
         {
-            // Fall back to the current pairs snapshot if that didn't work
-            var snapshot = _pairUiService.GetSnapshot();
-            var pair = snapshot.PairsByUid.Values.FirstOrDefault(p => !string.IsNullOrEmpty(p.GetPlayerNameHash()) && string.Equals(p.Ident, hashedCid, StringComparison.Ordinal));
-            if (pair != null)
+            string pairName = ResolvePairDisplayName(hashedCid);
+            if (!string.IsNullOrEmpty(pairName))
             {
-                if (!string.IsNullOrWhiteSpace(pair.PlayerName))
-                {
-                    CacheDisplayName(hashedCid, pair.PlayerName);
-                    return pair.PlayerName;
-                }
-
-                if (!string.IsNullOrWhiteSpace(pair.UserData.AliasOrUID))
-                {
-                    CacheDisplayName(hashedCid, pair.UserData.AliasOrUID);
-                    return pair.UserData.AliasOrUID;
-                }
+                CacheDisplayName(hashedCid, pairName);
+                return pairName;
             }
         }
 
@@ -228,6 +240,11 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
                 : name;
         }
 
+        return ResolvePairDisplayName(hashedCid);
+    }
+
+    private string ResolvePairDisplayName(string hashedCid)
+    {
         var snapshot = _pairUiService.GetSnapshot();
         var pair = snapshot.PairsByUid.Values.FirstOrDefault(p => !string.IsNullOrEmpty(p.GetPlayerNameHash()) && string.Equals(p.Ident, hashedCid, StringComparison.Ordinal));
 
@@ -291,47 +308,134 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
         return removedAny;
     }
 
-    public void AcceptPairRequest(string hashedCid, string displayName)
+    public bool IsHandlingRequest(PairRequestDisplay request)
     {
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await _apiController.Value.TryPairWithContentId(hashedCid).ConfigureAwait(false);
-                RemoveRequest(hashedCid);
-
-                var displayText = string.IsNullOrEmpty(displayName) ? hashedCid : displayName;
-                Mediator.Publish(new NotificationMessage(
-                    "Pair request accepted",
-                    $"Sent a pair request back to {displayText}.",
-                    NotificationType.Info,
-                    TimeSpan.FromSeconds(3)));
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError(ex, "Failed to accept pair request for {HashedCid}", hashedCid);
-                Mediator.Publish(new NotificationMessage(
-                    "Failed to Accept Pair Request",
-                    ex.Message,
-                    NotificationType.Error,
-                    TimeSpan.FromSeconds(5)));
-            }
-        });
+        lock (_syncRoot)
+            return _requests.Any(entry => entry.Id == request.Id && entry.Handling);
     }
 
-    public void DeclinePairRequest(string hashedCid, string displayName)
+    private PairRequestEntry? BeginRequestAction(PairRequestDisplay request)
     {
-        RemoveRequest(hashedCid);
+        lock (_syncRoot)
+        {
+            CleanupExpiredUnsafe();
+            PairRequestEntry? entry = _requests.FirstOrDefault(candidate => candidate.Id == request.Id);
+            if (entry is null || entry.Handling || entry.Session.Lifetime.IsCancellationRequested
+                || !ReferenceEquals(entry.Session, _apiController.Value.ConnectionSession))
+                return null;
+
+            entry.Handling = true;
+            return entry;
+        }
+    }
+
+    public async Task AcceptPairRequestAsync(PairRequestDisplay request)
+    {
+        PairRequestEntry? entry = BeginRequestAction(request);
+        if (entry is null)
+            return;
+
+        try
+        {
+            await _apiController.Value.TryPairWithContentId(entry.Session, entry.HashedCid, CancellationToken.None)
+                .ConfigureAwait(false);
+            lock (_syncRoot)
+            {
+                if (entry.Session.Lifetime.IsCancellationRequested
+                    || !ReferenceEquals(entry.Session, _apiController.Value.ConnectionSession)
+                    || !_requests.Remove(entry))
+                    return;
+
+                _displayNameCache.Remove(entry.HashedCid);
+            }
+
+            Mediator.Publish(new PairRequestsUpdatedMessage());
+            string displayText = string.IsNullOrEmpty(request.DisplayName) ? entry.HashedCid : request.DisplayName;
+            Mediator.Publish(new NotificationMessage(
+                "Pair request accepted",
+                $"Sent a pair request back to {displayText}.",
+                NotificationType.Info,
+                TimeSpan.FromSeconds(3)));
+        }
+        catch (OperationCanceledException) when (entry.Session.Lifetime.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to accept pair request for {HashedCid}", entry.HashedCid);
+            Mediator.Publish(new NotificationMessage(
+                "Failed to Accept Pair Request",
+                ex.Message,
+                NotificationType.Error,
+                TimeSpan.FromSeconds(5)));
+        }
+        finally
+        {
+            lock (_syncRoot)
+                entry.Handling = false;
+        }
+    }
+
+    public async Task BlacklistPairRequestAsync(PairRequestDisplay request)
+    {
+        PairRequestEntry? entry = BeginRequestAction(request);
+        if (entry is null)
+            return;
+
+        try
+        {
+            if (await _blacklistService.TryBlockCIDAsync(entry.Session, entry.HashedCid).ConfigureAwait(false))
+            {
+                RemoveRequest(request);
+            }
+            else if (!entry.Session.Lifetime.IsCancellationRequested
+                && ReferenceEquals(entry.Session, _apiController.Value.ConnectionSession))
+            {
+                Mediator.Publish(new NotificationMessage("Could not blacklist user",
+                    "The request was not declined. Check your connection and try again.", NotificationType.Error,
+                    TimeSpan.FromSeconds(5)));
+            }
+        }
+        finally
+        {
+            lock (_syncRoot)
+                entry.Handling = false;
+        }
+    }
+
+    public void DeclinePairRequest(PairRequestDisplay request)
+    {
+        if (!RemoveRequest(request))
+            return;
+
+        string displayName = string.IsNullOrEmpty(request.DisplayName) ? request.HashedCid : request.DisplayName;
         Mediator.Publish(new NotificationMessage("Pair request declined",
             "Declined " + displayName + "'s pending pair request.",
             NotificationType.Info,
             TimeSpan.FromSeconds(3)));
-        Logger.LogDebug("Declined pair request from {HashedCid}", hashedCid);
+        Logger.LogDebug("Declined pair request from {HashedCid}", request.HashedCid);
     }
 
-    private record struct PairRequestEntry(string HashedCid, string MessageTemplate, DateTime ReceivedAt);
+    private void ClearRequests()
+    {
+        lock (_syncRoot)
+        {
+            _requests.Clear();
+            _displayNameCache.Clear();
+        }
+        Mediator.Publish(new PairRequestsUpdatedMessage());
+    }
 
-    public readonly record struct PairRequestDisplay(string HashedCid, string DisplayName, string Message, DateTime ReceivedAt);
+    private sealed record PairRequestEntry(string HashedCid, string MessageTemplate, DateTime ReceivedAt, ApiConnectionSession Session)
+    {
+        public Guid Id { get; } = Guid.NewGuid();
+        public bool Handling { get; set; }
+    }
+
+    public readonly record struct PairRequestDisplay(string HashedCid, string DisplayName, string Message, DateTime ReceivedAt)
+    {
+        internal Guid Id { get; init; }
+    }
 
     private bool TryGetCachedDisplayName(string hashedCid, out string displayName)
     {

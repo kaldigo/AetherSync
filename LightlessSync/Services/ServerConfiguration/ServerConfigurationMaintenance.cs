@@ -80,6 +80,12 @@ internal static class ServerConfigurationMaintenance
     internal static bool TryNormalizeServiceUri(string? value, out string normalizedUri)
     {
         normalizedUri = string.Empty;
+        if (string.Equals(value, ApiController.MainServiceUri, StringComparison.Ordinal))
+        {
+            normalizedUri = ApiController.MainServiceUri;
+            return true;
+        }
+
         if (string.IsNullOrWhiteSpace(value))
             return false;
 

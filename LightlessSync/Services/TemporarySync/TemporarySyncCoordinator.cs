@@ -1,6 +1,7 @@
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto.User;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Utils;
 using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.SignalR;
 using LightlessSync.WebAPI.SignalR.Utils;
@@ -86,24 +87,16 @@ internal sealed class TemporarySyncCoordinator : MediatorSubscriberBase, IHosted
 
         var hostCts = _hostCts;
         _hostCts = null;
-        if (hostCts is not null)
-            await hostCts.CancelAsync().ConfigureAwait(false);
-
         var workerTask = _workerTask;
         _workerTask = null;
-        if (workerTask is not null)
+        try
         {
-            try
-            {
-                await workerTask.WaitAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (
-                cancellationToken.IsCancellationRequested || hostCts?.IsCancellationRequested == true)
-            {
-            }
+            await ShutdownSequence.CancelAndDrainAsync(hostCts, workerTask).ConfigureAwait(false);
         }
-
-        hostCts?.Dispose();
+        finally
+        {
+            hostCts?.Dispose();
+        }
     }
 
     private abstract record Command;

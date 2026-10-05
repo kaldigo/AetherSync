@@ -30,9 +30,14 @@ internal static class AnimationTargetUtility
         if (customize == null)
             return false;
 
-        var race = (Race)(customize[nameof(CustomizeIndex.Race)]?["Value"]?.ToObject<byte>() ?? 0);
-        var clan = (SubRace)(customize[nameof(CustomizeIndex.Clan)]?["Value"]?.ToObject<byte>() ?? 0);
-        var gender = (Gender)((customize[nameof(CustomizeIndex.Gender)]?["Value"]?.ToObject<byte>() ?? 0) + 1);
+        if (!TryReadCustomizeValue(customize, nameof(CustomizeIndex.Race), (byte)0, out byte raceValue)
+            || !TryReadCustomizeValue(customize, nameof(CustomizeIndex.Clan), (byte)0, out byte clanValue)
+            || !TryReadCustomizeValue(customize, nameof(CustomizeIndex.Gender), (byte)0, out byte genderValue))
+            return false;
+
+        var race = (Race)raceValue;
+        var clan = (SubRace)clanValue;
+        var gender = (Gender)(genderValue + 1);
 
         var modelRace = ToModelRace(race, clan);
         if (modelRace == ModelRace.Unknown || gender == Gender.Unknown)
@@ -59,8 +64,8 @@ internal static class AnimationTargetUtility
         if (customize == null)
             return false;
 
-        var faceValue = customize[nameof(CustomizeIndex.Face)]?["Value"]?.ToObject<int>() ?? -1;
-        if (faceValue <= 0)
+        if (!TryReadCustomizeValue(customize, nameof(CustomizeIndex.Face), -1, out int faceValue)
+            || faceValue <= 0)
             return false;
 
         if (!TryResolveHumanFaceSkeletonSetId(familyCode, faceValue, out var faceSkeletonSetId))
@@ -190,6 +195,31 @@ internal static class AnimationTargetUtility
             },
         };
 
+    private static bool TryReadCustomizeValue<T>(JObject customize, string name, T defaultValue, out T value)
+        where T : struct
+    {
+        value = defaultValue;
+        JToken? field = customize[name];
+        if (field is null)
+            return true;
+        if (field is not JObject entry)
+            return false;
+        JToken? token = entry["Value"];
+        if (token is null)
+            return true;
+
+        try
+        {
+            value = token.ToObject<T>();
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidCastException or FormatException
+            or OverflowException or Newtonsoft.Json.JsonException)
+        {
+            return false;
+        }
+    }
+
     private static bool TryParseGlamourerState(string? glamourerStateBase64, out JObject root)
     {
         root = null!;
@@ -214,7 +244,7 @@ internal static class AnimationTargetUtility
                 using var zip = new GZipStream(compressed, CompressionMode.Decompress);
                 using var result = new MemoryStream();
                 zip.CopyTo(result);
-                json = Encoding.UTF8.GetString(result.ToArray());
+                json = Encoding.UTF8.GetString(result.GetBuffer().AsSpan(0, (int)result.Length));
             }
 
             root = JObject.Parse(json);

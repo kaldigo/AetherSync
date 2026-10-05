@@ -292,8 +292,7 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
             ImGui.TextUnformatted("Texture Optimization");
             ImGui.TableNextColumn();
             DrawEnabledDisabledText(_ctx.PlayerPerformanceConfigService.Current.EnableUncompressedTextureCompression ||
-                                    _ctx.PlayerPerformanceConfigService.Current.EnableIndexTextureDownscale ||
-                                    _ctx.PlayerPerformanceConfigService.Current.EnableNonIndexTextureMipTrim);
+                                    _ctx.PlayerPerformanceConfigService.Current.EnableTextureDownscale);
 
             ImGui.TableNextRow();
             ImGui.TableNextColumn();
@@ -482,12 +481,14 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
             }
         }
 
-        if (_diagDownloadServersTask != null && _diagDownloadServersTask.IsCompleted && !_diagDownloadServersTask.IsCompletedSuccessfully)
+        if (_diagDownloadServersTask is { IsCompleted: true } completedServerList
+            && (!completedServerList.IsCompletedSuccessfully || completedServerList.Result is null))
         {
             UiSharedService.ColorTextWrapped("Failed to get download servers. Check /xllog for details.", ImGuiColors.DalamudRed);
         }
 
-        if (_diagDownloadServersTask != null && _diagDownloadServersTask.IsCompleted && _diagDownloadServersTask.IsCompletedSuccessfully)
+        if (_diagDownloadServersTask is { IsCompletedSuccessfully: true } serverListTask
+            && serverListTask.Result is { } servers)
         {
             if (_diagSpeedTestTask == null || _diagSpeedTestTask.IsCompleted)
             {
@@ -495,7 +496,7 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
                 if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.ArrowRight, "Start Speed Test##diag"))
                 {
                     _diagSpeedTestCts = _diagSpeedTestCts.CancelRecreate();
-                    _workTracker.TryRun(token => RunSpeedTest(_diagDownloadServersTask.Result!, token),
+                    _workTracker.TryRun(token => RunSpeedTest(servers, token),
                         _diagSpeedTestCts.Token, out _diagSpeedTestTask);
                 }
             }
@@ -510,7 +511,7 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
                 }
             }
 
-            if (_diagSpeedTestTask != null && _diagSpeedTestTask.IsCompleted)
+            if (_diagSpeedTestTask is { IsCompletedSuccessfully: true })
             {
                 if (_diagSpeedTestTask.Result != null && _diagSpeedTestTask.Result.Count != 0)
                 {
@@ -524,6 +525,10 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
                     UiSharedService.ColorTextWrapped("Speed test completed with no results.", UIColors.Get("LightlessYellow"));
                 }
             }
+            else if (_diagSpeedTestTask is { IsCanceled: true })
+                UiSharedService.ColorTextWrapped("Speed test canceled.", ImGuiColors.DalamudYellow);
+            else if (_diagSpeedTestTask is { IsFaulted: true })
+                UiSharedService.ColorTextWrapped($"Speed test failed: {_diagSpeedTestTask.Exception!.GetBaseException().Message}", ImGuiColors.DalamudRed);
         }
     }
 
@@ -555,7 +560,7 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
 
         if (_diagnosticsReportTask != null && _diagnosticsReportTask.IsCompleted)
         {
-            _diagnosticsReportResult ??= _diagnosticsReportTask.Result;
+            _diagnosticsReportResult ??= GetCompletedDiagnosticResult(_diagnosticsReportTask);
             if (_diagnosticsReportResult != null)
             {
                 SetCardContentStart(contentStartX);
@@ -613,7 +618,7 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
 
         if (_doctorTask != null && _doctorTask.IsCompleted)
         {
-            _doctorResult ??= _doctorTask.Result;
+            _doctorResult ??= GetCompletedDiagnosticResult(_doctorTask);
             if (_doctorResult != null)
             {
                 SetCardContentStart(contentStartX);
@@ -638,6 +643,17 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
                 }
             }
         }
+    }
+
+    private static string? GetCompletedDiagnosticResult(Task<string?> task)
+    {
+        return task.Status switch
+        {
+            TaskStatus.RanToCompletion => task.Result,
+            TaskStatus.Canceled => "Error: Operation canceled.",
+            TaskStatus.Faulted => $"Error: {task.Exception!.GetBaseException().Message}",
+            _ => null,
+        };
     }
 
     private async Task<List<string>?> RunSpeedTest(FileTransferServerList serverList, CancellationToken token)
@@ -670,9 +686,9 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
                         readBytes += currentBytes;
                     }
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (!token.IsCancellationRequested && speedtestTimeCts.IsCancellationRequested)
                 {
-                    _ctx.Logger.LogWarning("Speedtest to {server} cancelled", server);
+                    // the sample duration elapsed
                 }
 
                 st.Stop();
@@ -689,10 +705,14 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
                     speedTestResults.Add($"{server}: {ex.Message} - {res}");
                 }
             }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                throw;
+            }
             catch (OperationCanceledException)
             {
                 _ctx.Logger.LogWarning("Speedtest on {server} cancelled", server);
-                speedTestResults.Add($"{server}: Cancelled by user");
+                speedTestResults.Add($"{server}: Canceled");
             }
             catch (Exception ex)
             {
@@ -777,8 +797,7 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
                 ["textureOptimizationSettings"] = new Dictionary<string, object>
                 {
                     ["enableUncompressedTextureCompression"] = _ctx.PlayerPerformanceConfigService.Current.EnableUncompressedTextureCompression,
-                    ["enableIndexTextureDownscale"] = _ctx.PlayerPerformanceConfigService.Current.EnableIndexTextureDownscale,
-                    ["enableNonIndexTextureMipTrim"] = _ctx.PlayerPerformanceConfigService.Current.EnableNonIndexTextureMipTrim,
+                    ["enableTextureDownscale"] = _ctx.PlayerPerformanceConfigService.Current.EnableTextureDownscale,
                     ["textureDownscaleMaxDimension"] = _ctx.PlayerPerformanceConfigService.Current.TextureDownscaleMaxDimension,
                     ["onlyDownscaleUncompressedTextures"] = _ctx.PlayerPerformanceConfigService.Current.OnlyDownscaleUncompressedTextures,
                     ["skipUncompressedTextureCompressionMipMaps"] = _ctx.PlayerPerformanceConfigService.Current.SkipUncompressedTextureCompressionMipMaps,

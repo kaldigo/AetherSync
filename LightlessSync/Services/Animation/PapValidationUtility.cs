@@ -236,23 +236,29 @@ public static partial class PapValidationUtility
         if (skeletonKind == null)
             return false;
 
-        var matches = targetSkeletons.Ordered
-            .Where(definition => IsTargetSkeletonKind(definition, skeletonKind))
-            .ToList();
-        if (matches.Count == 1)
+        SkeletonDefinition? match = null;
+        for (int i = 0; i < targetSkeletons.Ordered.Count; ++i)
         {
-            targetSkeleton = matches[0];
-            return true;
+            SkeletonDefinition candidate = targetSkeletons.Ordered[i];
+            if (!IsTargetSkeletonKind(candidate, skeletonKind))
+                continue;
+            if (match != null)
+            {
+                failureReason = $"Multiple {skeletonKind} target skeletons matched PAP binding '{binding.RawSkeletonName}'";
+                return false;
+            }
+
+            match = candidate;
         }
 
-        if (matches.Count == 0)
+        if (match == null)
         {
             failureReason = $"No {skeletonKind} target skeleton was available for PAP binding '{binding.RawSkeletonName}'";
             return false;
         }
 
-        failureReason = $"Multiple {skeletonKind} target skeletons matched PAP binding '{binding.RawSkeletonName}'";
-        return false;
+        targetSkeleton = match;
+        return true;
     }
 
     private static string? GetBindingTargetSkeletonKind(PapBindingMetadata binding)

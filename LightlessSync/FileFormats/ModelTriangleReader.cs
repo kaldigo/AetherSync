@@ -2,6 +2,7 @@ using Lumina.Data.Parsing;
 using Penumbra.GameData.Files.ModelStructs;
 using System.Buffers.Binary;
 using System.Collections.Immutable;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using MdlFile = Penumbra.GameData.Files.MdlFile;
@@ -40,44 +41,19 @@ namespace LightlessSync.FileFormats
         internal static bool TryReadRuntime(ReadOnlySpan<byte> data, out ModelTriangleData? result)
         {
             result = null;
-            if (data.Length < 8)
+            if (!TryReadTables(data, out RuntimeTables tables, out _))
                 return false;
 
-            uint stringBytes = BinaryPrimitives.ReadUInt32LittleEndian(data[4..]);
-            data = data[8..];
-            if (stringBytes > data.Length)
-                return false;
-
-            ReadOnlySpan<byte> strings = data[..(int)stringBytes];
-            data = data[(int)stringBytes..];
-            if (!TryReadTable(ref data, 1, out ReadOnlySpan<ModelHeader> headers))
-                return false;
-
-            ModelHeader header = headers[0];
-            if (header.LodCount is < 1 or > 3 || header.AttributeCount > 32
-                || !TrySkip(ref data, header.ElementIdCount * 32)
-                || !TryReadTable(ref data, 3, out ReadOnlySpan<MdlStructs.LodStruct> lods))
-                return false;
-
-            if ((header.Flags2 & MdlStructs.ModelFlags2.ExtraLodEnabled) != 0
-                && !TryReadTable(ref data, 3, out ReadOnlySpan<MdlStructs.ExtraLodStruct> _))
-                return false;
-
-            if (!TryReadTable(ref data, header.MeshCount, out ReadOnlySpan<MeshStruct> meshes)
-                || !TryReadTable(ref data, header.AttributeCount, out ReadOnlySpan<uint> attributeOffsets)
-                || !TryReadTable(ref data, header.TerrainShadowMeshCount, out ReadOnlySpan<MdlStructs.TerrainShadowMeshStruct> _)
-                || !TryReadTable(ref data, header.SubmeshCount, out ReadOnlySpan<MdlStructs.SubmeshStruct> parts))
-                return false;
-
-            MdlStructs.LodStruct lod = lods[0];
-            if (lod.MeshIndex + lod.MeshCount > meshes.Length)
+            ModelHeader header = tables.Header;
+            MdlStructs.LodStruct lod = tables.Lod;
+            if (lod.MeshIndex + lod.MeshCount > tables.Meshes.Length)
                 return false;
 
             uint validMask = header.AttributeCount == 32 ? uint.MaxValue : (1u << header.AttributeCount) - 1;
             Dictionary<uint, long> triangles = [];
-            foreach (MeshStruct mesh in meshes.Slice(lod.MeshIndex, lod.MeshCount))
+            foreach (MeshStruct mesh in tables.Meshes.Slice(lod.MeshIndex, lod.MeshCount))
             {
-                if (mesh.IndexCount % 3 != 0 || mesh.SubMeshIndex + mesh.SubMeshCount > parts.Length)
+                if (mesh.IndexCount % 3 != 0 || mesh.SubMeshIndex + mesh.SubMeshCount > tables.Parts.Length)
                     return false;
 
                 ulong end = (ulong)mesh.StartIndex + mesh.IndexCount;
@@ -86,7 +62,7 @@ namespace LightlessSync.FileFormats
 
                 ulong previousEnd = mesh.StartIndex;
                 long assignedIndices = 0;
-                foreach (MdlStructs.SubmeshStruct part in parts.Slice(mesh.SubMeshIndex, mesh.SubMeshCount))
+                foreach (MdlStructs.SubmeshStruct part in tables.Parts.Slice(mesh.SubMeshIndex, mesh.SubMeshCount))
                 {
                     if (part.IndexCount % 3 != 0 || (part.AttributeIndexMask & ~validMask) != 0)
                         return false;
@@ -106,13 +82,13 @@ namespace LightlessSync.FileFormats
                 AddTriangles(triangles, 0, (mesh.IndexCount - assignedIndices) / 3);
             }
 
-            ImmutableArray<string>.Builder attributes = ImmutableArray.CreateBuilder<string>(attributeOffsets.Length);
-            foreach (uint offset in attributeOffsets)
+            ImmutableArray<string>.Builder attributes = ImmutableArray.CreateBuilder<string>(tables.AttributeOffsets.Length);
+            foreach (uint offset in tables.AttributeOffsets)
             {
-                if (offset >= strings.Length)
+                if (offset >= tables.Strings.Length)
                     return false;
 
-                ReadOnlySpan<byte> name = strings[(int)offset..];
+                ReadOnlySpan<byte> name = tables.Strings[(int)offset..];
                 int end = name.IndexOf((byte)0);
                 if (end < 0)
                     return false;
@@ -126,34 +102,87 @@ namespace LightlessSync.FileFormats
             return true;
         }
 
+        internal static bool TryGetRuntimeMetadataLength(ReadOnlySpan<byte> data, out int metadataLength)
+        {
+            return TryReadTables(data, out _, out metadataLength);
+        }
+
+        private readonly ref struct RuntimeTables(ReadOnlySpan<byte> strings, ModelHeader header, MdlStructs.LodStruct lod,
+            ReadOnlySpan<MeshStruct> meshes, ReadOnlySpan<uint> attributeOffsets, ReadOnlySpan<MdlStructs.SubmeshStruct> parts)
+        {
+            internal readonly ReadOnlySpan<byte> Strings = strings;
+            internal readonly ModelHeader Header = header;
+            internal readonly MdlStructs.LodStruct Lod = lod;
+            internal readonly ReadOnlySpan<MeshStruct> Meshes = meshes;
+            internal readonly ReadOnlySpan<uint> AttributeOffsets = attributeOffsets;
+            internal readonly ReadOnlySpan<MdlStructs.SubmeshStruct> Parts = parts;
+        }
+
+        private static bool TryReadTables(ReadOnlySpan<byte> data, out RuntimeTables tables, out int metadataLength)
+        {
+            tables = default;
+            metadataLength = 0;
+            if (data.Length < 8)
+                return false;
+
+            uint stringBytes = BinaryPrimitives.ReadUInt32LittleEndian(data[4..]);
+            if (stringBytes > data.Length - 8)
+                return false;
+
+            ReadOnlySpan<byte> strings = data.Slice(8, (int)stringBytes);
+            int offset = 8 + (int)stringBytes;
+            if (!TryReadTable(data, ref offset, 1, out ReadOnlySpan<ModelHeader> headers))
+                return false;
+
+            ModelHeader header = headers[0];
+            if (header.LodCount is < 1 or > 3 || header.AttributeCount > 32
+                || !TrySkip(data, ref offset, header.ElementIdCount * 32)
+                || !TryReadTable(data, ref offset, 3, out ReadOnlySpan<MdlStructs.LodStruct> lods))
+                return false;
+
+            if ((header.Flags2 & MdlStructs.ModelFlags2.ExtraLodEnabled) != 0
+                && !TryReadTable(data, ref offset, 3, out ReadOnlySpan<MdlStructs.ExtraLodStruct> _))
+                return false;
+
+            if (!TryReadTable(data, ref offset, header.MeshCount, out ReadOnlySpan<MeshStruct> meshes)
+                || !TryReadTable(data, ref offset, header.AttributeCount, out ReadOnlySpan<uint> attributeOffsets)
+                || !TryReadTable(data, ref offset, header.TerrainShadowMeshCount, out ReadOnlySpan<MdlStructs.TerrainShadowMeshStruct> _)
+                || !TryReadTable(data, ref offset, header.SubmeshCount, out ReadOnlySpan<MdlStructs.SubmeshStruct> parts))
+                return false;
+
+            tables = new RuntimeTables(strings, header, lods[0], meshes, attributeOffsets, parts);
+            metadataLength = offset;
+            return true;
+        }
+
         private static void AddTriangles(Dictionary<uint, long> counts, uint mask, long triangles)
         {
             if (triangles > 0)
                 counts[mask] = counts.GetValueOrDefault(mask) + triangles;
         }
 
-        private static bool TrySkip(ref ReadOnlySpan<byte> data, int length)
+        private static bool TrySkip(ReadOnlySpan<byte> data, ref int offset, int length)
         {
-            if (length > data.Length)
+            if (length > data.Length - offset)
                 return false;
 
-            data = data[length..];
+            offset += length;
             return true;
         }
 
-        private static bool TryReadTable<T>(ref ReadOnlySpan<byte> data, int count, out ReadOnlySpan<T> table)
+        private static bool TryReadTable<T>(ReadOnlySpan<byte> data, scoped ref int offset, int count, out ReadOnlySpan<T> table)
             where T : unmanaged
         {
-            int size = Marshal.SizeOf<T>();
-            if (count > data.Length / size)
+            int size = Unsafe.SizeOf<T>();
+            if (count > (data.Length - offset) / size)
             {
                 table = default;
                 return false;
             }
 
             int length = count * size;
-            table = MemoryMarshal.Cast<byte, T>(data[..length]);
-            data = data[length..];
+            table = MemoryMarshal.Cast<byte, T>(data.Slice(offset, length));
+            offset += length;
             return true;
         }
     }

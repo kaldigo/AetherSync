@@ -306,22 +306,21 @@ internal sealed class PairOwnedObjectHandler(
         ObjectKind objectKind, DalamudUtilService dalamudUtil, ActorObjectService actorObjectService, nint playerAddress,
         CancellationToken cancellationToken)
     {
-        var resolvedAddress = await (objectKind switch
+        var resolvedAddress = await dalamudUtil.RunOnFrameworkAsync(() => objectKind switch
             {
-                ObjectKind.Companion => dalamudUtil.GetCompanionAsync(playerAddress),
-                ObjectKind.FashionAccessory => dalamudUtil.GetFashionAccessoryAsync(playerAddress),
-                ObjectKind.MinionOrMount => dalamudUtil.GetMinionOrMountAsync(playerAddress),
-                ObjectKind.Pet => dalamudUtil.GetPetAsync(playerAddress),
-                _ => Task.FromResult(nint.Zero)
-            }).WaitAsync(cancellationToken)
+                ObjectKind.Companion => dalamudUtil.GetCompanionPtr(playerAddress),
+                ObjectKind.FashionAccessory => dalamudUtil.GetFashionAccessoryPtr(playerAddress),
+                ObjectKind.MinionOrMount => dalamudUtil.GetMinionOrMountPtr(playerAddress),
+                ObjectKind.Pet => dalamudUtil.GetPetPtr(playerAddress),
+                _ => nint.Zero
+            }, cancellationToken)
             .ConfigureAwait(false);
         if (resolvedAddress == nint.Zero)
         {
             return (false, null);
         }
 
-        var resolved = await actorObjectService.TryResolveDescriptorByAddressAsync(resolvedAddress)
-            .WaitAsync(cancellationToken)
+        var resolved = await actorObjectService.TryResolveDescriptorByAddressAsync(resolvedAddress, cancellationToken)
             .ConfigureAwait(false);
         return resolved.Success ? (false, resolved.Descriptor) : (true, null);
     }
@@ -737,25 +736,21 @@ internal sealed class PairOwnedObjectHandler(
 
     private async Task RetireCoreAsync(string reason, bool restoreExternalState, CancellationToken cancellationToken)
     {
-        _transitionLifetimeSource.Cancel();
         try
         {
-            await _transitionTask.ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (_transitionLifetimeSource.IsCancellationRequested)
-        {
-        }
-
-        try
-        {
-            if (restoreExternalState)
-            {
-                var binding = CurrentBinding;
-                if (binding is not null)
+            await ShutdownSequence.RunAsync(
+                () => ShutdownSequence.CancelAndDrainAsync(_transitionLifetimeSource, _transitionTask),
+                async () =>
                 {
-                    _ = await CleanupBindingAsync(binding, reason, cancellationToken, true).ConfigureAwait(false);
-                }
-            }
+                    if (restoreExternalState)
+                    {
+                        var binding = CurrentBinding;
+                        if (binding is not null)
+                        {
+                            _ = await CleanupBindingAsync(binding, reason, cancellationToken, true).ConfigureAwait(false);
+                        }
+                    }
+                }).ConfigureAwait(false);
         }
         finally
         {
@@ -809,13 +804,13 @@ internal sealed class PairOwnedObjectHandler(
         {
             var context = CreateApplyContext(binding, work, cancellationToken);
             (report, softReapplySucceeded, hardRedrawSucceeded) = await dalamudUtil
-                .RunOnFrameworkAsync(() => ExecuteFrameworkApply(context, work.HardRedrawRequested))
+                .RunOnFrameworkAsync(() => ExecuteFrameworkApply(context, work.HardRedrawRequested), cancellationToken)
                 .ConfigureAwait(false);
         }
         else
         {
             hardRedrawSucceeded = await dalamudUtil
-                .RunOnFrameworkAsync(() => ExecuteHardRedrawOnFrameworkThread(binding, cancellationToken))
+                .RunOnFrameworkAsync(() => ExecuteHardRedrawOnFrameworkThread(binding, cancellationToken), cancellationToken)
                 .ConfigureAwait(false);
             report = null;
             softReapplySucceeded = true;
@@ -919,7 +914,8 @@ internal sealed class PairOwnedObjectHandler(
                 continue;
             }
 
-            var runtime = await actorObjectService.TryGetObjectRuntimeStateAsync(binding.Address).ConfigureAwait(false);
+            var runtime = await actorObjectService.TryGetObjectRuntimeStateAsync(binding.Address, cancellationToken)
+                .ConfigureAwait(false);
             if (RuntimeStateMatches(binding, runtime))
             {
                 lastDrawCondition = runtime.State.DrawCondition;
@@ -973,7 +969,7 @@ internal sealed class PairOwnedObjectHandler(
 
             action?.Invoke(target);
             return true;
-        });
+        }, cancellationToken);
     }
 
     private bool ValidateCleanupTargetOnFrameworkThread(PairTarget target)

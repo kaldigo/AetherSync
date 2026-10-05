@@ -1,6 +1,7 @@
 using LightlessSync.API.Dto.Intoner;
 using LightlessSync.FileCache;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using System.Collections.Immutable;
@@ -75,6 +76,8 @@ namespace LightlessSync.Services.Intoner
         private readonly TimeSpan _retryDelay;
         private readonly TimeProvider _time;
         private readonly Lock _controlMailboxLock = new();
+        private readonly RuntimeScopeWorkTracker _preparationWork = new();
+        private Task? _shutdownTask;
 
         private readonly Channel<Command> _commands = Channel.CreateUnbounded<Command>(
             new UnboundedChannelOptions
@@ -144,17 +147,47 @@ namespace LightlessSync.Services.Intoner
             QueueAvailability(_intoner.RefreshAvailability());
         }
 
-        public override async Task StopAsync(CancellationToken cancellationToken)
+        public override Task StopAsync(CancellationToken cancellationToken)
         {
-            _intoner.AvailabilityChanged -= OnAvailabilityChanged;
-            _intoner.SceneChanged -= OnSceneChanged;
             lock (_controlMailboxLock)
             {
+                if (_shutdownTask is not null)
+                {
+                    return _shutdownTask;
+                }
+
+                _intoner.AvailabilityChanged -= OnAvailabilityChanged;
+                _intoner.SceneChanged -= OnSceneChanged;
                 _stopping = true;
                 _commands.Writer.TryComplete();
+                Task preparations = _preparationWork.ShutdownAsync();
+                return _shutdownTask = Task.Run(() => StopCoreAsync(preparations, cancellationToken));
             }
+        }
 
-            await base.StopAsync(cancellationToken).ConfigureAwait(false);
+        private Task StopCoreAsync(Task preparations, CancellationToken cancellationToken)
+        {
+            return ShutdownSequence.RunAsync(
+                () => base.StopAsync(cancellationToken),
+                () => ExecuteTask ?? Task.CompletedTask,
+                () => preparations,
+                () =>
+                {
+                    _preparationWork.Dispose();
+                    return Task.CompletedTask;
+                });
+        }
+
+        public override void Dispose()
+        {
+            try
+            {
+                StopAsync(CancellationToken.None).GetAwaiter().GetResult();
+            }
+            finally
+            {
+                base.Dispose();
+            }
         }
 
         internal void SubmitPolicy(IntonerLayoutPolicySnapshot snapshot)
@@ -313,12 +346,22 @@ namespace LightlessSync.Services.Intoner
 
                 try
                 {
+                    List<Func<Task>> cleanupSteps = [];
                     foreach (var state in _states.Values)
                     {
-                        state.CancelPreparation();
+                        cleanupSteps.Add(() =>
+                        {
+                            state.CancelPreparation();
+                            return Task.CompletedTask;
+                        });
                     }
 
-                    RemoveOwnedSourcesOnShutdown();
+                    cleanupSteps.Add(() =>
+                    {
+                        RemoveOwnedSourcesOnShutdown();
+                        return Task.CompletedTask;
+                    });
+                    await ShutdownSequence.RunAsync(cleanupSteps.ToArray()).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
@@ -679,21 +722,25 @@ namespace LightlessSync.Services.Intoner
 
         private void StartPreparation(InstallationState state, CancellationToken cancellationToken)
         {
-            if (state.IsPreparing || state.Summary is null)
+            lock (_controlMailboxLock)
             {
-                return;
-            }
+                if (_stopping || state.IsPreparing || state.Summary is null)
+                {
+                    return;
+                }
 
-            var identity = state.Identity;
-            var summary = state.Summary;
-            var requestedBy = state.RequestedBy ??
-                              throw new InvalidOperationException("A wanted Intoner layout has no requesting activation.");
-            var attempt = state.BeginPreparation(cancellationToken);
-            _ = PrepareAndReportAsync(identity, requestedBy, summary, attempt);
+                var identity = state.Identity;
+                var summary = state.Summary;
+                var requestedBy = state.RequestedBy ??
+                                  throw new InvalidOperationException("A wanted Intoner layout has no requesting activation.");
+                var attempt = state.BeginPreparation(cancellationToken);
+                _preparationWork.TryRun(
+                    token => PrepareAndReportAsync(identity, requestedBy, summary, attempt, token), attempt, out _);
+            }
         }
 
         private async Task PrepareAndReportAsync(InstallationIdentity identity, IntonerLayoutActivationKeyDto requestedBy,
-            IntonerLayoutSummaryDto summary, CancellationToken cancellationToken)
+            IntonerLayoutSummaryDto summary, CancellationToken attempt, CancellationToken cancellationToken)
         {
             IntonerLayoutPreparationResult result;
             try
@@ -710,7 +757,7 @@ namespace LightlessSync.Services.Intoner
                 result = new IntonerLayoutPreparationResult.Failure(ex.Message, true);
             }
 
-            if (!_commands.Writer.TryWrite(new PreparationCommand(identity, cancellationToken, result)))
+            if (!_commands.Writer.TryWrite(new PreparationCommand(identity, attempt, result)))
             {
                 DisposePreparation(result);
             }

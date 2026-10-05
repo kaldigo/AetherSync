@@ -1189,7 +1189,6 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
             _sidebarDotBackdropRenderer.Dispose();
             _infoColumnDotBackdropRenderer.Dispose();
             _settingsMainDotBackdropRenderer.Dispose();
-            _optimizationSettingsPanel.Dispose();
             base.Dispose(disposing);
         }
     }

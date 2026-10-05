@@ -225,7 +225,7 @@ internal static class TexFileHelper
         return true;
     }
 
-    private static bool TryReadLayout(Stream stream, out TexLayout layout)
+    internal static bool TryReadLayout(Stream stream, out TexLayout layout)
     {
         layout = default;
 
@@ -312,7 +312,7 @@ internal static class TexFileHelper
         var bitsPerPixel = meta.Format.BitsPerPixel();
         var bytesPerBlock = isCompressed ? bitsPerPixel * 16 / 8 : 0;
 
-        var expectedOffset = HeaderSize;
+        long expectedOffset = HeaderSize;
         var remaining = totalLength - HeaderSize;
 
         for (var level = 0; level < MaxSupportedMipLevels; level++)
@@ -330,10 +330,15 @@ internal static class TexFileHelper
 
             var mipSize = isCompressed
                 ? checked(Math.Max(1, (width + 3) / 4) * Math.Max(1, (height + 3) / 4) * bytesPerBlock)
-                : checked(width * height * bitsPerPixel / 8);
+                : checked((int)((long)width * height * bitsPerPixel / 8));
             if (mipSize > remaining)
             {
                 return level;
+            }
+
+            if (expectedOffset - HeaderSize + mipSize > int.MaxValue)
+            {
+                return 0;
             }
 
             mipOffsets[level] = declaredOffset;

@@ -15,6 +15,7 @@ internal sealed class PairIntegrationCleanupRunner(
         public HashSet<IPluginStateCleanup> CompletedPlugins { get; } = new(ReferenceEqualityComparer.Instance);
         public bool StructuralQuiesced { get; set; } = structuralQuiesced;
         public bool StructuralReleasePending { get; set; }
+        public PairPenumbraSessionSnapshot? QuiescedPenumbraState { get; set; }
         public bool BarrierPending { get; set; }
         public bool AnyEffectCompleted { get; set; }
     }
@@ -66,6 +67,7 @@ internal sealed class PairIntegrationCleanupRunner(
             {
                 run.StructuralQuiesced = true;
                 run.StructuralReleasePending = result.ReleaseRequired && run.Context.ReleasesStructuralSources;
+                run.QuiescedPenumbraState = run.Context.PenumbraSession?.Current;
                 run.BarrierPending |= result.Step.RequiresRedrawBarrier;
                 run.AnyEffectCompleted |= result.Step.EffectCompleted;
             }
@@ -103,10 +105,23 @@ internal sealed class PairIntegrationCleanupRunner(
             }
         }
 
+        if (!run.BarrierPending && run.QuiescedPenumbraState is { } quiesced &&
+            run.Context.PenumbraSession is { } session)
+        {
+            if (session.Current is null || session.TryCompleteQuiescence(quiesced, run.Context.ApplicationId))
+            {
+                run.QuiescedPenumbraState = null;
+            }
+            else
+            {
+                Incomplete(StructuralName, "collection changed before source quiescence could be recorded");
+            }
+        }
+
         if (run.Context.ReleasesStructuralSources && run.StructuralReleasePending)
         {
             var step = $"{StructuralName} release";
-            if (run.BarrierPending)
+            if (run.BarrierPending || run.QuiescedPenumbraState is not null)
             {
                 Incomplete(step, "required redraw barrier has not completed");
             }

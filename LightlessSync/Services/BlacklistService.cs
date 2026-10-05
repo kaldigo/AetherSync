@@ -89,13 +89,17 @@ namespace LightlessSync.Services
             }
         }
 
-        public async Task<bool> TryBlockCIDAsync(string hashedCID)
+        public Task<bool> TryBlockCIDAsync(string hashedCID)
         {
-            if (string.IsNullOrWhiteSpace(hashedCID)) return false;
+            ApiConnectionSession? session = _api.Value.ConnectionSession;
+            return session is null ? Task.FromResult(false) : TryBlockCIDAsync(session, hashedCID);
+        }
 
+        internal async Task<bool> TryBlockCIDAsync(ApiConnectionSession session, string hashedCID)
+        {
             ApiController api = _api.Value;
-            ApiConnectionSession? session = api.ConnectionSession;
-            if (session is null)
+            if (string.IsNullOrWhiteSpace(hashedCID) || session.Lifetime.IsCancellationRequested
+                || !ReferenceEquals(session, api.ConnectionSession))
                 return false;
 
             try

@@ -77,6 +77,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
     private readonly Dictionary<string, RetiredPair> _retiredPairsByUid = new(StringComparer.Ordinal);
     private readonly HashSet<Pair> _activeRuntimes = new(ReferenceEqualityComparer.Instance);
     private Pair[] _activeRuntimeSnapshot = [];
+    private readonly PairTriangleRefreshQueue _triangleRefreshQueue;
     private Dictionary<string, Pair> _onlinePairsByIdent = new(StringComparer.OrdinalIgnoreCase);
     private bool _bufferOnlineDuringBootstrap;
     private PairRegistryState _registryState = CreateEmptyRegistryState();
@@ -116,6 +117,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
         _contextMenu = contextMenu;
         _blacklist = blacklist;
         _lifetimeToken = _lifetimeCts.Token;
+        _triangleRefreshQueue = new(RefreshPairTriangles);
 
         SubscribeMediatorMessages();
 
@@ -144,6 +146,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
         // the handler or its applied state. Actor address events report actual visibility loss.
         Mediator.Subscribe<FrameworkUpdateMessage>(this, _ =>
         {
+            _triangleRefreshQueue.Drain();
             if (!_actorObjectService.HooksActive)
             {
                 RouteActivePairHandlers(static handler => handler.RouteFrameworkUpdate());
@@ -204,6 +207,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
     {
         ProcessQueuedRuntimeActivations();
         CleanupIdlePairRuntime();
+        _triangleRefreshQueue.Enqueue(SnapshotActiveRuntimes());
         RouteActivePairHandlers(static handler => handler.RouteDelayedFrameworkUpdate());
     }
 
@@ -2098,6 +2102,18 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
     private void RoutePluginReady(PairChangeType types)
     {
         RouteActivePairHandlers(handler => handler.RoutePluginReady(types));
+    }
+
+    private bool RefreshPairTriangles(Pair pair, LoadedModelTriangleMetadata metadata)
+    {
+        if (!TryLeaseActiveHandler(pair, out var lease, out var handler))
+        {
+            UntrackActiveRuntime(pair);
+            return false;
+        }
+
+        using (lease)
+            return handler.RefreshTriangles(metadata);
     }
 
     private bool TryLeaseActiveHandler(Pair pair, out PairRuntimeLease lease, out PairHandler handler)

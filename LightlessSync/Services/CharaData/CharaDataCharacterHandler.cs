@@ -37,7 +37,7 @@ internal sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBa
         _tempCollectionJanitor = tempCollectionJanitor;
         mediator.Subscribe<GposeEndMessage>(this, (_) =>
         {
-            foreach (var chara in GetHandledCharaSnapshot())
+            foreach (var chara in GetHandledCharaData())
             {
                 FireAndForgetRevertHandledChara(chara);
             }
@@ -48,7 +48,7 @@ internal sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBa
     protected override void Dispose(bool disposing)
     {
         base.Dispose(disposing);
-        foreach (var chara in GetHandledCharaSnapshot())
+        foreach (var chara in GetHandledCharaData())
         {
             FireAndForgetRevertHandledChara(chara);
         }
@@ -60,8 +60,8 @@ internal sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBa
         using var handler = await TryCreateGameObjectHandler(actor).ConfigureAwait(false);
         if (handler != null && revertGlamourer)
         {
-            await _ipcManager.Glamourer.RevertByObjectIndexAsync(
-                Logger, handler.ObjectIndex, applicationId, CancellationToken.None).ConfigureAwait(false);
+            await _ipcManager.Glamourer.RevertAsync(
+                Logger, handler, applicationId, CancellationToken.None).ConfigureAwait(false);
         }
         if (cPlusId != null)
         {
@@ -132,14 +132,6 @@ internal sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBa
         {
             var handled = _handledCharaData.GetValueOrDefault(actor.TableIndex);
             return handled?.Actor.Address == actor.Address ? handled : null;
-        }
-    }
-
-    private List<HandledCharaDataEntry> GetHandledCharaSnapshot()
-    {
-        lock (_handledCharaLock)
-        {
-            return _handledCharaData.Values.ToList();
         }
     }
 

@@ -328,8 +328,11 @@ internal static class PredictivePayloadValidator
 
         long blocks = (frames - 2) / 15 + 1;
 
-        if (integerOffsets[0] + 2 * blocks > integers.Length || integerOffsets[1] + 2 * blocks > integers.Length)
-            return Bad("Predictive block tables are truncated");
+        if (integerOffsets[0] + 2 * blocks > integers.Length)
+            return Bad("Predictive block end table is truncated");
+
+        if (integerOffsets[1] + 2 * blocks > integers.Length)
+            return Bad("Predictive float block offset table is truncated");
 
         long start = 0;
         bool hasDynamicFloats = integerOffsets[6] != integerOffsets[5];

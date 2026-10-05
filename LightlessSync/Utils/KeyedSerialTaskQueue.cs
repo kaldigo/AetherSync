@@ -7,6 +7,9 @@ internal sealed class KeyedSerialTaskQueue<TKey, TItem> where TKey : notnull
     private readonly ConcurrentDictionary<TKey, QueueState> _queues;
     private readonly Func<TItem, Task> _processor;
     private readonly Action<TItem, Exception> _failureHandler;
+    private readonly Lock _lifetimeLock = new();
+    private readonly HashSet<Task> _processors = [];
+    private Task? _completion;
     private int _workCount;
 
     public KeyedSerialTaskQueue(
@@ -21,24 +24,32 @@ internal sealed class KeyedSerialTaskQueue<TKey, TItem> where TKey : notnull
 
     public bool HasWork => Volatile.Read(ref _workCount) > 0;
 
-    public void Enqueue(TKey key, TItem item)
+    /// <summary> accepts work unless completion has closed admission </summary>
+    public bool Enqueue(TKey key, TItem item)
     {
         while (true)
         {
-            QueueState queue = _queues.GetOrAdd(key, static _ => new QueueState());
+            QueueState queue;
             bool startProcessor;
 
-            lock (queue.SyncRoot)
+            lock (_lifetimeLock)
             {
-                if (!_queues.TryGetValue(key, out QueueState? current) || !ReferenceEquals(current, queue))
-                {
-                    continue;
-                }
+                if (_completion is not null)
+                    return false;
 
-                queue.Items.Enqueue(item);
-                Interlocked.Increment(ref _workCount);
-                startProcessor = !queue.IsRunning;
-                queue.IsRunning = true;
+                queue = _queues.GetOrAdd(key, static _ => new QueueState());
+                lock (queue.SyncRoot)
+                {
+                    if (!_queues.TryGetValue(key, out QueueState? current) || !ReferenceEquals(current, queue))
+                        continue;
+
+                    queue.Items.Enqueue(item);
+                    Interlocked.Increment(ref _workCount);
+                    startProcessor = !queue.IsRunning;
+                    queue.IsRunning = true;
+                    if (startProcessor)
+                        _processors.Add(queue.Completion.Task);
+                }
             }
 
             if (startProcessor)
@@ -46,7 +57,16 @@ internal sealed class KeyedSerialTaskQueue<TKey, TItem> where TKey : notnull
                 _ = ProcessAsync(key, queue);
             }
 
-            return;
+            return true;
+        }
+    }
+
+    /// <summary> closes admission and joins every accepted processor </summary>
+    public Task CompleteAsync()
+    {
+        lock (_lifetimeLock)
+        {
+            return _completion ??= Task.WhenAll(_processors.ToArray());
         }
     }
 
@@ -87,27 +107,38 @@ internal sealed class KeyedSerialTaskQueue<TKey, TItem> where TKey : notnull
 
     private async Task ProcessAsync(TKey key, QueueState queue)
     {
-        while (TryTakeNext(key, queue, out TItem? item))
+        try
         {
-            try
-            {
-                await _processor(item).ConfigureAwait(false);
-            }
-            catch (Exception ex)
+            while (TryTakeNext(key, queue, out TItem? item))
             {
                 try
                 {
-                    _failureHandler(item, ex);
+                    await _processor(item).ConfigureAwait(false);
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // keep later work moving if failure reporting also fails
+                    try
+                    {
+                        _failureHandler(item, ex);
+                    }
+                    catch
+                    {
+                        // keep later work moving if failure reporting also fails
+                    }
+                }
+                finally
+                {
+                    ClearCurrent(queue);
+                    Interlocked.Decrement(ref _workCount);
                 }
             }
-            finally
+        }
+        finally
+        {
+            queue.Completion.TrySetResult();
+            lock (_lifetimeLock)
             {
-                ClearCurrent(queue);
-                Interlocked.Decrement(ref _workCount);
+                _processors.Remove(queue.Completion.Task);
             }
         }
     }
@@ -143,6 +174,7 @@ internal sealed class KeyedSerialTaskQueue<TKey, TItem> where TKey : notnull
     {
         public Lock SyncRoot { get; } = new();
         public Queue<TItem> Items { get; } = new();
+        public TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool IsRunning { get; set; }
         public bool HasCurrentItem { get; set; }
         public TItem? CurrentItem { get; set; }

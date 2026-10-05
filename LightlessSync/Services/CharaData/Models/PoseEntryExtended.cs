@@ -38,7 +38,7 @@ public sealed record PoseEntryExtended : PoseEntry
         {
             var worldData = newPose.WorldData!.Value;
             newPose.MapCoordinates = await dalamudUtilService.RunOnFrameworkThread(() =>
-                    MapUtil.WorldToMap(new Vector2(worldData.PositionX, worldData.PositionY), dalamudUtilService.MapData.Value[worldData.LocationInfo.MapId].Map))
+                    MapUtil.WorldToMap(new Vector2(worldData.PositionX, worldData.PositionZ), dalamudUtilService.MapData.Value[worldData.LocationInfo.MapId].Map))
                 .ConfigureAwait(false);
             newPose.Map = dalamudUtilService.MapData.Value[worldData.LocationInfo.MapId].Map;
 

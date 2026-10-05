@@ -81,7 +81,7 @@ public sealed class PairUiEntryFactory
         }
     }
 
-    private IReadOnlyList<PairUiEntry> BuildEntries(
+    internal IReadOnlyList<PairUiEntry> BuildEntries(
         PairCollectionView snapshot,
         PairUiEntryBuildOptions options,
         Func<Pair, bool>? include)

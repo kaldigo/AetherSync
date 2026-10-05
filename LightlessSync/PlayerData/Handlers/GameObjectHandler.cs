@@ -623,28 +623,31 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
     {
         if (!_isPlayerRelated) return;
 
-        _zoningCts = new();
+        _zoningCts.CancelDispose();
+        var zoningCancellation = new CancellationTokenSource();
+        var zoningToken = zoningCancellation.Token;
+        _zoningCts = zoningCancellation;
         _delayedZoningTask = Task.Run(async () =>
         {
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(120), _zoningCts.Token).ConfigureAwait(false);
+                await Task.Delay(TimeSpan.FromSeconds(120), zoningToken).ConfigureAwait(false);
             }
-            catch
+            catch (OperationCanceledException) when (zoningToken.IsCancellationRequested)
             {
-                // ignore cancelled
             }
             finally
             {
-                _zoningCts.Dispose();
+                zoningCancellation.Dispose();
             }
-        }, _zoningCts.Token);
+        });
     }
 
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
+            _zoningCts.CancelDispose();
             Mediator.Publish(new GameObjectHandlerDestroyedMessage(this, _isPlayerRelated));
         }
 

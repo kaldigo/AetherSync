@@ -67,6 +67,12 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         public Channel<ShardedInboundWorkItem> Channel { get; }
     }
 
+    private sealed class ConnectionOperation
+    {
+        public CancellationTokenSource Cancellation { get; } = new();
+        public Task CancellationCompletion { get; set; } = Task.CompletedTask;
+    }
+
     /// <summary>
     /// TransportHandle represents a physical SignalR connection. It allows other methods
     /// to ask 'which hub produced this callback?' by checking reference equality. That
@@ -134,7 +140,6 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                 return;
 
             _attached = false;
-            Authentication.Dispose();
             RetireCallbacks();
             Hub.Closed -= _closed;
             Hub.Reconnecting -= _reconnecting;
@@ -192,7 +197,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     private readonly CancellationTokenSource _inboundWorkCts = new();
     private readonly Task[] _inboundWorkerTasks;
     private readonly ManualResetEventSlim _inboundDispatchEnabled = new(initialState: true);
-    private CancellationTokenSource? _activeConnectionOperationCts;
+    private ConnectionOperation? _activeConnectionOperation;
     private ConnectionDto? _connectionDto;
     private bool _doNotNotifyOnNextInfo = false;
     private volatile TransportHandle? _transport;
@@ -493,8 +498,11 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             return;
 
         CancellationTokenSource operationCts;
+        ConnectionOperation connectionOperation;
         TransportHandle? transportToDispose;
         ApiConnectionSession? endedSession;
+        Task supersededOperationCancellation = Task.CompletedTask;
+        Task sessionRetirement = Task.CompletedTask;
         _inboundExecutionLock.EnterWriteLock();
         try
         {
@@ -503,7 +511,11 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                 if (origin is not null && !ReferenceEquals(origin, _transport))
                     return;
 
-                _activeConnectionOperationCts?.Cancel();
+                if (_activeConnectionOperation is { } superseded)
+                {
+                    superseded.CancellationCompletion = superseded.Cancellation.CancelAsync();
+                    supersededOperationCancellation = superseded.CancellationCompletion;
+                }
                 transportToDispose = origin is null ? _transport : null;
                 if (transportToDispose is not null)
                 {
@@ -511,12 +523,15 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                     transportToDispose.DetachHandlers(); // clear handlers now
                 }
 
-                operationCts = new CancellationTokenSource();
-                _activeConnectionOperationCts = operationCts;
+                connectionOperation = new ConnectionOperation();
+                operationCts = connectionOperation.Cancellation;
+                _activeConnectionOperation = connectionOperation;
                 endedSession = ConnectionSession;
-                endedSession?.End();
                 if (endedSession is not null)
+                {
+                    sessionRetirement = endedSession.End();
                     _connectionSessionSource.SetCurrent(session: null);
+                }
             }
 
             if (endedSession is not null && retiredReason != ConnectionDisconnectReason.PluginUnload)
@@ -531,15 +546,19 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         try
         {
             // dispose a claimed transport first so its pending calls cannot block the lifecycle lock
-            if (transportToDispose is not null)
-                await DisposeTransportAsync(transportToDispose).ConfigureAwait(false);
-
-            await _connectionLifecycleSem.WaitAsync(operationCts.Token).ConfigureAwait(false);
-            acquiredSemaphore = true;
-            operationCts.Token.ThrowIfCancellationRequested();
-            if (origin is null)
-                ClearConnectionState(retiredReason);
-            await operation(operationCts.Token).ConfigureAwait(false);
+            await ShutdownSequence.RunAsync(
+                    () => Task.WhenAll(supersededOperationCancellation, sessionRetirement),
+                    transportToDispose is null ? null : () => DisposeTransportAsync(transportToDispose), async () =>
+                    {
+                        await _connectionLifecycleSem.WaitAsync(operationCts.Token).ConfigureAwait(false);
+                        acquiredSemaphore = true;
+                        operationCts.Token.ThrowIfCancellationRequested();
+                        if (origin is null)
+                            await ClearConnectionStateAsync(retiredReason).ConfigureAwait(false);
+                        operationCts.Token.ThrowIfCancellationRequested();
+                        await operation(operationCts.Token).ConfigureAwait(false);
+                    })
+                .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (operationCts.IsCancellationRequested)
         {
@@ -548,23 +567,32 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         {
             if (acquiredSemaphore)
                 _connectionLifecycleSem.Release();
+            Task cancellationCompletion;
             lock (_connectionLock)
             {
-                if (ReferenceEquals(_activeConnectionOperationCts, operationCts))
-                    _activeConnectionOperationCts = null;
+                if (ReferenceEquals(_activeConnectionOperation, connectionOperation))
+                    _activeConnectionOperation = null;
+                cancellationCompletion = connectionOperation.CancellationCompletion;
             }
-            operationCts.Dispose();
+            try
+            {
+                await cancellationCompletion.ConfigureAwait(false);
+            }
+            finally
+            {
+                operationCts.Dispose();
+            }
         }
     }
 
     private async Task CreateConnectionsCoreAsync(CancellationToken token)
     {
-        if (!_serverManager.ShownCensusPopup)
+        if (!_serverManager.ShownCensusPopup && !_serverManager.SetupPending)
         {
             Mediator.Publish(new OpenCensusPopupMessage());
             try
             {
-                while (!_serverManager.ShownCensusPopup)
+                while (!_serverManager.ShownCensusPopup && !_serverManager.SetupPending)
                 {
                     await Task.Delay(500, token).ConfigureAwait(false);
                 }
@@ -645,7 +673,8 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         var oauthPreflightComplete = !server.UseOAuth2;
         while (ServerState is not ServerState.Connected && !token.IsCancellationRequested)
         {
-            while (!await _dalamudUtil.GetIsPlayerPresentAsync().ConfigureAwait(false) && !token.IsCancellationRequested)
+            while (!token.IsCancellationRequested &&
+                   !await _dalamudUtil.GetIsPlayerPresentAsync(token).ConfigureAwait(false))
             {
                 Logger.LogDebug("Player not loaded in yet, waiting");
                 await Task.Delay(TimeSpan.FromSeconds(1), token).ConfigureAwait(false);
@@ -751,14 +780,23 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
                 attemptPhase = "SignalR transport start";
                 var authentication = new HubAuthentication(_tokenProvider, identifier, accessToken, attemptRoute);
-                var (hub, serviceUri) = _hubFactory.Create(server, authentication,
-                    () => { if (attemptTransport is { } current) _ = NotifyConnectionUnavailableAsync(current); });
+                HubConnection hub;
+                string serviceUri;
+                try
+                {
+                    (hub, serviceUri) = _hubFactory.Create(server, authentication,
+                        () => { if (attemptTransport is { } current) _ = NotifyConnectionUnavailableAsync(current); });
+                }
+                catch
+                {
+                    authentication.Dispose();
+                    throw;
+                }
                 var transport = new TransportHandle(this, hub, serviceUri, server, authentication);
                 attemptTransport = transport;
                 if (!TryOwnTransport(attemptToken, transport))
                 {
-                    transport.DetachHandlers();
-                    await _hubFactory.DisposeAsync(hub).ConfigureAwait(false);
+                    await DisposeTransportAsync(transport).ConfigureAwait(false);
                     return;
                 }
 
@@ -1038,24 +1076,31 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             shard.Channel.Writer.TryComplete();
         }
 
-        _inboundWorkCts.Cancel();
         try
         {
-            Task.WhenAll(_inboundWorkerTasks).GetAwaiter().GetResult();
+            ShutdownSequence.RunAsync(_inboundWorkCts.CancelAsync, async () =>
+            {
+                try
+                {
+                    await Task.WhenAll(_inboundWorkerTasks).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    // stopping inbound workers
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogWarning(ex, "Inbound worker failed during ApiController dispose");
+                }
+            }).GetAwaiter().GetResult();
         }
-        catch (OperationCanceledException)
+        finally
         {
-            // stopping inbound workers
+            _inboundWorkCts.Dispose();
+            _inboundDispatchEnabled.Dispose();
+            _inboundExecutionLock.Dispose();
+            _connectionLifecycleSem.Dispose();
         }
-        catch (Exception ex)
-        {
-            Logger.LogWarning(ex, "Inbound worker failed during ApiController dispose");
-        }
-
-        _inboundWorkCts.Dispose();
-        _inboundDispatchEnabled.Dispose();
-        _inboundExecutionLock.Dispose();
-        _connectionLifecycleSem.Dispose();
     }
 
     private void DalamudUtilOnLogIn()
@@ -1645,37 +1690,59 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             transport?.DetachHandlers();
         }
 
-        if (transport is not null)
+        try
         {
-            ClearConnectionState(reason);
-            await DisposeTransportAsync(transport).ConfigureAwait(false);
+            if (transport is not null)
+            {
+                await ShutdownSequence.RunAsync(
+                        () => ClearConnectionStateAsync(reason),
+                        () => DisposeTransportAsync(transport))
+                    .ConfigureAwait(false);
+            }
         }
-
-        ServerState = state;
+        finally
+        {
+            ServerState = state;
+        }
     }
 
     private async Task DisposeTransportAsync(TransportHandle transport)
     {
         transport.DetachHandlers();
         Logger.LogInformation("Stopping existing connection");
-        await _hubFactory.DisposeAsync(transport.Hub).ConfigureAwait(false);
+        await ShutdownSequence.RunAsync(() =>
+                {
+                    transport.Authentication.Dispose();
+                    return Task.CompletedTask;
+                },
+                () => _hubFactory.DisposeAsync(transport.Hub))
+            .ConfigureAwait(false);
 
         Mediator.Publish(new EventMessage(new Services.Events.Event(nameof(ApiController), Services.Events.EventSeverity.Informational,
             $"Stopping existing connection to {transport.Server.ServerName}")));
     }
 
-    private void ClearConnectionState(ConnectionDisconnectReason reason)
+    private async Task ClearConnectionStateAsync(ConnectionDisconnectReason reason)
     {
         var session = ConnectionSession;
-        session?.End();
-        if (session is not null)
-            _connectionSessionSource.SetCurrent(null);
-        ResetInboundWork();
-        Mediator.Publish(new DisconnectedMessage(reason));
-        _connectionDto = null;
-        _zoneChatChannels = Array.Empty<ZoneChatChannelInfoDto>();
-        _groupChatChannels = Array.Empty<GroupChatChannelInfoDto>();
-        ServerState = ServerState.Disconnected;
+        try
+        {
+            if (session is not null)
+            {
+                Task sessionRetirement = session.End();
+                _connectionSessionSource.SetCurrent(null);
+                await sessionRetirement.ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            ResetInboundWork();
+            Mediator.Publish(new DisconnectedMessage(reason));
+            _connectionDto = null;
+            _zoneChatChannels = Array.Empty<ZoneChatChannelInfoDto>();
+            _groupChatChannels = Array.Empty<GroupChatChannelInfoDto>();
+            ServerState = ServerState.Disconnected;
+        }
     }
 
     private bool TryOwnTransport(

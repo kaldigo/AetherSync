@@ -79,7 +79,6 @@ public sealed partial class FileCacheManager :
 
     private const string _compressedCacheExtension = ".llz4";
     private const string _ascfUploadExtension = ".ascf";
-    private const string _downloadArtifactDirectoryName = "downloads"; // used for temp files during downloads
     private const string _temporaryUploadDirectoryName = "LightlessSyncUploads";
     private const int UploadReadBufferSize = 81920;
     private const int MaxValidationDecompressionParallelism = 2;
@@ -1223,29 +1222,7 @@ public sealed partial class FileCacheManager :
         if (string.IsNullOrWhiteSpace(CacheFolder))
             throw new InvalidOperationException("The Lightless cache folder is not configured.");
 
-        var fileName = identifier + "." + extension;
-        if (!string.Equals(Path.GetFileName(fileName), fileName, StringComparison.Ordinal))
-        {
-            throw new ArgumentException(
-                "Download artifact names must not contain directory separators.",
-                nameof(identifier));
-        }
-
-        var shard = identifier.Length >= 2
-            && Uri.IsHexDigit(identifier[0])
-            && Uri.IsHexDigit(identifier[1])
-                ? identifier[..2].ToUpperInvariant()
-                : "misc";
-        var directory = Path.Combine(EnsureDownloadArtifactDirectory(), shard);
-        Directory.CreateDirectory(directory);
-        return Path.Combine(directory, fileName);
-    }
-
-    private string EnsureDownloadArtifactDirectory()
-    {
-        var directory = Path.Combine(CacheFolder, _downloadArtifactDirectoryName);
-        Directory.CreateDirectory(directory);
-        return directory;
+        return DownloadArtifactPaths.CreatePath(CacheFolder, identifier, extension);
     }
 
     private static FileStream OpenUploadReadStream(string filePath)
@@ -2962,7 +2939,7 @@ public sealed partial class FileCacheManager :
         {
             try
             {
-                EnsureDownloadArtifactDirectory();
+                DownloadArtifactPaths.EnsureDirectory(CacheFolder);
             }
             catch (Exception ex)
             {
@@ -3045,8 +3022,19 @@ public sealed partial class FileCacheManager :
             return;
         }
 
-        TryDeleteDerivedCacheFile(Path.Combine(cacheFolder, "downscaled", $"{hash}.tex"), notificationBatch);
-        TryDeleteDerivedCacheFile(Path.Combine(cacheFolder, TextureDerivedCacheService.Xubc7FolderName, $"{hash}.tex"), notificationBatch);
+        try
+        {
+            foreach (var path in TextureDownscaleService.EnumerateDownscaledCachePaths(cacheFolder, hash).ToArray())
+                TryDeleteDerivedCacheFile(path, notificationBatch);
+            foreach (var path in TextureDerivedCacheService.EnumerateXubc7CachePaths(cacheFolder, hash).ToArray())
+                TryDeleteDerivedCacheFile(path, notificationBatch);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogTrace(ex, "Failed to enumerate derived textures for {Hash}", hash);
+            ReportCacheInventoryDirty(notificationBatch);
+        }
+
         TryDeleteDerivedCacheFile(ModelDecimationCache.GetPath(cacheFolder, hash), notificationBatch);
     }
 
@@ -3827,7 +3815,7 @@ public sealed partial class FileCacheManager :
         if (string.IsNullOrWhiteSpace(CacheFolder))
             return;
 
-        var directory = Path.Combine(CacheFolder, _downloadArtifactDirectoryName);
+        var directory = DownloadArtifactPaths.GetDirectoryPath(CacheFolder);
         try
         {
             if (!CanMutateCacheFilePath(directory))
@@ -3842,7 +3830,7 @@ public sealed partial class FileCacheManager :
                 _logger.LogDebug("Deleted stale download artifact directory: {directory}", directory);
             }
 
-            EnsureDownloadArtifactDirectory();
+            DownloadArtifactPaths.EnsureDirectory(CacheFolder);
         }
         catch (Exception ex)
         {
@@ -4629,43 +4617,28 @@ public sealed partial class FileCacheManager :
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
-        _startupCts.Cancel();
-        if (_initializationTask != null)
-        {
-            try
+        await ShutdownSequence.RunAsync(
+            () => ShutdownSequence.CancelAndDrainAsync(_startupCts, _initializationTask),
+            () => ShutdownSequence.CancelAndDrainAsync(_maintenanceCts, _maintenanceTask),
+            () =>
             {
-                await _initializationTask.WaitAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
+                _lightlessMediator.UnsubscribeAll(this);
+                return Task.CompletedTask;
+            },
+            () => IsInitialized ? TryCheckpointAsync(cancellationToken, force: true) : Task.CompletedTask,
+            () =>
             {
-                // shutting down
-            }
-            catch (Exception ex)
-            {
-                _logger.LogDebug(ex, "Ignoring FileCacheManager startup failure during shutdown");
-            }
-        }
+                try
+                {
+                    _fileCacheIndex.Dispose();
+                }
+                finally
+                {
+                    _startupCts.Dispose();
+                    _maintenanceCts.Dispose();
+                }
 
-        _maintenanceCts.Cancel();
-        if (_maintenanceTask is not null)
-        {
-            await _maintenanceTask.ConfigureAwait(false);
-        }
-
-        _lightlessMediator.UnsubscribeAll(this);
-
-        if (IsInitialized)
-        {
-            await TryCheckpointAsync(cancellationToken, force: true).ConfigureAwait(false);
-        }
-
-        _fileCacheIndex.Dispose();
-
-        if (_initializationTask?.IsCompleted ?? true)
-        {
-            _startupCts.Dispose();
-        }
-
-        _maintenanceCts.Dispose();
+                return Task.CompletedTask;
+            }).ConfigureAwait(false);
     }
 }

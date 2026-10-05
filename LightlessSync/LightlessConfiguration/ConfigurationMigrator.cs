@@ -11,7 +11,7 @@ namespace LightlessSync.LightlessConfiguration;
 
 public class ConfigurationMigrator(ILogger<ConfigurationMigrator> logger, TransientConfigService transientConfigService,
     ServerConfigService serverConfigService, TempCollectionConfigService tempCollectionConfigService,
-    LightlessConfigService lightlessConfigService) : IHostedService
+    LightlessConfigService lightlessConfigService, PlayerPerformanceConfigService playerPerformanceConfigService) : IHostedService
 {
     private readonly ILogger<ConfigurationMigrator> _logger = logger;
 
@@ -147,6 +147,11 @@ public class ConfigurationMigrator(ILogger<ConfigurationMigrator> logger, Transi
         MigrateTempCollectionConfig(tempCollectionConfigService);
         MigrateAnimationSettings(lightlessConfigService);
         MigrateTransferConcurrencyDefaults(lightlessConfigService);
+        if (MigrateTextureOptimization(playerPerformanceConfigService.Current))
+        {
+            playerPerformanceConfigService.Save();
+            _logger.LogInformation("Migrated texture optimization settings to V2");
+        }
         if (MigrateTriangleSort(lightlessConfigService.Current))
             lightlessConfigService.Save();
     }
@@ -157,6 +162,22 @@ public class ConfigurationMigrator(ILogger<ConfigurationMigrator> logger, Transi
             return false;
 
         config.VisiblePairSortMode = VisiblePairSortMode.TriangleCount;
+        return true;
+    }
+
+    internal static bool MigrateTextureOptimization(PlayerPerformanceConfig config)
+    {
+        if (config.Version >= 2)
+            return false;
+
+        bool enabled = config.LegacyNonIndexTextureMipTrim == true
+            || config.LegacyIndexTextureDownscale == true
+            || config.EnableUncompressedTextureCompression;
+        config.EnableTextureDownscale = enabled;
+        config.EnableUncompressedTextureCompression = enabled;
+        config.LegacyNonIndexTextureMipTrim = null;
+        config.LegacyIndexTextureDownscale = null;
+        config.Version = 2;
         return true;
     }
 

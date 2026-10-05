@@ -7,19 +7,26 @@ namespace LightlessSync.Services.OAuth;
 
 // Owns the sign-in flow. On sign-in, writes OAuthToken+AuthProvider,
 // saves, and raises SignedIn.
-public sealed class OAuth2SignInCoordinator
+public sealed class OAuth2SignInCoordinator : IDisposable
 {
     private sealed class SignInOperation
     {
         public CancellationTokenSource Cancellation { get; } = new();
         public TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task Task => Completion.Task;
+        public string? BrowserUrl;
+
+        public void Cancel()
+        {
+            try { Cancellation.Cancel(); } catch (ObjectDisposedException) { }
+        }
     }
 
     private readonly ILogger<OAuth2SignInCoordinator> _logger;
     private readonly ServerConfigurationManager _serverConfigurationManager;
     private readonly OAuth2CapabilityProbe _capabilityProbe;
     private readonly Lock _signInLock = new();
+    private bool _disposed;
 
     private readonly ConcurrentDictionary<ServerStorage, SignInOperation> _signIns = new();
     private readonly ConcurrentDictionary<ServerStorage, OAuth2SignInFailure?> _lastFailures = new();
@@ -43,6 +50,9 @@ public sealed class OAuth2SignInCoordinator
     public bool IsSigningIn(ServerStorage server)
         => _signIns.TryGetValue(server, out var signIn) && !signIn.Task.IsCompleted;
 
+    public string? GetPendingUrl(ServerStorage server)
+        => _signIns.TryGetValue(server, out SignInOperation? operation) && !operation.Task.IsCompleted ? Volatile.Read(ref operation.BrowserUrl) : null;
+
     public OAuth2SignInFailure? LastFailure(ServerStorage server)
         => _lastFailures.GetValueOrDefault(server);
 
@@ -54,6 +64,7 @@ public sealed class OAuth2SignInCoordinator
         SignInOperation operation;
         lock (_signInLock)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             if (_signIns.TryGetValue(server, out var existing) && !existing.Task.IsCompleted)
                 return existing.Task;
 
@@ -102,22 +113,34 @@ public sealed class OAuth2SignInCoordinator
 
     public void Cancel(ServerStorage server)
     {
-        if (_signIns.TryGetValue(server, out var signIn))
+        if (_signIns.TryGetValue(server, out SignInOperation? signIn))
+            signIn.Cancel();
+    }
+
+    public void Dispose()
+    {
+        SignInOperation[] operations;
+        lock (_signInLock)
         {
-            try { signIn.Cancellation.Cancel(); } catch { /* already disposed */ }
+            if (_disposed)
+                return;
+
+            _disposed = true;
+            operations = _signIns.Values.ToArray();
+            _signIns.Clear();
         }
+
+        foreach (SignInOperation operation in operations)
+            operation.Cancel();
     }
 
     public void OnUnlink(ServerStorage server)
     {
-        SignInOperation? operation = null;
+        SignInOperation? operation;
         lock (_signInLock)
         {
             _lastFailures.TryRemove(server, out _);
-            if (_signIns.TryGetValue(server, out operation))
-            {
-                _signIns.TryRemove(new KeyValuePair<ServerStorage, SignInOperation>(server, operation));
-            }
+            _signIns.TryRemove(server, out operation);
         }
 
         if (operation is null)
@@ -125,7 +148,7 @@ public sealed class OAuth2SignInCoordinator
             return;
         }
 
-        try { operation.Cancellation.Cancel(); } catch (ObjectDisposedException) { }
+        operation.Cancel();
         Changed?.Invoke(server);
     }
 
@@ -158,8 +181,8 @@ public sealed class OAuth2SignInCoordinator
 
             var token = provider switch
             {
-                OAuth2Provider.Discord => await _serverConfigurationManager.GetDiscordOAuthToken(server.ServerUri, ct, urlHandling).ConfigureAwait(false),
-                OAuth2Provider.XIVAuth => await _serverConfigurationManager.GetXIVAuthOAuthToken(server.ServerUri, ct, urlHandling).ConfigureAwait(false),
+                OAuth2Provider.Discord => await _serverConfigurationManager.GetDiscordOAuthToken(server.ServerUri, ct, urlHandling, url => Volatile.Write(ref operation.BrowserUrl, url)).ConfigureAwait(false),
+                OAuth2Provider.XIVAuth => await _serverConfigurationManager.GetXIVAuthOAuthToken(server.ServerUri, ct, urlHandling, url => Volatile.Write(ref operation.BrowserUrl, url)).ConfigureAwait(false),
                 _ => null,
             };
             if (token is null)

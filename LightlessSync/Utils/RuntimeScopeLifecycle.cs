@@ -30,6 +30,24 @@ internal static class ShutdownSequence
         ThrowFailures(failures.OfType<Exception>());
     }
 
+    /// <summary> joins owned work even when its cancellation callbacks fail </summary>
+    public static Task CancelAndDrainAsync(CancellationTokenSource? cancellation, Task? worker)
+    {
+        return RunAsync(cancellation is null ? null : cancellation.CancelAsync, async () =>
+        {
+            if (worker is null)
+                return;
+
+            try
+            {
+                await worker.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellation?.IsCancellationRequested == true)
+            {
+            }
+        });
+    }
+
     private static async Task<Exception?> CaptureAsync(Func<Task> step)
     {
         Task? task = null;

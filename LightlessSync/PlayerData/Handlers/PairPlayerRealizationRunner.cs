@@ -559,7 +559,6 @@ internal sealed partial class PairHandler
                 }
 
                 host._pairRedrawManager.QueuePlannedRedraws(plan.RedrawPlan);
-                host._pairRedrawManager.CaptureHardRedrawBaselineBeforePenumbraIfQueued(handlerForApply);
 
                 if (requiresPenumbraState &&
                     !await ApplyPenumbraStageAsync(plan, prepared, targetContext!, selectedPlayerTypes, outcomes)
@@ -570,7 +569,7 @@ internal sealed partial class PairHandler
 
                 var customizationTypes = selectedPlayerTypes & ~PairChangeType.ModdedPaths;
                 if (customizationTypes != PairChangeType.None &&
-                    !await ApplyCustomizationStageAsync(plan, prepared.PulsarPreparation, handlerForApply,
+                    !await ApplyCustomizationStageAsync(plan, prepared.PulsarPreparation,
                             targetContext!, customizationTypes, outcomes)
                         .ConfigureAwait(false))
                 {
@@ -642,7 +641,7 @@ internal sealed partial class PairHandler
             targetContext = new PairApplyTargetContext(plan.ApplicationBase, preparedSnapshot, selectedPlayerTypes,
                 target, token, host, host._effectReceipts,
                 string.IsNullOrWhiteSpace(handlerForApply.Name) ? host.PlayerName : handlerForApply.Name,
-                host._penumbraSession);
+                host._penumbraSession, host._pairRedrawManager.CaptureHardRedrawBaselineBeforeMutationIfQueued);
             return true;
         }
 
@@ -685,11 +684,10 @@ internal sealed partial class PairHandler
         }
 
         private async Task<bool> ApplyCustomizationStageAsync(PlayerRealizationPlan plan,
-            PulsarPreparationResult pulsarPreparation, GameObjectHandler handlerForApply,
+            PulsarPreparationResult pulsarPreparation,
             PairApplyTargetContext targetContext, PairChangeType customizationTypes,
             List<PairIntegrationApplyStepReport> outcomes)
         {
-            host._pairRedrawManager.CaptureHardRedrawBaselineBeforeCustomizationIfQueued(handlerForApply);
             PairIntegrationApplyReport? customizationOutcome;
             using (host._applyMetricsTracker.BeginStage(plan.ApplicationBase, PairApplyMetricStage.Customization))
             {
@@ -804,6 +802,7 @@ internal sealed partial class PairHandler
             CancellationToken token)
         {
             var redrawSucceeded = false;
+            PairPenumbraSessionSnapshot? appliedPenumbraState = host._penumbraSession.Current;
             try
             {
                 var redrawProfile = applyCompletedSuccessfully
@@ -816,6 +815,12 @@ internal sealed partial class PairHandler
                             applyCompletedSuccessfully, appliedTypes,
                             applyCompletedSuccessfully ? token : CancellationToken.None)
                         .ConfigureAwait(false);
+                    if (applyCompletedSuccessfully && redrawDecision == PairRedrawDecision.HardRedraw &&
+                        targetContext is { } appliedContext && appliedPenumbraState is { } penumbraState)
+                    {
+                        host._penumbraSession.TryCompleteApplyRedraw(penumbraState, appliedContext.Target);
+                    }
+
                     if (applyCompletedSuccessfully &&
                         targetContext is not null &&
                         (plan.ForceReplay || redrawDecision != PairRedrawDecision.None))
@@ -909,8 +914,7 @@ internal sealed partial class PairHandler
                 return false;
             }
 
-            var runtime = await host._actorObjectService.TryGetObjectRuntimeStateAsync(expectedAddress)
-                .WaitAsync(token)
+            var runtime = await host._actorObjectService.TryGetObjectRuntimeStateAsync(expectedAddress, token)
                 .ConfigureAwait(false);
             return runtime is { Success: true, State.IsReady: true } &&
                    runtime.State.Address == expectedAddress &&
@@ -934,8 +938,7 @@ internal sealed partial class PairHandler
             }
             else if (shouldRecomputeMetrics)
             {
-                var charaData = host._characterSyncAlgebra.ExportFull(desiredSnapshot);
-                host._playerPerformanceService.ComputeAndAutoPauseOnVRAMUsageThresholds(host, charaData, [], true);
+                host._playerPerformanceService.ComputeAndAutoPauseOnVRAMUsageThresholds(host, desiredSnapshot, [], true);
                 Interlocked.Exchange(ref _performanceMetricsDirty, 0);
             }
             else

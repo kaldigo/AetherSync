@@ -197,24 +197,16 @@ public sealed class LightFinderService : IHostedService, IMediatorSubscriber
 
         var hostCts = _hostCts;
         _hostCts = null;
-        if (hostCts is not null)
-            await hostCts.CancelAsync().ConfigureAwait(false);
-
         var workerTask = _workerTask;
         _workerTask = null;
-        if (workerTask is not null)
+        try
         {
-            try
-            {
-                await workerTask.WaitAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (
-                cancellationToken.IsCancellationRequested || hostCts?.IsCancellationRequested == true)
-            {
-            }
+            await ShutdownSequence.CancelAndDrainAsync(hostCts, workerTask).ConfigureAwait(false);
         }
-
-        hostCts?.Dispose();
+        finally
+        {
+            hostCts?.Dispose();
+        }
     }
 
     /// <summary>Set a new manual layer config.</summary>

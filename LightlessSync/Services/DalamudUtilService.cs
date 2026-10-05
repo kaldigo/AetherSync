@@ -499,9 +499,9 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         return _playerState.IsLoaded && _actorObjectService.TryGetLiveLocalPlayer(out _);
     }
 
-    public async Task<bool> GetIsPlayerPresentAsync()
+    public async Task<bool> GetIsPlayerPresentAsync(CancellationToken cancellationToken = default)
     {
-        return await RunOnFrameworkThread(GetIsPlayerPresent).ConfigureAwait(false);
+        return await RunOnFrameworkThread(GetIsPlayerPresent, cancellationToken).ConfigureAwait(false);
     }
 
     public unsafe IntPtr GetMinionOrMountPtr(IntPtr? playerPointer = null)
@@ -810,11 +810,15 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
     public unsafe LocationInfo GetMapData()
     {
+        EnsureIsOnFramework();
+        if (!IsLoggedIn || IsZoning)
+            return default;
+
         var houseMan = HousingManager.Instance();
 
         var location = new LocationInfo();
         location.ServerId = _playerState.CurrentWorld.RowId;
-        location.InstanceId = UIState.Instance()->PublicInstance.InstanceId;
+        location.InstanceId = GetCurrentInstanceId();
         location.TerritoryId = _clientState.TerritoryType;
         location.MapId = _clientState.MapId;
         if (houseMan != null)
@@ -1025,9 +1029,14 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     }
 
     /// <summary>
-    /// Runs <paramref name="action"/> on the framework thread. Yielding is forced so that awaiting on this
-    /// method doesn't inadvertently run the continuation on the framework thread too.
+    /// Runs <paramref name="action"/> on the framework thread without selecting the framework
+    /// scheduler for continuations.
     /// </summary>
+    /// <remarks>
+    /// Forces the internal await to yield even when the callback has already completed,
+    /// avoiding a synchronous continuation inside this helper. This does not guarantee that
+    /// the caller's continuation runs off the framework thread; its await can still resume inline.
+    /// </remarks>
     public Task RunOnFrameworkAsync(System.Action action, CancellationToken cancellationToken = default,
         [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "",
         [CallerLineNumber] int callerLineNumber = 0)
@@ -1040,28 +1049,20 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     }
 
     /// <summary>
-    /// Runs <paramref name="func"/> on the framework thread. Yielding is forced so that awaiting on this
-    /// method doesn't inadvertently run the continuation on the framework thread too.
+    /// Runs <paramref name="func"/> on the framework thread without selecting the framework
+    /// scheduler for continuations.
     /// </summary>
-    public Task<T> RunOnFrameworkAsync<T>(Func<T> func, CancellationToken cancellationToken = default,
+    /// <remarks>
+    /// Forces the internal await to yield even when the callback has already completed,
+    /// avoiding a synchronous continuation inside this helper. This does not guarantee that
+    /// the caller's continuation runs off the framework thread; its await can still resume inline.
+    /// </remarks>
+    public async Task<T> RunOnFrameworkAsync<T>(Func<T> func, CancellationToken cancellationToken = default,
         [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "",
         [CallerLineNumber] int callerLineNumber = 0)
     {
-        var fileName = Path.GetFileNameWithoutExtension(callerFilePath);
-        var queuedAt = OperationTimingProfile.GetTimestamp();
-        return _performanceCollector.LogPerformanceAsync(this,
-            $"FrameworkRun:Func<{typeof(T)}>/{fileName}>{callerMember}:{callerLineNumber}", async () =>
-                await _framework.Run(() =>
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        OperationTimingProfile.Current?.RecordElapsed("framework.queue", queuedAt);
-                        using (OperationTimingProfile.MeasureCurrent("framework.work"))
-                        {
-                            return _performanceCollector.LogPerformance(this,
-                                $"FrameworkWork:Func<{typeof(T)}>/{fileName}>{callerMember}:{callerLineNumber}", func);
-                        }
-                    }, cancellationToken)
-                    .ConfigureAwait(ConfigureAwaitOptions.ForceYielding));
+        return await RunOnFrameworkThread(func, cancellationToken, callerMember, callerFilePath, callerLineNumber)
+            .ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
     }
 
     public Task WaitForFrameworkFramesAsync(int frameCount, CancellationToken token = default)

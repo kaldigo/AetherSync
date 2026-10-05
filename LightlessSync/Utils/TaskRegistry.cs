@@ -7,31 +7,50 @@ public sealed class TaskRegistry<HandleType> where HandleType : notnull
     private readonly ConcurrentDictionary<HandleType, Lazy<Task>> _activeTasks = new();
 
     public Task GetOrStart(HandleType handle, Func<Task> taskFactory)
-        => GetOrStartInternal(handle, taskFactory);
+    {
+        Lazy<Task> entry = _activeTasks.GetOrAdd(handle,
+            static (key, state) => state.Registry.CreateEntry(key, state.Factory),
+            (Registry: this, Factory: taskFactory));
+        return GetEntryTask(handle, entry);
+    }
 
     public Task<T> GetOrStart<T>(HandleType handle, Func<Task<T>> taskFactory)
-        => GetOrStartInternal(handle, taskFactory);
+    {
+        Lazy<Task> entry = _activeTasks.GetOrAdd(handle,
+            static (key, state) => state.Registry.CreateEntry(key, state.Factory),
+            (Registry: this, Factory: taskFactory));
+        return (Task<T>)GetEntryTask(handle, entry);
+    }
 
     public bool TryGetExisting(HandleType handle, out Task task)
     {
         if (_activeTasks.TryGetValue(handle, out Lazy<Task>? entry))
         {
-            task = entry.Value;
+            task = GetEntryTask(handle, entry);
             if (!task.IsCompleted)
             {
                 return true;
             }
-
-            _activeTasks.TryRemove(new KeyValuePair<HandleType, Lazy<Task>>(handle, entry));
         }
 
         task = Task.CompletedTask;
         return false;
     }
 
-    private Task GetOrStartInternal(HandleType handle, Func<Task> taskFactory)
+    public IReadOnlyList<Task> GetExistingTasks(Func<HandleType, bool> matches)
     {
-        Lazy<Task> entry = _activeTasks.GetOrAdd(handle, _ => CreateEntry(handle, taskFactory));
+        List<Task> tasks = [];
+        foreach (HandleType handle in _activeTasks.Keys)
+        {
+            if (matches(handle) && TryGetExisting(handle, out Task task))
+                tasks.Add(task);
+        }
+
+        return tasks;
+    }
+
+    private Task GetEntryTask(HandleType handle, Lazy<Task> entry)
+    {
         Task task = entry.Value;
         if (task.IsCompleted)
         {
@@ -39,18 +58,6 @@ public sealed class TaskRegistry<HandleType> where HandleType : notnull
         }
 
         return task;
-    }
-
-    private Task<T> GetOrStartInternal<T>(HandleType handle, Func<Task<T>> taskFactory)
-    {
-        Lazy<Task> entry = _activeTasks.GetOrAdd(handle, _ => CreateEntry(handle, taskFactory));
-        Task task = entry.Value;
-        if (task.IsCompleted)
-        {
-            _activeTasks.TryRemove(new KeyValuePair<HandleType, Lazy<Task>>(handle, entry));
-        }
-
-        return (Task<T>)task;
     }
 
     private Lazy<Task> CreateEntry(HandleType handle, Func<Task> taskFactory)

@@ -127,7 +127,7 @@ public sealed class IpcCallerGlamourer : IpcServiceBase, IGlamourerCharacterIpc
             });
     }
 
-    public Task RevertByObjectIndexAsync(ILogger logger, ushort objectIndex, Guid applicationId, CancellationToken token)
+    public Task RevertAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)
     {
         if (!APIAvailable)
         {
@@ -136,7 +136,12 @@ public sealed class IpcCallerGlamourer : IpcServiceBase, IGlamourerCharacterIpc
 
         token.ThrowIfCancellationRequested();
         return _dalamudUtil.RunOnFrameworkThread(() =>
-            RevertByObjectIndexOnFrameworkThread(logger, objectIndex, applicationId));
+        {
+            token.ThrowIfCancellationRequested();
+            handler.Refresh();
+            if (IpcTargetResolver.TryGetCharacterObjectIndex(handler, out ushort objectIndex))
+                RevertByObjectIndexOnFrameworkThread(logger, objectIndex, applicationId);
+        }, token);
     }
 
     bool IGlamourerCharacterIpc.ReconcileOnFrameworkThread(int objectIndex, string customization, Guid applicationId)

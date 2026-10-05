@@ -1,4 +1,3 @@
-using Dalamud.Utility;
 using LightlessSync.FileCache;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.Utils;
@@ -20,7 +19,8 @@ public sealed partial class TextureCompressionService
         string outputPath,
         TextureCompressionTarget target,
         bool includeMipMaps,
-        CancellationToken token)
+        CancellationToken token,
+        int? restoredMipLevels = null)
     {
         token.ThrowIfCancellationRequested();
         await EnsureRuntimeTextureBackendsReadyAsync(token).ConfigureAwait(false);
@@ -43,7 +43,7 @@ public sealed partial class TextureCompressionService
         {
             var telemetry = default(TextureTelemetryData);
             await Task.Run(
-                    () => telemetry = RunCpuTextureCompression(source, stagingPath, targetFormat, includeMipMaps, token),
+                    () => telemetry = RunCpuTextureCompression(source, stagingPath, targetFormat, includeMipMaps, token, restoredMipLevels),
                     token)
                 .ConfigureAwait(false);
 
@@ -93,11 +93,12 @@ public sealed partial class TextureCompressionService
         string outputPath,
         DXGIFormat targetFormat,
         bool includeMipMaps,
-        CancellationToken token)
+        CancellationToken token,
+        int? restoredMipLevels = null)
     {
         token.ThrowIfCancellationRequested();
         var telemetry = default(TextureTelemetryData);
-        using var compressionInput = PrepareCompressionInput(source, ref telemetry);
+        using var compressionInput = PrepareCompressionInput(source, ref telemetry, restoredMipLevels, token);
         var preparedSource = compressionInput.Input;
         var sourceMeta = preparedSource.Meta;
         if (targetFormat.IsCompressed()
@@ -119,8 +120,15 @@ public sealed partial class TextureCompressionService
         ScratchImage? mipChain = null;
         try
         {
-            var requestedMipLevels = GetCompressionMipLevels(preparedSource, includeMipMaps);
+            var requestedMipLevels = includeMipMaps
+                ? CalculateRequestedMipLevels(sourceMeta.Width, sourceMeta.Height)
+                : restoredMipLevels ?? sourceMeta.MipLevels;
+            var restoreMipChain = restoredMipLevels.HasValue
+                && (!includeMipMaps || requestedMipLevels == restoredMipLevels.Value);
+            var materializeRestoredChain = restoreMipChain
+                && (sourceMeta.Width != sourceMeta.Height || !BitOperations.IsPow2(sourceMeta.Width));
             if (targetFormat is DXGIFormat.BC7UNorm
+                && !materializeRestoredChain
                 && requestedMipLevels != preparedSource.Meta.MipLevels
                 && TryEncodeBc7MipChainWithBc7f(
                     preparedSource,
@@ -135,7 +143,7 @@ public sealed partial class TextureCompressionService
             }
 
             var mipStart = TextureProcessingTelemetry.BeginStage();
-            mipChain = CreateCompressionMipChain(preparedSource, includeMipMaps, token);
+            mipChain = CreateCompressionMipChain(preparedSource, requestedMipLevels, restoreMipChain, token);
             TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.MipGeneration, mipStart);
             var input = mipChain ?? preparedSource;
             telemetry.MipLevels = input.Meta.MipLevels;
@@ -164,39 +172,30 @@ public sealed partial class TextureCompressionService
         }
     }
 
-    private static ScratchImage? CreateCompressionMipChain(
+    private ScratchImage? CreateCompressionMipChain(
         ScratchImage input,
-        bool includeMipMaps,
+        int requestedMipLevels,
+        bool forceNonWic,
         CancellationToken token)
     {
-        if (!includeMipMaps)
-        {
-            return null;
-        }
-
         token.ThrowIfCancellationRequested();
 
-        var requestedMipLevels = GetCompressionMipLevels(input, includeMipMaps);
         if (requestedMipLevels <= 1 || input.Meta.MipLevels == requestedMipLevels)
         {
             return null;
         }
 
-        var flags = (Util.IsWine() ? FilterFlags.ForceNonWIC : 0) | FilterFlags.SeparateAlpha;
+        var flags = (forceNonWic || _isWine ? FilterFlags.ForceNonWIC : 0) | FilterFlags.SeparateAlpha;
         var ec = input.GenerateMipMaps(out var mipChain, requestedMipLevels, flags);
         if (ec != ErrorCode.Ok)
         {
+            mipChain.Dispose();
             throw new InvalidOperationException(
                 $"Could not create {requestedMipLevels} mip maps from {input.Meta.MipLevels} with flags [{flags}]: {ec}");
         }
 
         return mipChain;
     }
-
-    private static int GetCompressionMipLevels(ScratchImage input, bool includeMipMaps)
-        => includeMipMaps
-            ? CalculateRequestedMipLevels(input.Meta.Width, input.Meta.Height)
-            : input.Meta.MipLevels;
 
     private static int CalculateRequestedMipLevels(int width, int height)
     {

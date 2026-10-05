@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Buffers.Binary;
 
 namespace LightlessSync.Services.Animation;
 
@@ -27,9 +28,8 @@ public static class PapFileUtility
             return false;
 
         using (stream)
-        using (var reader = new BinaryReader(stream))
         {
-            if (!TryReadPapLayout(reader, stream, papPath, out var papLayout, out failureReason))
+            if (!TryReadPapLayout(stream, papPath, out var papLayout, out failureReason))
                 return false;
 
             var sizeLong = (long)papLayout.FooterPosition - papLayout.HavokPosition;
@@ -40,8 +40,8 @@ public static class PapFileUtility
             }
 
             stream.Position = papLayout.HavokPosition;
-            var bytes = reader.ReadBytes((int)sizeLong);
-            if (bytes.Length != sizeLong)
+            byte[] bytes = new byte[(int)sizeLong];
+            if (stream.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false) != bytes.Length)
             {
                 failureReason = "HKX payload is truncated";
                 return false;
@@ -62,12 +62,10 @@ public static class PapFileUtility
             return false;
 
         using (stream)
-        using (var reader = new BinaryReader(stream))
-            return TryReadPapLayout(reader, stream, papPath, out papLayout, out failureReason);
+            return TryReadPapLayout(stream, papPath, out papLayout, out failureReason);
     }
 
     private static bool TryReadPapLayout(
-        BinaryReader reader,
         Stream stream,
         string papPath,
         out PapFileLayout papLayout,
@@ -88,12 +86,21 @@ public static class PapFileUtility
 
         // find the highest Havok binding index referenced by any PAP entry
         var maxHavokBindingIndex = -1;
-        for (var i = 0; i < header.AnimationCount; i++)
+        Span<byte> entries = stackalloc byte[Math.Min(header.AnimationCount, 64) * PapFileHeader.EntrySize];
+        int remainingEntries = header.AnimationCount;
+        while (remainingEntries > 0)
         {
-            stream.Position = PapFileHeader.Size + (i * PapFileHeader.EntrySize) + PapFileHeader.BindingIndexOffset;
-            var havokIndex = reader.ReadInt16();
-            if (havokIndex > maxHavokBindingIndex)
-                maxHavokBindingIndex = havokIndex;
+            int entryCount = Math.Min(remainingEntries, entries.Length / PapFileHeader.EntrySize);
+            Span<byte> batch = entries[..(entryCount * PapFileHeader.EntrySize)];
+            stream.ReadExactly(batch);
+            for (int index = 0; index < entryCount; index++)
+            {
+                int offset = index * PapFileHeader.EntrySize + PapFileHeader.BindingIndexOffset;
+                short havokIndex = BinaryPrimitives.ReadInt16LittleEndian(batch[offset..]);
+                if (havokIndex > maxHavokBindingIndex)
+                    maxHavokBindingIndex = havokIndex;
+            }
+            remainingEntries -= entryCount;
         }
 
         papLayout = new PapFileLayout(papPath, header.HavokOffset, header.FooterOffset, maxHavokBindingIndex);
@@ -166,8 +173,7 @@ public static class PapFileUtility
 
             using (sourceStream)
             {
-                using var reader = new BinaryReader(sourceStream, System.Text.Encoding.UTF8, leaveOpen: true);
-                if (!TryReadPapLayout(reader, sourceStream, sourcePapLayout.SourcePath, out var currentLayout, out failureReason))
+                if (!TryReadPapLayout(sourceStream, sourcePapLayout.SourcePath, out var currentLayout, out failureReason))
                     return false;
                 if (currentLayout != sourcePapLayout)
                 {

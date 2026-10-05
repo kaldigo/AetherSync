@@ -60,7 +60,6 @@ public partial class CompactUi : WindowMediatorSubscriberBase
     private const float CompactWarningBannerSpacing = 0f;
     private const float LightfinderOverlayRounding = 6f;
     private const float LightfinderOverlayBorderAlpha = 0.72f;
-    private static readonly TimeSpan PairListRefreshDelay = TimeSpan.FromMilliseconds(150);
 
     #endregion
 
@@ -137,8 +136,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
 
     private readonly ConcurrentDictionary<string, DownloadUiTrackedEntry> _currentDownloads = new(StringComparer.Ordinal);
     private CompactPairList _pairList = CompactPairList.Empty;
-    private bool _pairListDirty = true;
-    private DateTime _pairListRefreshNotBeforeUtc = DateTime.MinValue;
+    private readonly PairListRefreshState _pairListRefresh = new();
     private Pair? _focusedPair;
     private Pair? _lastAddedUser;
     private string _lastAddedUserComment = string.Empty;
@@ -251,7 +249,6 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             pairRequestService,
             broadcastService,
             lightFinderScannerService,
-            blacklistService,
             chatConfigService,
             configService,
             textureProvider,
@@ -283,8 +280,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         WindowName = $"Lightless {dev} ({GetTitlebarBuildVersion()})###LightlessSyncMainUI";
         Toggle();
 #else
-        var ver = Assembly.GetExecutingAssembly().GetName().Version;
-        WindowName = $"Lightless {ver.Major}.{ver.Minor}.{ver.Build}.{ver.Revision}###LightlessSyncMainUI";
+        WindowName = $"Lightless {Assembly.GetExecutingAssembly().GetName().Version}###LightlessSyncMainUI";
 #endif
         Mediator.Subscribe<SwitchToMainUiMessage>(this, (_) => IsOpen = true);
         Mediator.Subscribe<SwitchToIntroUiMessage>(this, (_) => IsOpen = false);
@@ -432,7 +428,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
 
                 if (IsCompactSidebarOnRight())
                 {
-                    DrawCompactMainColumn(pairSnapshot, drawList, mainColumnWidth, bodyHeight, gradientInset, deltaTime);
+                    DrawCompactMainColumn(drawList, mainColumnWidth, bodyHeight, gradientInset, deltaTime);
 
                     ImGui.SameLine(0f, sidebarGap);
                     DrawCompactSidebarColumn(pairSnapshot, drawList, sidebarWidth, bodyHeight, deltaTime, out sidebarRailWindowPos, out sidebarRailWindowSize);
@@ -442,7 +438,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
                     DrawCompactSidebarColumn(pairSnapshot, drawList, sidebarWidth, bodyHeight, deltaTime, out sidebarRailWindowPos, out sidebarRailWindowSize);
 
                     ImGui.SameLine(0f, sidebarGap);
-                    DrawCompactMainColumn(pairSnapshot, drawList, mainColumnWidth, bodyHeight, gradientInset, deltaTime);
+                    DrawCompactMainColumn(drawList, mainColumnWidth, bodyHeight, gradientInset, deltaTime);
                 }
 
                 DrawSidebarRailHighlight(drawList, sidebarRailWindowPos, sidebarRailWindowSize);
@@ -525,21 +521,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
     }
 
     private void InvalidatePairList(bool immediate = false)
-    {
-        var wasDirty = _pairListDirty;
-        _pairListDirty = true;
-
-        if (immediate || _pairList.Rows.Count == 0)
-        {
-            _pairListRefreshNotBeforeUtc = DateTime.MinValue;
-            return;
-        }
-
-        if (!wasDirty)
-        {
-            _pairListRefreshNotBeforeUtc = DateTime.UtcNow + PairListRefreshDelay;
-        }
-    }
+        => _pairListRefresh.Invalidate(DateTime.UtcNow, immediate);
 
     private void InvalidatePairListForSoundActivity()
     {
@@ -560,49 +542,23 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         }
     }
 
-    private void RefreshPairList(PairCollectionView snapshot)
+    private void RefreshPairListIfNeeded()
     {
+        if (!_pairListRefresh.TryBeginRefresh(DateTime.UtcNow, _pairList.Rows.Count > 0, out long revision))
+        {
+            return;
+        }
+
         using var profile = LightlessProfiler.Measure(ProfileZone.MainUiPairListBuild);
         try
         {
-            _pairList = BuildPairList(snapshot);
-            _pairListDirty = false;
-            _pairListRefreshNotBeforeUtc = DateTime.MinValue;
+            _pairList = BuildPairList(_pairUiService.GetSnapshot());
+            _pairListRefresh.CompleteRefresh(revision);
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failed to refresh compact pair list, will retry next frame");
         }
-    }
-
-    private void RefreshPairListIfNeeded(PairCollectionView snapshot)
-    {
-        if (!_pairListDirty)
-        {
-            return;
-        }
-
-        if (_pairList.Rows.Count > 0 && DateTime.UtcNow < _pairListRefreshNotBeforeUtc)
-        {
-            return;
-        }
-
-        RefreshPairList(snapshot);
-    }
-
-    private void EnsurePairListUpToDate(PairCollectionView snapshot)
-    {
-        if (_pairList.Rows.Count > 0 || !string.IsNullOrEmpty(_tabMenu.Filter))
-        {
-            return;
-        }
-
-        if (snapshot.PairsByUid.Count == 0 && snapshot.Groups.Count == 0)
-        {
-            return;
-        }
-
-        RefreshPairList(snapshot);
     }
 
     #endregion
@@ -680,7 +636,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         }
     }
 
-    private void DrawCompactMainColumn(PairCollectionView pairSnapshot, ImDrawListPtr drawList, float mainColumnWidth, float bodyHeight, float gradientInset, float deltaTime)
+    private void DrawCompactMainColumn(ImDrawListPtr drawList, float mainColumnWidth, float bodyHeight, float gradientInset, float deltaTime)
     {
         using var mainColumn = ImRaii.Child("compact-main-column", new Vector2(mainColumnWidth, bodyHeight), false);
         if (mainColumn)
@@ -728,8 +684,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
                         lightfinderOverlayOpen))
                 using (ImRaii.Disabled(lightfinderOverlayOpen))
                 {
-                    RefreshPairListIfNeeded(pairSnapshot);
-                    EnsurePairListUpToDate(pairSnapshot);
+                    RefreshPairListIfNeeded();
 
                     using (ImRaii.PushId("compact-main-controls"))
                     {
@@ -2046,7 +2001,6 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             _animatedHeader.Dispose();
             _tabMenu.Dispose();
             _sidebarDotRenderer.Dispose();
-            _optimizationSummaryCard.Dispose();
         }
 
         base.Dispose(disposing);

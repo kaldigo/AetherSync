@@ -122,7 +122,8 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
         {
             if (message.IsTransientManaged)
             {
-                Mediator.Publish(new TrackedModStateChangedMessage(message.ObjectKind));
+                Mediator.Publish(new TrackedModStateChangedMessage(message.ObjectKind,
+                    TrackedModStateChangeReason.MissingBaseline, message.GamePath, message.FilePath));
             }
 
             return;
@@ -141,7 +142,8 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
             {
                 if (message.IsTransientManaged)
                 {
-                    Mediator.Publish(new TrackedModStateChangedMessage(message.ObjectKind));
+                    Mediator.Publish(new TrackedModStateChangedMessage(message.ObjectKind,
+                        TrackedModStateChangeReason.MissingHash, message.GamePath, replacement.ResolvedPath));
                 }
 
                 return;
@@ -151,31 +153,55 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
         }
 
         bool refreshTrackedState;
+        var refreshReason = TrackedModStateChangeReason.MappingChanged;
         lock (_stateLock)
         {
             if (!_cachedReplacements.TryGetValue(message.ObjectKind, out var state))
             {
                 refreshTrackedState = message.IsTransientManaged;
+                refreshReason = TrackedModStateChangeReason.MissingBaseline;
             }
             else
             {
                 var gamePath = FileReplacement.NormalizeGamePath(message.GamePath);
                 if (GetMatchingObservedReplacement(state, replacement, gamePath) is { } entry)
                 {
+                    var wasTransientManaged = entry.TransientManagedGamePaths.Contains(gamePath);
                     SetTransientManaged(entry, gamePath, message.IsTransientManaged);
+                    if (wasTransientManaged != message.IsTransientManaged)
+                    {
+                        Logger.LogTrace("Observed mod tracking changed for {objectKind}: {gamePath}, transient managed={managed}",
+                            message.ObjectKind, gamePath, message.IsTransientManaged);
+                    }
                     return;
                 }
 
+                string? previousPath = null;
+                string? previousHash = null;
+                if (message.IsTransientManaged && Logger.IsEnabled(LogLevel.Debug))
+                {
+                    var previous = state.Values.FirstOrDefault(value => value.GamePaths.Contains(gamePath));
+                    previousPath = previous?.ResolvedPath;
+                    previousHash = previous?.Hash;
+                }
                 RemoveGamePaths(state, replacement.GamePaths);
                 AddReplacement(state, replacement, replacement.GamePaths,
                     message.IsTransientManaged ? replacement.GamePaths : null);
+                if (message.IsTransientManaged && Logger.IsEnabled(LogLevel.Debug))
+                {
+                    Logger.LogDebug(
+                        "Observed mod mapping updated for {objectKind}: {gamePath}, {previousPath} ({previousHash}) => {filePath} ({hash})",
+                        message.ObjectKind, gamePath, previousPath ?? "none", previousHash ?? string.Empty,
+                        replacement.ResolvedPath, replacement.Hash);
+                }
                 refreshTrackedState = message.IsTransientManaged;
             }
         }
 
         if (refreshTrackedState)
         {
-            Mediator.Publish(new TrackedModStateChangedMessage(message.ObjectKind));
+            Mediator.Publish(new TrackedModStateChangedMessage(message.ObjectKind, refreshReason,
+                message.GamePath, replacement.ResolvedPath));
         }
     }
 
