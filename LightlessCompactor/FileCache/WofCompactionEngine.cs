@@ -1,8 +1,7 @@
+using LightlessSync.Platform;
 using Microsoft.Extensions.Logging;
 using Microsoft.Win32.SafeHandles;
-using System.ComponentModel;
 using System.Runtime.InteropServices;
-using LightlessSync.Platform;
 
 namespace LightlessSync.FileCache;
 
@@ -147,25 +146,12 @@ public sealed partial class WofCompactionEngine
 
     public long GetFileSizeOnDisk(FileInfo file)
     {
-        if (!SupportsWof(file.FullName))
+        if (!OperatingSystem.IsWindows() || _isWine)
             return file.Length;
 
         try
         {
-            int blockSize = _fileSystem.GetAllocationUnitSize(file.FullName) ?? 0;
-            if (blockSize <= 0)
-                return file.Length;
-
-            uint low = GetCompressedFileSizeW(file.FullName, out uint high);
-            if (low == uint.MaxValue)
-            {
-                int error = Marshal.GetLastWin32Error();
-                if (error != 0)
-                    throw new Win32Exception(error);
-            }
-
-            long size = ((long)high << 32) | low;
-            return ((size + blockSize - 1) / blockSize) * blockSize;
+            return _fileSystem.GetFileSizeOnDisk(file.FullName) ?? file.Length;
         }
         catch (Exception ex)
         {
@@ -239,9 +225,6 @@ public sealed partial class WofCompactionEngine
 
         return false;
     }
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    private static partial uint GetCompressedFileSizeW([MarshalAs(UnmanagedType.LPWStr)] string fileName, out uint fileSizeHigh);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

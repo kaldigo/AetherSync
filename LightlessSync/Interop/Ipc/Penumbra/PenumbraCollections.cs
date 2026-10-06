@@ -1,5 +1,7 @@
 using Dalamud.Plugin;
+using LightlessSync.API.Data.Enum;
 using LightlessSync.Interop.Ipc.Framework;
+using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.Diagnostics.Profiling;
@@ -201,6 +203,62 @@ public sealed class PenumbraCollections(
             return null;
         var current = _getCollectionForObject.Invoke(objectIndex);
         return current.ObjectValid ? current.EffectiveCollection.Id == collection : null;
+    }
+
+    internal bool TemporaryModAffectsLocalCaptureOnFrameworkThread(Guid collectionId, Func<int, Guid?> getObjectCollection)
+    {
+        DalamudUtil.EnsureIsOnFramework();
+        return TemporaryModAffectsLocalCaptureOnFrameworkThread(collectionId, GetLocalObjectOnFrameworkThread, getObjectCollection);
+    }
+
+    internal bool TemporaryModAffectsLocalCaptureOnFrameworkThread(Guid collectionId,
+        Func<ObjectKind, (bool Known, int? ObjectIndex)> getLocalObject, Func<int, Guid?>? getObjectCollection = null)
+    {
+        if (!IsAvailable || collectionId == Guid.Empty)
+            return true;
+
+        foreach (var objectKind in PairTrackedObjectKinds.All)
+        {
+            var (known, objectIndex) = getLocalObject(objectKind);
+            if (!known || objectKind == ObjectKind.Player && objectIndex is null)
+                return true;
+            if (objectIndex is not { } index)
+                continue;
+
+            var current = _getCollectionForObject.Invoke(index);
+            if (!current.ObjectValid)
+                return true;
+
+            var effectiveCollection = current.IndividualSet
+                ? getObjectCollection?.Invoke(index)
+                : current.EffectiveCollection.Id;
+            if (effectiveCollection is null || effectiveCollection == collectionId)
+                return true;
+        }
+
+        return false;
+    }
+
+    private (bool Known, int? ObjectIndex) GetLocalObjectOnFrameworkThread(ObjectKind objectKind)
+    {
+        var player = DalamudUtil.GetPlayerPtr();
+        if (player == nint.Zero)
+            return (false, null);
+
+        var address = objectKind switch
+        {
+            ObjectKind.Player => player,
+            ObjectKind.MinionOrMount => DalamudUtil.GetMinionOrMountPtr(player),
+            ObjectKind.Pet => DalamudUtil.GetPetPtr(player),
+            ObjectKind.Companion => DalamudUtil.GetCompanionPtr(player),
+            ObjectKind.FashionAccessory => DalamudUtil.GetFashionAccessoryPtr(player),
+            _ => nint.Zero,
+        };
+        if (address == nint.Zero)
+            return (true, null);
+
+        var actor = DalamudUtil.CreateGameObject(address);
+        return actor is not null ? (true, actor.ObjectIndex) : (false, null);
     }
 
     private PenumbraApiEc ApplyTemporaryState(

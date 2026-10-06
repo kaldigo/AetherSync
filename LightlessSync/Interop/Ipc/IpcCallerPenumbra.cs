@@ -428,12 +428,54 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
             NotificationType.Error));
     }
 
-    private void HandlePenumbraModSettingChanged(ModSettingChange change, Guid _, string __, bool ___)
+    private void HandlePenumbraModSettingChanged(ModSettingChange change, Guid collectionId, string _, bool inherited)
     {
-        Mediator.Publish(new PenumbraModSettingChangedMessage(change));
+        if (change != ModSettingChange.TemporaryMod || collectionId == Guid.Empty || inherited ||
+            !_dalamudUtil.IsOnFrameworkThread || RequiresLocalCaptureForModSettingChange(change, collectionId,
+                inherited, true, _runtimeLifetime, TemporaryModAffectsLocalCaptureOnFrameworkThread))
+        {
+            Mediator.Publish(new PenumbraModSettingChangedMessage(change));
+        }
+
         if (change == ModSettingChange.EnableState)
         {
             CheckAPI();
+        }
+    }
+
+    private bool TemporaryModAffectsLocalCaptureOnFrameworkThread(Guid collectionId)
+    {
+        return _collections.TemporaryModAffectsLocalCaptureOnFrameworkThread(collectionId,
+            index => GetObjectCollectionForLocalCapture(index, _collectionManager, _collectionEventSession, _runtimeLifetime));
+    }
+
+    internal static Guid? GetObjectCollectionForLocalCapture(int objectIndex, CollectionManagerWrapper? manager,
+        PenumbraRuntimeSession? managerSession, PenumbraRuntimeLifetime lifetime)
+    {
+        if (manager is not { HasAdapter: true } || managerSession is null || !lifetime.IsCurrent(managerSession))
+            return null;
+
+        var collection = manager.ObjectCollectionId(objectIndex);
+        return manager.HasAdapter && lifetime.IsCurrent(managerSession) ? collection.Identifier : null;
+    }
+
+    internal static bool RequiresLocalCaptureForModSettingChange(ModSettingChange change, Guid collectionId,
+        bool inherited, bool isFrameworkThread, PenumbraRuntimeLifetime lifetime, Func<Guid, bool> affectsLocalCapture)
+    {
+        if (change != ModSettingChange.TemporaryMod || collectionId == Guid.Empty || inherited || !isFrameworkThread ||
+            lifetime.Current is not { } session)
+        {
+            return true;
+        }
+
+        try
+        {
+            var result = lifetime.Execute(session, _ => affectsLocalCapture(collectionId));
+            return !result.Completed || result.Value || !lifetime.Execute(session, _ => true).Completed;
+        }
+        catch (Exception)
+        {
+            return true;
         }
     }
 

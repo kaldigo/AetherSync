@@ -1,3 +1,4 @@
+using Microsoft.Win32.SafeHandles;
 using System.ComponentModel;
 using System.Globalization;
 using System.Runtime.InteropServices;
@@ -26,8 +27,9 @@ namespace LightlessSync.Platform
         /// <summary> returns Unknown when the filesystem cannot be identified </summary>
         FilesystemType GetFilesystemType(string path);
 
-        /// <summary> returns the allocation unit in bytes, or null when unavailable </summary>
-        int? GetAllocationUnitSize(string path);
+        /// <summary> returns compressed bytes rounded to allocation units on native Windows NTFS, or null when unsupported </summary>
+        /// <remarks> query failures throw, other filesystems keep their existing logical size accounting </remarks>
+        long? GetFileSizeOnDisk(string path);
 
         /// <summary> queries caller available capacity for the directory; throws when unavailable </summary>
         PlatformStorageSpace GetStorageSpace(string directoryPath);
@@ -41,14 +43,8 @@ namespace LightlessSync.Platform
             {
                 if (paths.SupportsUnix)
                     return ReadUnixInfo(path).Type;
-                string mount = GetWindowsMount(path);
-                char[] name = new char[64];
-                fixed (char* destination = name)
-                {
-                    if (!GetVolumeInformation(mount, null, 0, out _, out _, out _, destination, (uint)name.Length))
-                        throw new Win32Exception(Marshal.GetLastPInvokeError());
-                    return ParseType(new string(destination));
-                }
+                using SafeFileHandle handle = OpenWindowsPath(path);
+                return ReadWindowsType(handle);
             }
             catch (Exception ex) when (IsQueryFailure(ex))
             {
@@ -56,21 +52,12 @@ namespace LightlessSync.Platform
             }
         }
 
-        public int? GetAllocationUnitSize(string path)
+        public long? GetFileSizeOnDisk(string path)
         {
-            try
-            {
-                if (paths.SupportsUnix)
-                    return ReadUnixInfo(path).AllocationUnit;
-                string mount = GetWindowsMount(path);
-                if (!GetDiskFreeSpace(mount, out uint sectors, out uint bytes, out _, out _))
-                    throw new Win32Exception(Marshal.GetLastPInvokeError());
-                return checked((int)(sectors * (long)bytes));
-            }
-            catch (Exception ex) when (IsQueryFailure(ex))
-            {
+            if (!OperatingSystem.IsWindows() || paths.IsWine)
                 return null;
-            }
+            using SafeFileHandle handle = OpenWindowsPath(path);
+            return ReadWindowsType(handle) == FilesystemType.NTFS ? ReadWindowsFileSize(handle) : null;
         }
 
         public PlatformStorageSpace GetStorageSpace(string directoryPath)
@@ -150,39 +137,11 @@ namespace LightlessSync.Platform
             return fullPath;
         }
 
-        private static string GetWindowsMount(string path)
-        {
-            if (!OperatingSystem.IsWindows())
-                throw new PlatformNotSupportedException("Windows volume queries require Windows");
-            string fullPath = RequireExistingPath(path);
-            char[] buffer = new char[32768];
-            fixed (char* destination = buffer)
-            {
-                if (!GetVolumePathName(fullPath, destination, (uint)buffer.Length))
-                    throw new Win32Exception(Marshal.GetLastPInvokeError());
-                return new string(destination);
-            }
-        }
-
         private static bool IsQueryFailure(Exception ex)
             => ex is IOException or UnauthorizedAccessException or Win32Exception or ArgumentException
                 or NotSupportedException or TimeoutException or OverflowException or EntryPointNotFoundException or DllNotFoundException;
 
         internal readonly record struct UnixFileSystemInfo(FilesystemType Type, int AllocationUnit, PlatformStorageSpace Space);
-
-        [LibraryImport("kernel32.dll", EntryPoint = "GetVolumePathNameW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static partial bool GetVolumePathName(string path, char* volumePath, uint length);
-
-        [LibraryImport("kernel32.dll", EntryPoint = "GetVolumeInformationW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static partial bool GetVolumeInformation(string root, char* volumeName, uint volumeNameLength,
-            out uint serial, out uint maxComponentLength, out uint flags, char* filesystemName, uint filesystemNameLength);
-
-        [LibraryImport("kernel32.dll", EntryPoint = "GetDiskFreeSpaceW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static partial bool GetDiskFreeSpace(string root, out uint sectorsPerCluster, out uint bytesPerSector,
-            out uint freeClusters, out uint totalClusters);
 
         [LibraryImport("kernel32.dll", EntryPoint = "GetDiskFreeSpaceExW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
         [return: MarshalAs(UnmanagedType.Bool)]
