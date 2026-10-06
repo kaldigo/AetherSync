@@ -39,6 +39,7 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
     private readonly LightlessConfigService _configService;
     private readonly PairUiService _pairUiService;
     private readonly ActorObjectService _actors;
+    private readonly LightFinderIconGlyph _iconGlyph = new();
     private readonly LightlessMediator _mediator;
 
     public LightlessMediator Mediator => _mediator;
@@ -302,12 +303,28 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
             return;
         }
 
-        var visibleUserHashesSnapshot = VisibleUserHashes;
         var safeCount = Math.Min(ui3DModule->NamePlateObjectInfoCount, vec.Length);
         var currentConfig = _configService.Current;
+        var visibleUserHashesSnapshot = currentConfig.LightfinderLabelShowPaired ? null : _pairUiService.GetVisiblePairHashes();
         var labelColor = UIColors.Get("Lightfinder");
         var edgeColor = UIColors.Get("LightfinderEdge");
         var scratchCount = 0;
+
+        // Prepare label content and scaling factors
+        var scaleMultiplier = Math.Clamp(currentConfig.LightfinderLabelScale, 0.5f, 2.0f);
+        var baseScale = currentConfig.LightfinderLabelUseIcon ? 1.0f : 0.5f;
+        var effectiveScale = baseScale * scaleMultiplier;
+        var baseFontSize = currentConfig.LightfinderLabelUseIcon ? 36f : 24f;
+        var targetFontSize = (int)Math.Round(baseFontSize * scaleMultiplier);
+        var labelContent = currentConfig.LightfinderLabelUseIcon
+            ? _iconGlyph.Get(currentConfig.LightfinderLabelIconGlyph)
+            : _defaultLabelText;
+
+        if (!currentConfig.LightfinderLabelUseIcon && (string.IsNullOrWhiteSpace(labelContent) || string.Equals(labelContent, "-", StringComparison.Ordinal)))
+            labelContent = _defaultLabelText;
+
+        var nodeWidth = (int)Math.Round(AtkNodeHelpers.DefaultTextNodeWidth * effectiveScale);
+        var nodeHeight = (int)Math.Round(AtkNodeHelpers.DefaultTextNodeHeight * effectiveScale);
 
         for (int i = 0; i < safeCount; ++i)
         {
@@ -334,8 +351,7 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
             if (!currentConfig.LightfinderLabelShowOwn && _actors.IsLiveLocalPlayer((nint)objectInfo->GameObject))
                 continue;
 
-            var hidePaired = !currentConfig.LightfinderLabelShowPaired;
-            if (hidePaired && visibleUserHashesSnapshot.Contains(cid))
+            if (visibleUserHashesSnapshot?.Contains(cid) == true)
                 continue;
 
             var nameplateObject = _mpNameplateAddon->NamePlateObjectArray[nameplateIndex];
@@ -359,21 +375,6 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
             if (!currentConfig.LightfinderLabelShowHidden && !isNameplateVisible)
                 continue;
 
-            // Prepare label content and scaling factors
-            var scaleMultiplier = Math.Clamp(currentConfig.LightfinderLabelScale, 0.5f, 2.0f);
-            var baseScale = currentConfig.LightfinderLabelUseIcon ? 1.0f : 0.5f;
-            var effectiveScale = baseScale * scaleMultiplier;
-            var baseFontSize = currentConfig.LightfinderLabelUseIcon ? 36f : 24f;
-            var targetFontSize = (int)Math.Round(baseFontSize * scaleMultiplier);
-            var labelContent = currentConfig.LightfinderLabelUseIcon
-                ? NormalizeIconGlyph(currentConfig.LightfinderLabelIconGlyph)
-                : _defaultLabelText;
-
-            if (!currentConfig.LightfinderLabelUseIcon && (string.IsNullOrWhiteSpace(labelContent) || string.Equals(labelContent, "-", StringComparison.Ordinal)))
-                labelContent = _defaultLabelText;
-
-            var nodeWidth = (int)Math.Round(AtkNodeHelpers.DefaultTextNodeWidth * effectiveScale);
-            var nodeHeight = (int)Math.Round(AtkNodeHelpers.DefaultTextNodeHeight * effectiveScale);
             AlignmentType alignment;
 
             var textScaleY = nameText->AtkResNode.ScaleY;
@@ -1199,15 +1200,6 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
         public Vector2 Pivot { get; }
         public bool UseIcon { get; }
     }
-
-    /// <summary>
-    /// visible paired user hashes snapshot
-    /// </summary>
-    private HashSet<string> VisibleUserHashes
-        => _pairUiService.GetSnapshot().PairsByUid.Values
-            .Where(u => u.IsVisible && !string.IsNullOrEmpty(u.Ident))
-            .Select(u => u.Ident)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
     public int DebugLabelCountLastFrame { get; set; }
     public int DebugUiRectCountLastFrame { get; set; }

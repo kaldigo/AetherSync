@@ -157,6 +157,8 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
 
         GameFont = _pluginInterface.UiBuilder.FontAtlas.NewGameFontHandle(new(GameFontFamilyAndSize.Axis12));
         IconFont = _pluginInterface.UiBuilder.IconFontFixedWidthHandle;
+        foreach (var font in GetSizingFonts())
+            font.ImFontChanged += OnSizingFontChanged;
     }
 
     public static string DoubleNewLine => Environment.NewLine + Environment.NewLine;
@@ -1872,27 +1874,20 @@ private static void SetOptionalContentStart(float? contentStartX)
         }
     }
 
-    private readonly Dictionary<FontAwesomeIcon, Vector2> _iconButtonSizeCache = [];
     private readonly Dictionary<FontAwesomeIcon, Vector2> _iconSizeCache = [];
     private readonly Dictionary<FontAwesomeIcon, string> _iconTextCache = [];
     private readonly Dictionary<IconTextButtonSizeKey, float> _iconTextButtonSizeCache = [];
     private float _iconCacheScale;
-    private float _iconCacheFontSize;
+    private float _iconCacheWindowScale;
     private Vector2 _iconCacheFramePadding;
+    private int _sizingFontVersion;
+    private int _iconCacheFontVersion = -1;
 
-    private readonly record struct IconTextButtonSizeKey(FontAwesomeIcon Icon, string Text);
+    private readonly record struct IconTextButtonSizeKey(FontAwesomeIcon Icon, string Text, ImFontPtr Font, float FontSize);
 
     public Vector2 GetIconButtonSize(FontAwesomeIcon icon)
     {
-        EnsureIconSizeCacheCurrent();
-
-        if (_iconButtonSizeCache.TryGetValue(icon, out var cached))
-            return cached;
-
-        using var font = IconFont.Push();
-        var size = ImGuiHelpers.GetButtonSize(GetIconText(icon));
-        _iconButtonSizeCache[icon] = size;
-        return size;
+        return GetIconSize(icon) + (ImGui.GetStyle().FramePadding * 2f);
     }
 
     public Vector2 GetIconSize(FontAwesomeIcon icon)
@@ -1904,7 +1899,8 @@ private static void SetOptionalContentStart(float? contentStartX)
 
         using var font = IconFont.Push();
         var size = ImGui.CalcTextSize(GetIconText(icon));
-        _iconSizeCache[icon] = size;
+        if (IconFont.Available)
+            _iconSizeCache[icon] = size;
         return size;
     }
 
@@ -1913,7 +1909,7 @@ private static void SetOptionalContentStart(float? contentStartX)
         EnsureIconSizeCacheCurrent();
 
         var displayText = SplitIconTextButtonText(text).DisplayText;
-        var key = new IconTextButtonSizeKey(icon, displayText);
+        var key = new IconTextButtonSizeKey(icon, displayText, ImGui.GetFont(), ImGui.GetFontSize());
         if (_iconTextButtonSizeCache.TryGetValue(key, out var cached))
         {
             return cached;
@@ -2119,6 +2115,9 @@ private static void SetOptionalContentStart(float? contentStartX)
 
         base.Dispose(disposing);
 
+        foreach (var font in GetSizingFonts())
+            font.ImFontChanged -= OnSizingFontChanged;
+
         UidFont.Dispose();
         GameFont.Dispose();
         MediumFont.Dispose();
@@ -2149,21 +2148,42 @@ private static void SetOptionalContentStart(float? contentStartX)
     {
         var style = ImGui.GetStyle();
         var scale = ImGuiHelpers.GlobalScale;
-        var fontSize = ImGui.GetFontSize();
-        if (MathF.Abs(scale - _iconCacheScale) <= 0.0001f
-            && MathF.Abs(fontSize - _iconCacheFontSize) <= 0.0001f
-            && Vector2.DistanceSquared(style.FramePadding, _iconCacheFramePadding) <= 0.0001f)
+        var font = ImGui.GetFont();
+        var windowScale = ImGui.GetFontSize() / MathF.Max(1f, scale * font.FontSize * font.Scale);
+        var fontVersion = Volatile.Read(ref _sizingFontVersion);
+        if (!IconFont.Available
+            || fontVersion != _iconCacheFontVersion
+            || MathF.Abs(scale - _iconCacheScale) > 0.0001f
+            || MathF.Abs(windowScale - _iconCacheWindowScale) > 0.0001f)
         {
-            return;
+            _iconSizeCache.Clear();
+            _iconTextButtonSizeCache.Clear();
+            _iconCacheScale = scale;
+            _iconCacheWindowScale = windowScale;
+            _iconCacheFontVersion = fontVersion;
         }
 
-        _iconButtonSizeCache.Clear();
-        _iconSizeCache.Clear();
-        _iconTextButtonSizeCache.Clear();
-        _iconCacheScale = scale;
-        _iconCacheFontSize = fontSize;
-        _iconCacheFramePadding = style.FramePadding;
+        if (Vector2.DistanceSquared(style.FramePadding, _iconCacheFramePadding) > 0.0001f)
+        {
+            _iconTextButtonSizeCache.Clear();
+            _iconCacheFramePadding = style.FramePadding;
+        }
     }
+
+    private IEnumerable<IFontHandle> GetSizingFonts()
+    {
+        yield return _pluginInterface.UiBuilder.DefaultFontHandle;
+        yield return IconFont;
+        yield return UidFont;
+        yield return GameFont;
+        yield return MediumFont;
+        yield return SettingsRowTitleFont;
+        yield return SetupFont;
+        yield return SetupHeadingFont;
+    }
+
+    private void OnSizingFontChanged(IFontHandle font, ILockedImFont lockedFont)
+        => Interlocked.Increment(ref _sizingFontVersion);
 
     public string GetIconText(FontAwesomeIcon icon)
     {

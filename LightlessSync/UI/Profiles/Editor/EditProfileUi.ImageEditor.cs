@@ -133,21 +133,15 @@ public partial class EditProfileUi
         Vector2 previewSize = GetProfileImageEditorPreviewSize(target, scale);
         Vector2 minimumSize = new(680f * scale, previewSize.Y + 150f * scale);
         Vector2 maximumSize = new(minimumSize.X, ImGui.GetMainViewport().WorkSize.Y);
-        bool drawn = _profileImageEditorModal.Draw(
+        _profileImageEditorModal.Draw(
             title,
             minimumSize,
             maximumSize,
-            () =>
-            {
-                if (_profileImageEditorCloseRequested)
-                    ImGui.CloseCurrentPopup();
-                else
-                    DrawProfileImageEditorContent(session, target, previewSize, scale);
-            },
+            () => DrawProfileImageEditorContent(session, target, previewSize, scale),
             ImGuiWindowFlags.Popup | ImGuiWindowFlags.Modal | ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoSavedSettings);
 
         if (ReferenceEquals(_profileImageEditorSession, session)
-            && (_profileImageEditorCloseRequested || !drawn))
+            && !_profileImageEditorModal.IsOpen)
         {
             ReleaseProfileImageEditorSession();
         }
@@ -416,9 +410,9 @@ public partial class EditProfileUi
     {
         CancelProfileImageLoad();
         _profileImageLoadVersion++;
+        _profileImageEditorModal.Close();
         if (_profileImageEditorSession is not { } session)
         {
-            _profileImageEditorModal.Close();
             return;
         }
 

@@ -16,7 +16,12 @@ public class RenameSyncshellTagUi
     }
 
     public void Draw()
-        => _modal.Draw($"Renaming Syncshell Group {_tag}", RenameTag);
+    {
+        if (!_modal.IsOpen)
+            return;
+
+        _modal.Draw($"Renaming Syncshell Group {_tag}", RenameTag);
+    }
 
     public void Open(string tag)
     {

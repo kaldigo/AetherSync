@@ -10,6 +10,8 @@ internal sealed class TagRenameModal(UiSharedService uiSharedService)
     private string _desiredName = string.Empty;
     private string _tag = string.Empty;
 
+    public bool IsOpen => _modal.IsOpen;
+
     public void Open(string tag)
     {
         _tag = tag;
@@ -19,9 +21,14 @@ internal sealed class TagRenameModal(UiSharedService uiSharedService)
 
     public void Draw(string popupName, Action<string, string> renameTag)
     {
+        if (!IsOpen)
+            return;
+
         var minSize = CenteredModal.ScaledViewportHeightSize(300f, 110f);
         var maxSize = CenteredModal.ScaledSize(300f, 110f);
-        _modal.Draw(popupName, minSize, maxSize, () => DrawContent(renameTag));
+        using var popup = _modal.Begin(popupName, minSize, maxSize);
+        if (popup.Success)
+            DrawContent(renameTag);
     }
 
     private void DrawContent(Action<string, string> renameTag)

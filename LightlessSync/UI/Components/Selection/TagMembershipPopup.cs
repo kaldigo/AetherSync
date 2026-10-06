@@ -13,6 +13,9 @@ internal sealed class TagMembershipPopup<TTarget>(UiSharedService uiSharedServic
     private TTarget? _target;
     private string _tagNameToAdd = string.Empty;
     private bool _show;
+    private string _popupName = string.Empty;
+
+    public bool IsOpen => _target != null;
 
     public void Open(TTarget target)
     {
@@ -38,20 +41,25 @@ internal sealed class TagMembershipPopup<TTarget>(UiSharedService uiSharedServic
             return;
         }
 
-        var name = targetName(target);
-        var popup = popupName(target);
         if (_show)
         {
-            ImGui.OpenPopup(popup);
+            _popupName = popupName(target);
+            ImGui.OpenPopup(_popupName);
             _show = false;
         }
 
-        using var popupScope = ImRaii.Popup(popup);
+        using var popupScope = ImRaii.Popup(_popupName);
         if (!popupScope)
         {
+            if (!ImGui.IsPopupOpen(_popupName))
+            {
+                _target = null;
+                _popupName = string.Empty;
+            }
             return;
         }
 
+        var name = targetName(target);
         DrawTagList(target, name, tags(), targetId(target), idPrefix, hasTag, addTag, removeTag);
         ImGui.Separator();
         ImGui.TextUnformatted($"Create a new group for {name}.");
@@ -83,7 +91,7 @@ internal sealed class TagMembershipPopup<TTarget>(UiSharedService uiSharedServic
         var childSize = new Vector2(0f, childHeight);
 
         ImGui.TextUnformatted($"Select the groups you want {name} to be in.");
-        using var list = ImRaii.Child($"{name}##listGroups", childSize);
+        using var list = ImRaii.Child($"{idPrefix}-{targetId}##listGroups", childSize);
         if (!list)
         {
             return;

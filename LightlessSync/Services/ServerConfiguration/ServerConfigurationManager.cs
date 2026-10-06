@@ -7,15 +7,16 @@ using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.OAuth;
 using LightlessSync.Utils;
-using LightlessSync.WebAPI.SignalR.Utils;
 using LightlessSync.WebAPI.Routing;
-using Microsoft.Extensions.DependencyInjection;
+using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.AspNetCore.Http.Connections;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text.Json;
+using ServerConfig = LightlessSync.LightlessConfiguration.Configurations.ServerConfig;
 
 namespace LightlessSync.Services.ServerConfiguration;
 
@@ -35,6 +36,10 @@ public class ServerConfigurationManager
     private readonly PairTagConfigService _pairTagConfig;
     private readonly SyncshellTagConfigService _syncshellTagConfig;
     private readonly int _maxCharactersFolder = 20;
+    private readonly Lock _serverStorageLock = new();
+    private ServerConfig? _preparedConfig;
+    private List<ServerStorage>? _preparedStorage;
+    private int _preparedStorageCount;
 
     public ServerConfigurationManager(ILogger<ServerConfigurationManager> logger, ServerConfigService configService,
         PairTagConfigService pairTagConfig, SyncshellTagConfigService syncshellTagConfig, NotesConfigService notesConfig, DalamudUtilService dalamudUtil,
@@ -51,13 +56,13 @@ public class ServerConfigurationManager
         _httpClient = httpClient;
         _routes = routes;
         _lightlessMediator = lightlessMediator;
-        EnsureMainExists();
+        GetCurrentConfig();
     }
 
     public string CurrentApiUrl => CurrentServer.ServerUri;
     public Task<ServiceRoute> GetRouteAsync(string serverUri, CancellationToken cancellationToken)
     {
-        ServerStorage server = _configService.Current.ServerStorage.FirstOrDefault(entry =>
+        ServerStorage server = GetCurrentConfig().ServerStorage.FirstOrDefault(entry =>
             string.Equals(entry.ServerUri, serverUri, StringComparison.OrdinalIgnoreCase))
             ?? new ServerStorage { ServerUri = serverUri };
         return _routes.SelectAsync(server, cancellationToken);
@@ -66,8 +71,8 @@ public class ServerConfigurationManager
     {
         get
         {
-            int serverIndex = CurrentServerIndex;
-            return _configService.Current.ServerStorage[serverIndex];
+            var config = GetCurrentConfig();
+            return config.ServerStorage[GetCurrentServerIndex(config)];
         }
     }
     public bool SendCensusData
@@ -102,25 +107,13 @@ public class ServerConfigurationManager
     {
         set
         {
-            EnsureMainExists();
-            _configService.Current.CurrentServer = Math.Clamp(value, 0, _configService.Current.ServerStorage.Count - 1);
+            var config = GetCurrentConfig();
+            config.CurrentServer = Math.Clamp(value, 0, config.ServerStorage.Count - 1);
             _configService.Save();
         }
         get
         {
-            EnsureMainExists();
-            if (_configService.Current.CurrentServer < 0)
-            {
-                _configService.Current.CurrentServer = 0;
-                _configService.Save();
-            }
-            else if (_configService.Current.CurrentServer >= _configService.Current.ServerStorage.Count)
-            {
-                _configService.Current.CurrentServer = Math.Max(0, _configService.Current.ServerStorage.Count - 1);
-                _configService.Save();
-            }
-
-            return _configService.Current.CurrentServer;
+            return GetCurrentServerIndex(GetCurrentConfig());
         }
     }
 
@@ -258,14 +251,14 @@ public class ServerConfigurationManager
 
     public string[] GetServerApiUrls()
     {
-        EnsureMainExists();
-        return _configService.Current.ServerStorage.Select(v => v.ServerUri).ToArray();
+        return GetCurrentConfig().ServerStorage.Select(v => v.ServerUri).ToArray();
     }
 
     public string[] GetServerDisplayEntries()
     {
-        EnsureMainExists();
-        var storage = _configService.Current.ServerStorage;
+        var config = GetCurrentConfig();
+        var storage = config.ServerStorage;
+        var currentIndex = GetCurrentServerIndex(config);
         var displayNames = storage.Select(GetServerDisplayName).ToArray();
         var duplicateNames = displayNames
             .GroupBy(name => name, StringComparer.OrdinalIgnoreCase)
@@ -281,7 +274,7 @@ public class ServerConfigurationManager
                 displayName += $" ({storage[i].ServerUri})";
             }
 
-            displayEntries[i] = i == CurrentServerIndex
+            displayEntries[i] = i == currentIndex
                 ? displayName + " [Current]"
                 : displayName;
         }
@@ -359,16 +352,13 @@ public class ServerConfigurationManager
 
     public ServerStorage GetServerByIndex(int idx)
     {
-        try
-        {
-            return _configService.Current.ServerStorage[idx];
-        }
-        catch
-        {
-            _configService.Current.CurrentServer = 0;
-            EnsureMainExists();
-            return CurrentServer!;
-        }
+        var config = GetCurrentConfig();
+        if ((uint)idx < config.ServerStorage.Count)
+            return config.ServerStorage[idx];
+
+        config.CurrentServer = 0;
+        _configService.Save();
+        return config.ServerStorage[0];
     }
 
     public string GetDiscordUserFromToken(ServerStorage server)
@@ -376,8 +366,7 @@ public class ServerConfigurationManager
 
     public string[] GetServerNames()
     {
-        EnsureMainExists();
-        return _configService.Current.ServerStorage.Select(v => v.ServerName).ToArray();
+        return GetCurrentConfig().ServerStorage.Select(v => v.ServerName).ToArray();
     }
 
     public bool HasValidConfig()
@@ -387,7 +376,16 @@ public class ServerConfigurationManager
 
     public void Save()
     {
-        var caller = new StackTrace().GetFrame(1)?.GetMethod()?.ReflectedType?.Name ?? "Unknown";
+        lock (_serverStorageLock)
+        {
+            PrepareServerConfig(_configService.Current);
+        }
+        SaveCurrentConfig();
+    }
+
+    private void SaveCurrentConfig()
+    {
+        var caller = new StackTrace().GetFrame(2)?.GetMethod()?.ReflectedType?.Name ?? "Unknown";
         _logger.LogDebug("{caller} Calling config save", caller);
         _configService.Save();
         _lightlessMediator.Publish(new LightlessConfigurationSavedMessage());
@@ -395,15 +393,16 @@ public class ServerConfigurationManager
 
     public void SelectServer(int idx)
     {
-        var previousIndex = _configService.Current.CurrentServer;
-        _configService.Current.CurrentServer = idx;
-        CurrentServer!.FullPause = false;
+        var config = GetCurrentConfig();
+        var previousIndex = config.CurrentServer;
+        config.CurrentServer = Math.Clamp(idx, 0, config.ServerStorage.Count - 1);
+        var server = config.ServerStorage[config.CurrentServer];
+        server.FullPause = false;
         Save();
 
-        if (previousIndex != idx)
+        if (previousIndex != config.CurrentServer)
         {
-            var serverUrl = CurrentServer.ServerUri;
-            _lightlessMediator.Publish(new ActiveServerChangedMessage(serverUrl));
+            _lightlessMediator.Publish(new ActiveServerChangedMessage(server.ServerUri));
         }
     }
 
@@ -443,7 +442,7 @@ public class ServerConfigurationManager
 
     internal void AddServer(ServerStorage serverStorage)
     {
-        _configService.Current.ServerStorage.Add(serverStorage);
+        GetCurrentConfig().ServerStorage.Add(serverStorage);
         Save();
     }
 
@@ -538,18 +537,18 @@ public class ServerConfigurationManager
         if (ServerConfigurationMaintenance.IsCanonicalMainService(selectedServer))
             return;
 
-        var storage = _configService.Current.ServerStorage;
+        var config = GetCurrentConfig();
+        var storage = config.ServerStorage;
         var index = storage.IndexOf(selectedServer);
         if (index < 0)
             return;
 
-        if (index <= _configService.Current.CurrentServer)
+        if (index <= config.CurrentServer)
         {
-            _configService.Current.CurrentServer--;
+            config.CurrentServer--;
         }
 
         storage.RemoveAt(index);
-        ServerConfigurationMaintenance.RepairMainServiceEntries(_configService.Current, _logger);
         Save();
     }
 
@@ -1069,52 +1068,68 @@ public class ServerConfigurationManager
 
     private ServerNotesStorage CurrentNotesStorage()
     {
-        TryCreateCurrentNotesStorage();
-        return _notesConfig.Current.ServerNotes[CurrentApiUrl];
+        var notes = _notesConfig.Current.ServerNotes;
+        var serverUri = CurrentApiUrl;
+        if (!notes.TryGetValue(serverUri, out var storage))
+            notes[serverUri] = storage = new();
+        return storage;
     }
 
     private PairTagStorage CurrentPairTagStorage()
     {
-        TryCreateCurrentPairTagStorage();
-        return _pairTagConfig.Current.ServerTagStorage[CurrentApiUrl];
+        var tags = _pairTagConfig.Current.ServerTagStorage;
+        var serverUri = CurrentApiUrl;
+        if (!tags.TryGetValue(serverUri, out var storage))
+            tags[serverUri] = storage = new();
+        return storage;
     }
 
     private SyncshellTagStorage CurrentSyncshellTagStorage()
     {
-        TryCreateCurrentSyncshellTagStorage();
-        return _syncshellTagConfig.Current.ServerTagStorage[CurrentApiUrl];
+        var tags = _syncshellTagConfig.Current.ServerTagStorage;
+        var serverUri = CurrentApiUrl;
+        if (!tags.TryGetValue(serverUri, out var storage))
+            tags[serverUri] = storage = new();
+        return storage;
     }
 
-    private void EnsureMainExists()
+    private ServerConfig GetCurrentConfig()
     {
-        if (ServerConfigurationMaintenance.RepairMainServiceEntries(_configService.Current, _logger))
+        var config = _configService.Current;
+        bool changed;
+        lock (_serverStorageLock)
         {
-            Save();
+            if (ReferenceEquals(config, _preparedConfig)
+                && ReferenceEquals(config.ServerStorage, _preparedStorage)
+                && config.ServerStorage.Count == _preparedStorageCount)
+                return config;
+
+            changed = PrepareServerConfig(config);
         }
+
+        if (changed)
+            SaveCurrentConfig();
+        return config;
     }
 
-    private void TryCreateCurrentNotesStorage()
+    private bool PrepareServerConfig(ServerConfig config)
     {
-        if (!_notesConfig.Current.ServerNotes.ContainsKey(CurrentApiUrl))
-        {
-            _notesConfig.Current.ServerNotes[CurrentApiUrl] = new();
-        }
+        var changed = ServerConfigurationMaintenance.RepairMainServiceEntries(config, _logger);
+        _preparedConfig = config;
+        _preparedStorage = config.ServerStorage;
+        _preparedStorageCount = config.ServerStorage.Count;
+        return changed;
     }
 
-    private void TryCreateCurrentPairTagStorage()
+    private int GetCurrentServerIndex(ServerConfig config)
     {
-        if (!_pairTagConfig.Current.ServerTagStorage.ContainsKey(CurrentApiUrl))
+        var index = Math.Clamp(config.CurrentServer, 0, config.ServerStorage.Count - 1);
+        if (index != config.CurrentServer)
         {
-            _pairTagConfig.Current.ServerTagStorage[CurrentApiUrl] = new();
+            config.CurrentServer = index;
+            _configService.Save();
         }
-    }
-
-    private void TryCreateCurrentSyncshellTagStorage()
-    {
-        if (!_syncshellTagConfig.Current.ServerTagStorage.ContainsKey(CurrentApiUrl))
-        {
-            _syncshellTagConfig.Current.ServerTagStorage[CurrentApiUrl] = new();
-        }
+        return index;
     }
 
     private static string GetServerDisplayName(ServerStorage server)
@@ -1129,7 +1144,7 @@ public class ServerConfigurationManager
 
     private bool HasServerUri(string normalizedUri, ServerStorage? except)
     {
-        return _configService.Current.ServerStorage.Any(server =>
+        return GetCurrentConfig().ServerStorage.Any(server =>
             !ReferenceEquals(server, except)
             && ServerConfigurationMaintenance.TryNormalizeServiceUri(server.ServerUri, out var existingUri)
             && string.Equals(existingUri, normalizedUri, StringComparison.OrdinalIgnoreCase));

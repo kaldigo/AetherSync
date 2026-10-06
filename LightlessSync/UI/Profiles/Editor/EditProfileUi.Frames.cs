@@ -111,7 +111,8 @@ public partial class EditProfileUi
                 windowSize,
                 windowSize,
                 () => DrawFrameEditorContent(canvasSize, scale),
-                ImGuiWindowFlags.Popup | ImGuiWindowFlags.Modal | ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoSavedSettings))
+                ImGuiWindowFlags.Popup | ImGuiWindowFlags.Modal | ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoSavedSettings)
+            && !_frameEditorModal.IsOpen)
         {
             if (!draft.IsSaving && _frameSessionStart is not null)
                 CancelFrameEditor();

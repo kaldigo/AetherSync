@@ -3,6 +3,7 @@ using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Optimization;
 using Microsoft.Extensions.Logging;
+using System.Collections.ObjectModel;
 
 namespace LightlessSync.UI.Services;
 
@@ -17,6 +18,8 @@ public sealed class PairUiService : DisposableMediatorSubscriberBase
     private int _metricsVersion;
     private int _builtTotalsVersion = -1;
     private PairPerformanceTotals? _totals;
+    private IReadOnlySet<string> _visiblePairHashes = new ReadOnlySet<string>(new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+    private int _builtVisiblePairVersion = -1;
 
     public PairUiService(ILogger<PairUiService> logger, PairManager pairManager, LightlessMediator mediator)
         : base(logger, mediator)
@@ -29,6 +32,28 @@ public sealed class PairUiService : DisposableMediatorSubscriberBase
 
     internal int PairStateVersion => Volatile.Read(ref _pairStateVersion);
     internal int MetricsVersion => Volatile.Read(ref _metricsVersion);
+
+    internal IReadOnlySet<string> GetVisiblePairHashes()
+    {
+        lock (_snapshotLock)
+        {
+            int version = PairStateVersion;
+            if (_builtVisiblePairVersion == version)
+                return _visiblePairHashes;
+
+            HashSet<string> hashes = new(StringComparer.OrdinalIgnoreCase);
+            foreach (var pair in GetSnapshot().PairsByUid.Values)
+            {
+                string ident = pair.Ident;
+                if (pair.IsVisible && !string.IsNullOrEmpty(ident))
+                    hashes.Add(ident);
+            }
+
+            _visiblePairHashes = new ReadOnlySet<string>(hashes);
+            _builtVisiblePairVersion = version;
+            return _visiblePairHashes;
+        }
+    }
 
     internal PairPerformanceTotals GetPerformanceTotals()
     {

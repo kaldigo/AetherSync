@@ -16,7 +16,12 @@ public class RenamePairTagUi
     }
 
     public void Draw()
-        => _modal.Draw($"Renaming Pair Group {_tag}", RenameTag);
+    {
+        if (!_modal.IsOpen)
+            return;
+
+        _modal.Draw($"Renaming Pair Group {_tag}", RenameTag);
+    }
 
     public void Open(string tag)
     {
