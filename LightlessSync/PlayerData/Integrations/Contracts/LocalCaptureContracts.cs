@@ -1,4 +1,5 @@
 using LightlessSync.API.Data.Enum;
+using LightlessSync.FileCache;
 using LightlessSync.PlayerData.Data;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.PlayerData.Pairs;
@@ -698,14 +699,17 @@ internal readonly struct LocalIncrementalCaptureResult(
 
 internal sealed class LocalModCaptureSidecar(
     IEnumerable<FileReplacement> physicalReplacements,
-    IReadOnlySet<string>? activeTransientGamePaths = null)
+    IReadOnlySet<string>? activeTransientGamePaths = null,
+    TransientResourceManager.ResourceObservationStamp? resourceObservationStamp = null)
 {
     public static LocalModCaptureSidecar Empty { get; } = new([]);
+
+    public TransientResourceManager.ResourceObservationStamp? ResourceObservationStamp { get; } = resourceObservationStamp;
 
     public ImmutableArray<LocalFileReplacementData> PhysicalReplacements { get; } = physicalReplacements
         .Select(static replacement => new LocalFileReplacementData(replacement.Hash, replacement.ResolvedPath, [
             .. replacement.GamePaths.Where(static path => !string.IsNullOrWhiteSpace(path))
-                .Select(static path => path.Replace('\\', '/').ToLowerInvariant())
+                .Select(FileReplacement.NormalizeGamePath)
                 .Distinct(StringComparer.Ordinal)
                 .Order(StringComparer.Ordinal)
         ]))

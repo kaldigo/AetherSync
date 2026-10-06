@@ -21,7 +21,7 @@ using System.Text.Json;
 
 namespace LightlessSync.UI.Settings.Tabs;
 
-public sealed class ServiceSettingsTab
+public sealed partial class ServiceSettingsTab
 {
     private readonly SettingsContext _ctx;
     private readonly ILogger _logger;
@@ -319,10 +319,11 @@ public sealed class ServiceSettingsTab
             DrawCurrentCharacterStatusCard(state.SelectedServer);
         }
 
+        var worlds = _ctx.UiShared.WorldData.OrderBy(world => world.Value, StringComparer.Ordinal).ToArray();
         var index = 0;
         foreach (var item in state.SelectedServer.Authentications.ToList())
         {
-            DrawCharacterEntryCard(state.SelectedServer, state.SelectedIndex, state.UseOauth, index, item);
+            DrawCharacterEntryCard(state.SelectedServer, state.SelectedIndex, state.UseOauth, index, item, worlds);
             index++;
         }
     }
@@ -554,18 +555,6 @@ public sealed class ServiceSettingsTab
         var accent = UIColors.Get("LightlessYellow");
         var layout = BeginSettingsCard(title);
         DrawYourCharacterSection(selectedServer, layout.ContentStartX);
-        EndSettingsCard(title, accent, layout);
-    }
-
-    private void DrawCharacterEntryCard(ServerStorage selectedServer, int idx, bool useOauth, int entryIndex, Authentication item)
-    {
-        var title = string.IsNullOrWhiteSpace(item.CharacterName)
-            ? $"Character Entry {entryIndex + 1}"
-            : item.CharacterName;
-        var accent = UIColors.Get("LightlessPurple");
-        var layout = BeginSettingsCard(title);
-        var entryIndexRef = entryIndex;
-        DrawCharacterEntry(selectedServer, idx, useOauth, layout.ContentStartX, layout.ContentWidth, ref entryIndexRef, item);
         EndSettingsCard(title, accent, layout);
     }
 
@@ -1133,6 +1122,7 @@ public sealed class ServiceSettingsTab
         }
 
         _selectedServerIndex = index;
+        _editingCharacter = null;
         _ctx.UiShared.ResetOAuthTasksState();
         _secretKeysConversionCts = _secretKeysConversionCts.CancelRecreate();
         _secretKeysConversionTask = null;
@@ -1441,136 +1431,6 @@ public sealed class ServiceSettingsTab
         }
     }
 
-    private void DrawCharacterEntry(ServerStorage selectedServer, int idx, bool useOauth, float contentStartX, float contentWidth, ref int i, Authentication item)
-    {
-        using var charaId = ImRaii.PushId("selectedChara" + i);
-
-        var worldIdx = (ushort)item.WorldId;
-        var data = _ctx.UiShared.WorldData.OrderBy(u => u.Value, StringComparer.Ordinal)
-            .ToDictionary(k => k.Key, k => k.Value);
-
-        Dictionary<int, SecretKey> keys = [];
-
-        if (!useOauth)
-        {
-            keys = selectedServer.SecretKeys;
-        }
-
-        string youName = _ctx.DalamudUtilService.GetPlayerName();
-        uint youWorld = _ctx.DalamudUtilService.GetHomeWorldId();
-        bool thisIsYou = string.Equals(youName, item.CharacterName, StringComparison.OrdinalIgnoreCase)
-            && youWorld == worldIdx;
-
-        bool misManaged = false;
-        if (selectedServer.UseOAuth2 && !string.IsNullOrEmpty(selectedServer.OAuthToken) &&
-            string.IsNullOrEmpty(item.UID))
-        {
-            misManaged = true;
-        }
-
-        if (!selectedServer.UseOAuth2 && item.SecretKeyIdx == -1)
-        {
-            misManaged = true;
-        }
-
-        Vector4 color = UIColors.Get("LightlessBlue");
-        string text = thisIsYou ? "Your Current Character" : string.Empty;
-        if (misManaged)
-        {
-            text += " [MISMANAGED (" + (selectedServer.UseOAuth2 ? "No UID Set" : "No Secret Key Set") +
-                    ")]";
-            color = ImGuiColors.DalamudRed;
-        }
-
-        if (selectedServer.Authentications.Where(e => e != item).Any(e =>
-                string.Equals(e.CharacterName, item.CharacterName, StringComparison.Ordinal)
-                && e.WorldId == item.WorldId))
-        {
-            text += " [DUPLICATE]";
-            color = ImGuiColors.DalamudRed;
-        }
-
-        if (!string.IsNullOrEmpty(text))
-        {
-            text = text.Trim();
-            SetCardContentStart(contentStartX);
-            _ctx.UiShared.BigText(text, color);
-        }
-
-        var charaName = item.CharacterName;
-        if (DrawTextInputRow(
-                contentStartX,
-                contentWidth,
-                "##character-name",
-                "Character Name",
-                ref charaName,
-                64))
-        {
-            item.CharacterName = charaName;
-            _ctx.ServerConfigurationManager.Save();
-        }
-
-        SetCardContentStart(contentStartX);
-        _ctx.UiShared.DrawCombo("World##" + item.CharacterName + i, data, (w) => w.Value,
-            (w) =>
-            {
-                if (item.WorldId != w.Key)
-                {
-                    item.WorldId = w.Key;
-                    _ctx.ServerConfigurationManager.Save();
-                }
-            },
-            EqualityComparer<KeyValuePair<ushort, string>>.Default.Equals(
-                data.FirstOrDefault(f => f.Key == worldIdx), default)
-                ? data.First()
-                : data.First(f => f.Key == worldIdx));
-
-        if (!useOauth)
-        {
-            SetCardContentStart(contentStartX);
-            _ctx.UiShared.DrawCombo("Secret Key###" + item.CharacterName + i, keys,
-                (w) => w.Value.FriendlyName,
-                (w) =>
-                {
-                    if (w.Key != item.SecretKeyIdx)
-                    {
-                        item.SecretKeyIdx = w.Key;
-                        _ctx.ServerConfigurationManager.Save();
-                    }
-                },
-                EqualityComparer<KeyValuePair<int, SecretKey>>.Default.Equals(
-                    keys.FirstOrDefault(f => f.Key == item.SecretKeyIdx), default)
-                    ? keys.First()
-                    : keys.First(f => f.Key == item.SecretKeyIdx));
-        }
-        else
-        {
-            SetCardContentStart(contentStartX);
-            _ctx.UiShared.DrawUIDComboForAuthentication(i, item, selectedServer, _logger);
-        }
-
-        bool isAutoLogin = item.AutoLogin;
-        SetCardContentStart(contentStartX);
-        if (UiSharedService.ToggleSwitch("##service-auto-login", ref isAutoLogin))
-        {
-            item.AutoLogin = isAutoLogin;
-            _ctx.ServerConfigurationManager.Save();
-        }
-
-        ImGui.SameLine(0f, 10f * ImGuiHelpers.GlobalScale);
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted("Automatically login to Lightless");
-
-        SetCardContentStart(contentStartX);
-        _ctx.UiShared.DrawHelpText(
-            "When enabled and logging into this character in XIV, Lightless will automatically connect to the current service.");
-        SetCardContentStart(contentStartX);
-        if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Trash, "Delete Character") &&
-            UiSharedService.CtrlPressed())
-            _ctx.ServerConfigurationManager.RemoveCharacterFromServer(idx, item);
-        UiSharedService.AttachToolTip("Hold CTRL to delete this entry.");
-    }
-
     private void DrawAddCharacterButtons(ServerStorage selectedServer, int idx, float contentStartX)
     {
         if (DrawAddCurrentCharacterButton(selectedServer, idx, contentStartX))
@@ -1585,6 +1445,7 @@ public sealed class ServiceSettingsTab
         if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Plus, "Add new character"))
         {
             _ctx.ServerConfigurationManager.AddEmptyCharacterToServer(idx);
+            _editingCharacter = selectedServer.Authentications.LastOrDefault();
         }
     }
 
@@ -1603,6 +1464,7 @@ public sealed class ServiceSettingsTab
         if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.User, "Add current character"))
         {
             _ctx.ServerConfigurationManager.AddCurrentCharacterToServer(idx);
+            _editingCharacter = selectedServer.Authentications.LastOrDefault();
         }
 
         return true;

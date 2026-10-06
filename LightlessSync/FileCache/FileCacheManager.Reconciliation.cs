@@ -66,7 +66,7 @@ public sealed partial class FileCacheManager
 
     internal string[] GetIndexedPenumbraScopePaths()
     {
-        var root = _ipcManager.Penumbra.ModDirectory;
+        var root = _getModDirectory();
         if (string.IsNullOrEmpty(root))
         {
             return [];

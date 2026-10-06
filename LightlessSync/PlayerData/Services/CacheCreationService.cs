@@ -117,7 +117,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase, I
 
     private void HandleTrackedModStateChanged(TrackedModStateChangedMessage message)
     {
-        if (_isZoning)
+        if (_isZoning || !_localPairModStateCache.NeedsRefresh(message.Stamp))
         {
             return;
         }
@@ -283,9 +283,9 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase, I
     private LocalModCaptureSidecar? CaptureTrackedModState(ObjectKind objectKind)
     {
         var activeTransientPaths = _transientResourceManager.GetActiveTransientResources(objectKind);
-        if (_localPairModStateCache.TryCaptureObjectSnapshot(objectKind, activeTransientPaths, out var snapshot))
+        if (_localPairModStateCache.TryCaptureObjectSnapshot(objectKind, activeTransientPaths, out var snapshot, out var stamp))
         {
-            return new LocalModCaptureSidecar(snapshot, activeTransientPaths);
+            return new LocalModCaptureSidecar(snapshot, activeTransientPaths, stamp);
         }
 
         return null;
@@ -352,14 +352,14 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase, I
 
     private void CommitObservedModState(ObjectKind objectKind, LocalModCaptureSidecar? sidecar)
     {
-        if (sidecar is null)
+        if (sidecar?.ResourceObservationStamp is not { } stamp)
         {
             _localPairModStateCache.ClearObjectState(objectKind);
             return;
         }
 
         _localPairModStateCache.ReplaceObjectState(objectKind, sidecar.ClonePhysicalReplacements(),
-            sidecar.ActiveTransientGamePaths);
+            sidecar.ActiveTransientGamePaths, stamp);
     }
 
     private IReadOnlyDictionary<ObjectKind, List<LocalFileReplacementData>> BuildLocalFileReplacementMap(

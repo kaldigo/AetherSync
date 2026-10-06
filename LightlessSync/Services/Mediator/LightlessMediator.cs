@@ -70,8 +70,13 @@ public sealed class LightlessMediator(
         }
         else
         {
-            _messageChannel.Writer.TryWrite((message, MediatorExecutionScope.Capture()));
+            Queue(message, MediatorExecutionScope.Capture());
         }
+    }
+
+    internal void Queue(MessageBase message, IMediatorExecutionGuard? executionGuard)
+    {
+        _messageChannel.Writer.TryWrite((message, executionGuard));
     }
 
     public Task StartAsync(CancellationToken cancellationToken)

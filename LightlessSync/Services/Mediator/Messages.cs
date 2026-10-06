@@ -5,6 +5,7 @@ using LightlessSync.API.Dto;
 using LightlessSync.API.Dto.CharaData;
 using LightlessSync.API.Dto.CommunityBoard;
 using LightlessSync.API.Dto.Group;
+using LightlessSync.FileCache;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Handlers;
@@ -117,24 +118,23 @@ public record MoodlesMessage(IntPtr Address) : MessageBase;
 public record PetNamesMessage(string PetNicknamesData) : MessageBase;
 
 public record PulsarChangedMessage(PulsarPlayerData? PlayerData) : MessageBase;
-public record TrackedModResourceObservedMessage(ObjectKind ObjectKind, string GamePath, string FilePath, bool IsTransientManaged) : MessageBase;
+internal readonly record struct TrackedModResourceObservation(
+    TransientResourceManager.ResourceObservationStamp Stamp, string GamePath, string FilePath, bool IsTransientManaged)
+{
+    public ObjectKind ObjectKind => Stamp.Source.ObjectKind;
+}
+internal sealed record TrackedModResourceObservedMessage(
+    TransientResourceManager.ResourceObservationSource Source, string GamePath, long Ticket) : MessageBase;
 public enum TrackedModStateChangeReason
 {
     MissingBaseline,
     MissingHash,
     MappingChanged,
 }
-public sealed record TrackedModStateChangedMessage(ObjectKind ObjectKind, TrackedModStateChangeReason Reason, string GamePath, string FilePath) : MessageBase
+internal sealed record TrackedModStateChangedMessage(
+    TransientResourceManager.ResourceObservationStamp Stamp, TrackedModStateChangeReason Reason, string GamePath, string FilePath) : SameThreadMessage
 {
-    public bool Equals(TrackedModStateChangedMessage? other)
-    {
-        return other is not null && ObjectKind == other.ObjectKind;
-    }
-
-    public override int GetHashCode()
-    {
-        return ObjectKind.GetHashCode();
-    }
+    public ObjectKind ObjectKind => Stamp.Source.ObjectKind;
 }
 public record TransientResourceChangedMessage(ObjectKind ObjectKind) : MessageBase;
 public record HaltScanMessage(string Source) : SameThreadMessage;

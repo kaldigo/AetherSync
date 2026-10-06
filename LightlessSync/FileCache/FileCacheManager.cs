@@ -48,7 +48,7 @@ public sealed partial class FileCacheManager :
     private readonly Lock[] _pathLocks = CreateLockStripes();
     private readonly SemaphoreSlim _evictSemaphore = new(1, 1);
     private readonly Lock _mutationSync = new();
-    private readonly IpcManager _ipcManager;
+    private readonly Func<string?> _getModDirectory;
     private readonly FileCacheHashService _hashService;
     private readonly CacheLeaseRegistry _cacheLeaseRegistry;
     private readonly FileCacheMutationService _mutationPersistenceService;
@@ -250,9 +250,23 @@ public sealed partial class FileCacheManager :
         CacheLeaseRegistry cacheLeaseRegistry,
         FileCacheMutationService mutationPersistenceService,
         FileTransferOrchestrator fileTransferOrchestrator)
+        : this(logger, configService, lightlessMediator, hashService, cacheLeaseRegistry,
+            mutationPersistenceService, fileTransferOrchestrator, () => ipcManager.Penumbra.ModDirectory)
+    {
+    }
+
+    internal FileCacheManager(
+        ILogger<FileCacheManager> logger,
+        LightlessConfigService configService,
+        LightlessMediator lightlessMediator,
+        FileCacheHashService hashService,
+        CacheLeaseRegistry cacheLeaseRegistry,
+        FileCacheMutationService mutationPersistenceService,
+        FileTransferOrchestrator fileTransferOrchestrator,
+        Func<string?> getModDirectory)
     {
         _logger = logger;
-        _ipcManager = ipcManager;
+        _getModDirectory = getModDirectory;
         _configService = configService;
         _lightlessMediator = lightlessMediator;
         _hashService = hashService;
@@ -846,7 +860,7 @@ public sealed partial class FileCacheManager :
         string? chosenPrefixed = null;
         var chosenLength = -1;
 
-        if (TryBuildPrefixedPath(normalized, _ipcManager.Penumbra.ModDirectory, PenumbraPrefix, out var penumbraPrefixed, out var penumbraMatch))
+        if (TryBuildPrefixedPath(normalized, _getModDirectory(), PenumbraPrefix, out var penumbraPrefixed, out var penumbraMatch))
         {
             chosenPrefixed = penumbraPrefixed;
             chosenLength = penumbraMatch;
@@ -999,7 +1013,7 @@ public sealed partial class FileCacheManager :
     {
         FileInfo fi = new(path);
         if (!fi.Exists) return null;
-        var modDirectory = _ipcManager.Penumbra.ModDirectory;
+        var modDirectory = _getModDirectory();
         if (string.IsNullOrEmpty(modDirectory)) return null;
         return CreateFileEntity(modDirectory, PenumbraPrefix, fi);
     }
@@ -1884,6 +1898,16 @@ public sealed partial class FileCacheManager :
             : null;
     }
 
+    public string GetFileHashByPath(string path, CancellationToken cancellationToken = default)
+    {
+        using var profile = LightlessProfiler.Measure(ProfileZone.FileCachePathHashing);
+        cancellationToken.ThrowIfCancellationRequested();
+        var normalized = NormalizeToPrefixedPath(path);
+        return string.IsNullOrEmpty(normalized)
+            ? string.Empty
+            : GetFileHashByPrefixedPath(path, normalized, cancellationToken);
+    }
+
     public Dictionary<string, string> GetFileHashesByPaths(
         string[] paths,
         CancellationToken cancellationToken = default)
@@ -1915,46 +1939,45 @@ public sealed partial class FileCacheManager :
                 continue;
             }
 
-            if (_fileCacheIndex.TryGetByPath(normalized, out var existing))
-            {
-                var hash = GetCurrentIdentityHash(existing, originalPath, cancellationToken);
-                hashesByNormalizedPath[normalized] = hash;
-                result[originalPath] = hash;
-                continue;
-            }
-
-            var pathLock = GetKeyStripe(_pathLocks, normalized);
-            lock (pathLock)
-            {
-                if (_fileCacheIndex.TryGetByPath(normalized, out existing))
-                {
-                    var cachedHash = GetCurrentIdentityHash(existing, originalPath, cancellationToken);
-                    hashesByNormalizedPath[normalized] = cachedHash;
-                    result[originalPath] = cachedHash;
-                    continue;
-                }
-
-                FileCacheEntity? created;
-                if (normalized.Contains(CachePrefix, StringComparison.Ordinal))
-                {
-                    created = CreateCacheEntry(originalPath);
-                }
-                else if (normalized.Contains(PenumbraPrefix, StringComparison.Ordinal))
-                {
-                    created = CreateFileEntry(originalPath);
-                }
-                else
-                {
-                    created = CreateFileEntry(originalPath) ?? CreateCacheEntry(originalPath);
-                }
-
-                var hash = created?.Hash ?? string.Empty;
-                hashesByNormalizedPath[normalized] = hash;
-                result[originalPath] = hash;
-            }
+            var hash = GetFileHashByPrefixedPath(originalPath, normalized, cancellationToken);
+            hashesByNormalizedPath[normalized] = hash;
+            result[originalPath] = hash;
         }
 
         return result;
+    }
+
+    private string GetFileHashByPrefixedPath(string originalPath, string normalized, CancellationToken cancellationToken)
+    {
+        if (_fileCacheIndex.TryGetByPath(normalized, out var existing))
+        {
+            return GetCurrentIdentityHash(existing, originalPath, cancellationToken);
+        }
+
+        var pathLock = GetKeyStripe(_pathLocks, normalized);
+        lock (pathLock)
+        {
+            if (_fileCacheIndex.TryGetByPath(normalized, out existing))
+            {
+                return GetCurrentIdentityHash(existing, originalPath, cancellationToken);
+            }
+
+            FileCacheEntity? created;
+            if (normalized.Contains(CachePrefix, StringComparison.Ordinal))
+            {
+                created = CreateCacheEntry(originalPath);
+            }
+            else if (normalized.Contains(PenumbraPrefix, StringComparison.Ordinal))
+            {
+                created = CreateFileEntry(originalPath);
+            }
+            else
+            {
+                created = CreateFileEntry(originalPath) ?? CreateCacheEntry(originalPath);
+            }
+
+            return created?.Hash ?? string.Empty;
+        }
     }
 
     private void VerifyExistingExternalEntries(string[] paths, CancellationToken cancellationToken)
@@ -3072,7 +3095,7 @@ public sealed partial class FileCacheManager :
         => CachePathUtils.IsCacheMutationAllowed(
             path,
             _configService.Current.CacheFolder,
-            _ipcManager.Penumbra.ModDirectory);
+            _getModDirectory());
 
     public bool CanMutateManagedFilePath(string? path, bool allowPenumbraMutations = false)
     {
@@ -3088,7 +3111,7 @@ public sealed partial class FileCacheManager :
 
         return CachePathUtils.TryResolveMutationPath(
             path,
-            _ipcManager.Penumbra.ModDirectory,
+            _getModDirectory(),
             out _,
             out _);
     }
@@ -3435,7 +3458,7 @@ public sealed partial class FileCacheManager :
     {
         if (fileCache.PrefixedFilePath.StartsWith(PenumbraPrefix, StringComparison.OrdinalIgnoreCase))
         {
-            fileCache.SetResolvedPathRoot(_ipcManager.Penumbra.ModDirectory, PenumbraPrefix.Length);
+            fileCache.SetResolvedPathRoot(_getModDirectory(), PenumbraPrefix.Length);
         }
         else if (fileCache.PrefixedFilePath.StartsWith(CachePrefix, StringComparison.OrdinalIgnoreCase))
         {

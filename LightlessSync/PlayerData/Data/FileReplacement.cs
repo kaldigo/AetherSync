@@ -38,7 +38,7 @@ public class FileReplacement
         return $"HasReplacement:{HasFileReplacement},IsFileSwap:{IsFileSwap} - {string.Join(",", GamePaths)} => {ResolvedPath}";
     }
 
-    private static string NormalizeResolvedPath(string path)
+    internal static string NormalizeResolvedPath(string path)
     {
         string normalized = path.Replace('\\', '/');
         return Path.IsPathRooted(normalized) ? normalized : normalized.ToLowerInvariant();

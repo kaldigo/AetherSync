@@ -1685,7 +1685,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         return _serverSelectionIndex;
     }
 
-    public void DrawUIDComboForAuthentication(int indexOffset, Authentication item, ServerStorage selectedServer, ILogger? logger = null)
+    public void DrawUIDComboForAuthentication(int indexOffset, Authentication item, ServerStorage selectedServer, ILogger? logger = null, bool showLabel = true)
     {
         var refreshState = GetOAuthUidRefreshState(selectedServer);
         var hasUidData = refreshState?.Task.IsCompletedSuccessfully == true && refreshState.Task.Result is not null;
@@ -1698,7 +1698,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
                     .Select(t => new UidAliasPair(t.Key, t.Value))
                     .ToList()
                 : [new UidAliasPair(item.UID ?? null, null)];
-            var uidComboName = "UID###" + item.CharacterName + item.WorldId + selectedServer.ServerUri + indexOffset + aliasPairs.Count;
+            var uidComboName = (showLabel ? "UID" : string.Empty) + "###" + item.CharacterName + item.WorldId + selectedServer.ServerUri + indexOffset + aliasPairs.Count;
             DrawCombo(uidComboName, aliasPairs,
                 (v) =>
                 {

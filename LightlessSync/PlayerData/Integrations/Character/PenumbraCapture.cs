@@ -101,6 +101,7 @@ internal sealed class PenumbraCapture(
         }
 
         var captureStamp = transientResources.BeginCapture(handler.ObjectKind, captureIdentity.Address);
+        var resourceStamp = transientResources.BeginResourceCapture(handler.ObjectKind, captureIdentity.Address);
         var waitRecordingTask = transientResources.WaitForRecording(token);
         var resolvedPaths = await penumbra.GetCharacterData(handler).ConfigureAwait(false);
         await EnsureCaptureIdentityCurrentAsync(handler, captureIdentity, token).ConfigureAwait(false);
@@ -138,7 +139,12 @@ internal sealed class PenumbraCapture(
         token.ThrowIfCancellationRequested();
         var activeTransientResources = transientResources.GetActiveTransientResources(handler.ObjectKind, captureStamp);
         await EnsureCaptureIdentityCurrentAsync(handler, captureIdentity, token).ConfigureAwait(false);
-        return (new LocalModCaptureSidecar(replacements, activeTransientResources), captureStamp, captureIdentity);
+        if (!resourceStamp.Source.IsCurrent)
+        {
+            throw new InvalidOperationException($"The local {handler.ObjectKind} changed during resource capture");
+        }
+
+        return (new LocalModCaptureSidecar(replacements, activeTransientResources, resourceStamp), captureStamp, captureIdentity);
     }
 
     private Task<GameObjectHandler.ObjectIdentity> CaptureCurrentIdentityAsync(GameObjectHandler handler,
