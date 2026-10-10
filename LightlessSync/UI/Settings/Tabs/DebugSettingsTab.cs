@@ -279,30 +279,19 @@ public sealed class DebugSettingsTab
 #if DEBUG
     private void DrawDebugOnlySection()
     {
-        var debugCharacterDataSnapshot = _ctx.CharacterDataSnapshotProvider.CurrentSnapshot;
-        if (debugCharacterDataSnapshot != null && ImGui.TreeNode("Current character data snapshot"))
+        using (var tree = ImRaii.TreeNode("Current character data snapshot"))
         {
-            foreach (var l in JsonSerializer
-                         .Serialize(debugCharacterDataSnapshot, new JsonSerializerOptions() { WriteIndented = true })
-                         .Split('\n'))
+            if (tree)
             {
-                ImGui.TextUnformatted($"{l}");
+                ImGui.TextUnformatted(_ctx.CharacterDataSnapshotProvider.CurrentSnapshotJson
+                    ?? "No character data snapshot available.");
             }
-
-            ImGui.TreePop();
         }
 
         if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Copy, "[DEBUG] Copy current Character Data snapshot to clipboard"))
         {
-            if (debugCharacterDataSnapshot != null)
-            {
-                ImGui.SetClipboardText(JsonSerializer.Serialize(debugCharacterDataSnapshot,
-                    new JsonSerializerOptions() { WriteIndented = true }));
-            }
-            else
-            {
-                ImGui.SetClipboardText("ERROR: No character data snapshot available, cannot copy.");
-            }
+            ImGui.SetClipboardText(_ctx.CharacterDataSnapshotProvider.CurrentSnapshotJson
+                ?? "ERROR: No character data snapshot available, cannot copy.");
         }
 
         UiSharedService.AttachToolTip("Use this when reporting mods being rejected from the server.");

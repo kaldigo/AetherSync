@@ -142,14 +142,12 @@ internal sealed class CharacterSyncAlgebra
             : source.Transform((key, value) => removed.Contains(key.ObjectKind) ? null : value);
     }
 
-    public static CharacterSyncPatch TransformPatchFileReplacements(CharacterSyncPatch source,
-        Func<IReadOnlyList<FileReplacementData>, IEnumerable<FileReplacementData>> transform)
+    public static CharacterSyncPatch FilterPatchFilePaths<TState>(CharacterSyncPatch source,
+        TState state, Func<TState, NormalizedFileReplacement, string, bool> keepPath)
     {
         return source.Transform((_, value) =>
             value.IsFile
-                ? CharacterFieldValue.From(
-                    NormalizedFileReplacement.Normalize(transform(value.Files.Select(static file => file.Export())
-                        .ToArray())))
+                ? CharacterFieldValue.From(NormalizedFileReplacement.FilterGamePaths(value.Files, state, keepPath))
                 : value);
     }
 

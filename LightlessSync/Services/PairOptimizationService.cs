@@ -738,8 +738,7 @@ public sealed class PairOptimizationService : IHostedService, IDisposable
                 continue;
             }
 
-            var pairData = pair.LastReceivedCharacterData;
-            if (!PairReferencesAssetHash(pairData, hash, isTextureAsset))
+            if (!pair.ReferencesReceivedFile(hash, isTextureAsset ? ".tex" : ".mdl"))
             {
                 continue;
             }
@@ -753,36 +752,6 @@ public sealed class PairOptimizationService : IHostedService, IDisposable
             }
 
             return true;
-        }
-
-        return false;
-    }
-
-    private static bool PairReferencesAssetHash(CharacterData? data, string hash, bool isTextureAsset)
-    {
-        if (data is null || string.IsNullOrWhiteSpace(hash))
-        {
-            return false;
-        }
-
-        foreach (var replacements in data.FileReplacements.Values)
-        {
-            foreach (var replacement in replacements)
-            {
-                if (!string.Equals(replacement.Hash, hash, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                var referencesAssetType = replacement.GamePaths.Any(
-                    gamePath => isTextureAsset
-                        ? gamePath.EndsWith(".tex", StringComparison.OrdinalIgnoreCase)
-                        : gamePath.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase));
-                if (referencesAssetType)
-                {
-                    return true;
-                }
-            }
         }
 
         return false;

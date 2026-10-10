@@ -32,12 +32,11 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
     private readonly Lock _trackedAddressLock = new();
     private readonly Lock _semiTransientResourcesLock = new();
     private readonly Lock _transientResourcesLock = new();
-    private readonly Lock _recordedTransientsLock = new();
+    private readonly TransientRecording _recording = new();
     private readonly RuntimeScopeWorkTracker _workTracker = new();
     private readonly Dictionary<nint, GameObjectHandler> _ownedHandlers = new();
     private IReadOnlyDictionary<nint, TrackedResourceOwner> _trackedResourceOwnersSnapshot = new Dictionary<nint, TrackedResourceOwner>();
     private IReadOnlyDictionary<ObjectKind, IReadOnlySet<string>> _semiTransientResourcesSnapshot = new Dictionary<ObjectKind, IReadOnlySet<string>>();
-    private IReadOnlySet<TransientRecord> _recordedTransientsSnapshot = new HashSet<TransientRecord>();
     private Dictionary<ObjectKind, HashSet<string>>? _semiTransientResources = null;
     private ActorObjectService.MinionOrMountIdentity? _activeMinionOrMountIdentity;
     private nint _activeMinionOrMountAddress;
@@ -78,11 +77,6 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
         lock (_semiTransientResourcesLock)
         {
             PublishSemiTransientSnapshotUnsafe();
-        }
-
-        lock (_recordedTransientsLock)
-        {
-            PublishRecordedTransientsSnapshotUnsafe();
         }
     }
 
@@ -515,11 +509,7 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
             Volatile.Write(ref _semiTransientResourcesSnapshot, new Dictionary<ObjectKind, IReadOnlySet<string>>());
         }
 
-        lock (_recordedTransientsLock)
-        {
-            _recordedTransients.Clear();
-            Volatile.Write(ref _recordedTransientsSnapshot, new HashSet<TransientRecord>());
-        }
+        _recording.Clear();
 
         GameObjectHandler[] ownedHandlers;
         lock (_ownedHandlerLock)
@@ -899,11 +889,7 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
             }
         }
 
-        lock (_recordedTransientsLock)
-        {
-            _recordedTransients.Clear();
-            PublishRecordedTransientsSnapshotUnsafe();
-        }
+        _recording.Clear();
     }
 
     public void RebuildSemiTransientResources()
@@ -1223,15 +1209,10 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
 
         if (owner != null && IsTransientRecording)
         {
-            lock (_recordedTransientsLock)
+            _recording.Add(new TransientRecord(owner, replacedGamePath, filePath, alreadyTransient, captureStamp, trackedOwner.Source)
             {
-                if (_recordedTransients.Add(
-                    new TransientRecord(owner, replacedGamePath, filePath, alreadyTransient, captureStamp, trackedOwner.Source)
-                    {
-                        AddTransient = !alreadyTransient
-                    }))
-                    PublishRecordedTransientsSnapshotUnsafe();
-            }
+                AddTransient = !alreadyTransient
+            });
         }
 
         void PublishObservation()
@@ -1256,11 +1237,7 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
             return;
         }
 
-        lock (_recordedTransientsLock)
-        {
-            _recordedTransients.Clear();
-            PublishRecordedTransientsSnapshotUnsafe();
-        }
+        _recording.Clear();
 
         RecordTimeRemaining.Value = TimeSpan.FromSeconds(150);
         if (!_workTracker.TryRun(RunRecordingAsync, token, out _))
@@ -1296,13 +1273,7 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
 
     internal void SaveRecording()
     {
-        List<TransientRecord> recordedTransients;
-        lock (_recordedTransientsLock)
-        {
-            recordedTransients = [.. _recordedTransients];
-            _recordedTransients.Clear();
-            PublishRecordedTransientsSnapshotUnsafe();
-        }
+        var recordedTransients = _recording.TakeSnapshot();
 
         HashSet<ObjectKind> changedObjectKinds = [];
         lock (_transientResourcesLock)
@@ -1336,34 +1307,10 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
 
     internal void SetRecordedTransientSelection(TransientRecord record, bool addTransient)
     {
-        lock (_recordedTransientsLock)
-        {
-            foreach (var existingRecord in _recordedTransients)
-            {
-                if (!existingRecord.Equals(record))
-                {
-                    continue;
-                }
-
-                if (existingRecord.AddTransient != addTransient)
-                {
-                    existingRecord.AddTransient = addTransient;
-                    PublishRecordedTransientsSnapshotUnsafe();
-                }
-                break;
-            }
-        }
+        _recording.SetSelection(record, addTransient);
     }
 
-    private readonly HashSet<TransientRecord> _recordedTransients = [];
-
-    internal IReadOnlySet<TransientRecord> RecordedTransients
-    {
-        get
-        {
-            return Volatile.Read(ref _recordedTransientsSnapshot);
-        }
-    }
+    internal IReadOnlyList<TransientRecord> RecordedTransients => _recording.Snapshot;
 
     internal static bool IsCurrentPetSnapshotObservation(ObjectKind objectKind, string gamePath,
         nint observedAddress, nint currentPetAddress)
@@ -1384,7 +1331,7 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
         MinionOrMountCaptureStamp? CaptureStamp,
         ResourceObservationSource Source)
     {
-        public bool AddTransient { get; set; }
+        public bool AddTransient { get; init; }
 
         public bool Equals(TransientRecord? other)
             => other is not null && Owner == other.Owner && string.Equals(GamePath, other.GamePath, StringComparison.Ordinal)
@@ -1403,15 +1350,6 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
             semiTransientResources.ToDictionary(
                 static kvp => kvp.Key,
                 static kvp => (IReadOnlySet<string>)new HashSet<string>(kvp.Value, StringComparer.OrdinalIgnoreCase)));
-    }
-
-    private void PublishRecordedTransientsSnapshotUnsafe()
-    {
-        Volatile.Write(
-            ref _recordedTransientsSnapshot,
-            _recordedTransients
-                .Select(static record => record with { AddTransient = record.AddTransient })
-                .ToHashSet());
     }
 
     private Dictionary<ObjectKind, HashSet<string>> EnsureSemiTransientResourcesUnsafe(

@@ -36,8 +36,7 @@ namespace LightlessSync.PlayerData.Pairs
             GameObjectHandler? handler, CancellationToken cancellationToken)
         {
             var applicationBase = plan.ApplicationBase;
-            var moddedPaths = new Dictionary<(string GamePath, string? Hash), string>();
-            PairAssetResolutionResult? latestResolution = null;
+            PairAssetResolutionProgress? latestResolution = null;
 
             PairAssetsBlocked Block(PairAssetPreparationFailureKind kind, string reason)
             {
@@ -46,7 +45,7 @@ namespace LightlessSync.PlayerData.Pairs
 
             if (!plan.ChangeSet.RequiresModdedPathUpdate)
             {
-                return new PairAssetsReady(plan.DesiredSnapshot, moddedPaths, PairPostApplyOptimization.Empty);
+                return new PairAssetsReady(plan.DesiredSnapshot, [], PairPostApplyOptimization.Empty);
             }
 
             var ownerKey = GetOwnerKey(performanceSubject);
@@ -82,7 +81,6 @@ namespace LightlessSync.PlayerData.Pairs
                     latestResolution = await assetResolver.RealizePendingAsync(resolutionSession, cancellationToken)
                         .ConfigureAwait(false);
                     pendingReplacements = latestResolution.Value.MissingFiles;
-                    moddedPaths = latestResolution.Value.ModdedDictionary;
                 }
 
                 if (pendingReplacements.Count == 0 || resolveAttempts++ >= 10)
@@ -201,6 +199,7 @@ namespace LightlessSync.PlayerData.Pairs
                     "Required character files are still unavailable");
             }
 
+            var moddedPaths = resolutionSession.CreateResolvedModdedPathSnapshot();
             var preparedSnapshot = ProjectRealizedFiles(plan.DesiredSnapshot, moddedPaths);
             var scheduled = ScheduleAssetOptimization(preparedSnapshot, optimizationPolicy, originalTextureHashes,
                 originalModelHashes, pairLifetimeToken);
@@ -208,16 +207,20 @@ namespace LightlessSync.PlayerData.Pairs
             {
                 using (OperationTimingProfile.MeasureCurrent("download.wait_texture_jobs"))
                 {
-                    latestResolution = await PairAwaitedTextureOptimization.RefreshAsync(resolutionSession,
-                            latestResolution.Value, scheduled,
+                    PairAssetResolutionProgress? refreshed = await PairAwaitedTextureOptimization.RefreshAsync(resolutionSession,
+                            scheduled,
                             (hashes, token) => textureDownscaleService.WaitForPendingJobsAsync(hashes, token),
                             textureDownscaleService.GetOutputVersion,
                             assetResolver.RealizePendingAsync, cancellationToken)
                         .ConfigureAwait(false);
+                    if (refreshed is { } resolution)
+                    {
+                        latestResolution = resolution;
+                        moddedPaths = resolutionSession.CreateResolvedModdedPathSnapshot();
+                    }
                 }
 
                 pendingReplacements = latestResolution.Value.MissingFiles;
-                moddedPaths = latestResolution.Value.ModdedDictionary;
                 if (pendingReplacements.Count > 0)
                 {
                     return Block(PairAssetPreparationFailureKind.AssetResolutionPending,
@@ -246,70 +249,43 @@ namespace LightlessSync.PlayerData.Pairs
         internal static CharacterSyncSnapshot ProjectRealizedFiles(CharacterSyncSnapshot desired,
             IReadOnlyDictionary<(string GamePath, string? Hash), string> moddedPaths)
         {
+            return moddedPaths.Count == 0 ? ClearTrackedFiles(desired) : ProjectResolvedFiles(desired, moddedPaths);
+        }
+
+        private static CharacterSyncSnapshot ProjectResolvedFiles(CharacterSyncSnapshot desired,
+            IReadOnlyDictionary<(string GamePath, string? Hash), string> moddedPaths)
+        {
             CharacterSyncBuilder? builder = null;
             foreach (var objectKind in PairTrackedObjectKinds.All)
             {
                 ImmutableArray<NormalizedFileReplacement> files =
                     desired.GetFiles(API.Data.Enum.PairChangeType.ModdedPaths, objectKind);
-                ImmutableArray<NormalizedFileReplacement>.Builder? realized = null;
-                for (int index = 0; index < files.Length; index++)
-                {
-                    NormalizedFileReplacement replacement = files[index];
-                    string? lookupHash = replacement.FileSwapPath.Length > 0 ? null : replacement.Hash;
-                    int firstMissing = 0;
-                    while (firstMissing < replacement.GamePaths.Length
-                        && moddedPaths.ContainsKey((replacement.GamePaths[firstMissing], lookupHash)))
-                    {
-                        firstMissing++;
-                    }
-
-                    if (replacement.GamePaths.Length > 0 && firstMissing == replacement.GamePaths.Length)
-                    {
-                        realized?.Add(replacement);
-                        continue;
-                    }
-
-                    if (realized is null)
-                    {
-                        realized = ImmutableArray.CreateBuilder<NormalizedFileReplacement>(files.Length);
-                        for (int previous = 0; previous < index; previous++)
-                        {
-                            realized.Add(files[previous]);
-                        }
-                    }
-
-                    ImmutableArray<string>.Builder? gamePaths = null;
-                    if (firstMissing > 0)
-                    {
-                        gamePaths = ImmutableArray.CreateBuilder<string>();
-                        for (int pathIndex = 0; pathIndex < firstMissing; pathIndex++)
-                        {
-                            gamePaths.Add(replacement.GamePaths[pathIndex]);
-                        }
-                    }
-
-                    for (int pathIndex = firstMissing + 1; pathIndex < replacement.GamePaths.Length; pathIndex++)
-                    {
-                        string gamePath = replacement.GamePaths[pathIndex];
-                        if (moddedPaths.ContainsKey((gamePath, lookupHash)))
-                        {
-                            gamePaths ??= ImmutableArray.CreateBuilder<string>();
-                            gamePaths.Add(gamePath);
-                        }
-                    }
-
-                    if (gamePaths is not null)
-                    {
-                        realized.Add(new NormalizedFileReplacement(replacement.Hash, replacement.FileSwapPath,
-                            gamePaths.ToImmutable()));
-                    }
-                }
-
-                if (realized is not null)
+                ImmutableArray<NormalizedFileReplacement> realized = NormalizedFileReplacement.FilterGamePaths(files,
+                    moddedPaths, static (paths, replacement, path) =>
+                        paths.ContainsKey((path, replacement.FileSwapPath.Length > 0 ? null : replacement.Hash)));
+                if (!realized.Equals(files))
                 {
                     builder ??= new CharacterSyncBuilder(desired);
-                    builder.SetFiles(API.Data.Enum.PairChangeType.ModdedPaths, objectKind, realized.ToImmutable());
+                    builder.SetFiles(API.Data.Enum.PairChangeType.ModdedPaths, objectKind, realized);
                 }
+            }
+
+            return builder?.Build() ?? desired;
+        }
+
+        private static CharacterSyncSnapshot ClearTrackedFiles(CharacterSyncSnapshot desired)
+        {
+            CharacterSyncBuilder? builder = null;
+            foreach (API.Data.Enum.ObjectKind objectKind in PairTrackedObjectKinds.All)
+            {
+                if (desired.GetFiles(API.Data.Enum.PairChangeType.ModdedPaths, objectKind).IsEmpty)
+                {
+                    continue;
+                }
+
+                builder ??= new CharacterSyncBuilder(desired);
+                builder.SetFiles(API.Data.Enum.PairChangeType.ModdedPaths, objectKind,
+                    ImmutableArray<NormalizedFileReplacement>.Empty);
             }
 
             return builder?.Build() ?? desired;

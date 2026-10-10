@@ -50,6 +50,67 @@ internal sealed class NormalizedFileReplacement(string hash, string fileSwapPath
         return new FileReplacementData { Hash = Hash, FileSwapPath = FileSwapPath, GamePaths = [.. GamePaths] };
     }
 
+    public static ImmutableArray<NormalizedFileReplacement> FilterGamePaths<TState>(
+        ImmutableArray<NormalizedFileReplacement> replacements,
+        TState state, Func<TState, NormalizedFileReplacement, string, bool> keepPath)
+    {
+        ImmutableArray<NormalizedFileReplacement>.Builder? filtered = null;
+        ImmutableArray<string>.Builder? paths = null;
+        for (int index = 0; index < replacements.Length; index++)
+        {
+            NormalizedFileReplacement replacement = replacements[index];
+            int firstRemoved = 0;
+            while (firstRemoved < replacement.GamePaths.Length
+                && keepPath(state, replacement, replacement.GamePaths[firstRemoved]))
+            {
+                firstRemoved++;
+            }
+
+            if (replacement.GamePaths.Length > 0 && firstRemoved == replacement.GamePaths.Length)
+            {
+                filtered?.Add(replacement);
+                continue;
+            }
+
+            if (filtered is null)
+            {
+                filtered = ImmutableArray.CreateBuilder<NormalizedFileReplacement>(replacements.Length);
+                for (int previous = 0; previous < index; previous++)
+                {
+                    filtered.Add(replacements[previous]);
+                }
+            }
+
+            if (firstRemoved > 0)
+            {
+                paths ??= ImmutableArray.CreateBuilder<string>(replacement.GamePaths.Length);
+            }
+            for (int pathIndex = 0; pathIndex < firstRemoved; pathIndex++)
+            {
+                paths!.Add(replacement.GamePaths[pathIndex]);
+            }
+
+            for (int pathIndex = firstRemoved + 1; pathIndex < replacement.GamePaths.Length; pathIndex++)
+            {
+                string path = replacement.GamePaths[pathIndex];
+                if (keepPath(state, replacement, path))
+                {
+                    paths ??= ImmutableArray.CreateBuilder<string>(replacement.GamePaths.Length);
+                    paths.Add(path);
+                }
+            }
+
+            if (paths is { Count: > 0 })
+            {
+                filtered.Add(new NormalizedFileReplacement(replacement.Hash, replacement.FileSwapPath,
+                    paths.ToImmutable()));
+                paths.Clear();
+            }
+        }
+
+        return filtered?.DrainToImmutable() ?? replacements;
+    }
+
     public bool SemanticallyEquals(NormalizedFileReplacement other)
     {
         return string.Equals(Hash, other.Hash, StringComparison.Ordinal) &&

@@ -1,6 +1,7 @@
 using LightlessSync.API.Data.Enum;
 using LightlessSync.PlayerData.Integrations;
 using System.Collections.Immutable;
+using System.Text.Json;
 using ApiCharacterData = LightlessSync.API.Data.CharacterData;
 using LocalFileReplacementData = LightlessSync.PlayerData.Data.LocalFileReplacementData;
 
@@ -22,6 +23,8 @@ internal sealed class LocalCharacterDataSnapshotStore(CharacterSyncAlgebra syncA
     private readonly Dictionary<ObjectKind, List<LocalFileReplacementData>> _observedLocalFileReplacements = [];
     private CharacterSyncSnapshot _observed = CharacterSyncAlgebra.Empty;
     private bool _hasObserved;
+    private Lazy<string>? _snapshotJson;
+    private static readonly JsonSerializerOptions SnapshotJsonOptions = new() { WriteIndented = true };
 
     internal event Action<PairOutboundDesiredObservation?>? ObservationChanged;
 
@@ -34,6 +37,30 @@ internal sealed class LocalCharacterDataSnapshotStore(CharacterSyncAlgebra syncA
                 return _hasObserved ? syncAlgebra.ExportFull(_observed) : null;
             }
         }
+    }
+
+    public string? CurrentSnapshotJson
+    {
+        get
+        {
+            Lazy<string> json;
+            lock (_stateLock)
+            {
+                if (!_hasObserved)
+                {
+                    return null;
+                }
+
+                json = _snapshotJson ??= CreateSnapshotJson(_observed);
+            }
+
+            return json.Value;
+        }
+    }
+
+    private Lazy<string> CreateSnapshotJson(CharacterSyncSnapshot observed)
+    {
+        return new Lazy<string>(() => JsonSerializer.Serialize(syncAlgebra.ExportFull(observed), SnapshotJsonOptions));
     }
 
     public IReadOnlyDictionary<ObjectKind, List<LocalFileReplacementData>> CurrentLocalFileReplacements
@@ -95,6 +122,10 @@ internal sealed class LocalCharacterDataSnapshotStore(CharacterSyncAlgebra syncA
         PairOutboundDesiredObservation observation;
         lock (_stateLock)
         {
+            if (!ReferenceEquals(_observed, observed))
+            {
+                _snapshotJson = null;
+            }
             _observed = observed;
             _hasObserved = true;
             if (localFileReplacements is not null)
@@ -119,6 +150,7 @@ internal sealed class LocalCharacterDataSnapshotStore(CharacterSyncAlgebra syncA
         {
             _observed = CharacterSyncAlgebra.Empty;
             _hasObserved = false;
+            _snapshotJson = null;
             _observedLocalFileReplacements.Clear();
         }
 

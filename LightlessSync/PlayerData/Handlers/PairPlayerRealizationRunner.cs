@@ -969,7 +969,7 @@ internal sealed partial class PairHandler
             Interlocked.Exchange(ref _performanceMetricsDirty, 1);
         }
 
-        private void UpdateMissingModCounts(PairAssetResolutionResult result)
+        private void UpdateMissingModCounts(PairAssetResolutionProgress result)
         {
             MissingCriticalMods = result.MissingCriticalMods;
             MissingNonCriticalMods = result.MissingNonCriticalMods;

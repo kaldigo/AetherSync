@@ -206,8 +206,6 @@ internal sealed class PairAssetResolutionSession
 
         Dictionary<string, List<PairAssetResolutionWorkItem>> workItemsByHash = new(StringComparer.OrdinalIgnoreCase);
         List<PairAssetResolutionWorkItem> hashlessWorkItems = [];
-        Dictionary<string, List<string>> downloadRepresentativePathsByHash = new(StringComparer.OrdinalIgnoreCase);
-        Dictionary<string, HashSet<string>> seenPathsByHash = new(StringComparer.OrdinalIgnoreCase);
         foreach (var workItem in workItems)
         {
             if (workItem.IsFileSwap)
@@ -226,28 +224,26 @@ internal sealed class PairAssetResolutionSession
                 groupedItems = [];
                 workItemsByHash[workItem.Hash] = groupedItems;
                 _groupCounters[workItem.Hash] = new PairAssetResolutionGroupCounters();
-                seenPathsByHash[workItem.Hash] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                downloadRepresentativePathsByHash[workItem.Hash] = [];
             }
 
             groupedItems.Add(workItem);
-
-            var seenPaths = seenPathsByHash[workItem.Hash];
-            if (seenPaths.Add(workItem.GamePath))
-            {
-                downloadRepresentativePathsByHash[workItem.Hash].Add(workItem.GamePath);
-            }
         }
 
         WorkItemsByHash = workItemsByHash;
         HashlessWorkItems = hashlessWorkItems;
         Dictionary<string, FileReplacementData> downloadRepresentativesByHash = new(StringComparer.OrdinalIgnoreCase);
-        foreach (var (hash, gamePaths) in downloadRepresentativePathsByHash)
+        foreach (var (hash, groupedItems) in workItemsByHash)
         {
+            string[] gamePaths = new string[groupedItems.Count];
+            for (int index = 0; index < groupedItems.Count; index++)
+            {
+                gamePaths[index] = groupedItems[index].GamePath;
+            }
+
             downloadRepresentativesByHash[hash] = new FileReplacementData
             {
                 FileSwapPath = string.Empty,
-                GamePaths = [.. gamePaths],
+                GamePaths = gamePaths,
                 Hash = hash,
             };
         }
@@ -272,6 +268,7 @@ internal sealed class PairAssetResolutionSession
     public IReadOnlySet<string> OriginalTextureHashes { get; }
     public IReadOnlySet<string> OriginalModelHashes { get; }
     public bool AllowTextureDownscale { get; init; } = true;
+    public int ResolvedPathCount => _resolvedModdedPaths.Count;
 
     public bool ShouldUseOriginalAsset(PairAssetResolutionWorkItem workItem)
     {
@@ -311,6 +308,25 @@ internal sealed class PairAssetResolutionSession
         return new Dictionary<(string GamePath, string? Hash), string>(_resolvedModdedPaths);
     }
 
+    public PairAssetResolutionProgress CaptureProgress()
+    {
+        List<FileReplacementData> missing = [];
+        int forbiddenCount = _hashlessForbiddenCount;
+        foreach (var (hash, counters) in _groupCounters)
+        {
+            if (counters.MissingCount > 0)
+            {
+                missing.Add(DownloadRepresentativesByHash[hash]);
+            }
+            else if (counters.ForbiddenCount > 0)
+            {
+                forbiddenCount++;
+            }
+        }
+
+        return new PairAssetResolutionProgress(missing, missing.Count, 0, forbiddenCount, _hashlessMissingOrInvalidCount);
+    }
+
     public void RefreshHashes(IReadOnlyCollection<string> hashes)
     {
         foreach (var hash in hashes)
@@ -329,51 +345,6 @@ internal sealed class PairAssetResolutionSession
                 }
             }
         }
-    }
-
-    public int GetMissingCriticalModCount()
-    {
-        var count = 0;
-        foreach (var groupCounter in _groupCounters.Values)
-        {
-            if (groupCounter.MissingCount > 0)
-            {
-                count++;
-            }
-        }
-
-        return count;
-    }
-
-    public int GetMissingForbiddenModCount()
-    {
-        var count = _hashlessForbiddenCount;
-        foreach (var groupCounter in _groupCounters.Values)
-        {
-            if (groupCounter.MissingCount == 0 && groupCounter.ForbiddenCount > 0)
-            {
-                count++;
-            }
-        }
-
-        return count;
-    }
-
-    public int GetMissingInvalidModCount()
-        => _hashlessMissingOrInvalidCount;
-
-    public List<FileReplacementData> CreateMissingCriticalReplacementSnapshot()
-    {
-        List<FileReplacementData> missingFiles = [];
-        foreach (var (hash, counters) in _groupCounters)
-        {
-            if (counters.MissingCount > 0 && DownloadRepresentativesByHash.TryGetValue(hash, out var replacement))
-            {
-                missingFiles.Add(replacement);
-            }
-        }
-
-        return missingFiles;
     }
 
     private void ApplyStateDelta(PairAssetResolutionWorkItem workItem, PairAssetResolutionStatus status, int delta)

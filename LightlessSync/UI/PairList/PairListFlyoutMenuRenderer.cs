@@ -497,7 +497,7 @@ public sealed class PairListFlyoutMenuRenderer
         var textureEnabled = PairOptimizationService.IsTextureOptimizationEnabled(config);
         var modelEnabled = config.EnableModelDecimation;
         var optimizationsEnabled = textureEnabled || modelEnabled;
-        var hasCachedData = _pair.LastReceivedCharacterData is not null;
+        var hasCachedData = _pair.HasReceivedState;
 
         using (ImRaii.Disabled(!hasCachedData || !optimizationsEnabled))
         {

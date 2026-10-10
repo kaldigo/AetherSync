@@ -1,4 +1,3 @@
-using LightlessSync.API.Data;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Data.Extensions;
 using LightlessSync.LightlessConfiguration;
@@ -53,12 +52,8 @@ internal sealed class PairInboundFilterPolicy(
         var fileFilters = GetFileFilters(pairPermissions, globalFilters);
         return fileFilters == FileFilter.None
             ? projected
-            : CharacterSyncAlgebra.TransformPatchFileReplacements(projected, replacements =>
-            {
-                var filtered = replacements.ToList();
-                ApplyFileFilters(filtered, fileFilters);
-                return filtered;
-            });
+            : CharacterSyncAlgebra.FilterPatchFilePaths(projected, fileFilters,
+                static (filters, _, path) => !ShouldFilterPath(path, filters));
     }
 
     internal bool IsSoundSyncEnabled(UserPermissions permissions)
@@ -133,19 +128,6 @@ internal sealed class PairInboundFilterPolicy(
         if (permissions.IsDisableAnimations() || globalFilters.HasFlag(GlobalModFilter.Animations))
             filters |= FileFilter.Animations;
         return filters;
-    }
-
-    private static void ApplyFileFilters(List<FileReplacementData> replacements, FileFilter filters)
-    {
-        if (filters == FileFilter.None)
-            return;
-
-        foreach (var replacement in replacements)
-        {
-            replacement.GamePaths = replacement.GamePaths.Where(path => !ShouldFilterPath(path, filters)).ToArray();
-        }
-
-        replacements.RemoveAll(static replacement => replacement.GamePaths.Length == 0);
     }
 
     private static bool ShouldFilterPath(string path, FileFilter filters)

@@ -106,7 +106,7 @@ internal sealed class PairAssetResolver
         return session;
     }
 
-    public async Task<PairAssetResolutionResult> RealizePendingAsync(PairAssetResolutionSession session,
+    public async Task<PairAssetResolutionProgress> RealizePendingAsync(PairAssetResolutionSession session,
         CancellationToken token)
     {
         var stopwatch = OperationTimingProfile.StartStopwatch();
@@ -228,7 +228,7 @@ internal sealed class PairAssetResolver
             _fileDbManager.RequestCheckpoint();
         }
 
-        var result = BuildResolutionSnapshot(session);
+        var result = session.CaptureProgress();
         if (missingHashes.Count > 0 || forbiddenHashes.Count > 0)
         {
             _logger.LogDebug("[BASE-{appBase}] Unresolved hash summary: missing={missingCount}, forbidden={forbiddenCount}",
@@ -237,7 +237,7 @@ internal sealed class PairAssetResolver
 
         _logger.LogDebug("[BASE-{appBase}] Realized asset plan in {time}ms, missing files: {count}, total files: {total}",
             session.ApplicationBase, stopwatch.ElapsedMilliseconds, result.MissingFiles.Count,
-            result.ModdedDictionary.Keys.Count);
+            session.ResolvedPathCount);
 
         return result;
     }
@@ -274,18 +274,6 @@ internal sealed class PairAssetResolver
         => fileCache is { IsCacheEntry: true }
         && !string.IsNullOrWhiteSpace(fileCache.ResolvedFilepath)
         && string.IsNullOrEmpty(Path.GetExtension(fileCache.ResolvedFilepath));
-
-    public PairAssetResolutionResult GetResolutionSnapshot(PairAssetResolutionSession session)
-    {
-        return BuildResolutionSnapshot(session);
-    }
-
-    private static PairAssetResolutionResult BuildResolutionSnapshot(PairAssetResolutionSession session)
-        => new(session.CreateMissingCriticalReplacementSnapshot(), session.CreateResolvedModdedPathSnapshot(),
-            session.GetMissingCriticalModCount(),
-            0,
-            session.GetMissingForbiddenModCount(),
-            session.GetMissingInvalidModCount());
 
     private void MarkUnresolvedItem(
         PairAssetResolutionSession session, PairAssetResolutionWorkItem item,
@@ -411,7 +399,7 @@ internal sealed class PairAssetResolver
             return preferredPath;
         }
 
-        if (!File.Exists(originalPath))
+        if (!hashState.PathExists(originalPath))
         {
             isMissing = true;
             return string.Empty;
@@ -535,7 +523,7 @@ internal sealed class PairAssetResolver
         var candidatePath = hashState.GetOrAddActualCachePath(item.GamePathExtensionWithoutDot,
             () => _fileDbManager.ResolveBestCachePathByHash(hash, item.GamePathExtension, false) ??
                   _fileDbManager.GetCacheFilePath(hash, item.GamePathExtensionWithoutDot.ToLowerInvariant()));
-        if (!File.Exists(candidatePath))
+        if (!hashState.PathExists(candidatePath))
         {
             return false;
         }
@@ -605,13 +593,12 @@ internal sealed class PairAssetResolver
                 ? $"texture|derived|{policy.MaxDimension}"
                 : item.IsModelPath
                     ? $"model|{item.GamePath}"
-                    : $"other|{item.GamePath}";
+                    : "other";
 }
 
-/// <summary>Result of resolving one set of modded paths.</summary>
-internal readonly record struct PairAssetResolutionResult(
+/// <summary> Unresolved files and counts after an asset resolution pass. </summary>
+internal readonly record struct PairAssetResolutionProgress(
     List<FileReplacementData> MissingFiles,
-    Dictionary<(string GamePath, string? Hash), string> ModdedDictionary,
     int MissingCriticalMods,
     int MissingNonCriticalMods,
     int MissingForbiddenMods,

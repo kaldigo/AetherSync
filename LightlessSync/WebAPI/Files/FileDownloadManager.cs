@@ -22,6 +22,7 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Http.Json;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -45,8 +46,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
     private readonly ModelDecimationService _modelDecimationService;
     private readonly FileDownloadDeduplicator _downloadDeduplicator;
     private readonly AssetReadinessService _assetReadinessService;
-    private readonly ConcurrentDictionary<string, CachedDownloadMetadata> _downloadMetadataCache = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, DownloadMetadataOperation> _downloadMetadataInFlight = new(StringComparer.OrdinalIgnoreCase);
+    private readonly DownloadMetadataCache _downloadMetadata = new(TimeProvider.System);
 
     private readonly ConcurrentDictionary<string, DownloadSession> _activeSessions = new(StringComparer.Ordinal);
     private readonly KeyedSerialTaskQueue<string, DownloadRequest> _downloadQueue;
@@ -67,7 +67,6 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
     private static readonly TimeSpan _queueReadyTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan _queueReadyFallbackPollInterval = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan _throughputWindow = TimeSpan.FromSeconds(15);
-    private static readonly TimeSpan _downloadMetadataCacheLifetime = TimeSpan.FromSeconds(20);
     private static readonly TimeSpan _retryBaseDelay = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan _retryDelayCap = TimeSpan.FromSeconds(15);
     private const long _minTrackedFileBytes = 1024 * 1024;
@@ -79,14 +78,6 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
     private long _metadataFetchedRequests;
     private long _ownerTransferReuseHits;
     private long _lastAssignedCacheAccessTicks;
-    private long _downloadMetadataGeneration;
-
-    private sealed record CachedDownloadMetadata(DownloadFileDto Dto, long ExpiresAtTicks, long Generation);
-    private sealed record DownloadMetadataOperation(long Generation, TaskCompletionSource<DownloadFileDto?> Completion);
-    private readonly record struct DownloadMetadataClaim(
-        bool IsOwner,
-        Task<DownloadFileDto?> Completion,
-        DownloadMetadataOperation? Operation);
     internal readonly record struct DirectDownloadResumeState(long Offset, bool IsComplete)
     {
         public static DirectDownloadResumeState Restart => default;
@@ -170,7 +161,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
             _directThrottle.Reset();
             _downloadDecodeLimiter.ResetMetrics();
             _sessionStats.Reset();
-            ResetDownloadMetadata();
+            _downloadMetadata.Reset();
         });
     }
 
@@ -329,57 +320,6 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         }
     }
 
-    private static DownloadFileDto CloneDownloadMetadataDto(DownloadFileDto dto)
-        => dto with
-        {
-            HasFileDirectUrls = dto.HasFileDirectUrls is null ? [] : [.. dto.HasFileDirectUrls],
-            PullThroughDirectUrls = dto.PullThroughDirectUrls is null ? [] : [.. dto.PullThroughDirectUrls],
-            QueueRouteHashes = dto.QueueRouteHashes is null ? [] : [.. dto.QueueRouteHashes],
-            DerivedFiles = DownloadFileTransfer.CloneDerivedFiles(dto.DerivedFiles)
-        };
-
-    private static DownloadFileTransfer CreateTransferFromDto(DownloadFileDto dto)
-        => new(CloneDownloadMetadataDto(dto));
-
-    private DownloadMetadataClaim CreateMetadataClaim(string hash)
-    {
-        var generation = Volatile.Read(ref _downloadMetadataGeneration);
-        while (true)
-        {
-            var completion = new TaskCompletionSource<DownloadFileDto?>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var created = new DownloadMetadataOperation(generation, completion);
-            var operation = _downloadMetadataInFlight.GetOrAdd(hash, created);
-
-            if (generation != Volatile.Read(ref _downloadMetadataGeneration))
-            {
-                if (ReferenceEquals(operation, created) &&
-                    _downloadMetadataInFlight.TryRemove(
-                        new KeyValuePair<string, DownloadMetadataOperation>(hash, created)))
-                {
-                    completion.TrySetResult(null);
-                }
-
-                return new DownloadMetadataClaim(false, Task.FromResult<DownloadFileDto?>(null), null);
-            }
-
-            if (operation.Generation != generation)
-            {
-                if (_downloadMetadataInFlight.TryRemove(
-                        new KeyValuePair<string, DownloadMetadataOperation>(hash, operation)))
-                {
-                    operation.Completion.TrySetResult(null);
-                }
-
-                continue;
-            }
-
-            return new DownloadMetadataClaim(
-                ReferenceEquals(operation, created),
-                operation.Completion.Task,
-                operation);
-        }
-    }
-
     private static string BuildDownloadMetadataCacheKey(
         FileTransferConnection connection,
         string hash,
@@ -388,137 +328,44 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
             ? $"{connection.Id:N}|{hash}|derived:xubc7:{GetXubc7DerivedProfile(connection)}"
             : $"{connection.Id:N}|{hash}";
 
-    private bool TryGetCachedDownloadMetadata(string cacheKey, out DownloadFileDto dto)
-    {
-        dto = null!;
-        var generation = Volatile.Read(ref _downloadMetadataGeneration);
-        if (!_downloadMetadataCache.TryGetValue(cacheKey, out var cached))
-        {
-            return false;
-        }
-
-        var nowTicks = DateTime.UtcNow.Ticks;
-        if (cached.Generation != generation || cached.ExpiresAtTicks <= nowTicks)
-        {
-            _downloadMetadataCache.TryRemove(new KeyValuePair<string, CachedDownloadMetadata>(cacheKey, cached));
-            return false;
-        }
-
-        dto = CloneDownloadMetadataDto(cached.Dto);
-        if (generation == Volatile.Read(ref _downloadMetadataGeneration))
-        {
-            return true;
-        }
-
-        dto = null!;
-        return false;
-    }
-
-    private void CacheDownloadMetadata(string cacheKey, DownloadFileDto dto, long generation)
-    {
-        if (string.IsNullOrWhiteSpace(cacheKey) || generation != Volatile.Read(ref _downloadMetadataGeneration))
-        {
-            return;
-        }
-
-        _downloadMetadataCache[cacheKey] = new CachedDownloadMetadata(
-            CloneDownloadMetadataDto(dto),
-            DateTime.UtcNow.Add(_downloadMetadataCacheLifetime).Ticks,
-            generation);
-    }
-
-    private void CompleteDownloadMetadata(string cacheKey, DownloadMetadataClaim claim, DownloadFileDto? dto)
-    {
-        if (string.IsNullOrWhiteSpace(cacheKey) || !claim.IsOwner || claim.Operation is not { } operation)
-        {
-            return;
-        }
-
-        if (_downloadMetadataInFlight.TryRemove(
-                new KeyValuePair<string, DownloadMetadataOperation>(cacheKey, operation)))
-        {
-            operation.Completion.TrySetResult(dto is null ? null : CloneDownloadMetadataDto(dto));
-        }
-    }
-
-    private void ResetDownloadMetadata()
-    {
-        var generation = Interlocked.Increment(ref _downloadMetadataGeneration);
-        foreach (var entry in _downloadMetadataCache.Snapshot())
-        {
-            if (entry.Value.Generation < generation)
-            {
-                _downloadMetadataCache.TryRemove(entry);
-            }
-        }
-
-        foreach (var entry in _downloadMetadataInFlight.Snapshot())
-        {
-            if (entry.Value.Generation >= generation)
-            {
-                continue;
-            }
-
-            if (_downloadMetadataInFlight.TryRemove(entry))
-            {
-                entry.Value.Completion.TrySetResult(null);
-            }
-        }
-    }
-
-    private bool ConsumeMetadataDto(
+    private void ConsumeDownloadMetadata(
         FileTransferConnection connection,
-        DownloadFileDto? dto,
+        DownloadMetadata? metadata,
         Dictionary<string, DownloadFileTransfer> transfers,
         ref bool addedForbidden)
     {
-        if (dto is null)
+        if (metadata is null)
         {
-            return false;
+            return;
         }
 
-        if (dto.IsForbidden)
+        if (metadata.IsForbidden)
         {
-            if (TryTrackForbiddenTransfer(dto, connection))
+            if (!string.IsNullOrWhiteSpace(metadata.Hash)
+                && _orchestrator.AddForbiddenTransfer(metadata.CreateTransfer(), connection))
             {
                 addedForbidden = true;
             }
 
-            _sessionStats.RecordMissingFile(dto.Hash, $"forbidden by {dto.ForbiddenBy}");
-            return true;
+            _sessionStats.RecordMissingFile(metadata.Hash, $"forbidden by {metadata.ForbiddenBy}");
+            return;
         }
 
-        if (!dto.FileExists)
+        if (!metadata.FileExists)
         {
-            _sessionStats.RecordMissingFile(dto.Hash, "not on server");
+            _sessionStats.RecordMissingFile(metadata.Hash, "not on server");
+            return;
         }
-        else if (dto.Size <= 0)
+        if (metadata.Size <= 0)
         {
-            _sessionStats.RecordMissingFile(dto.Hash, "size 0");
+            _sessionStats.RecordMissingFile(metadata.Hash, "size 0");
+            return;
         }
 
-        var transfer = CreateTransferFromDto(dto);
-        if (transfer.CanBeTransferred)
+        if (!string.IsNullOrWhiteSpace(metadata.Hash))
         {
-            if (!string.IsNullOrWhiteSpace(transfer.Hash))
-            {
-                transfers[transfer.Hash] = transfer;
-            }
-
-            return true;
+            transfers[metadata.Hash] = metadata.CreateTransfer();
         }
-
-        return false;
-    }
-
-    private bool TryTrackForbiddenTransfer(DownloadFileDto dto, FileTransferConnection connection)
-    {
-        if (string.IsNullOrWhiteSpace(dto.Hash))
-        {
-            return false;
-        }
-
-        return _orchestrator.AddForbiddenTransfer(CreateTransferFromDto(dto), connection);
     }
 
     public bool IsForbiddenHash(string hash)
@@ -1597,44 +1444,60 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
 
     private Dictionary<string, (string Extension, string GamePath)> BuildReplacementLookup(List<FileReplacementData> fileReplacement)
     {
-        var map = new Dictionary<string, (string Extension, string GamePath)>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var group in fileReplacement
-                     .Where(static replacement => replacement != null && !string.IsNullOrWhiteSpace(replacement.Hash))
-                     .GroupBy(static replacement => replacement.Hash, StringComparer.OrdinalIgnoreCase))
+        Dictionary<string, (string Extension, string GamePath)> map = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string>? restrictedModelHashes = null;
+        foreach (FileReplacementData replacement in fileReplacement)
         {
-            var hash = group.Key;
-            var allGamePaths = group
-                .SelectMany(static replacement => replacement.GamePaths ?? [])
-                .Where(static path => !string.IsNullOrWhiteSpace(path))
-                .ToList();
-
-            var gamePath = allGamePaths.FirstOrDefault() ?? string.Empty;
-
-            string ext = "";
-            try
+            if (replacement is null || string.IsNullOrWhiteSpace(replacement.Hash))
             {
-                ext = Path.GetExtension(gamePath)?.TrimStart('.') ?? "";
-            }
-            catch
-            {
-
-                // ignore
+                continue;
             }
 
-            if (string.IsNullOrWhiteSpace(ext))
-                ext = "bin";
-
-            if (ext.Equals("mdl", StringComparison.OrdinalIgnoreCase))
+            bool hasEntry = map.TryGetValue(replacement.Hash, out var entry);
+            if (hasEntry && entry.GamePath.Length > 0
+                && (!entry.Extension.Equals("mdl", StringComparison.OrdinalIgnoreCase)
+                    || restrictedModelHashes?.Contains(replacement.Hash) == true))
             {
-                var disallowedPath = allGamePaths.FirstOrDefault(path => !_modelDecimationService.IsDecimationAllowedForPath(path));
-                if (!string.IsNullOrWhiteSpace(disallowedPath))
+                continue;
+            }
+
+            foreach (string gamePath in replacement.GamePaths ?? [])
+            {
+                if (string.IsNullOrWhiteSpace(gamePath))
                 {
-                    gamePath = disallowedPath;
+                    continue;
+                }
+
+                if (!hasEntry || entry.GamePath.Length == 0)
+                {
+                    string extension;
+                    try
+                    {
+                        extension = Path.GetExtension(gamePath).TrimStart('.');
+                    }
+                    catch
+                    {
+                        extension = string.Empty;
+                    }
+
+                    entry = (string.IsNullOrWhiteSpace(extension) ? "bin" : extension, gamePath);
+                    hasEntry = true;
+                }
+
+                if (!entry.Extension.Equals("mdl", StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+
+                if (!_modelDecimationService.IsDecimationAllowedForPath(gamePath))
+                {
+                    entry.GamePath = gamePath;
+                    (restrictedModelHashes ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase)).Add(replacement.Hash);
+                    break;
                 }
             }
 
-            map[hash] = (ext, gamePath);
+            map[replacement.Hash] = hasEntry ? entry : ("bin", string.Empty);
         }
 
         return map;
@@ -1904,48 +1767,91 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
 
                 var transferToken = downloadPipeline?.TransferToken ?? ct;
                 var noProgressTimeout = slowSettings?.NoProgressTimeout ?? TimeSpan.Zero;
-                using var readCts = noProgressTimeout > TimeSpan.Zero
-                    ? CancellationTokenSource.CreateLinkedTokenSource(transferToken)
-                    : null;
+                var readCts = CancellationTokenSource.CreateLinkedTokenSource(transferToken);
                 long bytesTransferred = 0;
                 var transferStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+                var bufferedBytes = 0;
 
-                while (true)
+                try
                 {
-                    transferToken.ThrowIfCancellationRequested();
-
-                    if (readCts != null)
-                        readCts.CancelAfter(noProgressTimeout);
-
-                    int bytesRead;
-                    try
+                    while (true)
                     {
-                        bytesRead = await stream
-                            .ReadAsync(buffer.AsMemory(0, bufferSize), readCts?.Token ?? transferToken)
-                            .ConfigureAwait(false);
+                        transferToken.ThrowIfCancellationRequested();
+
+                        if (noProgressTimeout > TimeSpan.Zero)
+                            readCts.CancelAfter(noProgressTimeout);
+
+                        int bytesRead;
+                        try
+                        {
+                            var readOffset = bufferedBytes;
+                            var read = stream.ReadAsync(buffer.AsMemory(readOffset, bufferSize - readOffset), readCts.Token);
+                            if (readOffset > 0 && !read.IsCompleted)
+                            {
+                                bufferedBytes = 0;
+                                try
+                                {
+                                    await fileStream.WriteAsync(buffer.AsMemory(0, readOffset), transferToken).ConfigureAwait(false);
+                                    downloadPipeline?.Publish(fileStream.Position);
+                                }
+                                catch
+                                {
+                                    await CancelPendingReadAsync(readCts, read).ConfigureAwait(false);
+                                    throw;
+                                }
+                                bytesRead = await read.ConfigureAwait(false);
+                                buffer.AsSpan(readOffset, bytesRead).CopyTo(buffer);
+                            }
+                            else
+                            {
+                                bytesRead = await read.ConfigureAwait(false);
+                            }
+                        }
+                        catch (OperationCanceledException ex) when (noProgressTimeout > TimeSpan.Zero && !transferToken.IsCancellationRequested)
+                        {
+                            throw new TimeoutException($"Download stalled for {noProgressTimeout}.", ex);
+                        }
+                        finally
+                        {
+                            if (noProgressTimeout > TimeSpan.Zero && !readCts.IsCancellationRequested)
+                                readCts.CancelAfter(Timeout.InfiniteTimeSpan);
+                        }
+
+                        if (bytesRead == 0)
+                            break;
+
+                        if (readCts.IsCancellationRequested && !transferToken.IsCancellationRequested)
+                        {
+                            readCts.Dispose();
+                            readCts = CancellationTokenSource.CreateLinkedTokenSource(transferToken);
+                        }
+
+                        if (expectedBodyLength is { } expectedLength && bytesTransferred > expectedLength - bytesRead)
+                            throw new HttpRequestException("Download body exceeded its declared length.");
+
+                        callback?.Invoke(buffer.AsSpan(bufferedBytes, bytesRead));
+                        bufferedBytes += bytesRead;
+                        if (bufferedBytes == bufferSize)
+                        {
+                            var writeLength = bufferedBytes;
+                            bufferedBytes = 0;
+                            await fileStream.WriteAsync(buffer.AsMemory(0, writeLength), transferToken).ConfigureAwait(false);
+                            downloadPipeline?.Publish(fileStream.Position);
+                        }
+
+                        bytesTransferred += bytesRead;
+                        progress.Report(bytesRead);
                     }
-                    catch (OperationCanceledException ex) when (readCts != null && !transferToken.IsCancellationRequested)
+                }
+                finally
+                {
+                    readCts.Dispose();
+
+                    if (bufferedBytes > 0 && !transferToken.IsCancellationRequested)
                     {
-                        throw new TimeoutException($"Download stalled for {noProgressTimeout}.", ex);
+                        await fileStream.WriteAsync(buffer.AsMemory(0, bufferedBytes), transferToken).ConfigureAwait(false);
+                        downloadPipeline?.Publish(fileStream.Position);
                     }
-                    finally
-                    {
-                        if (readCts is { IsCancellationRequested: false })
-                            readCts.CancelAfter(Timeout.InfiniteTimeSpan);
-                    }
-
-                    if (bytesRead == 0)
-                        break;
-
-                    if (expectedBodyLength is { } expectedLength && bytesTransferred > expectedLength - bytesRead)
-                        throw new HttpRequestException("Download body exceeded its declared length.");
-
-                    callback?.Invoke(buffer.AsSpan(0, bytesRead));
-                    await fileStream.WriteAsync(buffer.AsMemory(0, bytesRead), transferToken).ConfigureAwait(false);
-                    downloadPipeline?.Publish(fileStream.Position);
-
-                    bytesTransferred += bytesRead;
-                    progress.Report(bytesRead);
                 }
 
                 if (expectedBodyLength is { } bodyLength && bytesTransferred != bodyLength)
@@ -2023,6 +1929,19 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
                 response?.Dispose();
                 ArrayPool<byte>.Shared.Return(buffer);
             }
+        }
+    }
+
+    private static async Task CancelPendingReadAsync(CancellationTokenSource readCancellation, ValueTask<int> pendingRead)
+    {
+        try
+        {
+            try { await readCancellation.CancelAsync().ConfigureAwait(false); }
+            finally { await pendingRead.ConfigureAwait(false); }
+        }
+        catch
+        {
+            // Preserve the write failure after the pending read releases the pooled buffer.
         }
     }
 
@@ -2725,80 +2644,76 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         }
 
         Dictionary<string, DownloadFileTransfer> transfers = new(missingHashes.Count, StringComparer.OrdinalIgnoreCase);
-        List<(string Hash, DownloadMetadataClaim Claim)> ownedHashes = new(missingHashes.Count);
-        List<(string Hash, DownloadMetadataClaim Claim)> ownedDerivedHashes = new(missingHashes.Count);
-        List<(string Hash, Task<DownloadFileDto?> Completion)> joinedRequests = [];
+        List<(string Hash, DownloadMetadataCache.Request Request)> ownedHashes = [];
+        List<(string Hash, DownloadMetadataCache.Request Request)> ownedDerivedHashes = [];
+        List<Task<DownloadMetadata?>> joinedRequests = [];
         var addedForbidden = false;
         var cacheHits = 0;
         var joinedCount = 0;
         var fetchedCount = 0;
 
         HashSet<string> uniqueMissingHashes = new(StringComparer.OrdinalIgnoreCase);
-        foreach (var hash in missingHashes)
+        try
         {
-            if (string.IsNullOrWhiteSpace(hash) || !uniqueMissingHashes.Add(hash))
+            foreach (var hash in missingHashes)
             {
-                continue;
-            }
-
-            var requestDerivedMetadata = xubc7TextureHashes?.Contains(hash) == true;
-            var metadataCacheKey = BuildDownloadMetadataCacheKey(connection, hash, requestDerivedMetadata);
-
-            if (TryGetCachedDownloadMetadata(metadataCacheKey, out var cachedDto))
-            {
-                cacheHits++;
-                ConsumeMetadataDto(connection, cachedDto, transfers, ref addedForbidden);
-                continue;
-            }
-
-            var claim = CreateMetadataClaim(metadataCacheKey);
-            if (claim.IsOwner)
-            {
-                if (requestDerivedMetadata)
+                if (string.IsNullOrWhiteSpace(hash) || !uniqueMissingHashes.Add(hash))
                 {
-                    ownedDerivedHashes.Add((hash, claim));
+                    continue;
                 }
-                else
+
+                var requestDerivedMetadata = xubc7TextureHashes?.Contains(hash) == true;
+                var metadataCacheKey = BuildDownloadMetadataCacheKey(connection, hash, requestDerivedMetadata);
+
+                var lookup = _downloadMetadata.GetOrCreate(metadataCacheKey);
+                if (lookup.Metadata is { } cachedMetadata)
                 {
-                    ownedHashes.Add((hash, claim));
+                    cacheHits++;
+                    ConsumeDownloadMetadata(connection, cachedMetadata, transfers, ref addedForbidden);
+                    continue;
                 }
-                continue;
+
+                if (lookup.OwnedRequest is { } request)
+                {
+                    if (requestDerivedMetadata)
+                    {
+                        ownedDerivedHashes.Add((hash, request));
+                    }
+                    else
+                    {
+                        ownedHashes.Add((hash, request));
+                    }
+                    continue;
+                }
+
+                joinedCount++;
+                joinedRequests.Add(lookup.SharedCompletion!);
             }
 
-            joinedCount++;
-            joinedRequests.Add((hash, claim.Completion));
+            if (ownedHashes.Count > 0 || ownedDerivedHashes.Count > 0)
+            {
+                List<DownloadMetadata> fetchedMetadata = await FetchOwnedDownloadMetadataAsync(
+                        connection, ownedHashes, ownedDerivedHashes, ct)
+                    .ConfigureAwait(false);
+                fetchedCount = fetchedMetadata.Count;
+                foreach (DownloadMetadata metadata in fetchedMetadata)
+                    ConsumeDownloadMetadata(connection, metadata, transfers, ref addedForbidden);
+            }
         }
-
-        if (ownedHashes.Count > 0)
+        finally
         {
-            var result = await FetchOwnedDownloadMetadataAsync(
-                    connection, ownedHashes, requestDerivedMetadata: false, transfers, ct)
-                .ConfigureAwait(false);
-            fetchedCount += result.FetchedCount;
-            addedForbidden |= result.AddedForbidden;
-        }
-
-        if (ownedDerivedHashes.Count > 0)
-        {
-            var result = await FetchOwnedDownloadMetadataAsync(
-                    connection, ownedDerivedHashes, requestDerivedMetadata: true, transfers, ct)
-                .ConfigureAwait(false);
-            fetchedCount += result.FetchedCount;
-            addedForbidden |= result.AddedForbidden;
+            foreach (var (_, request) in ownedHashes)
+                request.Dispose();
+            foreach (var (_, request) in ownedDerivedHashes)
+                request.Dispose();
         }
 
         if (joinedRequests.Count > 0)
         {
-            Task<DownloadFileDto?>[] completions = new Task<DownloadFileDto?>[joinedRequests.Count];
-            for (var i = 0; i < joinedRequests.Count; i++)
+            var joinedMetadata = await Task.WhenAll(joinedRequests).WaitAsync(ct).ConfigureAwait(false);
+            foreach (var metadata in joinedMetadata)
             {
-                completions[i] = joinedRequests[i].Completion;
-            }
-
-            var joinedDtos = await Task.WhenAll(completions).WaitAsync(ct).ConfigureAwait(false);
-            foreach (var dto in joinedDtos)
-            {
-                ConsumeMetadataDto(connection, dto, transfers, ref addedForbidden);
+                ConsumeDownloadMetadata(connection, metadata, transfers, ref addedForbidden);
             }
         }
 
@@ -2835,67 +2750,96 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         return (transfers, addedForbidden);
     }
 
-    private async Task<(int FetchedCount, bool AddedForbidden)> FetchOwnedDownloadMetadataAsync(
+    private async Task<List<DownloadMetadata>> FetchOwnedDownloadMetadataAsync(
         FileTransferConnection connection,
-        List<(string Hash, DownloadMetadataClaim Claim)> ownedHashes,
-        bool requestDerivedMetadata,
-        Dictionary<string, DownloadFileTransfer> transfers,
+        List<(string Hash, DownloadMetadataCache.Request Request)> ownedHashes,
+        List<(string Hash, DownloadMetadataCache.Request Request)> ownedDerivedHashes,
         CancellationToken ct)
     {
-        Dictionary<string, DownloadFileDto> fetchedDtosByHash = new(StringComparer.OrdinalIgnoreCase);
-        var addedForbidden = false;
+        if (ownedHashes.Count == 0)
+            return await FetchOwnedDownloadMetadataBatchAsync(connection, ownedDerivedHashes, true, ct).ConfigureAwait(false);
+        if (ownedDerivedHashes.Count == 0)
+            return await FetchOwnedDownloadMetadataBatchAsync(connection, ownedHashes, false, ct).ConfigureAwait(false);
+
+        using CancellationTokenSource fetchCancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        Task<List<DownloadMetadata>> regular = FetchOwnedDownloadMetadataBatchAsync(connection, ownedHashes, false, fetchCancellation.Token);
+        Task<List<DownloadMetadata>> derived = FetchOwnedDownloadMetadataBatchAsync(connection, ownedDerivedHashes, true, fetchCancellation.Token);
+        Task<List<DownloadMetadata>[]> completion = Task.WhenAll(regular, derived);
         try
         {
-            var fetchedDtos = await FilesGetSizes(
+            Task<List<DownloadMetadata>> first = await Task.WhenAny(regular, derived).ConfigureAwait(false);
+            await first.ConfigureAwait(false);
+            List<DownloadMetadata>[] results = await completion.ConfigureAwait(false);
+            results[0].AddRange(results[1]);
+            return results[0];
+        }
+        catch
+        {
+            await fetchCancellation.CancelAsync().ConfigureAwait(false);
+            try
+            {
+                await completion.ConfigureAwait(false);
+            }
+            catch
+            {
+                // Both requests must finish before their shared claims are released.
+            }
+            throw;
+        }
+    }
+
+    private async Task<List<DownloadMetadata>> FetchOwnedDownloadMetadataBatchAsync(
+        FileTransferConnection connection,
+        List<(string Hash, DownloadMetadataCache.Request Request)> ownedHashes,
+        bool requestDerivedMetadata,
+        CancellationToken ct)
+    {
+        Dictionary<string, DownloadFileDto?> fetchedDtosByHash = new(ownedHashes.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var (hash, _) in ownedHashes)
+        {
+            fetchedDtosByHash.Add(hash, null);
+        }
+        var fetchedDtos = await FilesGetSizes(
                     connection,
                     ownedHashes.Select(static owned => owned.Hash).ToList(),
                     ct,
                     requestDerivedMetadata: requestDerivedMetadata)
-                .ConfigureAwait(false);
-            List<string>? zeroSizeHashes = null;
-            foreach (var dto in fetchedDtos)
-            {
-                if (string.IsNullOrWhiteSpace(dto.Hash) || fetchedDtosByHash.ContainsKey(dto.Hash))
-                {
-                    continue;
-                }
-
-                fetchedDtosByHash.Add(dto.Hash, dto);
-                if (dto.Size <= 0)
-                {
-                    zeroSizeHashes ??= [];
-                    zeroSizeHashes.Add(dto.Hash);
-                }
-            }
-
-            if (zeroSizeHashes is { Count: > 0 })
-            {
-                Logger.LogDebug("Files with size 0 or less: {files}", string.Join(", ", zeroSizeHashes));
-            }
-        }
-        finally
+            .ConfigureAwait(false);
+        List<string>? zeroSizeHashes = null;
+        foreach (var dto in fetchedDtos)
         {
-            foreach (var (hash, claim) in ownedHashes)
+            if (string.IsNullOrWhiteSpace(dto.Hash)
+                || !fetchedDtosByHash.TryGetValue(dto.Hash, out var existing) || existing is not null)
             {
-                var cacheKey = BuildDownloadMetadataCacheKey(connection, hash, requestDerivedMetadata);
-                fetchedDtosByHash.TryGetValue(hash, out var dto);
-                if (dto is not null && claim.Operation is { } operation)
-                {
-                    CacheDownloadMetadata(cacheKey, dto, operation.Generation);
-                }
+                continue;
+            }
 
-                CompleteDownloadMetadata(cacheKey, claim, dto);
+            fetchedDtosByHash[dto.Hash] = dto;
+            if (dto.Size <= 0)
+            {
+                zeroSizeHashes ??= [];
+                zeroSizeHashes.Add(dto.Hash);
             }
         }
 
-        var fetchedCount = 0;
-        foreach (var dto in fetchedDtosByHash.Values)
+        if (zeroSizeHashes is { Count: > 0 })
         {
-            fetchedCount++;
-            ConsumeMetadataDto(connection, dto, transfers, ref addedForbidden);
+            Logger.LogDebug("Files with size 0 or less: {files}", string.Join(", ", zeroSizeHashes));
         }
 
-        return (fetchedCount, addedForbidden);
+        List<DownloadMetadata> fetchedMetadata = new(ownedHashes.Count);
+        foreach (var (hash, request) in ownedHashes)
+        {
+            var metadata = request.Complete(fetchedDtosByHash[hash]);
+            if (metadata is null)
+            {
+                continue;
+            }
+
+            fetchedMetadata.Add(metadata);
+        }
+
+        return fetchedMetadata;
     }
 
     private long SignalDownloadStateChanged()
@@ -2904,14 +2848,6 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         var previous = Interlocked.Exchange(ref _downloadStateChanged, CreateDownloadStateChangeSource());
         previous.TrySetResult(nextVersion);
         return nextVersion;
-    }
-
-    private sealed record BatchChunk(string HostKey, string StatusKey, List<DownloadFileTransfer> Items);
-
-    private static IEnumerable<List<T>> ChunkList<T>(List<T> items, int chunkSize)
-    {
-        for (int i = 0; i < items.Count; i += chunkSize)
-            yield return items.GetRange(i, Math.Min(chunkSize, items.Count - i));
     }
 
     private async Task DownloadFilesInternal(DownloadSession session, List<FileReplacementData> fileReplacement, CancellationToken ct, bool skipDownscale, bool skipDecimation)
@@ -3071,21 +3007,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
             Logger.LogDebug("{dlName}: {count} files already downloading elsewhere; waiting for completion.", objectName, waitTasks.Count);
         }
 
-        // Chunk per host so we can fill all slots
         var slots = TransferConcurrencyLimits.ClampParallelDownloads(_configService.Current.ParallelDownloads);
-
-        var batchChunks = batchDownloads
-            .GroupBy(f => $"{f.DownloadUri.Host}:{f.DownloadUri.Port}", StringComparer.Ordinal)
-            .SelectMany(g =>
-            {
-                var list = g.ToList();
-                var chunkCount = Math.Min(slots, Math.Max(1, list.Count));
-                var chunkSize = (int)Math.Ceiling(list.Count / (double)chunkCount);
-
-                return ChunkList(list, chunkSize)
-                    .Select((chunk, index) => new BatchChunk(g.Key, $"{g.Key}#{index + 1}", chunk));
-            })
-            .ToArray();
+        var batchChunks = QueuedDownloadBatch.Create(batchDownloads, slots);
 
         // init statuses
         session.Status.Clear();
@@ -3192,7 +3115,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
 
     private async Task ProcessBatchChunkAsync(
         DownloadSession session,
-        BatchChunk chunk,
+        QueuedDownloadBatch chunk,
         Dictionary<string, (string Extension, string GamePath)> replacementLookup,
         TextureDownloadOptimizationSession textureOptimization,
         IReadOnlyDictionary<string, long> rawSizeLookup,
@@ -4340,14 +4263,25 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
 
     private async Task<T?> ReadJsonResponseAsync<T>(HttpResponseMessage response, string operation, CancellationToken ct)
     {
-        var content = await ReadSuccessBodyAsync(response, operation, ct).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+            await ReadSuccessBodyAsync(response, operation, ct).ConfigureAwait(false);
+
+        using CancellationTokenSource readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        readCts.CancelAfter(_noProgressTimeout);
         try
         {
-            using var profile = LightlessProfiler.Measure(ProfileZone.DownloadResponseParse);
-            return JsonSerializer.Deserialize<T>(content, _httpJsonOptions);
+            Task<T?> parsing;
+            using (LightlessProfiler.Measure(ProfileZone.DownloadResponseParse))
+                parsing = response.Content.ReadFromJsonAsync<T>(_httpJsonOptions, readCts.Token);
+            return await parsing.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException($"{operation} response stalled for {_noProgressTimeout}.", ex);
         }
         catch (JsonException ex)
         {
+            string content = await ReadSuccessBodyAsync(response, operation, ct).ConfigureAwait(false);
             var body = FileHttpResponseDiagnostics.TrimBody(content);
             Logger.LogWarning(
                 ex,

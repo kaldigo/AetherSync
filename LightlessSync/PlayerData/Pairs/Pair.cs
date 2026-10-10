@@ -73,7 +73,7 @@ public class Pair : IPairRuntimeOwner
     public bool IsPaused => UserPair.OwnPermissions.IsPaused();
     internal bool IsEffectivelyPaused => IsEffectivelyPausedWithOwnPaused(UserPair.OwnPermissions.IsPaused());
     public bool IsVisible => _runtime.GetCachedPlayerValue(static handler => handler.IsVisible, false);
-    public CharacterData? LastReceivedCharacterData => GetOrCreateLastReceivedCharacterData();
+    public CharacterData? LastReceivedCharacterData => ExportLastReceivedCharacterData();
 
     public string? PlayerName =>
         _runtime.GetCachedPlayerValue(static handler => handler.PlayerName ?? string.Empty, string.Empty);
@@ -344,7 +344,12 @@ public class Pair : IPairRuntimeOwner
         }
     }
 
-    private CharacterData? GetOrCreateLastReceivedCharacterData()
+    internal bool ReferencesReceivedFile(string hash, string extension)
+    {
+        return TryCaptureReceivedState(out InboundDesiredState state) && state.Authority.ReferencesFile(hash, extension);
+    }
+
+    private CharacterData? ExportLastReceivedCharacterData()
     {
         lock (_receivedStateLock)
         {

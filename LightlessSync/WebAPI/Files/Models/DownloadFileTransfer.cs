@@ -4,7 +4,7 @@ namespace LightlessSync.WebAPI.Files.Models;
 
 public class DownloadFileTransfer : FileTransfer
 {
-    public DownloadFileTransfer(DownloadFileDto dto) : base(dto)
+    public DownloadFileTransfer(DownloadFileDto dto) : base(CloneDto(dto))
     {
     }
 
@@ -29,17 +29,7 @@ public class DownloadFileTransfer : FileTransfer
 
     public void UpdateFromDto(DownloadFileDto dto)
     {
-        Dto.FileExists = dto.FileExists;
-        Dto.Hash = dto.Hash;
-        Dto.CDNDownloadUrl = dto.CDNDownloadUrl;
-        Dto.HasFileDirectUrls = dto.HasFileDirectUrls ?? new List<string>();
-        Dto.PullThroughDirectUrls = dto.PullThroughDirectUrls ?? new List<string>();
-        Dto.QueueRouteHashes = dto.QueueRouteHashes ?? new List<string>();
-        Dto.DerivedFiles = CloneDerivedFiles(dto.DerivedFiles);
-        Dto.Size = dto.Size;
-        Dto.IsForbidden = dto.IsForbidden;
-        Dto.ForbiddenBy = dto.ForbiddenBy;
-        Dto.RawSize = dto.RawSize;
+        TransferDto = CloneDto(dto);
     }
 
     public DownloadFileDerivedDto? FindDerivedFile(string kind, string profile)
@@ -64,14 +54,25 @@ public class DownloadFileTransfer : FileTransfer
     private static string NormalizeProfile(string? profile)
         => string.IsNullOrWhiteSpace(profile) ? string.Empty : profile.Trim();
 
-    internal static List<DownloadFileDerivedDto> CloneDerivedFiles(IEnumerable<DownloadFileDerivedDto>? derivedFiles)
+    internal static DownloadFileDto CloneDto(DownloadFileDto dto)
+    {
+        return dto with
+        {
+            HasFileDirectUrls = dto.HasFileDirectUrls is null ? [] : [.. dto.HasFileDirectUrls],
+            PullThroughDirectUrls = dto.PullThroughDirectUrls is null ? [] : [.. dto.PullThroughDirectUrls],
+            QueueRouteHashes = dto.QueueRouteHashes is null ? [] : [.. dto.QueueRouteHashes],
+            DerivedFiles = CloneDerivedFiles(dto.DerivedFiles),
+        };
+    }
+
+    private static List<DownloadFileDerivedDto> CloneDerivedFiles(List<DownloadFileDerivedDto>? derivedFiles)
     {
         if (derivedFiles is null)
         {
             return new List<DownloadFileDerivedDto>();
         }
 
-        var cloned = new List<DownloadFileDerivedDto>();
+        List<DownloadFileDerivedDto> cloned = new(derivedFiles.Count);
         foreach (var derived in derivedFiles)
         {
             cloned.Add(derived with
