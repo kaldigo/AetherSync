@@ -1112,11 +1112,9 @@ public sealed partial class FileCacheManager :
         using var scanPause = PauseFileScanning(nameof(ValidateLocalIntegrity));
         _logger.LogInformation("Validating local storage");
 
-        var cacheEntries = _fileCacheIndex.GetEntriesSnapshot()
-            .Where(static entry => entry.IsCacheEntry)
-            .ToList();
+        var cacheEntries = _fileCacheIndex.GetCacheSnapshot();
 
-        int total = cacheEntries.Count;
+        int total = cacheEntries.Length;
         int processed = 0;
         var failures = new ConcurrentBag<ValidationFailure>();
 
@@ -2814,13 +2812,10 @@ public sealed partial class FileCacheManager :
         HashSet<string> protectedPaths = new(StringComparer.OrdinalIgnoreCase);
 
         using var notificationBatch = BeginCacheInventoryNotificationBatch();
-        List<FileCacheEntity> cacheEntries;
+        FileCacheEntity[] cacheEntries;
         lock (_mutationSync)
         {
-            cacheEntries = _fileCacheIndex.GetEntriesSnapshot()
-                .Where(static entry => entry.IsCacheEntry)
-                .DistinctBy(static entry => entry.PrefixedFilePath, StringComparer.OrdinalIgnoreCase)
-                .ToList();
+            cacheEntries = _fileCacheIndex.GetCacheSnapshot();
 
             foreach (var entry in cacheEntries)
             {
