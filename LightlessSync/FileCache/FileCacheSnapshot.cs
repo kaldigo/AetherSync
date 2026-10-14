@@ -45,10 +45,10 @@ internal static class FileCacheSnapshot
         }
 
         stream.SetLength(0);
-        using var hash = SHA256.Create();
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         using (LightlessProfiler.Measure(ProfileZone.FileCacheSnapshotEncode))
         {
-            using var hashingStream = new CryptoStream(stream, hash, CryptoStreamMode.Write, leaveOpen: true);
+            using var hashingStream = new SnapshotHashingStream(stream, hash);
             using (var writer = new BinaryWriter(hashingStream, Encoding.UTF8, leaveOpen: true))
             {
                 writer.Write(Magic);
@@ -67,11 +67,11 @@ internal static class FileCacheSnapshot
 
                 writer.Flush();
             }
-
-            hashingStream.FlushFinalBlock();
         }
 
-        stream.Write(hash.Hash ?? throw new CryptographicException("Could not compute the file cache snapshot checksum."));
+        Span<byte> checksum = stackalloc byte[ChecksumLength];
+        hash.GetHashAndReset(checksum);
+        stream.Write(checksum);
         using (LightlessProfiler.Measure(ProfileZone.FileCacheSnapshotFlush))
         {
             stream.Flush(flushToDisk: true);
@@ -182,5 +182,39 @@ internal static class FileCacheSnapshot
         {
             throw new InvalidDataException("File cache snapshot checksum does not match.");
         }
+    }
+
+    private sealed class SnapshotHashingStream(Stream destination, IncrementalHash hash) : Stream
+    {
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => destination.CanWrite;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Write(byte[] buffer, int offset, int count)
+            => Write(buffer.AsSpan(offset, count));
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            hash.AppendData(buffer);
+            destination.Write(buffer);
+        }
+
+        public override void WriteByte(byte value)
+        {
+            Span<byte> buffer = stackalloc byte[1];
+            buffer[0] = value;
+            Write(buffer);
+        }
+
+        public override void Flush() => destination.Flush();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
     }
 }
