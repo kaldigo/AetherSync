@@ -426,16 +426,43 @@ internal sealed class PapAnimationService
 
     private void TrimPapMetadataCache()
     {
-        if (_papMetadataCache.Count <= MaxPapMetadataCacheEntries)
+        var excess = _papMetadataCache.Count - MaxPapMetadataCacheEntries;
+        if (excess <= 0)
             return;
 
-        var entriesToRemove = _papMetadataCache
-            .OrderBy(static pair => pair.Value.LastAccessUtc)
-            .Take(Math.Max(0, _papMetadataCache.Count - MaxPapMetadataCacheEntries))
-            .ToList();
+        if (excess == 1)
+        {
+            KeyValuePair<string, CachedPapMetadataEntry> oldest = default;
+            foreach (var entry in _papMetadataCache)
+            {
+                if (oldest.Key == null || entry.Value.LastAccessUtc < oldest.Value.LastAccessUtc)
+                    oldest = entry;
+            }
 
-        foreach (var entry in entriesToRemove)
-            _papMetadataCache.TryRemove(entry);
+            if (oldest.Key != null)
+                _papMetadataCache.TryRemove(oldest);
+            return;
+        }
+
+        TrimPapMetadataEntries(excess);
+    }
+
+    private void TrimPapMetadataEntries(int excess)
+    {
+        PriorityQueue<KeyValuePair<string, CachedPapMetadataEntry>, (DateTime Access, int Order)> oldestEntries = new(
+            excess, Comparer<(DateTime Access, int Order)>.Create(static (left, right) => right.CompareTo(left)));
+        var order = 0;
+        foreach (var entry in _papMetadataCache)
+        {
+            var priority = (entry.Value.LastAccessUtc, order++);
+            if (oldestEntries.Count < excess)
+                oldestEntries.Enqueue(entry, priority);
+            else if (oldestEntries.TryPeek(out _, out var newest) && priority.CompareTo(newest) < 0)
+                oldestEntries.DequeueEnqueue(entry, priority);
+        }
+
+        foreach (var entry in oldestEntries.UnorderedItems)
+            _papMetadataCache.TryRemove(entry.Element);
     }
 
     private void TrimPapParseArtifactCacheNoLock(DateTime now)

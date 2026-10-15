@@ -1,7 +1,7 @@
 using LightlessSync.Platform;
 using Microsoft.Win32.SafeHandles;
+using System.Buffers;
 using System.Runtime.InteropServices;
-using System.Text;
 
 namespace LightlessSync.Utils;
 
@@ -170,10 +170,10 @@ public static class CachePathUtils
 
     private static bool IsPathUnderCore(string fullPath, string fullDirectory, StringComparison comparison, char separator)
     {
-        string path = fullPath.TrimEnd(separator);
-        string directory = fullDirectory.TrimEnd(separator);
-        return string.Equals(path, directory, comparison)
-            || path.StartsWith(directory + separator, comparison);
+        ReadOnlySpan<char> path = fullPath.AsSpan().TrimEnd(separator);
+        ReadOnlySpan<char> directory = fullDirectory.AsSpan().TrimEnd(separator);
+        return path.Equals(directory, comparison)
+            || (path.Length > directory.Length && path[directory.Length] == separator && path.StartsWith(directory, comparison));
     }
 
     private static bool HasReparsePointUnderRoot(string fullPath, string fullRoot)
@@ -280,7 +280,7 @@ public static class CachePathUtils
         return false;
     }
 
-    private static bool TryGetFinalPath(string fullPath, out string finalPath)
+    private static unsafe bool TryGetFinalPath(string fullPath, out string finalPath)
     {
         finalPath = string.Empty;
         using var handle = CreateFileW(
@@ -296,35 +296,39 @@ public static class CachePathUtils
             return false;
         }
 
-        var builder = new StringBuilder(512);
-        var result = GetFinalPathNameByHandleW(handle, builder, (uint)builder.Capacity, 0);
-        if (result == 0)
+        Span<char> buffer = stackalloc char[512];
+        char[]? rented = null;
+        try
         {
-            return false;
-        }
-
-        if (result >= builder.Capacity)
-        {
-            builder.EnsureCapacity((int)result + 1);
-            result = GetFinalPathNameByHandleW(handle, builder, (uint)builder.Capacity, 0);
-            if (result == 0)
+            uint length;
+            while (true)
             {
-                return false;
+                fixed (char* destination = buffer)
+                    length = GetFinalPathNameByHandleW(handle, destination, (uint)buffer.Length, 0);
+                if (length == 0)
+                    return false;
+                if (length < buffer.Length)
+                    break;
+
+                char[] replacement = ArrayPool<char>.Shared.Rent(checked((int)length));
+                if (rented is not null)
+                    ArrayPool<char>.Shared.Return(rented);
+                rented = replacement;
+                buffer = rented;
             }
-        }
 
-        var rawFinalPath = builder.ToString();
-        if (rawFinalPath.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
-        {
-            rawFinalPath = @"\\" + rawFinalPath[8..];
+            ReadOnlySpan<char> path = buffer[..(int)length];
+            if (path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+                finalPath = NormalizePath(string.Concat(@"\\", path[8..]));
+            else
+                finalPath = NormalizePath(new string(path.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase) ? path[4..] : path));
+            return true;
         }
-        else if (rawFinalPath.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase))
+        finally
         {
-            rawFinalPath = rawFinalPath[4..];
+            if (rented is not null)
+                ArrayPool<char>.Shared.Return(rented);
         }
-
-        finalPath = NormalizePath(rawFinalPath);
-        return true;
     }
 
     private const uint FileReadAttributes = 0x0080;
@@ -345,9 +349,9 @@ public static class CachePathUtils
         nint templateFile);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern uint GetFinalPathNameByHandleW(
+    private static extern unsafe uint GetFinalPathNameByHandleW(
         SafeFileHandle fileHandle,
-        StringBuilder filePath,
+        char* filePath,
         uint filePathSize,
         uint flags);
 }

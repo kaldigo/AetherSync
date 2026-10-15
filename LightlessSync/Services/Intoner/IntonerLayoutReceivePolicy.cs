@@ -130,11 +130,11 @@ namespace LightlessSync.Services.Intoner
 
         private ImmutableArray<IntonerLayoutPolicyEntry>.Builder BuildDesiredEntries(IntonerLayoutCatalogSnapshot catalog)
         {
-            var pairsAndGroups = _pairs.GetCollectionView();
+            var (pairsByUid, groupPermissionsByGid) = _pairs.GetPermissionSnapshot();
             var activationKeys = catalog.LastKnownEntries.Keys
-                .Concat(pairsAndGroups.PairsByUid.Keys.Select(static uid =>
+                .Concat(pairsByUid.Keys.Select(static uid =>
                     new IntonerLayoutActivationKeyDto(IntonerLayoutActivationKind.Pair, uid)))
-                .Concat(pairsAndGroups.GroupsByGid.Keys.Select(static gid =>
+                .Concat(groupPermissionsByGid.Keys.Select(static gid =>
                     new IntonerLayoutActivationKeyDto(IntonerLayoutActivationKind.Syncshell, gid)))
                 .Distinct()
                 .OrderBy(static key => key.Kind)
@@ -148,9 +148,9 @@ namespace LightlessSync.Services.Intoner
                 var desired = key.Kind switch
                 {
                     IntonerLayoutActivationKind.Pair => GetPairDesiredState(
-                        pairsAndGroups.PairsByUid.GetValueOrDefault(key.Id), _blacklist.IsBlacklisted(key.Id), entryKnown,
+                        pairsByUid.GetValueOrDefault(key.Id), _blacklist.IsBlacklisted(key.Id), entryKnown,
                         catalogEntry),
-                    IntonerLayoutActivationKind.Syncshell => GetSyncshellDesiredState(key, pairsAndGroups, entryKnown,
+                    IntonerLayoutActivationKind.Syncshell => GetSyncshellDesiredState(key, groupPermissionsByGid, entryKnown,
                         catalogEntry),
                     _ => throw new InvalidDataException($"Unknown Intoner activation kind {key.Kind}."),
                 };
@@ -284,10 +284,10 @@ namespace LightlessSync.Services.Intoner
         }
 
         private static IntonerLayoutDesiredState GetSyncshellDesiredState(IntonerLayoutActivationKeyDto key,
-            PairCollectionView pairsAndGroups, bool catalogEntryKnown, IntonerLayoutCatalogEntryDto? catalogEntry)
+            IReadOnlyDictionary<string, GroupUserPreferredPermissions> groupPermissionsByGid,
+            bool catalogEntryKnown, IntonerLayoutCatalogEntryDto? catalogEntry)
         {
-            var eligible = pairsAndGroups.GroupsByGid.TryGetValue(key.Id, out var group) &&
-                           !group.GroupUserPermissions.IsPaused();
+            var eligible = groupPermissionsByGid.TryGetValue(key.Id, out var permissions) && !permissions.IsPaused();
             return DeriveDesiredState(eligible, catalogEntryKnown, catalogEntry);
         }
     }

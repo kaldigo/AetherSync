@@ -17,7 +17,7 @@ internal sealed class ProgressiveFileReadStream : Stream
     private long _position;
     private ExceptionDispatchInfo? _failure;
     private int _completed;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public ProgressiveFileReadStream(string path, long availableLength)
     {
@@ -178,6 +178,7 @@ internal sealed class ProgressiveFileReadStream : Stream
         if (disposing && !_disposed)
         {
             _disposed = true;
+            SignalReader();
             _stream?.Dispose();
         }
 
@@ -190,6 +191,7 @@ internal sealed class ProgressiveFileReadStream : Stream
             return ValueTask.CompletedTask;
 
         _disposed = true;
+        SignalReader();
         return _stream?.DisposeAsync() ?? ValueTask.CompletedTask;
     }
 

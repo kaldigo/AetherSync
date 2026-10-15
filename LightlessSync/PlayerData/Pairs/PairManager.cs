@@ -219,6 +219,23 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
         }
     }
 
+    internal (Dictionary<string, Pair> PairsByUid,
+        Dictionary<string, GroupUserPreferredPermissions> GroupPermissionsByGid) GetPermissionSnapshot()
+    {
+        lock (_registryStateLock)
+        {
+            var pairs = new Dictionary<string, Pair>(_registryState.PairsByUid, StringComparer.Ordinal);
+            var groups = new Dictionary<string, GroupUserPreferredPermissions>(_registryState.GroupsByGid.Count,
+                StringComparer.Ordinal);
+            foreach (var (gid, group) in _registryState.GroupsByGid)
+            {
+                groups.Add(gid, group.GroupUserPermissions);
+            }
+
+            return (pairs, groups);
+        }
+    }
+
     internal GroupData[] GetManagedGroups(string uid)
     {
         lock (_registryStateLock)
