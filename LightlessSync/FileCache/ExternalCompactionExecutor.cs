@@ -210,7 +210,7 @@ internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposa
         writer.WriteLineAsync(payload.AsMemory(), token).GetAwaiter().GetResult();
         writer.FlushAsync(token).GetAwaiter().GetResult();
 
-        using var reader = new StreamReader(pipe, _pipeEncoding, leaveOpen: true);
+        using var reader = new StreamReader(pipe, _pipeEncoding, bufferSize: 128, leaveOpen: true);
         using var responseTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         responseTimeout.CancelAfter(_workerResponseTimeout);
 

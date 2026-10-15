@@ -748,7 +748,7 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
 
             if (action.Icon != FontAwesomeIcon.None)
             {
-                buttonPressed = DrawIconTextButton(action.Icon, action.Label, buttonWidth);
+                buttonPressed = DrawIconTextButton(action.Icon, action.Label ?? string.Empty, action.Id, buttonWidth);
             }
             else
             {
@@ -776,23 +776,24 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         }
     }
 
-    private static bool DrawIconTextButton(FontAwesomeIcon icon, string text, float width)
+    private static bool DrawIconTextButton(FontAwesomeIcon icon, string text, string id, float width)
     {
+        Span<char> iconText = stackalloc char[1];
+        iconText[0] = icon.ToIconChar();
         var drawList = ImGui.GetWindowDrawList();
-        ImGui.GetCursorScreenPos();
         var frameHeight = ImGui.GetFrameHeight();
 
         Vector2 iconSize;
         using (ImRaii.PushFont(UiBuilder.IconFont))
         {
-            iconSize = ImGui.CalcTextSize(icon.ToIconString());
+            iconSize = ImGui.CalcTextSize(iconText);
         }
 
         var textSize = ImGui.CalcTextSize(text);
         var spacing = 3f * ImGuiHelpers.GlobalScale;
         var totalTextWidth = iconSize.X + spacing + textSize.X;
 
-        var buttonPressed = ImGui.InvisibleButton($"btn_{icon}_{text}", new Vector2(width, frameHeight));
+        var buttonPressed = ImGui.InvisibleButton($"btn_{id}", new Vector2(width, frameHeight));
 
         var buttonMin = ImGui.GetItemRectMin();
         var buttonMax = ImGui.GetItemRectMax();
@@ -815,7 +816,7 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         // Draw icon
         using (ImRaii.PushFont(UiBuilder.IconFont))
         {
-            drawList.AddText(iconPos, textColor, icon.ToIconString());
+            drawList.AddText(iconPos, textColor, iconText);
         }
 
         // Draw text
