@@ -24,6 +24,11 @@ internal abstract class CharacterFieldIntegration(IReadOnlyList<CharacterFieldDe
     public virtual bool IsRequiredForFullCapture => false;
 
     /// <summary>
+    /// Requires an authoritative value for character export unless an optional plugin is missing or disabled.
+    /// </summary>
+    public virtual bool IsRequiredForCharacterDataCapture => IsRequiredForFullCapture;
+
+    /// <summary>
     /// Called with a context that allows an integration to subscribe to arbitrary mediator messages.
     /// </summary>
     public abstract void Subscribe(LocalChangeSubscriptionContext context);

@@ -160,6 +160,27 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         return identity == CaptureIdentity();
     }
 
+    internal ObjectIdentity CaptureSnapshotIdentity()
+    {
+        Refresh();
+        var identity = CaptureIdentity();
+        EnsureSnapshotCurrent(identity, identity, CurrentDrawCondition);
+        return identity;
+    }
+
+    internal void EnsureSnapshotCurrent(ObjectIdentity identity)
+    {
+        Refresh();
+        EnsureSnapshotCurrent(identity, CaptureIdentity(), CurrentDrawCondition);
+    }
+
+    internal static void EnsureSnapshotCurrent(ObjectIdentity expected, ObjectIdentity current, DrawCondition drawCondition)
+    {
+        if (!expected.IsPresent || expected.DrawObjectAddress == nint.Zero || expected != current
+            || drawCondition != DrawCondition.None)
+            throw new InvalidOperationException("The character changed or is still loading. Please try again.");
+    }
+
     public Dalamud.Game.ClientState.Objects.Types.IGameObject? GetGameObject()
     {
         _dalamudUtil.EnsureIsOnFramework();

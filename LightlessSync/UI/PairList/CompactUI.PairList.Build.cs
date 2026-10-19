@@ -30,7 +30,7 @@ public partial class CompactUi
         var options = new PairUiEntryBuildOptions(
             config.ShowRecentSoundActivityInPairList);
 
-        var allEntries = _pairUiEntryFactory.BuildEntries(pairSnapshot, options, include: null);
+        var allEntries = _pairUiEntryFactory.BuildCachedEntries(pairSnapshot, options, _pairUiEntries);
 
         IReadOnlyList<PairUiEntry> filteredEntries = hasTextFilter
             ? allEntries.Where(e => PassesFilter(e, filter)).ToList()

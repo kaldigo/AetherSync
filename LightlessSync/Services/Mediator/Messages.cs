@@ -252,7 +252,7 @@ public record ProfileEditorSaveRequestedMessage : SameThreadMessage;
 public record ProfileEditorRevertRequestedMessage : SameThreadMessage;
 public record ProfileEditorToolbarClosedMessage : SameThreadMessage;
 public record RemoveWindowMessage(WindowMediatorSubscriberBase Window) : MessageBase;
-public record RefreshUiMessage : MessageBase;
+public record RefreshUiMessage(string? PairUid = null) : MessageBase;
 public record PairListFolderStyleChangedMessage : MessageBase;
 public record OpenBanUserPopupMessage(Pair PairToBan, GroupFullInfoDto GroupFullInfoDto) : MessageBase;
 public record OpenBanGroupUserPopupMessage(UserData User, GroupFullInfoDto GroupFullInfo) : MessageBase;

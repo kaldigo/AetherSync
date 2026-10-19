@@ -3,9 +3,11 @@ namespace LightlessSync.Services.ModelDecimation;
 internal static class ModelDecimationCache
 {
     public const string FolderName = "decimated";
+    private static readonly string FolderMarker = $"{Path.DirectorySeparatorChar}{FolderName}{Path.DirectorySeparatorChar}";
 
     public static string GetPath(string cacheFolder, string hash)
-        => Path.Combine(cacheFolder, FolderName, $"{hash}.mdl");
+        => Path.Combine(cacheFolder, FolderName, $"{hash}.mdl")
+            .Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
 
     public static bool IsDerivedPath(string path)
     {
@@ -15,9 +17,6 @@ internal static class ModelDecimationCache
         }
 
         var normalized = path.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
-        return ContainsFolder(normalized, FolderName);
+        return normalized.Contains(FolderMarker, StringComparison.OrdinalIgnoreCase);
     }
-
-    private static bool ContainsFolder(string path, string folder)
-        => path.Contains($"{Path.DirectorySeparatorChar}{folder}{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase);
 }

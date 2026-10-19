@@ -307,7 +307,6 @@ public class IdDisplayHandler
             {
                 _serverManager.SetNoteForUid(pair.UserData.UID, _editComment);
                 _serverManager.SaveNotes();
-                _mediator.Publish(new RefreshUiMessage());
                 _editEntry = string.Empty;
             }
 

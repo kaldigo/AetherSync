@@ -98,7 +98,18 @@ public sealed partial class TextureCompressionService
     {
         token.ThrowIfCancellationRequested();
         var telemetry = default(TextureTelemetryData);
-        using var compressionInput = PrepareCompressionInput(source, ref telemetry, restoredMipLevels, token);
+        var preparationMipLevels = restoredMipLevels;
+        if (targetFormat is DXGIFormat.BC7UNorm && includeMipMaps && restoredMipLevels is > 1
+            && source.Meta.Format is DXGIFormat.B4G4R4A4UNorm or DXGIFormat.B5G5R5A1UNorm)
+        {
+            var fullMipLevels = CalculateRequestedMipLevels(source.Meta.Width, source.Meta.Height);
+            if (restoredMipLevels.Value < fullMipLevels && source.Meta.MipLevels < fullMipLevels)
+            {
+                preparationMipLevels = null;
+            }
+        }
+
+        using var compressionInput = PrepareCompressionInput(source, ref telemetry, preparationMipLevels, token);
         var preparedSource = compressionInput.Input;
         var sourceMeta = preparedSource.Meta;
         if (targetFormat.IsCompressed()

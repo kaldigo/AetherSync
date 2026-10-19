@@ -25,7 +25,8 @@ public sealed class PairUiService : DisposableMediatorSubscriberBase
         : base(logger, mediator)
     {
         _pairManager = pairManager;
-        Mediator.Subscribe<RefreshUiMessage>(this, _ => InvalidateSnapshot(pairStateChanged: true));
+        Mediator.Subscribe<RefreshUiMessage>(this, message => InvalidateSnapshot(
+            pairStateChanged: true, collectionChanged: message.PairUid is null));
         Mediator.Subscribe<PairDataChangedMessage>(this, _ => InvalidateSnapshot(pairStateChanged: true));
         Mediator.Subscribe<PairPerformanceMetricsChangedMessage>(this, _ => Interlocked.Increment(ref _metricsVersion));
     }
@@ -104,9 +105,10 @@ public sealed class PairUiService : DisposableMediatorSubscriberBase
     public void ClearLastAddedPair()
         => _pairManager.ClearLastAddedUser();
 
-    private void InvalidateSnapshot(bool pairStateChanged = false)
+    private void InvalidateSnapshot(bool pairStateChanged = false, bool collectionChanged = true)
     {
-        Interlocked.Increment(ref _snapshotVersion);
+        if (collectionChanged)
+            Interlocked.Increment(ref _snapshotVersion);
         Interlocked.Increment(ref _metricsVersion);
         if (pairStateChanged)
         {

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace LightlessSync.Platform
@@ -39,7 +40,7 @@ namespace LightlessSync.Platform
     }
 
     /// <summary>
-    /// Utility methods for running Linux processes natively or under Wine.
+    /// Utility methods for running Unix processes natively or under Wine.
     /// </summary>
     public sealed class UnixCommandRunner(IPlatformPaths paths) : IUnixCommandRunner
     {
@@ -49,7 +50,7 @@ namespace LightlessSync.Platform
         /// <summary>
         /// Run a command via /bin/sh shell.
         /// Output is captured via temp files since Wine's pipe redirection
-        /// does not work for native Linux binaries.
+        /// does not work for native Unix binaries.
         /// Pass Timeout.InfiniteTimeSpan to rely solely on the cancellation token after startup.
         /// </summary>
         public UnixCommandResult Run(string executable, IReadOnlyList<string> arguments, string? workingDirectory = null,
@@ -70,7 +71,7 @@ namespace LightlessSync.Platform
             foreach (string argument in arguments)
                 command += " " + Quote(argument);
             string directory = workingDirectory is null ? "/" : paths.ToUnixPath(workingDirectory);
-            string shell = paths.ToProcessPath("/bin/sh");
+            string shell = paths.ToProcessPath(paths.HostPlatform == OSPlatform.OSX ? "/bin/bash" : "/bin/sh");
             DirectoryInfo handoff = Directory.CreateTempSubdirectory("lightless-unix-");
             bool safeToDelete = true;
             try
@@ -80,8 +81,8 @@ namespace LightlessSync.Platform
                 File.WriteAllText(Path.Combine(handoff.FullName, "command.sh"),
                     $"#!/bin/sh\ncd {Quote(directory)} || exit 125\nexec {command}\n", ScriptEncoding);
                 // Write the exit code to a file ourselves. Wine's Process.ExitCode is unreliable
-                // for native Linux children, but the Unix shell always knows $?.
-                File.WriteAllText(controlPath, CreateControlScript(unixDirectory), ScriptEncoding);
+                // for native Unix children, but the Unix shell always knows $?.
+                File.WriteAllText(controlPath, CreateControlScript(unixDirectory, paths.HostPlatform), ScriptEncoding);
 
                 ProcessStartInfo start = new(shell)
                 {
@@ -122,7 +123,7 @@ namespace LightlessSync.Platform
                     }
 
                     // Read completion from the handoff files. Wine's process handle does not reliably
-                    // describe the lifetime of native Linux children.
+                    // describe the lifetime of native Unix children.
                     token.WaitHandle.WaitOne(GetPollDelay(elapsed.Elapsed, limit));
                 }
 
@@ -171,19 +172,24 @@ namespace LightlessSync.Platform
         /// <summary>
         /// Create the supervisor script and ensure standard Unix paths are in PATH.
         /// </summary>
-        internal static string CreateControlScript(string unixDirectory)
+        internal static string CreateControlScript(string unixDirectory, OSPlatform hostPlatform)
         {
-            // the supervisor remains outside the command's session so it can stop the whole group
+            bool mac = hostPlatform == OSPlatform.OSX;
+            string setup = mac ? "set -m\n" : string.Empty;
+            string tools = mac ? "/bin/kill sleep mv" : "setsid /bin/kill sleep mv";
+            string launch = mac ? "/bin/sh" : "setsid /bin/sh";
+
+            // the supervisor remains outside the command's process group so it can stop the whole group
             return "#!/bin/sh\n" +
                 "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nexport PATH\n" +
                 "LC_ALL=C\nexport LC_ALL\numask 077\n" +
                 $"cd {Quote(unixDirectory)} || exit 125\n" +
                 "chmod 700 . || exit 125\n: >stdout\n: >stderr\n" +
-                "for tool in setsid /bin/kill sleep mv; do\n" +
+                setup + $"for tool in {tools}; do\n" +
                 "  if ! command -v \"$tool\" >/dev/null 2>&1; then\n" +
                 "    printf 'Required Unix tool is missing: %s\\n' \"$tool\" >stderr\n" +
                 "    printf 125 >status.tmp\nmv status.tmp completed\nexit 125\n  fi\ndone\n: >ready\n" +
-                "setsid /bin/sh command.sh >stdout 2>stderr &\nchild=$!\n" +
+                $"{launch} command.sh >stdout 2>stderr &\nchild=$!\n" +
                 "( while [ ! -f cancel ]; do sleep 0.1; done\n" +
                 "  while :; do /bin/kill -KILL -- -\"$child\" 2>/dev/null; sleep 0.1; done\n) &\nwatcher=$!\n" +
                 "wait \"$child\"\nstatus=$?\n" +

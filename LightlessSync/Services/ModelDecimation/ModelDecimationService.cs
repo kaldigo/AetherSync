@@ -21,6 +21,8 @@ public sealed class ModelDecimationService
     private readonly MdlDecimationPipeline             _pipeline;
     private readonly ModelProcessingQueue              _processingQueue;
     private readonly AssetReadinessService             _assetReadinessService;
+    private readonly MdlCachedOutputValidator          _cachedOutputValidator;
+    private readonly Func<string, bool>                _isUsableCachedOutput;
 
     private readonly TaskRegistry<string> _decimationDeduplicator = new();
     private readonly ProcessedAssetPathTracker _decimatedPaths = new(ModelDecimationCache.FolderName);
@@ -50,6 +52,8 @@ public sealed class ModelDecimationService
         _pipeline                          = pipeline;
         _processingQueue                   = processingQueue;
         _assetReadinessService             = assetReadinessService;
+        _cachedOutputValidator             = new MdlCachedOutputValidator(logger);
+        _isUsableCachedOutput              = _cachedOutputValidator.IsUsable;
     }
 
     public bool TryScheduleDecimation(
@@ -98,7 +102,7 @@ public sealed class ModelDecimationService
             return true;
         }
 
-        _decimatedPaths.TryGetLiveTrackedPath(hash, out _);
+        _decimatedPaths.TryGetLiveTrackedPath(hash, out _, _isUsableCachedOutput);
         if (_decimatedPaths.Contains(hash) || _failedHashes.ContainsKey(hash))
         {
             return false;
@@ -246,15 +250,21 @@ public sealed class ModelDecimationService
     public string GetPreferredPath(string hash, string originalPath)
         => GetPreferredPathCore(hash, originalPath, null);
 
-    private string GetPreferredPathCore(string hash, string originalPath, Func<string, bool>? pathExists)
+    private string GetPreferredPathCore(string hash, string originalPath, string? gamePath)
     {
+        if (ModelDecimationCache.IsDerivedPath(originalPath) && !_cachedOutputValidator.IsUsable(originalPath))
+        {
+            _decimatedPaths.Remove(hash);
+            return string.Empty;
+        }
+
         // force original path when pair requested original assets
         if (_suppressedHashes.ContainsKey(hash))
         {
             return originalPath;
         }
 
-        if (!IsDecimationEnabled())
+        if (!IsDecimationEnabled() || !IsDecimationAllowed(gamePath))
         {
             return originalPath;
         }
@@ -269,28 +279,19 @@ public sealed class ModelDecimationService
             return originalPath;
         }
 
-        return _decimatedPaths.GetPreferredPath(hash, originalPath, () => GetExistingDecimatedPath(hash), pathExists);
+        if (_decimatedPaths.TryGetLiveTrackedPath(hash, out string tracked, _isUsableCachedOutput))
+            return tracked;
+
+        string? discovered = GetExistingDecimatedPath(hash);
+        if (discovered is null)
+            return originalPath;
+
+        _decimatedPaths.Track(hash, discovered);
+        return discovered;
     }
 
     public string GetPreferredPath(string hash, string originalPath, string? gamePath)
-    {
-        if (!IsDecimationAllowed(gamePath))
-        {
-            return originalPath;
-        }
-
-        return GetPreferredPathCore(hash, originalPath, null);
-    }
-
-    internal string GetPreferredPath(string hash, string originalPath, string? gamePath, Func<string, bool> pathExists)
-    {
-        if (!IsDecimationAllowed(gamePath))
-        {
-            return originalPath;
-        }
-
-        return GetPreferredPathCore(hash, originalPath, pathExists);
-    }
+        => GetPreferredPathCore(hash, originalPath, gamePath);
 
     internal long GetOutputVersion(string hash)
         => _outputVersions.TryGetValue(hash, out var version) ? version : 0;
@@ -306,7 +307,8 @@ public sealed class ModelDecimationService
         }
 
         _failedHashes.TryRemove(hash, out _);
-        return _decimatedPaths.TryClear(hash, deleteFile, TryDelete, () => GetExistingDecimatedPath(hash));
+        string candidate = ModelDecimationCache.GetPath(_configService.Current.CacheFolder, hash);
+        return _decimatedPaths.TryClear(hash, deleteFile, TryDelete, () => File.Exists(candidate) ? candidate : null);
     }
 
     public Task WaitForPendingJobsAsync(IEnumerable<string>? hashes, CancellationToken token)
@@ -466,7 +468,7 @@ public sealed class ModelDecimationService
         var inPlace = string.Equals(destination, sourcePath, StringComparison.OrdinalIgnoreCase);
         if (!inPlace && File.Exists(destination))
         {
-            if (allowExisting)
+            if (allowExisting && _cachedOutputValidator.IsUsable(destination))
             {
                 if (registerDecimatedPath)
                 {
@@ -476,7 +478,6 @@ public sealed class ModelDecimationService
                 return;
             }
 
-            TryDelete(destination);
         }
 
         cancellationToken.ThrowIfCancellationRequested();
@@ -723,7 +724,7 @@ public sealed class ModelDecimationService
     private string? GetExistingDecimatedPath(string hash)
     {
         var candidate = ModelDecimationCache.GetPath(_configService.Current.CacheFolder, hash);
-        return File.Exists(candidate) ? candidate : null;
+        return File.Exists(candidate) && _cachedOutputValidator.IsUsable(candidate) ? candidate : null;
     }
 
     private void TryDelete(string? path)
@@ -744,6 +745,7 @@ public sealed class ModelDecimationService
             if (File.Exists(path))
             {
                 File.Delete(path);
+                _cachedOutputValidator.Forget(path);
                 _fileCacheManager.ReportCachePathRemoved(path);
             }
         }

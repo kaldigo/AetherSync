@@ -18,6 +18,7 @@ public sealed class PenumbraResource(
     private readonly GetGameObjectResourcePaths _gameObjectResourcePaths = new(pluginInterface);
     private readonly ResolvePlayerPathsAsync _resolvePlayerPaths = new(pluginInterface);
     private readonly GetPlayerMetaManipulations _getPlayerMetaManipulations = new(pluginInterface);
+    private readonly GetMetaManipulations _getMetaManipulations = new(pluginInterface);
 
     private readonly EventSubscriber<nint, string, string> _gameObjectResourcePathResolved =
         GameObjectResourcePathResolved.Subscriber(pluginInterface, (ptr, gamePath, resolvedPath) =>
@@ -59,7 +60,7 @@ public sealed class PenumbraResource(
             .ConfigureAwait(false);
     }
 
-    internal string GetMetaManipulationsForCapture()
+    internal string GetPlayerMetaManipulationsForCapture()
     {
         if (!IsAvailable)
         {
@@ -67,6 +68,27 @@ public sealed class PenumbraResource(
         }
 
         return _getPlayerMetaManipulations.Invoke();
+    }
+
+    internal Task<PenumbraCharacterSnapshot> GetCharacterSnapshotAsync(GameObjectHandler handler,
+        GameObjectHandler.ObjectIdentity identity, CancellationToken token)
+    {
+        return DalamudUtil.RunOnFrameworkThread(() =>
+        {
+            if (!IsAvailable)
+                throw new InvalidOperationException("Penumbra IPC is unavailable");
+
+            handler.EnsureSnapshotCurrent(identity);
+            if (handler.GetGameObject()?.ObjectIndex is not { } objectIndex)
+                throw new InvalidOperationException("The character changed before resource capture began");
+
+            var paths = _gameObjectResourcePaths.Invoke(objectIndex)[0]
+                ?? throw new InvalidOperationException("Penumbra returned no character data");
+            var manipulation = _getMetaManipulations.Invoke(objectIndex);
+            handler.EnsureSnapshotCurrent(identity);
+
+            return new PenumbraCharacterSnapshot(paths, manipulation);
+        }, token);
     }
 
     public async Task<(string[] forward, string[][] reverse)> ResolvePathsAsync(string[] forwardPaths, string[] reversePaths)
@@ -85,3 +107,5 @@ public sealed class PenumbraResource(
         _gameObjectResourcePathResolved.Dispose();
     }
 }
+
+internal sealed record PenumbraCharacterSnapshot(Dictionary<string, HashSet<string>> ResolvedPaths, string ManipulationData);

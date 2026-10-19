@@ -4,22 +4,27 @@ using LightlessSync.Services.Diagnostics;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.FileCache;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Hosting;
 using System.Collections.Concurrent;
 
 namespace LightlessSync.Services.Animation;
 
 /// <summary> owns pap parsing, pap cache access, and skeleton queries for animation filtering </summary>
-internal sealed class PapAnimationService
+internal sealed class PapAnimationService : IHostedService, IDisposable
 {
     private readonly ILogger<PapAnimationService> _logger;
     private readonly PapHavokRuntimeService _papHavokRuntimeService;
     private readonly AnimationRuntimeCacheManager _animationRuntimeCacheManager;
     private readonly LightlessConfigService _configService;
+    private readonly TimeProvider _time;
+    private readonly PapHavokBufferPool _buffers;
+    private ITimer? _maintenanceTimer;
     private readonly ConcurrentDictionary<string, AnimationInflightOperation<PapMetadataLoadOutcome>> _papMetadataInflight = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, CachedPapMetadataEntry> _papMetadataCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, CachedPapParseArtifactEntry> _papParseArtifactCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Lock _papParseArtifactCacheLock = new();
     private long _papParseArtifactCacheBytes;
+    private bool _disposed;
 
     private static readonly TimeSpan PapMetadataCacheTtl = TimeSpan.FromHours(4);
     private static readonly TimeSpan PapParseArtifactCacheTtl = TimeSpan.FromMinutes(2);
@@ -44,11 +49,51 @@ internal sealed class PapAnimationService
         PapHavokRuntimeService papHavokRuntimeService,
         AnimationRuntimeCacheManager animationRuntimeCacheManager,
         LightlessConfigService configService)
+        : this(logger, papHavokRuntimeService, animationRuntimeCacheManager, configService,
+            TimeProvider.System, PapHavokBufferPool.Shared)
+    {
+    }
+
+    internal PapAnimationService(ILogger<PapAnimationService> logger, PapHavokRuntimeService papHavokRuntimeService,
+        AnimationRuntimeCacheManager animationRuntimeCacheManager, LightlessConfigService configService,
+        TimeProvider time, PapHavokBufferPool buffers)
     {
         _logger                       = logger;
         _papHavokRuntimeService       = papHavokRuntimeService;
         _animationRuntimeCacheManager = animationRuntimeCacheManager;
         _configService                = configService;
+        _time                         = time;
+        _buffers                      = buffers;
+    }
+
+    public Task StartAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_papParseArtifactCacheLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _maintenanceTimer ??= _time.CreateTimer(static state => ((PapAnimationService)state!).TrimIdleBuffers(),
+                this, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30));
+        }
+        return Task.CompletedTask;
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken)
+    {
+        Dispose();
+        _buffers.Clear();
+        return Task.CompletedTask;
+    }
+
+    private void TrimIdleBuffers()
+    {
+        lock (_papParseArtifactCacheLock)
+        {
+            if (_disposed)
+                return;
+            TrimPapParseArtifactCacheNoLock(_time.GetUtcNow().UtcDateTime);
+        }
+        _buffers.TrimExpired();
     }
 
     public IReadOnlyList<SkeletonDefinition>? GetActiveSkeletonDefinitions(GameObjectHandler handler)
@@ -211,12 +256,14 @@ internal sealed class PapAnimationService
             return new(new(storedMetadata, null, null));
         }
 
+        Func<PapMetadataLoadOutcome, PapMetadataLoadOutcome> retainResult = includeParseArtifacts
+            ? RetainLoadOutcome : MetadataOnlyLoadOutcome;
         var inflightResult = await AnimationInflightUtility.TryJoinAsync(_papMetadataInflight, normalizedHash,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken, retainResult).ConfigureAwait(false);
         if (inflightResult.Joined)
         {
             OperationTimingProfile.CountCurrent("penumbra.pap_metadata.inflight_join");
-            return ToLoadOutcome(inflightResult.Result, includeParseArtifacts);
+            return inflightResult.Result;
         }
 
         if (TryGetCachedPapMetadataLoadResult(normalizedHash, papPath, includeParseArtifacts, out cachedResult))
@@ -238,9 +285,16 @@ internal sealed class PapAnimationService
         OperationTimingProfile.CountCurrent("penumbra.pap_metadata.fresh_parse");
         var parsedMetadata = await AnimationInflightUtility.GetOrStartAsync(_papMetadataInflight, normalizedHash,
             operationToken => ParsePapMetadataWithHavokAsync(normalizedHash, papPath, operationToken),
-            cancellationToken).ConfigureAwait(false);
-        return ToLoadOutcome(parsedMetadata, includeParseArtifacts);
+            cancellationToken, retainResult, static outcome => outcome.Result?.Payload?.Dispose()).ConfigureAwait(false);
+        return parsedMetadata;
     }
+
+    private static PapMetadataLoadOutcome RetainLoadOutcome(PapMetadataLoadOutcome outcome)
+        => outcome.Result is not { Payload: { } payload } result
+            ? outcome : outcome with { Result = result with { Payload = payload.Retain() } };
+
+    private static PapMetadataLoadOutcome MetadataOnlyLoadOutcome(PapMetadataLoadOutcome outcome)
+        => ToLoadOutcome(outcome, includeParseArtifacts: false);
 
     private static PapMetadataLoadOutcome ToLoadOutcome(PapMetadataLoadOutcome outcome, bool includeParseArtifacts)
         => includeParseArtifacts || outcome.Result is not { } result
@@ -256,19 +310,20 @@ internal sealed class PapAnimationService
         if (TryGetCachedPapMetadataLoadResult(normalizedHash, papPath, true, out var cachedResult))
             return cachedResult;
 
-        (bool Success, byte[]? Bytes, PapFileLayout? Layout, string Reason, FileGenerationSnapshot? Generation) readSuccess;
+        (bool Success, PapHavokBuffer? Buffer, PapFileLayout? Layout, string Reason, FileGenerationSnapshot? Generation) readSuccess;
         using (OperationTimingProfile.MeasureCurrent("penumbra.pap_file_read"))
         {
             readSuccess = await Task.Run(() =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 FileGenerationSnapshot? generation = FileGenerationIdentityReader.TryRead(papPath, out var snapshot) ? snapshot : null;
-                var success = TryReadHavokBytesFromPap(papPath, out var bytes, out var layout, out var failureReason);
-                return (Success: success, Bytes: bytes, Layout: layout, Reason: failureReason, Generation: generation);
+                var success = PapFileUtility.TryReadHavokBufferFromPap(papPath, out var buffer, out var layout, out var failureReason);
+                return (Success: success, Buffer: buffer, Layout: layout, Reason: failureReason, Generation: generation);
             }, cancellationToken).ConfigureAwait(false);
         }
 
-        if (!readSuccess.Success || readSuccess.Bytes is not { Length: > 8 } || readSuccess.Layout is null)
+        using PapHavokBuffer? readBuffer = readSuccess.Buffer;
+        if (!readSuccess.Success || readBuffer is null || readBuffer.Memory.Length <= 8 || readSuccess.Layout is null)
         {
             var reason = string.IsNullOrWhiteSpace(readSuccess.Reason) ? "unknown parse failure" : readSuccess.Reason;
             _logger.LogWarning("Could not parse PAP hash={hash}, path={path}: {reason}", normalizedHash, papPath, reason);
@@ -278,12 +333,12 @@ internal sealed class PapAnimationService
         cancellationToken.ThrowIfCancellationRequested();
 
         PapHavokParseResult parseResult;
-        PreparedPapHavok? payload;
-        using (OperationTimingProfile.MeasureCurrent("penumbra.pap_hkx_parse"))
+        PreparedPapHavok? prepared;
+        using (OperationTimingProfile.MeasureCurrent("penumbra.pap_hkx_prepare"))
         {
             AnimationRejection? rejection;
-            (payload, rejection) = await PreparedPapHavok.CreateOwnedAsync(
-                readSuccess.Bytes, cancellationToken, readSuccess.Layout.MaxHavokBindingIndex).ConfigureAwait(false);
+            (prepared, rejection) = await PreparedPapHavok.CreateOwnedAsync(
+                readBuffer, cancellationToken, readSuccess.Layout.MaxHavokBindingIndex).ConfigureAwait(false);
             if (rejection != null)
             {
                 if (readSuccess.Generation is { } generation
@@ -296,10 +351,11 @@ internal sealed class PapAnimationService
                 _logger.LogWarning("Could not build PAP metadata hash={hash}, path={path}: {reason}", normalizedHash, papPath, rejection.Reason);
                 return new(null, rejection);
             }
-
+        }
+        using PreparedPapHavok? payload = prepared;
+        using (OperationTimingProfile.MeasureCurrent("penumbra.pap_hkx_parse"))
             parseResult = await _papHavokRuntimeService.ParsePreparedHavokAsync(payload!, normalizedHash,
                 cancellationToken).ConfigureAwait(false);
-        }
         if (!parseResult.Success || parseResult.Metadata is null)
         {
             var reason = string.IsNullOrWhiteSpace(parseResult.Reason) ? "unknown havok parse failure" : parseResult.Reason;
@@ -313,7 +369,7 @@ internal sealed class PapAnimationService
             storedMetadata = StoreOwnedPapMetadata(normalizedHash, parseResult.Metadata, saveToDisk: true);
             StorePapParseArtifact(normalizedHash, storedMetadata, payload!, readSuccess.Layout);
         }
-        return new(new(storedMetadata, payload!, readSuccess.Layout));
+        return new(new(storedMetadata, payload!.Retain(), readSuccess.Layout));
     }
 
     private bool TryGetCachedPapMetadataLoadResult(
@@ -370,7 +426,7 @@ internal sealed class PapAnimationService
     internal bool TryGetCachedPapParseArtifact(string normalizedHash, out PapMetadataLoadResult result)
     {
         result = null!;
-        var now = DateTime.UtcNow;
+        var now = _time.GetUtcNow().UtcDateTime;
 
         lock (_papParseArtifactCacheLock)
         {
@@ -385,7 +441,7 @@ internal sealed class PapAnimationService
 
             var refreshed = cached with { LastAccessUtc = now };
             _papParseArtifactCache[normalizedHash] = refreshed;
-            result = new PapMetadataLoadResult(refreshed.Metadata, refreshed.Payload, refreshed.Layout);
+            result = new PapMetadataLoadResult(refreshed.Metadata, refreshed.Payload.Retain(), refreshed.Layout);
             return true;
         }
     }
@@ -409,17 +465,17 @@ internal sealed class PapAnimationService
         PreparedPapHavok payload,
         PapFileLayout layout)
     {
-        if (payload.Bytes.Length > MaxPapParseArtifactCacheBytes)
+        if (payload.Capacity > MaxPapParseArtifactCacheBytes)
             return;
 
-        var now = DateTime.UtcNow;
-        var entry = new CachedPapParseArtifactEntry(papMetadata, payload, layout, now);
-
+        var now = _time.GetUtcNow().UtcDateTime;
         lock (_papParseArtifactCacheLock)
         {
+            if (_disposed)
+                return;
             RemovePapParseArtifactNoLock(normalizedHash);
-            _papParseArtifactCache[normalizedHash] = entry;
-            _papParseArtifactCacheBytes += payload.Bytes.Length;
+            _papParseArtifactCache[normalizedHash] = new(papMetadata, payload.Retain(), layout, now);
+            _papParseArtifactCacheBytes += payload.Capacity;
             TrimPapParseArtifactCacheNoLock(now);
         }
     }
@@ -499,7 +555,23 @@ internal sealed class PapAnimationService
     private void RemovePapParseArtifactNoLock(string normalizedHash)
     {
         if (_papParseArtifactCache.Remove(normalizedHash, out var entry))
-            _papParseArtifactCacheBytes = Math.Max(0, _papParseArtifactCacheBytes - entry.Payload.Bytes.Length);
+        {
+            _papParseArtifactCacheBytes = Math.Max(0, _papParseArtifactCacheBytes - entry.Payload.Capacity);
+            entry.Payload.Dispose();
+        }
     }
 
+    public void Dispose()
+    {
+        lock (_papParseArtifactCacheLock)
+        {
+            _disposed = true;
+            _maintenanceTimer?.Dispose();
+            _maintenanceTimer = null;
+            foreach (var entry in _papParseArtifactCache.Values)
+                entry.Payload.Dispose();
+            _papParseArtifactCache.Clear();
+            _papParseArtifactCacheBytes = 0;
+        }
+    }
 }

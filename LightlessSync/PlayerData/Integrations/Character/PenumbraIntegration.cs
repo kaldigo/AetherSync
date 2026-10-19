@@ -666,7 +666,9 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
             }
 
             var captured = await capture.CaptureAsync(context.TrackedObjects, selectedKinds,
-                    !fullCaptureKinds.IsEmpty
+                    context.Purpose == LocalCapturePurpose.CharacterData
+                        ? PenumbraCapturePurpose.CharacterData
+                        : !fullCaptureKinds.IsEmpty
                         ? PenumbraCapturePurpose.FullCapture
                         : PenumbraCapturePurpose.IncrementalCapture, includeManipulation, cancellationToken)
                 .ConfigureAwait(false);

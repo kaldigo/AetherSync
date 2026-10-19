@@ -1055,6 +1055,7 @@ public class ServerConfigurationManager
         CurrentNotesStorage().UidServerComments[uid] = note;
         if (save)
             _notesConfig.Save();
+        _lightlessMediator.Publish(new RefreshUiMessage(uid));
     }
 
     internal void AutoPopulateNoteForUid(string uid, string note)

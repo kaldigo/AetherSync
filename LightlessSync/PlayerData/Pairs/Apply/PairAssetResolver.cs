@@ -331,7 +331,7 @@ internal sealed class PairAssetResolver
             _fileDbManager);
     }
 
-    private string ResolvePreferredPath(
+    internal string ResolvePreferredPath(
         PairAssetResolutionPassCache passCache,
         PairAssetHashResolutionState hashState,
         string hash,
@@ -585,14 +585,16 @@ internal sealed class PairAssetResolver
         return true;
     }
 
-    private static string BuildPreferredResolvedPathKey(
+    private string BuildPreferredResolvedPathKey(
         PairAssetResolutionWorkItem item, bool useOriginalAsset, Xubc7TextureOutputPolicy policy)
         => useOriginalAsset
             ? $"original|{item.GamePath}"
             : item.IsTexturePath
                 ? $"texture|derived|{policy.MaxDimension}"
                 : item.IsModelPath
-                    ? $"model|{item.GamePath}"
+                    ? _modelDecimationService.IsDecimationAllowedForPath(item.GamePath)
+                        ? "model|allowed"
+                        : "model|excluded"
                     : "other";
 }
 

@@ -58,8 +58,22 @@ namespace LightlessSync.Services.TextureCompression
             string sourcePath, string candidate, TextureMapKind mapKind, bool allowDownscale = true,
             Xubc7DownscaleOutput? capturedOutput = null)
         {
-            if (!TryReadTexHeader(sourcePath, out TexHeaderInfo source) || !source.IsSupported2D
-                || !TryReadTexHeader(candidate, out TexHeaderInfo output) || !output.IsSupported2D)
+            using var outputStream = TryOpenValidTexFile(candidate, out TexHeaderInfo output);
+            if (outputStream == null)
+                return false;
+
+            if (string.Equals(sourcePath, candidate, StringComparison.OrdinalIgnoreCase))
+                return IsCurrentDownscaledTexture(output, output, mapKind, allowDownscale, capturedOutput);
+
+            return TryReadTexHeader(sourcePath, out TexHeaderInfo source)
+                && IsCurrentDownscaledTexture(source, output, mapKind, allowDownscale, capturedOutput);
+        }
+
+        private bool IsCurrentDownscaledTexture(
+            in TexHeaderInfo source, in TexHeaderInfo output, TextureMapKind mapKind, bool allowDownscale = true,
+            Xubc7DownscaleOutput? capturedOutput = null)
+        {
+            if (!source.IsSupported2D || !output.IsSupported2D)
                 return false;
 
             PlayerPerformanceConfig config = _playerPerformanceConfigService.Current;

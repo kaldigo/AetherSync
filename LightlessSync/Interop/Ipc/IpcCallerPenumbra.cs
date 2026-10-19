@@ -182,9 +182,15 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
         return _resources.GetGameObjectResourcePathsAsync(logger, objectIndex);
     }
 
-    internal string GetMetaManipulationsForCapture()
+    internal string GetPlayerMetaManipulationsForCapture()
     {
-        return _resources.GetMetaManipulationsForCapture();
+        return _resources.GetPlayerMetaManipulationsForCapture();
+    }
+
+    internal Task<PenumbraCharacterSnapshot> GetCharacterSnapshotAsync(GameObjectHandler handler,
+        GameObjectHandler.ObjectIdentity identity, CancellationToken token)
+    {
+        return _resources.GetCharacterSnapshotAsync(handler, identity, token);
     }
 
     public Task<(string[] forward, string[][] reverse)> ResolvePathsAsync(string[] forward, string[] reverse)

@@ -9,6 +9,9 @@ namespace LightlessSync.Platform
         /// <summary> whether the composition root identified this Windows runtime as Wine </summary>
         bool IsWine { get; }
 
+        /// <summary> the host operating system </summary>
+        OSPlatform HostPlatform { get; }
+
         /// <summary> whether Unix operations are supported by this runtime </summary>
         bool SupportsUnix { get; }
 
@@ -24,18 +27,19 @@ namespace LightlessSync.Platform
     /// <summary>
     /// Utility methods for translating paths between the current process and its Unix namespace.
     /// </summary>
-    public sealed unsafe partial class PlatformPaths(bool isWine) : IPlatformPaths
+    public sealed unsafe partial class PlatformPaths(OSPlatform hostPlatform) : IPlatformPaths
     {
         private const uint UnixCodePage = 65010;
         private const uint RejectInvalidBytes = 0x8;
         private const uint RejectInvalidCharacters = 0x80;
 
-        public bool IsWine { get; } = isWine && OperatingSystem.IsWindows();
+        public bool IsWine { get; } = hostPlatform != OSPlatform.Windows && OperatingSystem.IsWindows();
+        public OSPlatform HostPlatform { get; } = hostPlatform;
         public bool SupportsUnix => IsWine || OperatingSystem.IsLinux();
 
         /// <summary>
-        /// Resolve a path to its Linux equivalent. Under Wine, translates drive letter
-        /// paths (Z:\, C:\, etc.) to native Linux paths using Wine's current mappings.
+        /// Resolve a path to its Unix equivalent. Under Wine, translates drive letter
+        /// paths (Z:\, C:\, etc.) to native Unix paths using Wine's current mappings.
         /// On native Linux, normalizes the absolute path. Native Windows is unsupported.
         /// </summary>
         public string ToUnixPath(string processPath)

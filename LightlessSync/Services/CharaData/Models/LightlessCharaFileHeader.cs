@@ -20,44 +20,34 @@ public record LightlessCharaFileHeader(byte Version, LightlessCharaFileData Char
         writer.Write(charaFileDataArray);
     }
 
-    public static LightlessCharaFileHeader? FromBinaryReader(string path, BinaryReader reader)
+    public static LightlessCharaFileHeader FromBinaryReader(string path, BinaryReader reader)
     {
         var chars = new string(reader.ReadChars(4));
         if (!string.Equals(chars, "MCDF", StringComparison.Ordinal)) throw new InvalidDataException("Not a Lightless Chara File");
 
-        LightlessCharaFileHeader? decoded = null;
-
         var version = reader.ReadByte();
-        if (version == 1)
-        {
-            var dataLength = reader.ReadInt32();
-            var data = reader.ReadBytes(dataLength);
-            if (data.Length != dataLength)
-            {
-                throw new EndOfStreamException("Unexpected EOF while reading MCDF metadata.");
-            }
+        if (version != CurrentVersion)
+            throw new InvalidDataException($"Unsupported MCDF version {version}.");
 
-            decoded = new(version, LightlessCharaFileData.FromByteArray(data))
-            {
-                FilePath = path,
-            };
+        var dataLength = reader.ReadInt32();
+        if (dataLength < 0)
+            throw new InvalidDataException("MCDF metadata has a negative length.");
+
+        var data = reader.ReadBytes(dataLength);
+        if (data.Length != dataLength)
+        {
+            throw new EndOfStreamException("Unexpected EOF while reading MCDF metadata.");
         }
 
-        return decoded;
+        var fileData = LightlessCharaFileData.FromByteArray(data);
+        if (fileData.Files.Any(static file => file.Length < 0))
+            throw new InvalidDataException("MCDF payload has a negative length.");
+
+        return new(version, fileData) { FilePath = path };
     }
 
     public static void AdvanceReaderToData(BinaryReader reader)
     {
-        reader.ReadChars(4);
-        var version = reader.ReadByte();
-        if (version == 1)
-        {
-            var length = reader.ReadInt32();
-            var data = reader.ReadBytes(length);
-            if (data.Length != length)
-            {
-                throw new EndOfStreamException("Unexpected EOF while skipping MCDF metadata.");
-            }
-        }
+        _ = FromBinaryReader(string.Empty, reader);
     }
 }

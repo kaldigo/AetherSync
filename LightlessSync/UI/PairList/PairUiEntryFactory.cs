@@ -85,26 +85,52 @@ public sealed class PairUiEntryFactory
         PairCollectionView snapshot,
         PairUiEntryBuildOptions options,
         Func<Pair, bool>? include)
+        => BuildEntriesCore(snapshot, options, include);
+
+    internal IReadOnlyList<PairUiEntry> BuildCachedEntries(
+        PairCollectionView snapshot, PairUiEntryBuildOptions options, PairUiEntryCache cache)
     {
         IReadOnlyDictionary<string, string>? notes = options.IncludePairContext
-            ? _serverConfigurationManager.GetCurrentUidNotes()
-            : null;
-        var entries = include is null
-            ? new List<PairUiEntry>(snapshot.PairsByUid.Count)
-            : [];
+            ? _serverConfigurationManager.GetCurrentUidNotes() : null;
+        cache.BeginRefresh(snapshot.PairsByUid.Count, options, notes);
+        if (cache.NeedsFullRefresh(snapshot.PairsByUid))
+        {
+            List<PairUiEntry> rebuilt = BuildEntriesCore(snapshot, options, include: null);
+            cache.CompleteRefresh(rebuilt);
+            return rebuilt;
+        }
+
+        List<PairUiEntry> entries = new(snapshot.PairsByUid.Count);
+        int index = 0;
+        foreach (var pair in snapshot.PairsByUid.Values)
+        {
+            var groups = options.IncludePairContext && snapshot.PairsWithGroups.TryGetValue(pair, out var value)
+                ? value : Array.Empty<GroupFullInfoDto>();
+            if (!cache.TryGet(index, pair, groups, out PairUiEntry entry))
+            {
+                entry = BuildUiEntry(pair, groups, notes, options);
+            }
+            entries.Add(entry);
+            index++;
+        }
+        cache.CompleteRefresh(entries);
+        return entries;
+    }
+
+    private List<PairUiEntry> BuildEntriesCore(
+        PairCollectionView snapshot, PairUiEntryBuildOptions options, Func<Pair, bool>? include)
+    {
+        IReadOnlyDictionary<string, string>? notes = options.IncludePairContext
+            ? _serverConfigurationManager.GetCurrentUidNotes() : null;
+        var entries = include is null ? new List<PairUiEntry>(snapshot.PairsByUid.Count) : [];
         foreach (var pair in snapshot.PairsByUid.Values)
         {
             if (include is not null && !include(pair))
-            {
                 continue;
-            }
-
             var groups = options.IncludePairContext && snapshot.PairsWithGroups.TryGetValue(pair, out var value)
-                ? value
-                : Array.Empty<GroupFullInfoDto>();
+                ? value : Array.Empty<GroupFullInfoDto>();
             entries.Add(BuildUiEntry(pair, groups, notes, options));
         }
-
         return entries;
     }
 

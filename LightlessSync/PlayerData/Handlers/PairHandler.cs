@@ -876,6 +876,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         if (!IsVisible && CurrentGameObjectHandler is not null)
         {
             PlayerName = string.Empty;
+            Mediator.Publish(new RefreshUiMessage(_pair.UserData.UID));
             CurrentGameObjectHandler.Dispose();
             CurrentGameObjectHandler = null;
         }
@@ -1517,7 +1518,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         var user = _pair.UserData;
         Mediator.Publish(new EventMessage(new Event(PlayerName, user, nameof(PairHandler), EventSeverity.Informational,
             "User Visibility Changed, now: " + (isVisible ? "Is Visible" : "Is not Visible"))));
-        Mediator.Publish(new RefreshUiMessage());
+        Mediator.Publish(new RefreshUiMessage(user.UID));
         Mediator.Publish(new VisibilityChange());
     }
 

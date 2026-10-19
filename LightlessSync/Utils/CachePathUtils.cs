@@ -16,7 +16,8 @@ public static class CachePathUtils
             return canonical;
         }
 
-        UnixCommandResult result = commands.Run("realpath", ["-e", "-z", "--", paths.ToUnixPath(path)],
+        UnixCommandResult result = commands.Run("/bin/sh",
+            ["-c", "cd -P \"$1\" || exit\nprintf '%s\\000' \"$PWD\"", "lightless-realpath", paths.ToUnixPath(path)],
             timeout: TimeSpan.FromSeconds(5));
         result.EnsureSuccess();
         string resolved = result.StandardOutput;

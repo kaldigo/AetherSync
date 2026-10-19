@@ -487,6 +487,12 @@ internal interface ILocalFullCaptureEnvironment : ILocalCaptureEnvironment
     ValueTask<bool> EnsureReadyAsync(ObjectKind objectKind, CancellationToken cancellationToken);
 }
 
+internal enum LocalCapturePurpose
+{
+    PairSync,
+    CharacterData
+}
+
 internal readonly struct LocalCaptureContext
 {
     private static readonly IReadOnlyDictionary<ObjectKind, GameObjectHandler> EmptyTrackedObjects =
@@ -504,8 +510,10 @@ internal readonly struct LocalCaptureContext
     public LocalCaptureContext(CharacterSyncSnapshot currentSnapshot,
         IReadOnlyDictionary<ObjectKind, GameObjectHandler> trackedObjects,
         Func<ObjectKind, LocalModCaptureSidecar?>? captureTrackedModState = null,
-        IReadOnlyDictionary<ObjectKind, LocalModCaptureSidecar>? currentModSidecars = null)
+        IReadOnlyDictionary<ObjectKind, LocalModCaptureSidecar>? currentModSidecars = null,
+        LocalCapturePurpose purpose = LocalCapturePurpose.PairSync)
     {
+        Purpose = purpose;
         CurrentSnapshot = currentSnapshot;
         TrackedObjects = trackedObjects;
         _targetKinds = CaptureTargetKinds(trackedObjects);
@@ -521,8 +529,10 @@ internal readonly struct LocalCaptureContext
     internal LocalCaptureContext(CharacterSyncSnapshot currentSnapshot,
         IReadOnlyDictionary<ObjectKind, nint> targetAddresses,
         Func<ObjectKind, LocalModCaptureSidecar?>? captureTrackedModState = null,
-        IReadOnlyDictionary<ObjectKind, LocalModCaptureSidecar>? currentModSidecars = null)
+        IReadOnlyDictionary<ObjectKind, LocalModCaptureSidecar>? currentModSidecars = null,
+        LocalCapturePurpose purpose = LocalCapturePurpose.PairSync)
     {
+        Purpose = purpose;
         CurrentSnapshot = currentSnapshot;
         TrackedObjects = null;
         _targetKinds = CaptureTargetKinds(targetAddresses);
@@ -536,6 +546,8 @@ internal readonly struct LocalCaptureContext
     }
 
     private CharacterSyncSnapshot CurrentSnapshot { get; }
+
+    public LocalCapturePurpose Purpose { get; }
 
     public IReadOnlyDictionary<ObjectKind, GameObjectHandler> TrackedObjects => field ?? EmptyTrackedObjects;
 

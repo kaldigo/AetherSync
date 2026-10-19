@@ -21,6 +21,17 @@ public static class PapFileUtility
     public static bool TryReadHavokBytesFromPap(string papPath, out byte[]? havokBytes, out PapFileLayout? papFileLayout, out string failureReason)
     {
         havokBytes = null;
+        if (!TryReadHavokBufferFromPap(papPath, out PapHavokBuffer? buffer, out papFileLayout, out failureReason, pooled: false))
+            return false;
+        using (buffer)
+            havokBytes = buffer!.Array;
+        return true;
+    }
+
+    internal static bool TryReadHavokBufferFromPap(string papPath, out PapHavokBuffer? buffer,
+        out PapFileLayout? papFileLayout, out string failureReason, bool pooled = true)
+    {
+        buffer = null;
         papFileLayout = null;
         failureReason = string.Empty;
 
@@ -40,14 +51,14 @@ public static class PapFileUtility
             }
 
             stream.Position = papLayout.HavokPosition;
-            byte[] bytes = new byte[(int)sizeLong];
-            if (stream.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false) != bytes.Length)
+            using PapHavokBuffer bytes = pooled ? PapHavokBuffer.Rent((int)sizeLong) : PapHavokBuffer.Own(new byte[(int)sizeLong]);
+            if (stream.ReadAtLeast(bytes.Memory.Span, (int)sizeLong, throwOnEndOfStream: false) != sizeLong)
             {
                 failureReason = "HKX payload is truncated";
                 return false;
             }
 
-            havokBytes = bytes;
+            buffer = bytes.Retain();
             papFileLayout = papLayout;
             return true;
         }

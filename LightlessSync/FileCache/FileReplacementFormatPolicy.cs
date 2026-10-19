@@ -1,4 +1,5 @@
 using LightlessSync.API.Data.Enum;
+using LightlessSync.Utils;
 using System.Collections.Immutable;
 
 namespace LightlessSync.FileCache;
@@ -21,6 +22,17 @@ internal static class FileReplacementFormatPolicy
     {
         ReadOnlySpan<char> extension = Path.GetExtension(path.AsSpan());
         return ContainsExtension(extension);
+    }
+
+    public static bool IsSupportedCharacterDataPath(string gamePath)
+    {
+        return !gamePath.EndsWith(".pap", StringComparison.OrdinalIgnoreCase) &&
+               !gamePath.EndsWith(".tmb", StringComparison.OrdinalIgnoreCase) &&
+               !AssetPathClassifier.IsSoundPath(gamePath) &&
+               (!(gamePath.EndsWith(".avfx", StringComparison.OrdinalIgnoreCase) ||
+                  gamePath.EndsWith(".atex", StringComparison.OrdinalIgnoreCase)) ||
+                gamePath.Contains("/weapon/", StringComparison.OrdinalIgnoreCase) ||
+                gamePath.Contains("/equipment/", StringComparison.OrdinalIgnoreCase));
     }
 
     public static TransientTracking GetTransientTracking(string path)

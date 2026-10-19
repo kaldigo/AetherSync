@@ -3,6 +3,7 @@ using LightlessSync.Platform;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 
@@ -45,7 +46,7 @@ internal static class Program
         });
 
         ILogger<WofCompactionEngine> logger = loggerFactory.CreateLogger<WofCompactionEngine>();
-        var paths = new PlatformPaths(options.IsWine);
+        var paths = new PlatformPaths(OSPlatform.Windows);
         var fileSystem = new PlatformFileSystem(paths, new UnixCommandRunner(paths));
         var engine = new WofCompactionEngine(logger, options.IsWine, fileSystem);
 

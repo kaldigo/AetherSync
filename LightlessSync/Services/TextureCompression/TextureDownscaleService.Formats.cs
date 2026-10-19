@@ -120,8 +120,8 @@ public sealed partial class TextureDownscaleService
         try
         {
             Span<byte> buffer = stackalloc byte[16];
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            var read = stream.Read(buffer);
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: 1);
+            var read = stream.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false);
             if (read < buffer.Length)
             {
                 return false;
@@ -142,6 +142,28 @@ public sealed partial class TextureDownscaleService
         {
             return false;
         }
+    }
+
+    private static FileStream? TryOpenValidTexFile(string path, out TexHeaderInfo header)
+    {
+        header = default;
+        FileStream? stream = null;
+        try
+        {
+            stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 1);
+            if (TexFileHelper.TryReadValidHeader(stream, out var parsed))
+            {
+                header = new TexHeaderInfo(parsed.Type, parsed.Width, parsed.Height, parsed.Depth,
+                    checked((byte)parsed.MipCount), parsed.ArraySize, parsed.Format);
+                return stream;
+            }
+        }
+        catch
+        {
+        }
+
+        stream?.Dispose();
+        return null;
     }
 
     private static bool IsBlockCompressedFormat(TexFile.TextureFormat format)

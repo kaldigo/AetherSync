@@ -69,38 +69,26 @@ internal sealed class PlayerDataFactory
     /// Capture method used by the CharaData system (MCDO/MCDF/gpose lobby). See CaptureFullAsync
     /// and CaptureIncrementalAsync below for the methods used by the pair system.
     /// </summary>
-    public async Task<LocalFullCaptureResult?> CapturePlayerAsync(GameObjectHandler playerRelatedObject,
+    public async Task<LocalFullCaptureResult> CapturePlayerAsync(GameObjectHandler playerRelatedObject,
         CancellationToken token)
     {
         EnsureCriticalCaptureIntegrationsAvailable();
 
-        try
+        if (playerRelatedObject.ObjectKind != ObjectKind.Player)
         {
-            if (playerRelatedObject.ObjectKind != ObjectKind.Player)
-            {
-                throw new InvalidOperationException("Registry-backed CharaData export supports only the player target.");
-            }
-
-            var environment = new SinglePlayerFullCaptureEnvironment(this, playerRelatedObject);
-            return await _performanceCollector.LogPerformance(this, $"CreateCharacterData>{playerRelatedObject.ObjectKind}",
-                    async () => await CaptureFullDetachedAsync(CharacterSyncAlgebra.Empty,
-                            ImmutableDictionary<ObjectKind, LocalModCaptureSidecar>.Empty,
-                            ObjectKindSet.From(ObjectKind.Player),
-                            environment, token)
-                        .ConfigureAwait(false))
-                .ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            _logger.LogDebug("Canceled creating Character data for {object}", playerRelatedObject);
-            throw;
-        }
-        catch (Exception e)
-        {
-            _logger.LogWarning(e, "Failed to create {object} data", playerRelatedObject);
+            throw new InvalidOperationException("Registry-backed CharaData export supports only the player target.");
         }
 
-        return null;
+        var environment = new SinglePlayerFullCaptureEnvironment(this, playerRelatedObject);
+        var capture = await _performanceCollector.LogPerformance(this, $"CreateCharacterData>{playerRelatedObject.ObjectKind}",
+                async () => await CaptureFullDetachedAsync(CharacterSyncAlgebra.Empty,
+                        ImmutableDictionary<ObjectKind, LocalModCaptureSidecar>.Empty,
+                        ObjectKindSet.From(ObjectKind.Player),
+                        environment, token)
+                    .ConfigureAwait(false))
+            .ConfigureAwait(false);
+        await environment.EnsureCurrentAsync(token).ConfigureAwait(false);
+        return capture;
     }
 
     public Task<LocalFullCaptureResult> CaptureFullAsync(CharacterSyncSnapshot baseline,
@@ -154,11 +142,15 @@ internal sealed class PlayerDataFactory
             var singletonKind = ObjectKindSet.From(objectKind);
             foreach (var source in _captureIntegrationsFor(objectKind))
             {
+                var context = environment.CreateContext(snapshot, sidecars);
+                var required = context.Purpose == LocalCapturePurpose.CharacterData
+                    ? source.IsRequiredForCharacterDataCapture
+                    : source.IsRequiredForFullCapture;
                 LocalCaptureResult result;
                 try
                 {
                     result = await source.CaptureSlot
-                        .CaptureFullAsync(singletonKind, environment.CreateContext(snapshot, sidecars), objectCts.Token)
+                        .CaptureFullAsync(singletonKind, context, objectCts.Token)
                         .AsTask()
                         .WaitAsync(objectCts.Token)
                         .ConfigureAwait(false);
@@ -167,12 +159,13 @@ internal sealed class PlayerDataFactory
                 {
                     throw;
                 }
-                catch (OptionalPluginUnavailableForCaptureException) when (!source.IsRequiredForFullCapture)
+                catch (OptionalPluginUnavailableForCaptureException exception) when (!source.IsRequiredForFullCapture
+                    && (!required || CharacterIntegrationIpcState.IsMissingOrDisabled(exception.State)))
                 {
                     unavailableSources.Add(source);
                     continue;
                 }
-                catch (Exception exception) when (!source.IsRequiredForFullCapture)
+                catch (Exception exception) when (!required)
                 {
                     unavailableSources.Add(source);
                     _logger.LogWarning(exception,
@@ -370,13 +363,14 @@ internal sealed class PlayerDataFactory
         }
     }
 
-    private sealed class SinglePlayerFullCaptureEnvironment(PlayerDataFactory owner, GameObjectHandler player)
+    internal sealed class SinglePlayerFullCaptureEnvironment(PlayerDataFactory owner, GameObjectHandler player)
         : ILocalFullCaptureEnvironment
     {
         private readonly IReadOnlyDictionary<ObjectKind, GameObjectHandler> _trackedObjects =
             new Dictionary<ObjectKind, GameObjectHandler> { [ObjectKind.Player] = player };
+        private GameObjectHandler.ObjectIdentity _identity;
 
-        public ValueTask<bool> EnsureReadyAsync(ObjectKind objectKind, CancellationToken cancellationToken)
+        public async ValueTask<bool> EnsureReadyAsync(ObjectKind objectKind, CancellationToken cancellationToken)
         {
             if (objectKind != ObjectKind.Player)
             {
@@ -384,13 +378,24 @@ internal sealed class PlayerDataFactory
                     "The single-player capture environment supports only the player target.");
             }
 
-            return new ValueTask<bool>(owner.EnsureCaptureReadyAsync(player, cancellationToken));
+            if (!await owner.EnsureCaptureReadyAsync(player, cancellationToken).ConfigureAwait(false))
+                return false;
+
+            _identity = await owner._dalamudUtil.RunOnFrameworkThread(player.CaptureSnapshotIdentity, cancellationToken)
+                .ConfigureAwait(false);
+            return _identity.IsPresent;
+        }
+
+        public Task EnsureCurrentAsync(CancellationToken cancellationToken)
+        {
+            return owner._dalamudUtil.RunOnFrameworkThread(() => player.EnsureSnapshotCurrent(_identity), cancellationToken);
         }
 
         public LocalCaptureContext CreateContext(CharacterSyncSnapshot snapshot,
             IReadOnlyDictionary<ObjectKind, LocalModCaptureSidecar> currentModSidecars)
         {
-            return new LocalCaptureContext(snapshot, _trackedObjects, currentModSidecars: currentModSidecars);
+            return new LocalCaptureContext(snapshot, _trackedObjects, currentModSidecars: currentModSidecars,
+                purpose: LocalCapturePurpose.CharacterData);
         }
     }
 }

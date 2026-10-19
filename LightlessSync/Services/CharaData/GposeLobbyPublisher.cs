@@ -2,6 +2,7 @@ using LightlessSync.API.Data;
 using LightlessSync.API.Dto.CharaData;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.Services.CharaData.Models;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Numerics;
 
@@ -12,7 +13,6 @@ internal sealed class GposeLobbyPublisher
 {
     private readonly IpcCallerBrio _brio;
     private readonly CharaDataFileHandler _charaDataFileHandler;
-    private readonly CharaDataManager _charaDataManager;
     private readonly DalamudUtilService _dalamud;
     private readonly GposeActorService _gposeActors;
     private readonly ILogger<GposeLobbyPublisher> _logger;
@@ -20,14 +20,13 @@ internal sealed class GposeLobbyPublisher
     private readonly GposeLobbyTransport _transport;
 
     public GposeLobbyPublisher(ILogger<GposeLobbyPublisher> logger, IpcCallerBrio brio,
-        CharaDataFileHandler charaDataFileHandler, CharaDataManager charaDataManager,
+        CharaDataFileHandler charaDataFileHandler,
         DalamudUtilService dalamud, GposeActorService gposeActors,
         GposeLobbyMarkerService markers, GposeLobbyTransport transport)
     {
         _logger = logger;
         _brio = brio;
         _charaDataFileHandler = charaDataFileHandler;
-        _charaDataManager = charaDataManager;
         _dalamud = dalamud;
         _gposeActors = gposeActors;
         _markers = markers;
@@ -57,8 +56,8 @@ internal sealed class GposeLobbyPublisher
 
         try
         {
-            var playerData = await _charaDataFileHandler.CreatePlayerData().ConfigureAwait(false);
-            if (playerData == null || !session.IsActive)
+            var playerData = await _charaDataFileHandler.CreatePlayerData(session.Token).ConfigureAwait(false);
+            if (!session.IsActive)
                 return;
 
             var created = session.Outbound.CharacterData;
@@ -82,28 +81,24 @@ internal sealed class GposeLobbyPublisher
         }
     }
 
-    private async Task<CharaDataDownloadDto> CreateCharacterDataAsync(GposeLobbySession session,
-        CharacterData playerData)
+    internal async Task<CharaDataDownloadDto> CreateCharacterDataAsync(GposeLobbySession session, CharacterData playerData)
     {
-        var replacements = playerData.FileReplacements[API.Data.Enum.ObjectKind.Player];
-        var files = CharaDataFileHandler.NormalizeFileGamePathEntries(replacements
-            .Where(static file => string.IsNullOrEmpty(file.FileSwapPath))
-            .SelectMany(static file => file.GamePaths,
-                static (file, path) => new GamePathEntry(file.Hash, path)));
-        var swaps = CharaDataFileHandler.NormalizeFileSwapEntries(replacements
-            .Where(static file => !string.IsNullOrEmpty(file.FileSwapPath))
-            .SelectMany(static file => file.GamePaths,
-                static (file, path) => new GamePathEntry(file.FileSwapPath, path)));
-        await _charaDataManager.UploadFiles(files).ConfigureAwait(false);
+        session.Token.ThrowIfCancellationRequested();
+        var appearance = CharaDataAppearance.FromCharacterData(playerData);
+        var missingFiles = await _charaDataFileHandler.UploadFiles(appearance.Files, new ValueProgress<string>(),
+            session.Token).ConfigureAwait(false);
+        session.Token.ThrowIfCancellationRequested();
+        if (missingFiles.Count != 0)
+            throw new IOException($"Could not upload {missingFiles.Count} required character files.");
 
         return new CharaDataDownloadDto($"GPOSELOBBY:{session.LobbyId}", new(_transport.UID))
         {
             UpdatedDate = DateTime.UtcNow,
-            ManipulationData = playerData.ManipulationData,
-            CustomizeData = playerData.CustomizePlusData[API.Data.Enum.ObjectKind.Player],
-            FileGamePaths = files,
-            FileSwaps = swaps,
-            GlamourerData = playerData.GlamourerData[API.Data.Enum.ObjectKind.Player],
+            ManipulationData = appearance.ManipulationData,
+            CustomizeData = appearance.CustomizeData,
+            FileGamePaths = appearance.Files,
+            FileSwaps = appearance.Swaps,
+            GlamourerData = appearance.GlamourerData,
         };
     }
 

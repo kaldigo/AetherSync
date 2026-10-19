@@ -4,6 +4,7 @@ using LightlessSync.API.Dto.CharaData;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.Interop.Ipc.Penumbra;
 using LightlessSync.LightlessConfiguration;
+using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.CharaData;
@@ -44,7 +45,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
     private CancellationTokenSource _getSharedDataCts = new();
     private CancellationTokenSource _uploadCts = new();
 
-    internal CharaDataManager(ILogger<CharaDataManager> logger, ApiController apiController,
+    public CharaDataManager(ILogger<CharaDataManager> logger, ApiController apiController,
         CharaDataFileHandler charaDataFileHandler,
         LightlessMediator lightlessMediator, IpcManager ipcManager, DalamudUtilService dalamudUtilService,
         GposeActorService gposeActors,
@@ -662,7 +663,16 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
 
         UiBlockingComputation = Task.Run(async () =>
         {
-            await _fileHandler.UpdateCharaDataAsync(updateDto).ConfigureAwait(false);
+            try
+            {
+                await _fileHandler.UpdateCharaDataAsync(updateDto).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning(ex, "Failed to capture character appearance");
+                Mediator.Publish(new NotificationMessage("Character Data", "Could not capture character appearance. " + ex.Message,
+                    NotificationType.Error));
+            }
         });
     }
 
@@ -889,7 +899,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
         var missingFileList = extendedDto.MissingFiles.ToList();
         var result = await UploadFiles(missingFileList, async () =>
         {
-            var newFilePaths = CharaDataFileHandler.NormalizeFileGamePathEntries(dto.FileGamePaths.Concat(missingFileList));
+            var newFilePaths = CharaDataAppearance.NormalizeFiles(dto.FileGamePaths.Concat(missingFileList));
             CharaDataUpdateDto updateDto = new(dto.Id)
             {
                 FileGamePaths = newFilePaths
@@ -1276,11 +1286,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
         try
         {
             _uploadCts = _uploadCts.CancelRecreate();
-            var uploadHashes = missingFileList
-                .Select(static entry => entry.HashOrFileSwap.ToUpperInvariant())
-                .Distinct(StringComparer.Ordinal)
-                .ToList();
-            var missingFiles = await _fileHandler.UploadFiles(uploadHashes, UploadProgress, _uploadCts.Token).ConfigureAwait(false);
+            var missingFiles = await _fileHandler.UploadFiles(missingFileList, UploadProgress, _uploadCts.Token).ConfigureAwait(false);
             if (missingFiles.Count != 0)
             {
                 Logger.LogInformation("Failed to upload {files}", string.Join(", ", missingFiles));
@@ -1300,10 +1306,6 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
                 return ("Upload Cancelled", false);
             }
             return ("Error in upload, see log for more details", false);
-        }
-        finally
-        {
-            UiBlockingComputation = null;
         }
     }
 

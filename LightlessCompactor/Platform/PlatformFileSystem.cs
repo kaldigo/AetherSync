@@ -2,6 +2,7 @@ using Microsoft.Win32.SafeHandles;
 using System.ComponentModel;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 
 namespace LightlessSync.Platform
 {
@@ -42,7 +43,7 @@ namespace LightlessSync.Platform
             try
             {
                 if (paths.SupportsUnix)
-                    return ReadUnixInfo(path).Type;
+                    return paths.HostPlatform == OSPlatform.OSX ? ReadMacFilesystemType(path) : ReadUnixInfo(path).Type;
                 using SafeFileHandle handle = OpenWindowsPath(path);
                 return ReadWindowsType(handle);
             }
@@ -82,7 +83,7 @@ namespace LightlessSync.Platform
 
         private UnixFileSystemInfo ReadUnixInfo(string path)
         {
-            // Under Wine, convert drive letter paths (e.g. Z:\data\...) to Linux
+            // Under Wine, convert drive letter paths (e.g. Z:\data\...) to Unix
             // paths before querying stat. Keep the translated path out of
             // Path.GetFullPath, which would interpret it as a Windows path.
             string unixPath = paths.ToUnixPath(RequireAbsolutePath(path));
@@ -90,6 +91,38 @@ namespace LightlessSync.Platform
                 timeout: TimeSpan.FromSeconds(5));
             result.EnsureSuccess();
             return ParseUnixInfo(result.StandardOutput);
+        }
+
+        private FilesystemType ReadMacFilesystemType(string path)
+        {
+            string unixPath = paths.ToUnixPath(RequireAbsolutePath(path));
+            UnixCommandResult result = commands.Run("/bin/df", ["--libxo", "json", "-Y", "--", unixPath],
+                timeout: TimeSpan.FromSeconds(5));
+            result.EnsureSuccess();
+            return ParseMacFilesystemType(result.StandardOutput);
+        }
+
+        internal static FilesystemType ParseMacFilesystemType(string output)
+        {
+            try
+            {
+                using JsonDocument document = JsonDocument.Parse(output);
+                if (document.RootElement.ValueKind == JsonValueKind.Object
+                    && document.RootElement.TryGetProperty("storage-system-information", out JsonElement storage)
+                    && storage.ValueKind == JsonValueKind.Object
+                    && storage.TryGetProperty("filesystem", out JsonElement filesystems)
+                    && filesystems.ValueKind == JsonValueKind.Array && filesystems.GetArrayLength() == 1
+                    && filesystems[0].ValueKind == JsonValueKind.Object
+                    && filesystems[0].TryGetProperty("type", out JsonElement type)
+                    && type.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(type.GetString()))
+                    return ParseType(type.GetString()!.Trim());
+            }
+            catch (JsonException ex)
+            {
+                throw new IOException("df returned invalid filesystem information", ex);
+            }
+
+            throw new IOException("df returned invalid filesystem information");
         }
 
         internal static UnixFileSystemInfo ParseUnixInfo(string output)
@@ -113,7 +146,7 @@ namespace LightlessSync.Platform
                 "EXT2/EXT3" or "EXT4" => FilesystemType.Ext,
                 "XFS" => FilesystemType.Xfs,
                 "APFS" => FilesystemType.Apfs,
-                "HFSPLUS" => FilesystemType.HfsPlus,
+                "HFS" or "HFSPLUS" => FilesystemType.HfsPlus,
                 "MSDOS" or "VFAT" or "FAT" or "FAT32" => FilesystemType.Fat,
                 "EXFAT" => FilesystemType.Exfat,
                 "ZFS" => FilesystemType.Zfs,

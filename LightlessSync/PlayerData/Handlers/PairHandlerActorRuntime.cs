@@ -645,6 +645,7 @@ internal sealed partial class PairHandler
         }
 
         PlayerName = name;
+        Mediator.Publish(new RefreshUiMessage(_pair.UserData.UID));
     }
 
     private void UpdateLastKnownActor(nint address, string? name)

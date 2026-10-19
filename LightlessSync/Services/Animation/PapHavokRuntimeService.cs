@@ -328,6 +328,7 @@ internal sealed partial class PapHavokRuntimeService : IDisposable
         int maximumBindingIndex = -1)
     {
         (PreparedPapHavok? payload, AnimationRejection? rejection) = await PreparedPapHavok.CreateAsync(havokData, cancellationToken, maximumBindingIndex).ConfigureAwait(false);
+        using var prepared = payload;
         if (payload == null)
             return new(false, null, rejection!.Reason);
         return await ParsePreparedHavokAsync(payload, hash, cancellationToken).ConfigureAwait(false);

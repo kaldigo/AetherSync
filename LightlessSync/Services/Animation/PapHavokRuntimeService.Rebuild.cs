@@ -1248,6 +1248,7 @@ internal sealed partial class PapHavokRuntimeService
         if (!input.Read || input.Bytes == null || input.Layout == null)
             return $"Failed to read PAP: {input.Reason}";
         (PreparedPapHavok? payload, AnimationRejection? rejection) = await PreparedPapHavok.CreateOwnedAsync(input.Bytes, cancellationToken, input.Layout.MaxHavokBindingIndex).ConfigureAwait(false);
+        using var prepared = payload;
         if (payload == null)
             return $"Failed to prepare HKX: {rejection!.Reason}";
         PapHavokRebuildResult result = await RunRebuildWithOutputFileAsync(

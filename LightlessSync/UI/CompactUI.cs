@@ -136,6 +136,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
 
     private readonly ConcurrentDictionary<string, DownloadUiTrackedEntry> _currentDownloads = new(StringComparer.Ordinal);
     private CompactPairList _pairList = CompactPairList.Empty;
+    private readonly PairUiEntryCache _pairUiEntries = new();
     private readonly PairListRefreshState _pairListRefresh = new();
     private Pair? _focusedPair;
     private Pair? _lastAddedUser;
@@ -330,18 +331,18 @@ public partial class CompactUi : WindowMediatorSubscriberBase
 
             _currentDownloads.TryRemove(msg.DownloadKey, out _);
         });
-        Mediator.Subscribe<RefreshUiMessage>(this, _ => InvalidatePairList(immediate: true));
+        Mediator.Subscribe<RefreshUiMessage>(this, message => InvalidatePairEntries(message.PairUid, immediate: true));
         Mediator.Subscribe<PairListFolderStyleChangedMessage>(this, _ => InvalidatePairList(immediate: true));
-        Mediator.Subscribe<PairDataChangedMessage>(this, _ => InvalidatePairList());
-        Mediator.Subscribe<IntonerLayoutStateChangedMessage>(this, _ => InvalidatePairList());
+        Mediator.Subscribe<PairDataChangedMessage>(this, _ => InvalidatePairEntries());
+        Mediator.Subscribe<IntonerLayoutStateChangedMessage>(this, _ => InvalidatePairEntries());
         Mediator.Subscribe<PairPerformanceMetricsChangedMessage>(this, _ =>
         {
             if (PairSortUi.UsesPerformanceMetrics(_configService.Current.VisiblePairSortMode))
                 InvalidatePairList();
         });
-        Mediator.Subscribe<LocationShareStateChangedMessage>(this, _ => InvalidatePairList());
+        Mediator.Subscribe<LocationShareStateChangedMessage>(this, _ => InvalidatePairEntries());
         Mediator.Subscribe<SoundActivityChangedMessage>(this, _ => InvalidatePairListForSoundActivity());
-        Mediator.Subscribe<ConnectedMessage>(this, _ => InvalidatePairList(immediate: true));
+        Mediator.Subscribe<ConnectedMessage>(this, _ => InvalidatePairEntries(immediate: true));
         Mediator.Subscribe<LightfinderNearbyPlayersChangedMessage>(this, _ =>
             InvalidateLightfinderPairList(_configService.Current.ShowLightfinderPlayersInPairList));
         Mediator.Subscribe<LightfinderNearbySyncshellsChangedMessage>(this, _ =>
@@ -523,6 +524,12 @@ public partial class CompactUi : WindowMediatorSubscriberBase
     private void InvalidatePairList(bool immediate = false)
         => _pairListRefresh.Invalidate(DateTime.UtcNow, immediate);
 
+    private void InvalidatePairEntries(string? uid = null, bool immediate = false)
+    {
+        _pairUiEntries.Invalidate(uid);
+        InvalidatePairList(immediate);
+    }
+
     private void InvalidatePairListForSoundActivity()
     {
         var config = _configService.Current;
@@ -531,7 +538,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             return;
         }
 
-        InvalidatePairList();
+        InvalidatePairEntries();
     }
 
     private void InvalidateLightfinderPairList(bool visible)

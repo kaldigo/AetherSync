@@ -124,7 +124,7 @@ internal static class PluginHostFactory
 
         // Core singletons
         services.AddSingleton<LightlessMediator>();
-        services.AddSingleton<IPlatformPaths>(_ => new PlatformPaths(Dalamud.Utility.Util.IsWine()));
+        services.AddSingleton<IPlatformPaths>(_ => new PlatformPaths(Dalamud.Utility.Util.GetHostPlatform()));
         services.AddSingleton<IUnixCommandRunner, UnixCommandRunner>();
         services.AddSingleton<CacheFolderValidator>();
         services.AddSingleton<IPlatformFileSystem, PlatformFileSystem>();
@@ -252,18 +252,7 @@ internal static class PluginHostFactory
         services.AddSingleton<GposeLobbyMarkerService>();
         services.AddSingleton<GposeLobbyPublisher>();
         services.AddSingleton<GposeLobbyTransport>();
-        services.AddSingleton(sp => new CharaDataManager(
-            sp.GetRequiredService<ILogger<CharaDataManager>>(),
-            sp.GetRequiredService<ApiController>(),
-            sp.GetRequiredService<CharaDataFileHandler>(),
-            sp.GetRequiredService<LightlessMediator>(),
-            sp.GetRequiredService<IpcManager>(),
-            sp.GetRequiredService<DalamudUtilService>(),
-            sp.GetRequiredService<GposeActorService>(),
-            sp.GetRequiredService<ActorDrawReadinessService>(),
-            sp.GetRequiredService<CharaDataConfigService>(),
-            sp.GetRequiredService<CharaDataNearbyManager>(), sp.GetRequiredService<CharaDataCharacterHandler>(),
-            sp.GetRequiredService<PairUiService>()));
+        services.AddSingleton<CharaDataManager>();
         services.AddSingleton<CharaDataFileHandler>();
         services.AddSingleton<CharaDataCharacterHandler>();
         services.AddSingleton<CharaDataNearbyManager>();
@@ -558,6 +547,7 @@ internal static class PluginHostFactory
         services.AddHostedService(sp => sp.GetRequiredService<ModelProcessingQueue>());
         services.AddHostedService(sp => sp.GetRequiredService<FileDownloadManager>());
         services.AddHostedService(sp => sp.GetRequiredService<PairOptimizationService>());
+        services.AddHostedService(sp => sp.GetRequiredService<PapAnimationService>());
         services.AddHostedService(sp => sp.GetRequiredService<ConfigurationSaveService>());
         // Stable actor visibility includes draw-link eligibility, so establish that
         // requirement before the actor snapshot owner begins publishing observations.
@@ -587,6 +577,7 @@ internal static class PluginHostFactory
         services.AddHostedService(sp => sp.GetRequiredService<SkeletonResourceGuardService>());
         services.AddHostedService(sp => sp.GetRequiredService<SkeletonMatrixLookupGuardService>());
         services.AddHostedService(sp => sp.GetRequiredService<SkeletonMappingGuardService>());
+        services.AddHostedService<MaterialPathGuardService>();
         services.AddHostedService(sp => sp.GetRequiredService<AnimationRuntimeCacheManager>());
         services.AddHostedService(sp => sp.GetRequiredService<LightlessPlugin>());
         services.AddHostedService(sp => sp.GetRequiredService<ContextMenuService>());

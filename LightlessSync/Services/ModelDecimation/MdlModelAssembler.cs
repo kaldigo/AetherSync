@@ -11,6 +11,7 @@ internal static class MdlModelAssembler
 
     public static bool TryAssemble(
         MdlFile mdl,
+        MdlPreservedMetadata metadata,
         IReadOnlyList<MdlMeshOutput> outputs,
         out byte[] data,
         out string? reason)
@@ -122,8 +123,8 @@ internal static class MdlModelAssembler
         }
 
         mdl.RemainingData = remainingData;
-        data = mdl.Write();
-        return TryValidateRoundTrip(data, outputs, out reason);
+        data = metadata.Write(mdl);
+        return TryValidateRoundTrip(data, mdl.Materials, outputs, out reason);
     }
 
     private static int AlignIndexBuffer(int size)
@@ -182,22 +183,19 @@ internal static class MdlModelAssembler
 
     private static bool TryValidateRoundTrip(
         byte[] data,
+        string[] materials,
         IReadOnlyList<MdlMeshOutput> expected,
         out string? reason)
     {
         reason = null;
-        MdlFile parsed;
-        try
+        if (!MdlPreservedMetadata.TryRead(data, out var parsed, out _, out var readReason))
         {
-            parsed = new MdlFile(data);
-        }
-        catch (Exception ex)
-        {
-            reason = $"Written model could not be parsed: {ex.Message}";
+            reason = $"Written model could not be parsed: {readReason}";
             return false;
         }
 
-        if (!parsed.Valid || parsed.LodCount != 1 || parsed.Meshes.Length != expected.Count)
+        if (parsed.Meshes.Length != expected.Count
+            || !parsed.Materials.AsSpan().SequenceEqual(materials))
         {
             reason = "Written model metadata did not survive its round trip.";
             return false;
@@ -209,6 +207,7 @@ internal static class MdlModelAssembler
             var parsedMesh = parsed.Meshes[meshIndex];
             if (parsedMesh.VertexCount != output.Mesh.VertexCount
                 || parsedMesh.IndexCount != output.Mesh.IndexCount
+                || parsedMesh.MaterialIndex != output.Mesh.MaterialIndex
                 || parsedMesh.SubMeshCount != output.SubMeshes.Length)
             {
                 reason = $"Written mesh {meshIndex} metadata does not match its assembled output.";

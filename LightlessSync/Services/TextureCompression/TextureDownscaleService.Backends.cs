@@ -477,6 +477,33 @@ public sealed partial class TextureDownscaleService
         }
     }
 
+    private bool TryGetDirectMipTrim(
+        TexHeaderInfo? headerInfo, int targetMaxDimension, bool onlyDownscaleUncompressed, out int firstMip)
+    {
+        firstMip = 0;
+        if (headerInfo is not { IsSupported2D: true, MipLevels: > 1 } header
+            || !ShouldTrimDimensions(header.Width, header.Height, Math.Max(1, (int)header.Depth), targetMaxDimension))
+        {
+            return false;
+        }
+
+        var compressed = IsBlockCompressedFormat(header.Format);
+        if ((onlyDownscaleUncompressed && compressed)
+            || (!compressed && header.Format is not (TexFile.TextureFormat.B8G8R8A8 or TexFile.TextureFormat.B8G8R8X8
+                or TexFile.TextureFormat.B4G4R4A4 or TexFile.TextureFormat.B5G5R5A1
+                or TexFile.TextureFormat.L8 or TexFile.TextureFormat.A8))
+            || (!compressed && IsAutoCompressSourceFormat(header.Format)
+                && _playerPerformanceConfigService.Current.EnableUncompressedTextureCompression))
+        {
+            return false;
+        }
+
+        var targetSize = CalculateTargetSize(header.Width, header.Height, targetMaxDimension);
+        firstMip = CalculateDropCount(header.Width, header.Height, header.MipLevels, targetSize.width, targetSize.height);
+        return firstMip > 0 && (!compressed || TextureCompressionCapabilities.SupportsBlockCompressedDimensions(
+            ReduceDimension(header.Width, firstMip), ReduceDimension(header.Height, firstMip)));
+    }
+
     private ScratchImage? TryCreateTrimmedScratch(
         string hash,
         string sourcePath,
