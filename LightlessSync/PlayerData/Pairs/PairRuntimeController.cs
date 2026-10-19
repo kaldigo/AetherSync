@@ -211,12 +211,7 @@ internal sealed class PairRuntimeController(
                 initialized &= ReferenceEquals(_currentSlot, slot) &&
                                string.Equals(_onlineState?.Ident, slot.Handler.Ident, StringComparison.Ordinal);
 
-                if (initialized)
-                {
-                    slot.ActivatedAt = DateTime.UtcNow;
-                    slot.Ready = true;
-                }
-                else if (ReferenceEquals(_currentSlot, slot))
+                if (!initialized && ReferenceEquals(_currentSlot, slot))
                 {
                     slot.Ready = false;
                     _ = RetireCurrentUnsafe(false, "runtime initialization failed");
@@ -248,9 +243,33 @@ internal sealed class PairRuntimeController(
                 }
             }
 
-            await slot.Handler.SetPaused(owner.IsEffectivelyPaused).ConfigureAwait(false);
+            var paused = owner.IsEffectivelyPaused;
+            await slot.Handler.SetPaused(paused).ConfigureAwait(false);
             await slot.Handler.InitializeAsync(cancellationToken).ConfigureAwait(false);
-            return true;
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                lock (_lock)
+                {
+                    if (!ReferenceEquals(_currentSlot, slot) ||
+                        !string.Equals(_onlineState?.Ident, slot.Handler.Ident, StringComparison.Ordinal))
+                    {
+                        return false;
+                    }
+
+                    var currentPaused = owner.IsEffectivelyPaused;
+                    if (currentPaused == paused)
+                    {
+                        slot.ActivatedAt = DateTime.UtcNow;
+                        slot.Ready = true;
+                        return true;
+                    }
+
+                    paused = currentPaused;
+                }
+
+                await slot.Handler.SetPaused(paused).ConfigureAwait(false);
+            }
         }
         finally
         {

@@ -8,18 +8,18 @@ namespace LightlessSync.WebAPI.Files
         {
             ArgumentOutOfRangeException.ThrowIfLessThan(maxBatchesPerHost, 1);
             List<QueuedDownloadBatch> result = [];
-            foreach (IGrouping<string, DownloadFileTransfer> group in downloads.GroupBy(static download =>
+            foreach (IGrouping<(string Host, int Port), DownloadFileTransfer> group in downloads.GroupBy(static download =>
                      {
                          Uri uri = download.DownloadUri;
-                         return $"{uri.Host}:{uri.Port}";
-                     }, StringComparer.Ordinal))
+                         return (uri.Host, uri.Port);
+                     }))
             {
                 List<DownloadFileTransfer> items = group.ToList();
                 int chunkSize = (items.Count - 1) / Math.Min(maxBatchesPerHost, items.Count) + 1;
                 int batchCount = (items.Count - 1) / chunkSize + 1;
                 List<DownloadFileTransfer>[] batches = Balance(items, batchCount, chunkSize);
                 for (int index = 0; index < batches.Length; index++)
-                    result.Add(new QueuedDownloadBatch($"{group.Key}#{index + 1}", batches[index]));
+                    result.Add(new QueuedDownloadBatch($"{group.Key.Host}:{group.Key.Port}#{index + 1}", batches[index]));
             }
 
             return result.ToArray();
@@ -31,39 +31,49 @@ namespace LightlessSync.WebAPI.Files
                 return [items];
 
             UInt128 originalMaximum = 0;
-            UInt128 originalSize = 0;
-            for (int index = 0; index < items.Count; index++)
+            UInt128 totalSize = 0;
+            ulong largestFile = 0;
+            for (int batch = 0; batch < batchCount; batch++)
             {
-                originalSize += (ulong)Math.Max(0, items[index].Total);
-                if ((index + 1) % chunkSize == 0 || index == items.Count - 1)
+                UInt128 originalSize = 0;
+                int start = batch * chunkSize;
+                int end = start + Math.Min(chunkSize, items.Count - start);
+                for (int index = start; index < end; index++)
                 {
-                    originalMaximum = UInt128.Max(originalMaximum, originalSize);
-                    originalSize = 0;
+                    ulong size = (ulong)Math.Max(0, items[index].Total);
+                    originalSize += size;
+                    largestFile = Math.Max(largestFile, size);
                 }
+
+                totalSize += originalSize;
+                originalMaximum = UInt128.Max(originalMaximum, originalSize);
             }
 
             List<DownloadFileTransfer>[] batches = new List<DownloadFileTransfer>[batchCount];
-            UInt128[] sizes = new UInt128[batchCount];
-            for (int index = 0; index < batchCount; index++)
-                batches[index] = new List<DownloadFileTransfer>(chunkSize);
-
-            foreach (DownloadFileTransfer item in items.OrderByDescending(static item => item.Total)
-                         .ThenBy(static item => item.Hash, StringComparer.OrdinalIgnoreCase))
+            if (originalMaximum > largestFile && (originalMaximum - 1) * (uint)batchCount >= totalSize)
             {
-                int next = 0;
-                for (int index = 1; index < batchCount; index++)
+                UInt128[] sizes = new UInt128[batchCount];
+                for (int index = 0; index < batchCount; index++)
+                    batches[index] = new List<DownloadFileTransfer>(chunkSize);
+
+                foreach (DownloadFileTransfer item in items.OrderByDescending(static item => item.Total)
+                             .ThenBy(static item => item.Hash, StringComparer.OrdinalIgnoreCase))
                 {
-                    if (sizes[index] < sizes[next]
-                        || sizes[index] == sizes[next] && batches[index].Count < batches[next].Count)
-                        next = index;
+                    int next = 0;
+                    for (int index = 1; index < batchCount; index++)
+                    {
+                        if (sizes[index] < sizes[next]
+                            || sizes[index] == sizes[next] && batches[index].Count < batches[next].Count)
+                            next = index;
+                    }
+
+                    batches[next].Add(item);
+                    sizes[next] += (ulong)Math.Max(0, item.Total);
                 }
 
-                batches[next].Add(item);
-                sizes[next] += (ulong)Math.Max(0, item.Total);
+                if (sizes.Max() < originalMaximum)
+                    return batches;
             }
-
-            if (sizes.Max() < originalMaximum)
-                return batches;
 
             for (int index = 0; index < batchCount; index++)
             {

@@ -221,6 +221,11 @@ public class Pair : IPairRuntimeOwner
 
         lock (_receivedStateLock)
         {
+            if (IsEffectivelyPaused)
+            {
+                return;
+            }
+
             var transition = update.IsFull
                 ? _inboundDesiredStateReducer.Replace(_inboundDesiredState, update.Baseline!)
                 : _inboundDesiredStateReducer.Patch(_inboundDesiredState, update.Patch);
@@ -251,6 +256,11 @@ public class Pair : IPairRuntimeOwner
 
     private void ApplyCurrentState()
     {
+        if (!IsPaired)
+        {
+            return;
+        }
+
         if (!_runtime.TryInvokeCachedPlayer(static handler => handler.ApplyLastReceivedData()))
         {
             _logger.LogTrace("Received desired state for {uid} without active pair runtime", _pairUid);
@@ -259,7 +269,10 @@ public class Pair : IPairRuntimeOwner
 
     public void ApplyLastReceivedData(bool forced = false)
     {
-        _runtime.TryInvokeCachedPlayer(handler => handler.ApplyLastReceivedData(forced));
+        if (IsPaired)
+        {
+            _runtime.TryInvokeCachedPlayer(handler => handler.ApplyLastReceivedData(forced));
+        }
     }
 
     internal void ApplyLastReceivedDataAfterRuntimeTransition(Task transitionTask)
@@ -322,6 +335,12 @@ public class Pair : IPairRuntimeOwner
     /// </summary>
     internal Task EnterConfirmedPause()
     {
+        InvalidateRemoteBaseline();
+        return SetRuntimePaused(true);
+    }
+
+    internal void InvalidateRemoteBaseline()
+    {
         lock (_receivedStateLock)
         {
             if (_inboundDesiredState.HasState)
@@ -332,7 +351,6 @@ public class Pair : IPairRuntimeOwner
         }
 
         _runtime.TryInvokeCachedPlayer(static handler => handler.InvalidateRemoteBaseline());
-        return SetRuntimePaused(true);
     }
 
     internal bool TryCaptureReceivedState(out InboundDesiredState state)

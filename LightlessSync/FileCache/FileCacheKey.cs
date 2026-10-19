@@ -38,7 +38,18 @@ internal static class FileCacheKey
         }
 
         var normalized = hash.Trim();
-        foreach (var character in normalized)
+        if (normalized[0] is >= 'a' and <= 'z')
+        {
+            return normalized.ToUpperInvariant();
+        }
+
+        int firstPossibleLower = normalized.AsSpan().IndexOfAnyInRange('a', char.MaxValue);
+        if (firstPossibleLower < 0)
+        {
+            return normalized;
+        }
+
+        foreach (var character in normalized.AsSpan(firstPossibleLower))
         {
             if (char.IsLower(character))
             {

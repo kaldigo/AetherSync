@@ -10,6 +10,7 @@ internal sealed class PendingInboundUpdateBuffer
     private readonly ILogger _logger;
     private readonly CharacterSyncAlgebra _syncAlgebra;
     private readonly InboundDesiredStateReducer _reducer;
+    private readonly TimeProvider _time;
     private readonly Lock _lock = new();
     private readonly Dictionary<string, Entry> _entries = new(StringComparer.Ordinal);
     private DateTimeOffset _nextPruneAt = DateTimeOffset.MinValue;
@@ -17,18 +18,19 @@ internal sealed class PendingInboundUpdateBuffer
     private static readonly TimeSpan DefaultTtl = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan PruneCheckInterval = TimeSpan.FromMinutes(1);
 
-    private sealed class Entry(UserData user, InboundDesiredState state)
+    private sealed class Entry(UserData user, InboundDesiredState state, DateTimeOffset lastTouchedAt)
     {
         public UserData User = user;
         public InboundDesiredState State = state;
-        public DateTimeOffset LastTouchedAt = DateTimeOffset.UtcNow;
+        public DateTimeOffset LastTouchedAt = lastTouchedAt;
     }
 
-    public PendingInboundUpdateBuffer(ILogger logger, CharacterSyncAlgebra syncAlgebra)
+    public PendingInboundUpdateBuffer(ILogger logger, CharacterSyncAlgebra syncAlgebra, TimeProvider? time = null)
     {
         _logger = logger;
         _syncAlgebra = syncAlgebra;
         _reducer = new InboundDesiredStateReducer(syncAlgebra);
+        _time = time ?? TimeProvider.System;
     }
 
     public void Buffer(PairReceivedUpdate update)
@@ -40,15 +42,15 @@ internal sealed class PendingInboundUpdateBuffer
 
         lock (_lock)
         {
-            var now = DateTimeOffset.UtcNow;
+            var now = _time.GetUtcNow();
             if (now >= _nextPruneAt)
             {
-                PruneExpiredLocked(now, DefaultTtl);
+                PruneExpiredLocked(now);
             }
 
-            if (!_entries.TryGetValue(update.User.UID, out var entry))
+            if (!_entries.TryGetValue(update.User.UID, out var entry) || entry.LastTouchedAt < now - DefaultTtl)
             {
-                entry = new Entry(update.User, _reducer.Clear());
+                entry = new Entry(update.User, _reducer.Clear(), now);
                 _entries[update.User.UID] = entry;
             }
 
@@ -76,7 +78,7 @@ internal sealed class PendingInboundUpdateBuffer
 
         lock (_lock)
         {
-            if (!_entries.Remove(uid, out var entry))
+            if (!_entries.Remove(uid, out var entry) || entry.LastTouchedAt < _time.GetUtcNow() - DefaultTtl)
             {
                 return false;
             }
@@ -107,15 +109,15 @@ internal sealed class PendingInboundUpdateBuffer
         }
     }
 
-    private void PruneExpiredLocked(DateTimeOffset now, TimeSpan ttl)
+    private void PruneExpiredLocked(DateTimeOffset now)
     {
-        _nextPruneAt = now + (ttl < PruneCheckInterval ? ttl : PruneCheckInterval);
+        _nextPruneAt = now + PruneCheckInterval;
         if (_entries.Count == 0)
         {
             return;
         }
 
-        var cutoff = now - ttl;
+        var cutoff = now - DefaultTtl;
         List<string>? expiredUids = null;
         foreach (var (uid, entry) in _entries)
         {

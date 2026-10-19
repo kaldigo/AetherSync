@@ -78,7 +78,8 @@ namespace LightlessSync.PlayerData.Pairs
 
             var authority = state.Authority.Overlay(patch);
             return state.Authority.SemanticallyEquals(authority)
-                ? new InboundDesiredTransition(state, InboundDesiredMutationDisposition.NoChange)
+                ? new InboundDesiredTransition(state with { PendingBeforeBaseline = pending },
+                    InboundDesiredMutationDisposition.NoChange)
                 : new InboundDesiredTransition(
                     state with
                     {

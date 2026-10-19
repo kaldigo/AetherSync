@@ -3,16 +3,14 @@ using System.Collections.Concurrent;
 
 namespace LightlessSync.WebAPI.Files;
 
-internal sealed record InFlightDownload(TaskCompletionSource<DownloadExecutionResult> Completion);
-
 public readonly record struct DownloadClaim(bool IsOwner, Task<DownloadExecutionResult> Completion)
 {
-    internal InFlightDownload? Operation { get; init; }
+    internal TaskCompletionSource<DownloadExecutionResult>? Operation { get; init; }
 }
 
 public sealed class FileDownloadDeduplicator
 {
-    private readonly ConcurrentDictionary<string, InFlightDownload> _inFlight =
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<DownloadExecutionResult>> _inFlight =
         new(StringComparer.OrdinalIgnoreCase);
 
     public DownloadClaim Claim(string hash)
@@ -22,10 +20,11 @@ public sealed class FileDownloadDeduplicator
             return new DownloadClaim(false, Task.FromResult(DownloadExecutionResult.Completed));
         }
 
-        var completion = new TaskCompletionSource<DownloadExecutionResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var created = new InFlightDownload(completion);
-        var operation = _inFlight.GetOrAdd(hash, created);
-        return new DownloadClaim(ReferenceEquals(operation, created), operation.Completion.Task)
+        TaskCompletionSource<DownloadExecutionResult>? created = null;
+        var operation = _inFlight.GetOrAdd(hash,
+            static (_, state) => state[0] = new(TaskCreationOptions.RunContinuationsAsynchronously),
+            new Span<TaskCompletionSource<DownloadExecutionResult>?>(ref created));
+        return new DownloadClaim(ReferenceEquals(operation, created), operation.Task)
         {
             Operation = operation
         };
@@ -38,9 +37,9 @@ public sealed class FileDownloadDeduplicator
             return;
         }
 
-        if (_inFlight.TryRemove(new KeyValuePair<string, InFlightDownload>(hash, operation)))
+        if (_inFlight.TryRemove(new KeyValuePair<string, TaskCompletionSource<DownloadExecutionResult>>(hash, operation)))
         {
-            operation.Completion.TrySetResult(result);
+            operation.TrySetResult(result);
         }
     }
 
