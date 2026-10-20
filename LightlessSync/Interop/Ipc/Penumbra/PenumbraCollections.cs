@@ -9,6 +9,8 @@ using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
 using Penumbra.Api.Enums;
 using Penumbra.Api.IpcSubscribers;
+using Penumbra.String.Classes;
+using System.Text;
 
 namespace LightlessSync.Interop.Ipc.Penumbra;
 
@@ -71,6 +73,8 @@ public sealed class PenumbraCollections(
     DalamudUtilService dalamudUtil,
     LightlessMediator mediator) : PenumbraBase(logger, dalamudUtil, mediator)
 {
+    private static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
+    private const int MaxLocalPathCharacters = Utf8GamePath.MaxGamePathLength - 5;
     internal PenumbraCollectionChanges Changes { get; } = new();
 
     private static readonly TimeSpan TemporaryModApplyWarningThreshold = TimeSpan.FromMilliseconds(16);
@@ -266,6 +270,17 @@ public sealed class PenumbraCollections(
         Guid applicationId,
         Guid collectionId, Dictionary<string, string> modPaths, string manipulationData)
     {
+        foreach (KeyValuePair<string, string> mapping in modPaths)
+        {
+            ReadOnlySpan<char> path = mapping.Value.AsSpan().Trim();
+            if (!Path.IsPathRooted(path) || IsSupportedLocalResourcePath(path))
+                continue;
+
+            logger.LogWarning("[{ApplicationId}] Rejected unsupported local resource path ({PathLength} characters).",
+                applicationId, path.Length);
+            return PenumbraApiEc.InvalidGamePath;
+        }
+
         var stopwatch = OperationTimingProfile.StartStopwatch();
         var result = _addTemporaryMod.Invoke("LightlessChara", collectionId, modPaths, manipulationData, 0);
 
@@ -279,6 +294,21 @@ public sealed class PenumbraCollections(
             collectionId,
             stopwatch.Elapsed.TotalMilliseconds, modPaths.Count, result);
         return result;
+    }
+
+    internal static bool IsSupportedLocalResourcePath(ReadOnlySpan<char> path)
+    {
+        if (path.IsEmpty || path.Length > MaxLocalPathCharacters || path.Contains('\0'))
+            return false;
+
+        try
+        {
+            return StrictUtf8.GetByteCount(path) <= Utf8GamePath.MaxGamePathLength;
+        }
+        catch (EncoderFallbackException)
+        {
+            return false;
+        }
     }
 
 }

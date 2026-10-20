@@ -47,7 +47,7 @@ public sealed class LightFinderSyncshellRowRenderer
     public string GetProfileTooltip(LightFinderNearbySyncshell entry)
         => $"Broadcast by {entry.BroadcasterName}"
             + UiSharedService.TooltipSeparator
-            + "Click to open the Syncshell profile.";
+            + "Click or middle click to open the Syncshell profile.";
 
     public void ProcessJoinRequest()
     {

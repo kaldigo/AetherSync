@@ -69,6 +69,7 @@ public class LightlessConfig : ILightlessConfiguration
     public bool QuickProfileOnRight { get; set; } = false;
     public bool ProfilesAllowNsfw { get; set; } = false;
     public bool ShowQuickProfilesOnHover { get; set; } = true;
+    public bool SingleProfileWindow { get; set; } = true;
     public bool ShowSyncshellUsersInVisible { get; set; } = true;
     public bool ShowCharacterNameInsteadOfNotesForVisible { get; set; } = false;
     public bool ShowOfflineUsersSeparately { get; set; } = true;

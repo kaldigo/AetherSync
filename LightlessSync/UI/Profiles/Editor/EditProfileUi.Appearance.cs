@@ -60,59 +60,38 @@ public partial class EditProfileUi
         return _defaultProfileBackgroundColor;
     }
 
-    private void ApplyUserEditorColors(ProfileEditorColors? state)
+    private void DrawProfileColorControls(float scale)
     {
-        if (state is not { } colors)
-            return;
-
-        _profileBackgroundEnabled = colors.BackgroundEnabled;
-        _profileBackgroundColor = colors.BackgroundColor;
-        _profileAccentEnabled = colors.AccentEnabled;
-        _profileAccentColor = colors.AccentColor;
-    }
-
-    private void DrawProfileColorControlsCore(
-        string contextSuffix,
-        ref bool backgroundEnabled,
-        ref Vector4 backgroundColor,
-        ref bool accentEnabled,
-        ref Vector4 accentColor,
-        Action liveUpdateAction,
-        float scale)
-    {
-        bool hasLiveChanges = false;
+        ProfileSettingsDraft draft = Settings;
         var tableFlags = ImGuiTableFlags.RowBg
             | ImGuiTableFlags.BordersInnerH
             | ImGuiTableFlags.SizingStretchProp
             | ImGuiTableFlags.PadOuterX;
-        using (var table = ImRaii.Table($"##{contextSuffix}ProfileColors", 2, tableFlags))
+        using (var table = ImRaii.Table("##ProfileColors", 2, tableFlags))
         {
             if (table)
             {
                 ImGui.TableSetupColumn("##colorPurpose", ImGuiTableColumnFlags.WidthStretch);
                 ImGui.TableSetupColumn("##colorControl", ImGuiTableColumnFlags.WidthFixed, 128f * scale);
 
-                hasLiveChanges |= DrawProfileColorRow(
+                DrawProfileColorRow(
                     "Background",
                     "Color of the background of the profile.",
-                    $"{contextSuffix}Background",
-                    ref backgroundEnabled,
-                    ref backgroundColor,
+                    "profileBackground",
+                    ref draft.BackgroundEnabled,
+                    ref draft.BackgroundColor,
                     GetDefaultProfileBackgroundColor(),
                     previewAccent: false);
-                hasLiveChanges |= DrawProfileColorRow(
+                DrawProfileColorRow(
                     "Accent",
                     "Color of badges, separators, and profile borders.",
-                    $"{contextSuffix}Accent",
-                    ref accentEnabled,
-                    ref accentColor,
+                    "profileAccent",
+                    ref draft.AccentEnabled,
+                    ref draft.AccentColor,
                     DefaultProfileAccentColor,
                     previewAccent: true);
             }
         }
-
-        if (hasLiveChanges)
-            liveUpdateAction();
     }
 
     private static bool DrawProfileColorRow(
@@ -197,11 +176,11 @@ public partial class EditProfileUi
 
         ImGui.TextColored(UIColors.Get("LightlessBlue"), "Selected tags");
         ImGui.SameLine();
-        ImGui.TextDisabled($"{_tagEditorSelection.Count}/{_maxProfileTags}");
+        ImGui.TextDisabled($"{Settings.Tags.Count}/{_maxProfileTags}");
 
         DrawSelectedTags(contextPrefix, tagLibrary, tagContext, scale);
 
-        bool limitReached = _tagEditorSelection.Count >= _maxProfileTags;
+        bool limitReached = Settings.Tags.Count >= _maxProfileTags;
         if (limitReached)
             UiSharedService.ColorTextWrapped($"Maximum of {_maxProfileTags} tags reached.", UIColors.Get("DimRed"));
 
@@ -230,7 +209,7 @@ public partial class EditProfileUi
             if (!seenDefinitions.Add(definition))
                 continue;
 
-            if (_tagEditorSelection.Contains(kvp.Key))
+            if (Settings.Tags.Contains(kvp.Key))
                 continue;
 
             if (hasFilter && !TagMatchesFilter(definition, kvp.Key, trimmedFilter))
@@ -299,12 +278,11 @@ public partial class EditProfileUi
 
             if (tagToAdd.HasValue)
             {
-                _tagEditorSelection.Add(tagToAdd.Value);
+                Settings.Tags.Add(tagToAdd.Value);
                 if (_availableTagPage > 0 && (totalAvailable - 1) <= start)
                     _availableTagPage = Math.Max(0, _availableTagPage - 1);
             }
         }
-
     }
 
     private void DrawSelectedTags(
@@ -313,7 +291,7 @@ public partial class EditProfileUi
         in ProfileTagRenderContext tagContext,
         float scale)
     {
-        if (_tagEditorSelection.Count == 0)
+        if (Settings.Tags.Count == 0)
         {
             ImGui.TextDisabled("No tags selected.");
             return;
@@ -334,9 +312,9 @@ public partial class EditProfileUi
             ImGui.TableSetupColumn("##tagPreview", ImGuiTableColumnFlags.WidthStretch);
             ImGui.TableSetupColumn("##tagActions", ImGuiTableColumnFlags.WidthFixed, 96f * scale);
 
-            for (int index = 0; index < _tagEditorSelection.Count; index++)
+            for (int index = 0; index < Settings.Tags.Count; index++)
             {
-                int tagId = _tagEditorSelection[index];
+                int tagId = Settings.Tags[index];
                 if (!tagLibrary.TryGetValue(tagId, out ProfileTagDefinition definition) || !definition.HasContent)
                     continue;
 
@@ -369,7 +347,7 @@ public partial class EditProfileUi
                     }
 
                     ImGui.SameLine();
-                    using (ImRaii.Disabled(index == _tagEditorSelection.Count - 1))
+                    using (ImRaii.Disabled(index == Settings.Tags.Count - 1))
                     {
                         if (_uiSharedService.IconButton(FontAwesomeIcon.ArrowDown, actionHeight))
                         {
@@ -393,12 +371,12 @@ public partial class EditProfileUi
         if (moveIndex is { } source)
         {
             int destination = source + moveOffset;
-            (_tagEditorSelection[source], _tagEditorSelection[destination]) =
-                (_tagEditorSelection[destination], _tagEditorSelection[source]);
+            (Settings.Tags[source], Settings.Tags[destination]) =
+                (Settings.Tags[destination], Settings.Tags[source]);
         }
         else if (removeIndex is { } index)
         {
-            _tagEditorSelection.RemoveAt(index);
+            Settings.Tags.RemoveAt(index);
         }
     }
 
@@ -436,16 +414,12 @@ public partial class EditProfileUi
 
     private void DrawProfileVisibilityControls()
     {
-        if (!_isNsfwInitialized)
-            ImGui.BeginDisabled();
+        using var disabled = ImRaii.Disabled(!Settings.IsInitialized);
 
-        bool changed = DrawCheckboxRow("Mark profile as NSFW", _isNsfw, out var newValue, "Enable when your profile could be considered NSFW.");
+        bool changed = DrawCheckboxRow("Mark profile as NSFW", Settings.IsNsfw, out var newValue, "Enable when your profile could be considered NSFW.");
 
         if (changed)
-            _isNsfw = newValue;
-
-        if (!_isNsfwInitialized)
-            ImGui.EndDisabled();
+            Settings.IsNsfw = newValue;
     }
 
     private static bool DrawCenteredTagCell(
@@ -495,21 +469,4 @@ public partial class EditProfileUi
         return displayName.Contains(filter, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool TagsEqual(IReadOnlyList<int>? current, IReadOnlyList<int>? reference)
-    {
-        if (ReferenceEquals(current, reference))
-            return true;
-        if (current is null || reference is null)
-            return false;
-        if (current.Count != reference.Count)
-            return false;
-
-        for (int i = 0; i < current.Count; i++)
-        {
-            if (current[i] != reference[i])
-                return false;
-        }
-
-        return true;
-    }
 }

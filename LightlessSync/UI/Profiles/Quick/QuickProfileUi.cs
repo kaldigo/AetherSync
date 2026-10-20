@@ -68,7 +68,12 @@ namespace LightlessSync.UI
                 _session.HideHovered(message.Uid, Environment.TickCount64)));
             Mediator.Subscribe<QuickProfileOpenMessage>(this, message => RunOnFramework(() =>
             {
-                _session.ShowPinned(new QuickProfileTarget(message.User, message.Pair, message.LightfinderCid));
+                _session.ShowPinned(new QuickProfileTarget(message.User, message.Pair, message.LightfinderCid)
+                {
+                    PlayerName = message.LightfinderCid is { } hashedCid
+                        ? _dalamudUtilService.FindPlayerByNameHash(hashedCid).Name
+                        : message.Pair?.PlayerName,
+                });
                 IsOpen = true;
                 BringToFront();
             }));
@@ -158,11 +163,17 @@ namespace LightlessSync.UI
         private void RunOnFramework(Action action)
             => _ = _dalamudUtilService.RunOnFrameworkThread(action);
 
-        private void CloseQuickProfile()
+        internal void CloseQuickProfile()
         {
             _session.Clear();
             _descriptionScroll.Reset();
             IsOpen = false;
+        }
+
+        internal void ClosePinnedProfile()
+        {
+            if (_session.IsPinned)
+                CloseQuickProfile();
         }
 
         private enum QuickProfileAction

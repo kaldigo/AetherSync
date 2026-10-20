@@ -6,7 +6,6 @@ using LightlessSync.API.Dto.Profile;
 using LightlessSync.Services.Images;
 using LightlessSync.Services.Profiles;
 using LightlessSync.UI.Components.Selection;
-using LightlessSync.WebAPI;
 using Microsoft.Extensions.Logging;
 using System.Numerics;
 
@@ -40,14 +39,8 @@ public partial class EditProfileUi
     private float _frameZoom = FrameMinimumZoom;
     private bool _resetFrameCanvasScroll;
 
-    private IEnumerable<ProfileFrameDraft> FrameDrafts
-    {
-        get
-        {
-            yield return _portraitFrameDraft;
-            yield return _quickProfileFrameDraft;
-        }
-    }
+    private ProfileFrameDraft[]? _frameDrafts;
+    private ProfileFrameDraft[] FrameDrafts => _frameDrafts ??= [_portraitFrameDraft, _quickProfileFrameDraft];
 
     private void DrawProfileFrameControls(LightlessUserProfileData profile, ProfileFrameKind kind)
     {
@@ -543,7 +536,8 @@ public partial class EditProfileUi
 
     private void EnsureFrameLoaded(ProfileFrameDraft draft)
     {
-        if (draft.IsLoaded || draft.LoadCancellation is not null || !IsCurrentUserEditor(_profileOpenVersion))
+        if (draft.IsLoaded || draft.LoadCancellation is not null
+            || _editorSession is not { Group: null } session || !IsCurrentEditor(session))
             return;
 
         if (_profileMediaClient.UnavailableReason is not null)
@@ -554,12 +548,12 @@ public partial class EditProfileUi
         if (!string.IsNullOrEmpty(draft.Error))
             return;
 
-        CancellationTokenSource loadCts = new();
+        CancellationTokenSource loadCts = CancellationTokenSource.CreateLinkedTokenSource(session.Token);
         draft.LoadCancellation = loadCts;
-        _ = LoadFrameAsync(draft, _profileOpenVersion, loadCts);
+        _ = LoadFrameAsync(draft, session, loadCts);
     }
 
-    private async Task LoadFrameAsync(ProfileFrameDraft draft, int openVersion, CancellationTokenSource loadCts)
+    private async Task LoadFrameAsync(ProfileFrameDraft draft, ProfileEditorSession session, CancellationTokenSource loadCts)
     {
         try
         {
@@ -568,7 +562,7 @@ public partial class EditProfileUi
                 .ConfigureAwait(false);
             await _dalamudUtilService.RunOnFrameworkThread(() =>
             {
-                if (ReferenceEquals(draft.LoadCancellation, loadCts) && IsCurrentUserEditor(openVersion))
+                if (ReferenceEquals(draft.LoadCancellation, loadCts) && IsCurrentEditor(session))
                     draft.Load(frame);
             }).ConfigureAwait(false);
         }
@@ -580,7 +574,7 @@ public partial class EditProfileUi
             _logger.LogWarning(ex, "Failed to load the {FrameKind} profile frame", draft.Kind);
             await _dalamudUtilService.RunOnFrameworkThread(() =>
             {
-                if (ReferenceEquals(draft.LoadCancellation, loadCts) && IsCurrentUserEditor(openVersion))
+                if (ReferenceEquals(draft.LoadCancellation, loadCts) && IsCurrentEditor(session))
                     draft.Error = "Could not load your profile frame. Please try again.";
             }).ConfigureAwait(false);
         }
@@ -632,32 +626,6 @@ public partial class EditProfileUi
         _frameRedo.Clear();
         _activeFrameDraft = null;
         _frameEditorModal.Close();
-    }
-
-    private async Task<bool> SubmitProfileFrameAsync(ProfileFrameKind kind, ProfileFrameDto? frame)
-    {
-        await _profileUpdateLock.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            await _profileMediaClient.SaveFrameAsync(kind, frame, CancellationToken.None).ConfigureAwait(false);
-            return true;
-        }
-        catch (ProfileMediaRequestException ex)
-        {
-            _logger.LogWarning(ex, "Server rejected the {FrameKind} profile frame update", kind);
-            await ShowProfileUpdateErrorAsync(ex.Message).ConfigureAwait(false);
-            return false;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to update the {FrameKind} profile frame", kind);
-            await ShowProfileUpdateErrorAsync("Could not update your profile frame. Please try again.").ConfigureAwait(false);
-            return false;
-        }
-        finally
-        {
-            _profileUpdateLock.Release();
-        }
     }
 
     private void CommitProfileFrameDraft(ProfileFrameDraft draft, ProfileFrameDto? saved)

@@ -172,7 +172,7 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             return;
         }
 
-        ImGui.SetNextWindowPos(viewportOrigin + new Vector2(50f, 70f) * scale, ImGuiCond.FirstUseEver);
+        ImGui.SetNextWindowPos(ImGui.GetMainViewport().GetCenter(), ImGuiCond.Appearing, new Vector2(0.5f));
     }
 
     private static Vector4 ResolveThemeColor(string colorName, Vector4 fallback)

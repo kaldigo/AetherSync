@@ -122,6 +122,7 @@ public sealed partial class FileCacheManager :
 
     public event Action<string>? HashRemoved;
     public event Action<string>? CachePathAddedOrUpdated;
+    internal event Action<string>? CachePathUsed;
     public event Action<string>? CachePathRemoved;
     internal event Action<string>? FileCachePathInvalidated;
     public event Action? CacheInventoryReset;
@@ -288,6 +289,7 @@ public sealed partial class FileCacheManager :
             while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
             {
                 await TryCheckpointAsync(cancellationToken, force: false).ConfigureAwait(false);
+                CheckpointCacheUsage(cancellationToken, force: false);
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -318,6 +320,18 @@ public sealed partial class FileCacheManager :
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failed notifying cache path add/update for {path}", path);
+        }
+    }
+
+    private void NotifyCachePathUsed(string path)
+    {
+        try
+        {
+            CachePathUsed?.Invoke(path);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed notifying cache path use for {path}", path);
         }
     }
 
@@ -1360,10 +1374,22 @@ public sealed partial class FileCacheManager :
 
     internal bool TouchManagedCachePath(string? path)
     {
-        if (string.IsNullOrWhiteSpace(path) || !CanMutateCacheFilePath(path))
+        if (string.IsNullOrWhiteSpace(path))
         {
             return false;
         }
+
+        string root;
+        lock (_usageRootLock)
+        {
+            if (_usageClosing)
+                return false;
+            if (CacheInventory.TryRecordKnownUse(path, DateTime.UtcNow))
+                return true;
+            root = _inventoryConfiguredRoot!;
+        }
+        if (!CanMutateCacheFilePath(path))
+            return false;
 
         try
         {
@@ -1372,8 +1398,15 @@ public sealed partial class FileCacheManager :
                 return false;
             }
 
-            File.SetLastAccessTimeUtc(path, DateTime.UtcNow);
-            ReportCachePathAddedOrUpdated(path);
+            path = Path.GetFullPath(path);
+            var usedAtUtc = DateTime.UtcNow;
+            lock (_usageRootLock)
+            {
+                if (_usageClosing || !string.Equals(root, _configService.Current.CacheFolder, StringComparison.Ordinal))
+                    return false;
+                CacheInventory.RecordUse(path, usedAtUtc);
+            }
+            NotifyCachePathUsed(path);
             return true;
         }
         catch (Exception ex) when (ex is IOException
@@ -1381,7 +1414,7 @@ public sealed partial class FileCacheManager :
             or ArgumentException
             or NotSupportedException)
         {
-            _logger.LogDebug(ex, "Could not update cache access time for {Path}", path);
+            _logger.LogDebug(ex, "Could not record cache use for {Path}", path);
             return false;
         }
     }
@@ -4644,6 +4677,7 @@ public sealed partial class FileCacheManager :
                 return Task.CompletedTask;
             },
             () => IsInitialized ? TryCheckpointAsync(cancellationToken, force: true) : Task.CompletedTask,
+            () => CloseCacheUsageAsync(cancellationToken),
             () =>
             {
                 try

@@ -39,6 +39,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private readonly GameObjectHandlerFactory _gameObjectHandlerFactory;
     private readonly IpcManager _ipcManager;
     private readonly FileDownloadManager _downloadManager;
+    private readonly FileCacheManager _fileCacheManager;
     private readonly BlacklistService _blacklist;
     private readonly SoundActivityMonitor _soundActivityMonitor;
     private readonly LightlessConfigService _lightlessConfigService;
@@ -283,6 +284,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         _gameObjectHandlerFactory = gameObjectHandlerFactory;
         _ipcManager = ipcManager;
         _downloadManager = transferManager;
+        _fileCacheManager = fileDbManager;
         _pluginWarningNotificationManager = pluginWarningNotificationManager;
         _dalamudUtil = dalamudUtil;
         _framework = framework;

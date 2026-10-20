@@ -132,7 +132,7 @@ internal static class FileCacheBinaryCodec
         return ReadHash(reader, endPosition, reader.ReadByte());
     }
 
-    public static void WriteUtf8(BinaryWriter writer, string value)
+    public static void WriteUtf8(BinaryWriter writer, ReadOnlySpan<char> value)
     {
         var byteCount = Utf8.GetByteCount(value);
         if (byteCount > MaxPathBytes)
@@ -144,7 +144,7 @@ internal static class FileCacheBinaryCodec
         WriteUtf8Payload(writer, value, byteCount);
     }
 
-    private static void WriteUtf8Payload(BinaryWriter writer, string value, int byteCount)
+    private static void WriteUtf8Payload(BinaryWriter writer, ReadOnlySpan<char> value, int byteCount)
     {
         if (byteCount <= StackBufferSize)
         {

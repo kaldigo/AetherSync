@@ -205,7 +205,7 @@ public class IdDisplayHandler
 
             frameHeightForStats = ImGui.GetFrameHeight();
 
-            var hoveredName = allowInput && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenOverlapped);
+            var hoveredName = allowInput && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
 
             if (hoveredName)
             {
@@ -219,12 +219,10 @@ public class IdDisplayHandler
                 HideQuickProfile(hoverChange.HideUid);
                 if (hoverChange.Show)
                     _mediator.Publish(new ShowQuickProfileOnHoverMessage(pair));
-
-                if (_uiSharedService.LightlessTooltipReady(PairNameTooltipId, hoveredName, 0.03f))
-                {
-                    TooltipRenderer.Draw(BuildPairNameTooltip(pair.UserData.AliasOrUID), maximumWidth: 520f);
-                }
             }
+
+            if (_uiSharedService.LightlessTooltipReady(PairNameTooltipId, hoveredName, 0.03f))
+                TooltipRenderer.Draw(BuildPairNameTooltip(pair.UserData.AliasOrUID), maximumWidth: 520f);
 
             if (allowInput && ImGui.IsItemClicked(ImGuiMouseButton.Left))
             {
@@ -281,7 +279,7 @@ public class IdDisplayHandler
 
                     if (wasTruncated)
                     {
-                        var hoveredPerf = allowInput && ImGui.IsMouseHoveringRect(textPos, textPos + textSize);
+                        var hoveredPerf = allowInput && ImGui.IsWindowHovered() && ImGui.IsMouseHoveringRect(textPos, textPos + textSize);
                         ToolTip(PairPerformanceTooltipId, hoveredPerf, compactPerformanceText, delay: 0.05f);
                     }
                 }

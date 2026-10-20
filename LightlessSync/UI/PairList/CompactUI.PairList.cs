@@ -596,7 +596,7 @@ public partial class CompactUi
 
             case CompactLightfinderRow lightfinder:
                 DrawCompactLightfinderRow(lightfinder, frame, ref suppressRowClick);
-                if (EndCompactPairListRow(frame, suppressRowClick))
+                if (EndCompactPairListRow(frame, suppressRowClick) || UiFlatRow.IsMiddleClicked(frame, suppressRowClick))
                 {
                     _ = _lightFinderPlayerService.OpenProfileAsync(lightfinder.Entry);
                 }
@@ -604,7 +604,7 @@ public partial class CompactUi
 
             case CompactLightfinderSyncshellRow syncshell:
                 DrawCompactLightfinderSyncshellRow(syncshell, frame, ref suppressRowClick);
-                if (EndCompactPairListRow(frame, suppressRowClick))
+                if (EndCompactPairListRow(frame, suppressRowClick) || UiFlatRow.IsMiddleClicked(frame, suppressRowClick))
                 {
                     _lightFinderSyncshellRowRenderer.OpenProfile(syncshell.Entry);
                 }
@@ -1164,7 +1164,7 @@ public partial class CompactUi
             "compact_lightfinder_profile",
             frame,
             suppressRowClick,
-            "Click to open the player's profile.");
+            "Click or middle click to open the player's profile.");
     }
 
     private void DrawCompactLightfinderSyncshellRow(
@@ -1203,7 +1203,7 @@ public partial class CompactUi
         else if (entry.IsVisible)
         {
             _uiSharedService.IconText(FontAwesomeIcon.Eye, _compactPairListDrawState.Visible);
-            if (IsCompactPairListItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenOverlapped | ImGuiHoveredFlags.AllowWhenDisabled))
+            if (IsCompactPairListItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenDisabled))
             {
                 Mediator.Publish(new PairFocusCharacterMessage(pair));
             }

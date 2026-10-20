@@ -11,33 +11,32 @@ namespace LightlessSync.UI;
 
 public partial class EditProfileUi
 {
-    private void OpenDescriptionEditor(bool isGroup)
+    private void OpenDescriptionEditor()
     {
-        _descriptionEditorIsGroup = isGroup;
         _descriptionEditorOpen = true;
-        _descriptionCursorPos = Math.Clamp(_descriptionSelectionEnd, 0, _descriptionText.Length);
+        _descriptionCursorPos = Math.Clamp(_descriptionSelectionEnd, 0, Settings.Description.Length);
         _pendingDescriptionCursorPos = _descriptionCursorPos;
         _focusDescriptionInputNextFrame = true;
     }
 
-    private void DrawDescriptionEditorLauncher(bool isGroup)
+    private void DrawDescriptionEditorLauncher()
     {
         if (_uiSharedService.IconTextButton(FontAwesomeIcon.Edit, "Edit description"))
-            OpenDescriptionEditor(isGroup);
+            OpenDescriptionEditor();
         UiSharedService.AttachToolTip("Open a resizable editor window with macro tools and live preview.");
     }
 
-    private void DrawDescriptionEditorWindow(
-        bool isGroup,
-        string windowTitle,
-        string inputId,
-        string previewId,
-        bool useGameFont,
-        string previewPlaceholder,
-        float scale)
+    private void DrawDescriptionEditorWindow(float scale)
     {
-        if (!_descriptionEditorOpen || _descriptionEditorIsGroup != isGroup)
+        if (!_descriptionEditorOpen)
             return;
+        bool isGroup = _mode == ProfileEditorMode.Group;
+        string windowTitle = isGroup ? "Syncshell Description Editor###LightlessSyncDescriptionEditor"
+            : "Profile Description Editor###LightlessSyncDescriptionEditor";
+        const string inputId = "##DescriptionEditorInput";
+        const string previewId = "##DescriptionEditorPreview";
+        const string previewPlaceholder = "-- Description preview --";
+        bool useGameFont = !isGroup;
 
         ImGui.SetNextWindowSize(new Vector2(700f, 640f) * scale, ImGuiCond.FirstUseEver);
         if (!ImGui.Begin(windowTitle, ref _descriptionEditorOpen, ImGuiWindowFlags.NoCollapse))
@@ -46,7 +45,7 @@ public partial class EditProfileUi
             return;
         }
 
-        DrawDescriptionHeader($"Description {_descriptionText.Length}/{MaxDescriptionLength}", disabled: false);
+        DrawDescriptionHeader($"Description {Settings.Description.Length}/{MaxDescriptionLength}", disabled: false);
         DrawDescriptionMacroToolbar(scale);
 
         var style = ImGui.GetStyle();
@@ -75,7 +74,7 @@ public partial class EditProfileUi
 
         DrawDescriptionInput(
             inputId,
-            ref _descriptionText,
+            ref Settings.Description,
             MaxDescriptionLength,
             new Vector2(-1f, inputHeight),
             useGameFont: useGameFont,
@@ -85,10 +84,9 @@ public partial class EditProfileUi
         ImGui.TextColored(UIColors.Get("LightlessBlue"), "Preview");
         DrawDescriptionPreviewCore(
             previewId,
-            _descriptionText,
+            Settings.Description,
             previewPlaceholder,
             previewHeight,
-            scale,
             useGameFont: true);
 
         ImGui.Dummy(new Vector2(0f, 4f * scale));
@@ -543,7 +541,7 @@ public partial class EditProfileUi
         if (string.IsNullOrEmpty(insert))
             return false;
 
-        var text = _descriptionText ?? string.Empty;
+        var text = Settings.Description ?? string.Empty;
         int cursor = Math.Clamp(_descriptionCursorPos, 0, text.Length);
         int start;
         int end;
@@ -592,7 +590,7 @@ public partial class EditProfileUi
             cursorPos = start + insert.Length;
         }
 
-        _descriptionText = updated;
+        Settings.Description = updated;
         _pendingDescriptionCursorPos = cursorPos;
         _descriptionSelectionStart = cursorPos;
         _descriptionSelectionEnd = cursorPos;
@@ -606,7 +604,7 @@ public partial class EditProfileUi
         if (string.IsNullOrWhiteSpace(url))
             return false;
 
-        var text = _descriptionText ?? string.Empty;
+        var text = Settings.Description ?? string.Empty;
         int cursor = Math.Clamp(_descriptionCursorPos, 0, text.Length);
         int start = Math.Clamp(Math.Min(_descriptionSelectionStart, _descriptionSelectionEnd), 0, text.Length);
         int end = Math.Clamp(Math.Max(_descriptionSelectionStart, _descriptionSelectionEnd), 0, text.Length);
@@ -641,7 +639,7 @@ public partial class EditProfileUi
             cursorPos = cursor + open.Length + visibleText.Length + close.Length;
         }
 
-        _descriptionText = updated;
+        Settings.Description = updated;
         _pendingDescriptionCursorPos = cursorPos;
         _descriptionSelectionStart = cursorPos;
         _descriptionSelectionEnd = cursorPos;

@@ -2,6 +2,8 @@ using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.SignalR;
 using SixLabors.ImageSharp;
+using SixLabors.ImageSharp.Formats;
+using SixLabors.ImageSharp.PixelFormats;
 using System.Buffers;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
@@ -193,6 +195,27 @@ internal sealed class ImageAssetLoader(
             throw new InvalidDataException($"Image dimensions {info.Width}x{info.Height} exceed {limits.MaxWidth}x{limits.MaxHeight}");
 
         return (info.Width, info.Height);
+    }
+
+    internal static bool HasVisiblePixels(ReadOnlySpan<byte> bytes)
+    {
+        using Image<Rgba32> image = Image.Load<Rgba32>(new DecoderOptions { MaxFrames = 1 }, bytes);
+        bool visible = false;
+        image.ProcessPixelRows(accessor =>
+        {
+            for (int y = 0; y < accessor.Height; y++)
+            {
+                foreach (Rgba32 pixel in accessor.GetRowSpan(y))
+                {
+                    if (pixel.A == 0)
+                        continue;
+
+                    visible = true;
+                    return;
+                }
+            }
+        });
+        return visible;
     }
 
     internal static string Hash(string value)

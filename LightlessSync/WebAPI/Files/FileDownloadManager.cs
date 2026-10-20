@@ -4459,10 +4459,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         using var profile = LightlessProfiler.Measure(ProfileZone.DownloadFileMetadata);
         try
         {
-            FileInfo file = new(path);
-            file.CreationTime = GetRandomDayInThePast();
-            file.LastAccessTimeUtc = GetNextCacheAccessTimeUtc();
-            file.LastWriteTime = GetRandomDayInThePast();
+            FileTimestamps.Set(path, GetRandomDayInThePast(), GetNextCacheAccessTimeUtc(), GetRandomDayInThePast());
         }
         catch (Exception ex) when (ex is IOException
             or UnauthorizedAccessException

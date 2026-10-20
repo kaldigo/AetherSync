@@ -5,7 +5,7 @@ using System.Runtime.InteropServices;
 
 namespace LightlessSync.Utils;
 
-public static class CachePathUtils
+public static partial class CachePathUtils
 {
     internal static string ResolveDirectory(string path, IPlatformPaths paths, IUnixCommandRunner commands)
     {
@@ -202,30 +202,23 @@ public static class CachePathUtils
         foreach (var segment in segments)
         {
             current = Path.Combine(current, segment);
-            if (!File.Exists(current) && !Directory.Exists(current))
+            uint attributes = GetFileAttributesW(WindowsFilePath.EnsureExtendedPrefix(current));
+            if (attributes == uint.MaxValue)
             {
-                break;
+                if (Marshal.GetLastPInvokeError() is 2 or 3)
+                {
+                    break;
+                }
+                return true;
             }
 
-            if (IsReparsePoint(current))
+            if ((attributes & (uint)FileAttributes.ReparsePoint) != 0)
             {
                 return true;
             }
         }
 
         return false;
-    }
-
-    private static bool IsReparsePoint(string path)
-    {
-        try
-        {
-            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
-        }
-        catch
-        {
-            return true;
-        }
     }
 
     private static bool TryGetResolvedPath(string fullPath, out string resolvedPath)
@@ -338,6 +331,9 @@ public static class CachePathUtils
     private const uint FileShareDelete = 0x00000004;
     private const uint OpenExisting = 3;
     private const uint FileFlagBackupSemantics = 0x02000000;
+
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial uint GetFileAttributesW(string path);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafeFileHandle CreateFileW(

@@ -121,6 +121,26 @@ public sealed class ImageAssetService : IDisposable
         return entry.Source.Fallback.IsEmpty ? null : GetTexture(entry.Source.Fallback);
     }
 
+    public IDalamudTextureWrap? GetVisibleTexture(ImageAsset asset)
+    {
+        lock (_lock)
+        {
+            CacheEntry? entry = GetEntryLocked(asset);
+            if (entry is null)
+                return null;
+
+            entry.LastUse = ++_useSequence;
+            if (entry.Texture is null)
+            {
+                StartLoadLocked(entry);
+                return null;
+            }
+
+            Task<bool> visibility = entry.VisibilityTask ??= CheckVisibilityAsync(entry);
+            return visibility.IsCompletedSuccessfully && visibility.Result ? entry.Texture : null;
+        }
+    }
+
     /// <summary> returns cached encoded bytes and starts loading when needed </summary>
     public bool TryGetBytes(ImageAsset asset, out ReadOnlyMemory<byte> bytes)
     {
@@ -261,6 +281,20 @@ public sealed class ImageAssetService : IDisposable
         return entry.LoadTask = Task.Run(() => LoadEntryAsync(entry));
     }
 
+    private Task<bool> CheckVisibilityAsync(CacheEntry entry)
+        => Task.Run(() =>
+        {
+            try
+            {
+                return ImageAssetLoader.HasVisiblePixels(entry.Bytes!);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Failed checking image visibility for {AssetKey}", entry.Key);
+                return false;
+            }
+        });
+
     private async Task LoadEntryAsync(CacheEntry entry)
     {
         IDalamudTextureWrap? texture = null;
@@ -385,6 +419,7 @@ public sealed class ImageAssetService : IDisposable
         public ImageAssetSource Source { get; } = source;
         public byte[]? Bytes;
         public IDalamudTextureWrap? Texture;
+        public Task<bool>? VisibilityTask;
         public Task? LoadTask;
         public DateTime? FailedAt;
         public long LastUse;

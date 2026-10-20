@@ -669,6 +669,12 @@ internal sealed partial class PairHandler
 
             if (penumbraResult.AllowsCharacterCommit)
             {
+                var usedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string path in prepared.ModdedPaths.Values)
+                {
+                    if (usedPaths.Add(path))
+                        host._fileCacheManager.TouchManagedCachePath(path);
+                }
                 return true;
             }
 

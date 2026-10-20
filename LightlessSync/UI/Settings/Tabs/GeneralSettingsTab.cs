@@ -1655,6 +1655,14 @@ public sealed partial class GeneralSettingsTab
 
             DrawQuickProfilePlacementCard(ref quickProfileOnRight);
 
+            bool singleProfileWindow = _ctx.ConfigService.Current.SingleProfileWindow;
+            if (UiSharedService.ToggleSwitch("Keep only one profile open", ref singleProfileWindow))
+            {
+                _ctx.ConfigService.Current.SingleProfileWindow = singleProfileWindow;
+                _ctx.ConfigService.Save();
+            }
+            _ctx.UiShared.DrawHelpText("Applies to quick and full profiles for pairs, Lightfinder and syncshells. Hovering a pair does not close an open profile.");
+
             if (UiSharedService.ToggleSwitch("Show profiles marked as NSFW", ref showNsfwProfiles))
             {
                 _ctx.Mediator.Publish(new ClearProfileUserDataMessage());

@@ -52,6 +52,12 @@ internal static class UiFlatRow
     public static void End(UiFlatRowFrame frame)
         => ImGui.SetCursorScreenPos(frame.NextCursor);
 
+    public static bool IsMiddleClicked(UiFlatRowFrame frame, bool suppressRowClick)
+        => frame.Hovered
+            && !suppressRowClick
+            && !ImGui.IsAnyItemActive()
+            && ImGui.IsMouseClicked(ImGuiMouseButton.Middle);
+
     public static bool LastItemUsesInput(ImGuiHoveredFlags hoverFlags)
         => ImGui.IsItemActive() || ImGui.IsItemHovered(hoverFlags);
 
