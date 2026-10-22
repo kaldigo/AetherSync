@@ -62,8 +62,6 @@ public sealed partial class GeneralSettingsTab
 
     // Lightfinder state
     private string _lightfinderIconInput = string.Empty;
-    private bool _showLightfinderRendererWarning = false;
-    private LightfinderLabelRenderer _pendingLightfinderRenderer = LightfinderLabelRenderer.ImGuiOverlay;
     private bool _lightfinderIconInputInitialized = false;
     private int _lightfinderIconPresetIndex = -1;
     private static readonly (string Label, SeIconChar Icon)[] LightfinderIconPresets =
@@ -775,17 +773,9 @@ public sealed partial class GeneralSettingsTab
                     var selected = option == labelRenderer;
                     if (ImGui.Selectable(optionLabel, selected))
                     {
-                        if (option == LightfinderLabelRenderer.SignatureHook)
-                        {
-                            _pendingLightfinderRenderer = option;
-                            _showLightfinderRendererWarning = true;
-                        }
-                        else
-                        {
-                            _ctx.ConfigService.Current.LightfinderLabelRenderer = option;
-                            _ctx.ConfigService.Save();
-                            _ctx.NameplateService.RequestRedraw();
-                        }
+                        _ctx.ConfigService.Current.LightfinderLabelRenderer = option;
+                        _ctx.ConfigService.Save();
+                        _ctx.NameplateService.RequestRedraw();
                     }
 
                     if (selected)
@@ -799,37 +789,9 @@ public sealed partial class GeneralSettingsTab
         DrawSettingsCardInfoCallout(
             layout.ContentStartX,
             layout.ContentWidth,
-            "Choose how Lightfinder labels render: the default ImGui overlay or native nameplate nodes via signature hook.");
+            "Choose how Lightfinder labels render: native nameplates (default) or an ImGui overlay.");
 
         EndSettingsCard(title, accent, layout);
-
-        if (_showLightfinderRendererWarning)
-        {
-            ImGui.SetNextWindowSize(new Vector2(450f, 0f), ImGuiCond.Appearing);
-            ImGui.OpenPopup("Nameplate Warning");
-        }
-
-        if (ImGui.BeginPopupModal("Nameplate Warning", ref _showLightfinderRendererWarning, ImGuiWindowFlags.AlwaysAutoResize))
-        {
-            ImGui.TextColored(UIColors.Get("DimRed"), "USE AT YOUR RISK!");
-            ImGui.Spacing();
-            ImGui.TextWrapped("Writing on to the native Nameplates is known to be unstable and MAY cause crashes. DO NOT REPORT THOSE CRASHES TO DALAMUD. We will also not be supporting Nameplate crashes. You have been warned.");
-            ImGui.Spacing();
-            ImGui.TextWrapped("By accepting this warning, you understand that you are using this feature at risk of crashing.");
-            ImGui.Spacing();
-
-            var buttonWidth = ImGui.GetContentRegionAvail().X;
-            if (ImGui.Button("I Understand", new Vector2(buttonWidth, 0)))
-            {
-                _ctx.ConfigService.Current.LightfinderLabelRenderer = _pendingLightfinderRenderer;
-                _ctx.ConfigService.Save();
-                _ctx.NameplateService.RequestRedraw();
-                _showLightfinderRendererWarning = false;
-                ImGui.CloseCurrentPopup();
-            }
-
-            ImGui.EndPopup();
-        }
     }
 
     private void DrawLightfinderAlignment(bool autoAlign, ref int offsetX, ref int offsetY, ref float labelScale)

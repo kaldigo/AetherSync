@@ -182,7 +182,7 @@ public class LightlessConfig : ILightlessConfiguration
         get => Volatile.Read(ref _estateBroadcastRegistrations);
         set => Volatile.Write(ref _estateBroadcastRegistrations, value);
     }
-    public LightfinderLabelRenderer LightfinderLabelRenderer { get; set; } = LightfinderLabelRenderer.ImGuiOverlay;
+    public LightfinderLabelRenderer LightfinderLabelRenderer { get; set; } = LightfinderLabelRenderer.SignatureHook;
     public short LightfinderLabelOffsetX { get; set; } = 0;
     public short LightfinderLabelOffsetY { get; set; } = 0;
     public bool LightfinderLabelUseIcon { get; set; } = false;
