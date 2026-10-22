@@ -57,8 +57,8 @@ namespace LightlessSync.UI
             ShowCloseButton = false;
             RespectCloseHotkey = false;
             Flags = ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoResize | ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoScrollbar;
-            Mediator.Subscribe<SwitchToMainUiMessage>(this, _ => IsOpen = false);
-            Mediator.Subscribe<SwitchToIntroUiMessage>(this, _ => IsOpen = true);
+            SubscribeUi<SwitchToMainUiMessage>(_ => IsOpen = false);
+            SubscribeUi<SwitchToIntroUiMessage>(_ => IsOpen = true);
         }
 
         public override void OnOpen()

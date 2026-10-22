@@ -53,6 +53,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
     private GroupJoinInfoDto? _pendingJoinInfo;
     private bool _isJoining;
     private bool _isDeleting;
+    private int _joinRequest;
     private bool _confirmDeleteOpen;
     private bool _passwordPromptOpen;
     private bool _shouldOpenJoinPrompt;
@@ -115,8 +116,8 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
 
         IsOpen = true;
 
-        Mediator.Subscribe<DisconnectedMessage>(this, _ => IsOpen = false);
-        Mediator.Subscribe<CommunityBoardUpdatedMessage>(this, _ =>
+        SubscribeUi<DisconnectedMessage>(_ => IsOpen = false);
+        SubscribeUi<CommunityBoardUpdatedMessage>(_ =>
         {
             if (_isPreview)
                 return;
@@ -125,7 +126,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
             if (updated != null)
                 _posting = updated;
         });
-        Mediator.Subscribe<ClosePostingDetailMessage>(this, msg =>
+        SubscribeUi<ClosePostingDetailMessage>(msg =>
         {
             if (msg.PostingGuid == _posting.Guid && msg.Preview == _isPreview)
                 IsOpen = false;
@@ -153,6 +154,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
 
     public override void OnClose()
     {
+        CancelPendingJoin();
         _animatedHeader.ClearParticles();
         Mediator.Publish(new RemoveWindowMessage(this));
         base.OnClose();
@@ -885,19 +887,19 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
 
     private void PickSaveTemplate()
     {
-        var defaultName = SanitizeFileName(_posting.Title);
+        var posting = _posting;
+        var defaultName = PostingTemplate.SanitizeFileName(posting.Title);
         _uiSharedService.FileDialogManager.SaveFileDialog(
             "Save posting template", "JSON{.json}", defaultName, ".json", (success, file) =>
         {
             if (!success || string.IsNullOrEmpty(file)) return;
+            var template = PostingTemplate.FromPosting(posting);
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    var template = PostingTemplate.FromPosting(_posting);
-
-                    byte[]? imgBytes = await _manager.GetImageBytesAsync(_posting).ConfigureAwait(false);
-                    byte[]? bannerBytes = await _manager.GetBannerBytesAsync(_posting).ConfigureAwait(false);
+                    byte[]? imgBytes = await _manager.GetImageBytesAsync(posting).ConfigureAwait(false);
+                    byte[]? bannerBytes = await _manager.GetBannerBytesAsync(posting).ConfigureAwait(false);
 
                     await PostingTemplate.SaveAsync(file, template, imgBytes, bannerBytes).ConfigureAwait(false);
                     Mediator.Publish(new NotificationMessage(
@@ -917,15 +919,6 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
                 }
             });
         });
-    }
-
-    private static string SanitizeFileName(string name)
-    {
-        if (string.IsNullOrWhiteSpace(name)) return "posting-template";
-        var invalid = Path.GetInvalidFileNameChars();
-        var clean = new string(name.Where(c => !invalid.Contains(c)).ToArray()).Trim();
-        if (clean.Length > 60) clean = clean[..60].TrimEnd();
-        return string.IsNullOrWhiteSpace(clean) ? "posting-template" : clean;
     }
 
     private void DrawSaveTemplateConfirmPopup()
@@ -1145,7 +1138,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         {
             ImGui.CloseCurrentPopup();
             _passwordPromptOpen = false;
-            ClearPendingJoin();
+            CancelPendingJoin();
         }
     }
 
@@ -1164,22 +1157,34 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         }
 
         _isDeleting = true;
+        var session = _apiController.ConnectionSession;
+        Guid postingGuid = _posting.Guid;
+        bool deleted = false;
         try
         {
-            await _apiController.CommunityBoardDeletePosting(_posting.Guid).ConfigureAwait(false);
+            if (session is null) throw new InvalidOperationException("Not connected");
+            await _apiController.CommunityBoardDeletePosting(session, postingGuid).ConfigureAwait(false);
+            deleted = true;
+            if (!ReferenceEquals(session, _apiController.ConnectionSession)) return;
             var world = _manager.LastWorld;
             if (world != null)
                 await _manager.RefreshAsync(world.Value, force: true).ConfigureAwait(false);
-            Mediator.Publish(new CommunityBoardUpdatedMessage());
-            IsOpen = false;
+        }
+        catch (OperationCanceledException) when (session?.Lifetime.IsCancellationRequested == true)
+        {
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed deleting posting {guid}", _posting.Guid);
+            _logger.LogError(ex, "Failed deleting posting {guid}", postingGuid);
         }
         finally
         {
-            _isDeleting = false;
+            QueueUiAction(() =>
+            {
+                _isDeleting = false;
+                if (deleted && ReferenceEquals(session, _apiController.ConnectionSession))
+                    IsOpen = false;
+            });
         }
     }
 
@@ -1188,58 +1193,60 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         if (_isJoining) return;
         _isJoining = true;
         _joinError = string.Empty;
+        int request = Interlocked.Increment(ref _joinRequest);
+        var session = _apiController.ConnectionSession;
+        string? groupId = _posting.GroupGID;
+        Guid postingGuid = _posting.Guid;
+        var info = _pendingJoinInfo;
+        bool subscribeToLayout = _subscribeToIntonerLayout;
+        GroupJoinInfoDto? confirmation = null;
+        string? error = null;
+        bool joined = false;
 
         try
         {
-            if (string.IsNullOrEmpty(_posting.GroupGID))
+            if (string.IsNullOrEmpty(groupId))
             {
-                _joinError = "This posting does not have a syncshell attached.";
+                error = "This posting does not have a syncshell attached.";
                 return;
             }
 
-            var info = _pendingJoinInfo;
-            if (info is null)
-            {
-                info = await _apiController.GroupJoin(
-                    new GroupPasswordDto(new GroupData(_posting.GroupGID), password)).ConfigureAwait(false);
-
-                if (info is not { Success: true })
-                {
-                    _joinError = "Could not join. Check the password and try again.";
-                    return;
-                }
-
-                if (info.IntonerLayoutSummary is not null)
-                {
-                    _pendingJoinInfo = info;
-                    _pendingJoinPassword = password;
-                    _subscribeToIntonerLayout = false;
-                    _shouldOpenJoinPrompt = true;
-                    return;
-                }
-            }
-
-            var defaults = _apiController.DefaultPermissions!;
+            if (session is null) throw new InvalidOperationException("Not connected");
+            var defaults = session.Connection.DefaultPreferredPermissions;
             var perms = GroupUserPreferredPermissions.NoneSet;
             perms.SetDisableSounds(defaults.DisableGroupSounds);
             perms.SetDisableAnimations(defaults.DisableGroupAnimations);
             perms.SetDisableVFX(defaults.DisableGroupVFX);
 
-            var joined = await _apiController.GroupJoinFinalize(
+            if (info is null)
+            {
+                info = await _apiController.GroupJoin(session,
+                    new GroupPasswordDto(new GroupData(groupId), password)).ConfigureAwait(false);
+
+                if (info is not { Success: true })
+                {
+                    error = "Could not join. Check the password and try again.";
+                    return;
+                }
+
+                if (info.IntonerLayoutSummary is not null)
+                {
+                    confirmation = info;
+                    return;
+                }
+            }
+
+            if (request != Volatile.Read(ref _joinRequest)) return;
+            joined = await _apiController.GroupJoinFinalize(session,
                 new GroupJoinDto(info.Group, password, perms)
                 {
-                    SubscribeToIntonerLayout = _subscribeToIntonerLayout,
+                    SubscribeToIntonerLayout = subscribeToLayout,
                 }).ConfigureAwait(false);
             if (!joined)
             {
-                _joinError = "The syncshell changed before the join completed. Please try again.";
-                ClearPendingJoin();
+                error = "The syncshell changed before the join completed. Please try again.";
                 return;
             }
-
-            _passwordPromptOpen = false;
-            ClearPendingJoin();
-            ImGui.CloseCurrentPopup();
 
             var label = string.IsNullOrEmpty(info.Group.AliasOrGID) ? "the syncshell" : info.Group.AliasOrGID;
             Mediator.Publish(new NotificationMessage(
@@ -1248,16 +1255,49 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
                 NotificationType.Info,
                 TimeSpan.FromSeconds(5)));
         }
+        catch (OperationCanceledException) when (session?.Lifetime.IsCancellationRequested == true)
+        {
+        }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed joining group from posting {guid}", _posting.Guid);
-            _joinError = "Something went wrong. Please try again.";
-            ClearPendingJoin();
+            _logger.LogError(ex, "Failed joining group from posting {guid}", postingGuid);
+            error = "Something went wrong. Please try again.";
         }
         finally
         {
-            _isJoining = false;
+            QueueUiAction(() =>
+            {
+                if (request != _joinRequest) return;
+                _isJoining = false;
+                if (!ReferenceEquals(session, _apiController.ConnectionSession))
+                {
+                    ClearPendingJoin();
+                    return;
+                }
+                _joinError = error ?? string.Empty;
+                if (confirmation is not null)
+                {
+                    _pendingJoinInfo = confirmation;
+                    _pendingJoinPassword = password;
+                    _subscribeToIntonerLayout = false;
+                    _shouldOpenJoinPrompt = true;
+                }
+                else if (joined)
+                {
+                    _passwordPromptOpen = false;
+                    ClearPendingJoin();
+                }
+                else if (error is not null)
+                    ClearPendingJoin();
+            });
         }
+    }
+
+    private void CancelPendingJoin()
+    {
+        Interlocked.Increment(ref _joinRequest);
+        _isJoining = false;
+        ClearPendingJoin();
     }
 
     private void ClearPendingJoin()

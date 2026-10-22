@@ -57,7 +57,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
     private readonly IpcManager _ipcManager;
     private readonly LightlessConfigService _lightlessConfigService;
     private readonly FileTransferOrchestrator _orchestrator;
-    private readonly ConcurrentDictionary<string, DateTime> _verifiedUploadedHashes = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<(Guid ConnectionId, string Hash), DateTime> _verifiedUploadedHashes = new();
     private readonly Dictionary<string, DateTime> _notifiedOversizedUploadHashes = new(StringComparer.Ordinal);
     private readonly Lock _currentUploadsLock = new();
     private readonly Lock _oversizedUploadNotificationLock = new();
@@ -228,7 +228,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
                 continue;
             }
 
-            _verifiedUploadedHashes[hash] = DateTime.UtcNow;
+            RecordUploadedHash(connection, hash);
             results[hash] = FileTransferStatus.Ready;
         }
 
@@ -430,6 +430,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         HashSet<string> unverified = new(StringComparer.Ordinal);
         var forbiddenHashes = _orchestrator.GetForbiddenTransferHashes();
         var cutoff = DateTime.UtcNow - TimeSpan.FromMinutes(10);
+        FileTransferConnection? connection = null;
 
         foreach (var replacement in fileReplacements.Values.SelectMany(static replacements => replacements))
         {
@@ -439,7 +440,8 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
                 continue;
             }
 
-            if (!_verifiedUploadedHashes.TryGetValue(hash, out var verified) || verified < cutoff)
+            connection ??= _orchestrator.GetConnection();
+            if (!_verifiedUploadedHashes.TryGetValue((connection.Id, hash), out var verified) || verified < cutoff)
             {
                 unverified.Add(hash);
             }
@@ -447,6 +449,9 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
         return unverified;
     }
+
+    private void RecordUploadedHash(FileTransferConnection connection, string hash)
+        => _verifiedUploadedHashes[(connection.Id, hash)] = DateTime.UtcNow;
 
     private Dictionary<ObjectKind, List<FileReplacementData>> CreateAllowedFileReplacementPayload(
         IReadOnlyDictionary<ObjectKind, List<FileReplacementData>> fileReplacements)
@@ -495,7 +500,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         }, connection);
 
         if (newlyForbidden)
-            _verifiedUploadedHashes[file.Hash] = DateTime.UtcNow;
+            RecordUploadedHash(connection, file.Hash);
         return newlyForbidden;
     }
 
@@ -718,7 +723,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
                         UiSharedService.ByteToString(ascfFile.Length));
                     await UploadAscfWithTransportFallback(connection, ascfFile, fileHash, trackedUpload, uploadToken)
                         .ConfigureAwait(false);
-                    _verifiedUploadedHashes[fileHash] = DateTime.UtcNow;
+                    RecordUploadedHash(connection, fileHash);
                     return FileTransferStatus.Ready;
                 }
             }
@@ -910,7 +915,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
                 .ConfigureAwait(false);
         }
 
-        _verifiedUploadedHashes[fileHash] = DateTime.UtcNow;
+        RecordUploadedHash(connection, fileHash);
     }
 
     private async Task UploadWrappedFileStream(

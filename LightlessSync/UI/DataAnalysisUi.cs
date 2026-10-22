@@ -47,7 +47,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
     private static readonly Vector4 SelectedTextureRowTextColor = new(0f, 0f, 0f, 1f);
 
     private readonly CharacterAnalyzer _characterAnalyzer;
-    private readonly Progress<TextureConversionProgress> _conversionProgress = new();
+    private readonly ValueProgress<TextureConversionProgress> _conversionProgress = new();
     private readonly TextureIconService _ffxivCategoryIconService;
     private readonly IpcManager _ipcManager;
     private readonly UiSharedService _uiSharedService;
@@ -81,14 +81,12 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
     private Task? _conversionTask;
     private Task? _modelDecimationTask;
-    private TextureConversionProgress? _lastConversionProgress;
 
     private float _textureFilterPaneWidth = 320f;
     private float _textureDetailPaneWidth = 360f;
     private float _texturePreviewSize = 360f;
     private float _modelDetailPaneWidth = 720f;
 
-    private string _conversionCurrentFileName = string.Empty;
     private string _selectedFileTypeTab = string.Empty;
     private string _selectedHash = string.Empty;
     private string _textureSearch = string.Empty;
@@ -101,7 +99,6 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
     private string _filterFilePath = string.Empty;
     private string _textureHoverKey = string.Empty;
 
-    private int _conversionCurrentFileProgress = 0;
     private int _conversionTotalJobs;
     private int _modelDecimationCurrentProgress = 0;
     private int _modelDecimationTotalJobs = 0;
@@ -170,7 +167,6 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             .SetSizeConstraints(new Vector2(1240, 680), new Vector2(3840, 2160))
             .Apply();
 
-        _conversionProgress.ProgressChanged += ConversionProgress_ProgressChanged;
         shutdownParticipants.Register(ShutdownAsync);
     }
 
@@ -518,14 +514,14 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         var scale = ImGuiHelpers.GlobalScale;
         TextureConversionProgress? progress;
 #if DEBUG
-        progress = isDebugPreview ? _debugConversionProgress : _lastConversionProgress;
+        progress = isDebugPreview ? _debugConversionProgress : _conversionProgress.Value;
 #else
-        progress = _lastConversionProgress;
+        progress = _conversionProgress.Value;
 #endif
         var total = progress?.Total ?? Math.Max(_conversionTotalJobs, 1);
         var completed = progress != null
             ? Math.Clamp(progress.Completed + 1, 0, total)
-            : Math.Clamp(_conversionCurrentFileProgress, 0, total);
+            : 0;
         var percent = total > 0 ? Math.Clamp(completed / (float)total, 0f, 1f) : 0f;
 
         var job = progress?.CurrentJob;
@@ -533,7 +529,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         var targetLabel = job != null ? job.TargetType.ToString() : "Unknown";
         var currentLabel = !string.IsNullOrEmpty(inputPath)
             ? Path.GetFileName(inputPath)
-            : !string.IsNullOrEmpty(_conversionCurrentFileName) ? _conversionCurrentFileName : "Preparing...";
+            : job != null ? Path.GetFileName(job.OutputFile) : "Preparing...";
         var mapKind = !string.IsNullOrEmpty(inputPath)
             ? _textureMetadataHelper.DetermineMapKind(inputPath)
             : TextureMapKind.Unknown;
@@ -704,9 +700,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         _conversionTask = null;
         _showModal = false;
         _modalOpen = false;
-        _lastConversionProgress = null;
-        _conversionCurrentFileName = string.Empty;
-        _conversionCurrentFileProgress = 0;
+        _conversionProgress.Clear();
         _conversionTotalJobs = 0;
     }
 
@@ -903,18 +897,27 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         {
             using (ImRaii.Group())
             {
-                var selectedList = string.Equals(_selectedJobEntry, "alljobs", StringComparison.Ordinal)
-                    ? config[_selectedStoredCharacter].GlobalPersistentCache
-                    : (string.IsNullOrEmpty(_selectedJobEntry) ? [] : config[_selectedStoredCharacter].JobSpecificCache[uint.Parse(_selectedJobEntry)]);
-                ImGui.TextUnformatted($"Attached Files (Total Files: {selectedList.Count})");
+                uint? selectedJobId = uint.TryParse(_selectedJobEntry, out var jobId) ? jobId : null;
+                SnapshotList<string>? selectedList = null;
+                if (selectedData)
+                {
+                    if (string.Equals(_selectedJobEntry, "alljobs", StringComparison.Ordinal))
+                        selectedList = transientStorage!.GlobalPersistentCache;
+                    else if (selectedJobId is { } selectedJob)
+                        transientStorage!.JobSpecificCache.TryGetValue(selectedJob, out selectedList);
+                }
+
+                var selectedPaths = selectedList?.Snapshot ?? [];
+                ImGui.TextUnformatted($"Attached Files (Total Files: {selectedPaths.Count})");
                 ImGui.Separator();
                 ImGuiHelpers.ScaledDummy(3);
-                using (ImRaii.Disabled(string.IsNullOrEmpty(_selectedJobEntry)))
+                using (ImRaii.Disabled(selectedList is null))
                 {
                     var restContent = availableContentRegion.X - ImGui.GetCursorPosX();
                     using var group = ImRaii.Group();
                     if (_uiSharedService.IconTextButton(FontAwesomeIcon.ArrowRight, "Resolve Game Paths to used File Paths"))
                     {
+                        var paths = selectedPaths.ToArray();
                         _shutdownWorkTracker.TryRun(async token =>
                         {
                             token.ThrowIfCancellationRequested();
@@ -923,7 +926,6 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                                 return;
                             }
 
-                            var paths = selectedList.ToArray();
                             var (forward, _) = await _ipcManager.Penumbra.ResolvePathsAsync(paths, []).ConfigureAwait(false);
                             token.ThrowIfCancellationRequested();
                             for (var i = 0; i < paths.Length && i < forward.Length; i++)
@@ -953,13 +955,10 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                         {
                             foreach (var entry in _storedPathsToRemove)
                             {
-                                config[_selectedStoredCharacter].GlobalPersistentCache.Remove(entry);
-                                foreach (var job in config[_selectedStoredCharacter].JobSpecificCache)
-                                {
-                                    job.Value.Remove(entry);
-                                }
+                                transientStorage!.RemovePath(entry, ObjectKind.Player);
                             }
 
+                            selectedPaths = selectedList!.Snapshot;
                             _storedPathsToRemove.Clear();
                             _transientConfigService.Save();
                             _transientResourceManager.RebuildSemiTransientResources();
@@ -972,7 +971,8 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                     {
                         if (_uiSharedService.IconTextButton(FontAwesomeIcon.Trash, "Clear ALL Game Paths"))
                         {
-                            selectedList.Clear();
+                            transientStorage!.ClearPlayerPaths(selectedJobId);
+                            selectedPaths = [];
                             _transientConfigService.Save();
                             _transientResourceManager.RebuildSemiTransientResources();
                             _filterFilePath = string.Empty;
@@ -1000,7 +1000,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                             ImGui.TableSetupScrollFreeze(0, 1);
                             ImGui.TableHeadersRow();
                             int id = 0;
-                            foreach (var entry in selectedList)
+                            foreach (var entry in selectedPaths)
                             {
                                 if (!string.IsNullOrWhiteSpace(_filterGamePath) && !entry.Contains(_filterGamePath, StringComparison.OrdinalIgnoreCase))
                                     continue;
@@ -1356,7 +1356,6 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             ClearTexturePreviews();
             _previewWorker.Dispose();
             _textureRowsBuildCts?.Dispose();
-            _conversionProgress.ProgressChanged -= ConversionProgress_ProgressChanged;
             _conversionCancellationTokenSource.Dispose();
             _modelDecimationCts.Dispose();
             _transientRecordCts.Dispose();
@@ -1367,14 +1366,6 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
     {
         return ShutdownSequence.RunConcurrentlyAsync(_shutdownWorkTracker.ShutdownAsync,
             () => _transientRecordCts.CancelAsync());
-    }
-
-    private void ConversionProgress_ProgressChanged(object? sender, TextureConversionProgress e)
-    {
-        _lastConversionProgress = e;
-        _conversionTotalJobs = e.Total;
-        _conversionCurrentFileName = Path.GetFileName(e.CurrentJob.OutputFile);
-        _conversionCurrentFileProgress = Math.Min(e.Completed + 1, e.Total);
     }
 
     private void EnsureTextureRows()
@@ -3790,9 +3781,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
         _conversionCancellationTokenSource = _conversionCancellationTokenSource.CancelRecreate();
         _conversionTotalJobs = requests.Count;
-        _lastConversionProgress = null;
-        _conversionCurrentFileName = string.Empty;
-        _conversionCurrentFileProgress = 0;
+        _conversionProgress.Clear();
         _conversionFailed = false;
 
         var conversionToken = _conversionCancellationTokenSource.Token;

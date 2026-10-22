@@ -1,4 +1,3 @@
-using LightlessSync.API.Dto.CharaData;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.Services.CharaData.Models;
 using Microsoft.Extensions.Logging;
@@ -33,12 +32,12 @@ internal sealed class GposeActorUpdateService
             return;
         }
 
-        _ = ApplyAsync(updates, session.Token);
+        _ = Task.Run(() => ApplyAsync(updates, session.Token));
     }
 
-    private IReadOnlyList<ActorUpdate> Capture(GposeLobbySession session)
+    private IReadOnlyList<GposeActorUpdate> Capture(GposeLobbySession session)
     {
-        List<ActorUpdate>? updates = null;
+        List<GposeActorUpdate>? updates = null;
         foreach (var user in session.GetUsers())
         {
             try
@@ -48,9 +47,9 @@ internal sealed class GposeActorUpdateService
 
                 var address = _actors.ResolveAddress(actor);
                 if (address != nint.Zero
-                    && user.TryTakePendingActorUpdates(actor, out var pose, out var world))
+                    && user.TryTakePendingActorUpdates(actor, out var update))
                 {
-                    (updates ??= []).Add(new ActorUpdate(user.UserData.UID, address, pose, world));
+                    (updates ??= []).Add(update);
                 }
             }
             catch (Exception ex)
@@ -63,7 +62,7 @@ internal sealed class GposeActorUpdateService
         return updates ?? [];
     }
 
-    private async Task ApplyAsync(IReadOnlyList<ActorUpdate> updates, CancellationToken token)
+    private async Task ApplyAsync(IReadOnlyList<GposeActorUpdate> updates, CancellationToken token)
     {
         try
         {
@@ -72,15 +71,23 @@ internal sealed class GposeActorUpdateService
                 if (token.IsCancellationRequested)
                     break;
 
+                using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token, update.AssignmentToken);
+                var updateToken = cancellation.Token;
                 try
                 {
+                    updateToken.ThrowIfCancellationRequested();
                     if (update.Pose != null)
                     {
-                        await _brio.SetPoseAsync(update.Address,
-                            GposePoseCodec.ToBrioJson(update.Pose)).ConfigureAwait(false);
+                        await _brio.SetPoseAsync(update.Actor,
+                            GposePoseCodec.ToBrioJson(update.Pose), updateToken).ConfigureAwait(false);
                     }
                     if (update.World != null)
-                        await _brio.ApplyTransformAsync(update.Address, update.World.Value).ConfigureAwait(false);
+                        await _brio.ApplyTransformAsync(update.Actor, update.World.Value, updateToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (updateToken.IsCancellationRequested)
+                {
+                    if (token.IsCancellationRequested)
+                        break;
                 }
                 catch (Exception ex)
                 {
@@ -93,6 +100,4 @@ internal sealed class GposeActorUpdateService
             Volatile.Write(ref _running, 0);
         }
     }
-
-    private readonly record struct ActorUpdate(string UID, nint Address, PoseData? Pose, WorldData? World);
 }

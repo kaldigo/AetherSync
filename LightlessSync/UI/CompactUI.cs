@@ -261,7 +261,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             IsLightfinderPoppedOut,
             () => _ipcManager.IsIntonerInstalled,
             GetCompactSidebarPosition);
-        Mediator.Subscribe<PairFocusCharacterMessage>(this, msg => RegisterFocusCharacter(msg.Pair));
+        SubscribeUi<PairFocusCharacterMessage>(msg => RegisterFocusCharacter(msg.Pair));
 
         WindowBuilder.For(this)
             .AllowPinning(true)
@@ -283,11 +283,11 @@ public partial class CompactUi : WindowMediatorSubscriberBase
 #else
         WindowName = $"Lightless {Assembly.GetExecutingAssembly().GetName().Version}###LightlessSyncMainUI";
 #endif
-        Mediator.Subscribe<SwitchToMainUiMessage>(this, (_) => IsOpen = true);
-        Mediator.Subscribe<SwitchToIntroUiMessage>(this, (_) => IsOpen = false);
-        Mediator.Subscribe<CutsceneStartMessage>(this, (_) => UiSharedService_GposeStart());
-        Mediator.Subscribe<CutsceneEndMessage>(this, (_) => UiSharedService_GposeEnd());
-        Mediator.Subscribe<OpenCompactChatPanelMessage>(this, _ =>
+        SubscribeUi<SwitchToMainUiMessage>((_) => IsOpen = true);
+        SubscribeUi<SwitchToIntroUiMessage>((_) => IsOpen = false);
+        SubscribeUi<CutsceneStartMessage>((_) => UiSharedService_GposeStart());
+        SubscribeUi<CutsceneEndMessage>((_) => UiSharedService_GposeEnd());
+        SubscribeUi<OpenCompactChatPanelMessage>(_ =>
         {
             if (!_chatConfigService.Current.UseCompactUiChat)
             {
@@ -298,7 +298,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             _mainSection = CompactMainSection.Chat;
             _zoneChatUi.IsOpen = false;
         });
-        Mediator.Subscribe<OpenCompactLightfinderPanelMessage>(this, _ =>
+        SubscribeUi<OpenCompactLightfinderPanelMessage>(_ =>
         {
             if (_configService.Current.LightfinderPoppedOut)
             {

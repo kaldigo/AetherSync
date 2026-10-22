@@ -514,7 +514,7 @@ public static class SettingsHelper
 
             if (isVisible)
             {
-                var resourcePaths = await ipcManager.Penumbra.GetGameObjectResourcePathsAsync(logger, debugInfo.LastKnownObjectIndex).ConfigureAwait(false);
+                var resourcePaths = await ipcManager.Penumbra.GetGameObjectResourcePathsAsync(debugInfo.LastKnownObjectIndex).ConfigureAwait(false);
                 if (resourcePaths is not null)
                 {
                     sb.AppendLine($"Penumbra Effective Paths ({resourcePaths.Count} entries):");

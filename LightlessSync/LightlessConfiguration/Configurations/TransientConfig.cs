@@ -1,12 +1,13 @@
 ﻿using LightlessSync.API.Data.Enum;
 
 using LightlessSync.Utils;
+using System.Collections.Concurrent;
 
 namespace LightlessSync.LightlessConfiguration.Configurations;
 
 public class TransientConfig : ILightlessConfiguration
 {
-    public Dictionary<string, TransientPlayerConfig> TransientConfigs { get; set; } = [];
+    public ConcurrentDictionary<string, TransientPlayerConfig> TransientConfigs { get; set; } = [];
     public int Version { get; set; } = 4;
 
     public readonly record struct MinionOrMountIdentity(byte ObjectKind, uint DataId)
@@ -22,9 +23,9 @@ public class TransientConfig : ILightlessConfiguration
 
     public class TransientPlayerConfig
     {
-        public List<string> GlobalPersistentCache { get; set; } = [];
-        public Dictionary<uint, List<string>> JobSpecificCache { get; set; } = [];
-        public Dictionary<uint, List<string>> JobSpecificPetCache { get; set; } = [];
+        public SnapshotList<string> GlobalPersistentCache { get; set; } = [];
+        public ConcurrentDictionary<uint, SnapshotList<string>> JobSpecificCache { get; set; } = [];
+        public ConcurrentDictionary<uint, SnapshotList<string>> JobSpecificPetCache { get; set; } = [];
         public Dictionary<byte, MinionOrMountTransientCache> MinionOrMountCaches { get; set; } = [];
 
         private readonly Lock _cacheLock = new();
@@ -82,6 +83,40 @@ public class TransientConfig : ILightlessConfiguration
             lock (_cacheLock)
             {
                 AddOrElevateUnsafe(jobId, NormalizePath(gamePath));
+            }
+        }
+
+        public HashSet<string> CapturePlayerPaths(uint jobId)
+        {
+            lock (_cacheLock)
+            {
+                JobSpecificCache.TryGetValue(jobId, out var jobPaths);
+                return GlobalPersistentCache.Snapshot.Concat(jobPaths?.Snapshot ?? [])
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            }
+        }
+
+        public void AddPetPaths(uint jobId, IEnumerable<string> gamePaths)
+        {
+            lock (_cacheLock)
+            {
+                var petCache = JobSpecificPetCache.GetOrAdd(jobId, static _ => new());
+                foreach (var gamePath in gamePaths)
+                {
+                    if (!string.IsNullOrEmpty(gamePath))
+                        petCache.Add(gamePath);
+                }
+            }
+        }
+
+        public void ClearPlayerPaths(uint? jobId)
+        {
+            lock (_cacheLock)
+            {
+                if (jobId is null)
+                    GlobalPersistentCache.Clear();
+                else if (JobSpecificCache.TryGetValue(jobId.Value, out var paths))
+                    paths.Clear();
             }
         }
 
@@ -202,10 +237,7 @@ public class TransientConfig : ILightlessConfiguration
                 return;
             }
 
-            if (!JobSpecificCache.TryGetValue(jobId, out var jobCache))
-            {
-                JobSpecificCache[jobId] = jobCache = new();
-            }
+            var jobCache = JobSpecificCache.GetOrAdd(jobId, static _ => new());
 
             if (!jobCache.Contains(gamePath, StringComparer.Ordinal))
             {
@@ -220,16 +252,16 @@ public class TransientConfig : ILightlessConfiguration
                 var changed = false;
                 removedEntries = 0;
 
-                GlobalPersistentCache = NormalizeList(GlobalPersistentCache, ref changed, ref removedEntries);
+                GlobalPersistentCache = NormalizeList(GlobalPersistentCache.Snapshot, ref changed, ref removedEntries);
 
                 foreach (var jobId in JobSpecificCache.Keys.ToList())
                 {
-                    JobSpecificCache[jobId] = NormalizeList(JobSpecificCache[jobId], ref changed, ref removedEntries);
+                    JobSpecificCache[jobId] = NormalizeList(JobSpecificCache[jobId].Snapshot, ref changed, ref removedEntries);
                 }
 
                 foreach (var jobId in JobSpecificPetCache.Keys.ToList())
                 {
-                    JobSpecificPetCache[jobId] = NormalizeList(JobSpecificPetCache[jobId], ref changed, ref removedEntries);
+                    JobSpecificPetCache[jobId] = NormalizeList(JobSpecificPetCache[jobId].Snapshot, ref changed, ref removedEntries);
                 }
 
                 var normalizedCaches = new Dictionary<byte, MinionOrMountTransientCache>();
@@ -263,15 +295,16 @@ public class TransientConfig : ILightlessConfiguration
                 foreach (var kvp in JobSpecificPetCache)
                 {
                     var petCache = kvp.Value;
-                    for (var index = petCache.Count - 1; index >= 0; index--)
+                    var snapshot = petCache.Snapshot;
+                    for (var index = snapshot.Count - 1; index >= 0; index--)
                     {
-                        var normalized = NormalizePath(petCache[index]);
+                        var normalized = NormalizePath(snapshot[index]);
                         if (!IsHumanCommonEmotePapPath(normalized))
                         {
                             continue;
                         }
 
-                        petCache.RemoveAt(index);
+                        petCache.Remove(snapshot[index]);
                         AddOrElevateUnsafe(kvp.Key, normalized);
                         movedEntries++;
                     }
@@ -286,21 +319,25 @@ public class TransientConfig : ILightlessConfiguration
             lock (_cacheLock)
             {
                 removedEntries = 0;
-                foreach (List<string> petCache in JobSpecificPetCache.Values)
+                foreach (var petCache in JobSpecificPetCache.Values)
                 {
-                    removedEntries += petCache.RemoveAll(IsPetSnapshotResourcePath);
+                    foreach (var path in petCache.Snapshot)
+                    {
+                        if (IsPetSnapshotResourcePath(path) && petCache.Remove(path))
+                            ++removedEntries;
+                    }
                 }
 
                 return removedEntries > 0;
             }
         }
 
-        private static List<string> NormalizeList(List<string> entries, ref bool changed, ref int removedEntries)
+        private static SnapshotList<string> NormalizeList(IReadOnlyList<string> entries, ref bool changed, ref int removedEntries)
         {
             if (entries.Count == 0)
-                return entries;
+                return [];
 
-            var result = new List<string>(entries.Count);
+            SnapshotList<string> result = [];
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var entry in entries)

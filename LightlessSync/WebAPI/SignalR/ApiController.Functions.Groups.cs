@@ -1,5 +1,6 @@
 ﻿using LightlessSync.API.Dto.Group;
 using LightlessSync.API.Dto.User;
+using LightlessSync.WebAPI.SignalR;
 using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.AspNetCore.SignalR.Client;
 
@@ -57,6 +58,9 @@ public partial class ApiController
         return await _lightlessHub!.InvokeAsync<GroupJoinDto>(nameof(GroupCreate), useRandomPassword).ConfigureAwait(false);
     }
 
+    internal Task<GroupJoinDto> GroupCreate(ApiConnectionSession session, bool useRandomPassword)
+        => session.InvokeAsync<GroupJoinDto>(nameof(GroupCreate), [useRandomPassword], CancellationToken.None);
+
     public async Task<List<string>> GroupCreateTempInvite(GroupDto group, int amount)
     {
         CheckConnection();
@@ -81,11 +85,17 @@ public partial class ApiController
         return await _lightlessHub!.InvokeAsync<GroupJoinInfoDto>(nameof(GroupJoin), passwordedGroup).ConfigureAwait(false);
     }
 
+    internal Task<GroupJoinInfoDto> GroupJoin(ApiConnectionSession session, GroupPasswordDto passwordedGroup)
+        => session.InvokeAsync<GroupJoinInfoDto>(nameof(GroupJoin), [passwordedGroup], CancellationToken.None);
+
     public async Task<bool> GroupJoinFinalize(GroupJoinDto passwordedGroup)
     {
         CheckConnection();
         return await _lightlessHub!.InvokeAsync<bool>(nameof(GroupJoinFinalize), passwordedGroup).ConfigureAwait(false);
     }
+
+    internal Task<bool> GroupJoinFinalize(ApiConnectionSession session, GroupJoinDto passwordedGroup)
+        => session.InvokeAsync<bool>(nameof(GroupJoinFinalize), [passwordedGroup], CancellationToken.None);
 
     public async Task<GroupJoinInfoDto> GroupJoinHashed(GroupJoinHashedDto dto)
     {

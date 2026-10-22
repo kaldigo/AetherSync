@@ -17,9 +17,10 @@ public sealed class TextureIconService : IDisposable
     private readonly IDataManager _dataManager;
     private readonly ITextureProvider _textureProvider;
     private readonly IUiBuilder _uiBuilder;
-    private readonly Dictionary<string, IDalamudTextureWrap> _icons = new(StringComparer.Ordinal);
-
-    private bool _initialized;
+    private readonly Lock _initializationLock = new();
+    private Dictionary<string, IDalamudTextureWrap> _icons = new(StringComparer.Ordinal);
+    private Task? _initialization;
+    private bool _disposed;
 
     public TextureIconService(
         ILogger<TextureIconService> logger,
@@ -35,12 +36,17 @@ public sealed class TextureIconService : IDisposable
 
     public void Dispose()
     {
-        foreach (var texture in _icons.Values.Distinct())
+        Dictionary<string, IDalamudTextureWrap> icons;
+        lock (_initializationLock)
         {
-            texture.Dispose();
+            if (_disposed)
+                return;
+            _disposed = true;
+            icons = _icons;
+            Volatile.Write(ref _icons, new(StringComparer.Ordinal));
         }
 
-        _icons.Clear();
+        DisposeIcons(icons);
     }
 
     public void DrawCategoryIcon(string? category)
@@ -59,19 +65,54 @@ public sealed class TextureIconService : IDisposable
     {
         EnsureIcons();
 
+        var icons = Volatile.Read(ref _icons);
         var key = string.IsNullOrEmpty(category) ? "Unknown" : category;
-        if (_icons.TryGetValue(key, out texture))
+        if (icons.TryGetValue(key, out texture))
             return true;
 
-        return _icons.TryGetValue("Unknown", out texture);
+        return icons.TryGetValue("Unknown", out texture);
     }
+
     private void EnsureIcons()
     {
-        if (_initialized)
+        if (Volatile.Read(ref _initialization) is not null || Volatile.Read(ref _disposed))
             return;
 
-        _initialized = true;
+        lock (_initializationLock)
+        {
+            if (!_disposed)
+                _initialization ??= Task.Run(LoadIcons);
+        }
+    }
 
+    private void LoadIcons()
+    {
+        if (Volatile.Read(ref _disposed))
+            return;
+
+        var icons = new Dictionary<string, IDalamudTextureWrap>(StringComparer.Ordinal);
+        try
+        {
+            LoadIcons(icons);
+            lock (_initializationLock)
+            {
+                if (!_disposed)
+                {
+                    Volatile.Write(ref _icons, icons);
+                    return;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to initialize category icons");
+        }
+
+        DisposeIcons(icons);
+    }
+
+    private void LoadIcons(Dictionary<string, IDalamudTextureWrap> icons)
+    {
         void AddTexture(IDalamudTextureWrap? texture, params string[] categories)
         {
             if (texture == null)
@@ -79,7 +120,7 @@ public sealed class TextureIconService : IDisposable
 
             foreach (var category in categories)
             {
-                _icons.TryAdd(category, texture);
+                icons.TryAdd(category, texture);
             }
         }
 
@@ -110,6 +151,12 @@ public sealed class TextureIconService : IDisposable
             "Customization", "Skin", "Hair", "Face", "Tail", "Ear", "Eye", "Face Paint", "Legacy Mark", "Equipment Decal");
         AddTexture(LoadTexture("ui/icon/062000/062044_hr1.tex"), "Monster");
         AddTexture(unknownTexture, "Unknown");
+    }
+
+    private static void DisposeIcons(Dictionary<string, IDalamudTextureWrap> icons)
+    {
+        foreach (var texture in icons.Values.Distinct())
+            texture.Dispose();
     }
 
     private IDalamudTextureWrap? LoadTexture(string path)

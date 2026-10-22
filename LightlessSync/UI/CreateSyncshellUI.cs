@@ -28,6 +28,7 @@ public class CreateSyncshellUI : WindowMediatorSubscriberBase
     private bool _isCreating;
     private bool _usePassword = true;
     private GroupJoinDto? _lastCreatedGroup;
+    private int _requestVersion;
 
     public CreateSyncshellUI(
         ILogger<CreateSyncshellUI> logger,
@@ -55,15 +56,22 @@ public class CreateSyncshellUI : WindowMediatorSubscriberBase
 
         Flags = ImGuiWindowFlags.NoResize | ImGuiWindowFlags.NoCollapse;
 
-        Mediator.Subscribe<DisconnectedMessage>(this, (_) => IsOpen = false);
+        SubscribeUi<DisconnectedMessage>((_) => IsOpen = false);
     }
 
     public override void OnOpen()
     {
+        ++_requestVersion;
         _lastCreatedGroup = null;
         _errorGroupCreate = false;
         _isCreating = false;
         _usePassword = true;
+    }
+
+    public override void OnClose()
+    {
+        ++_requestVersion;
+        base.OnClose();
     }
 
     protected override void DrawInternal()
@@ -179,22 +187,36 @@ public class CreateSyncshellUI : WindowMediatorSubscriberBase
 
     private async Task ExecuteCreateAsync()
     {
+        if (_isCreating) return;
+        int version = _requestVersion;
+        var session = _apiController.ConnectionSession;
+        GroupJoinDto? created = null;
+        bool failed = false;
+        _isCreating = true;
+        _errorGroupCreate = false;
         try
         {
-            _isCreating = true;
-            _errorGroupCreate = false;
-
-            _lastCreatedGroup = await _apiController.GroupCreate(_usePassword);
+            if (session is null) throw new InvalidOperationException("Not connected");
+            created = await _apiController.GroupCreate(session, _usePassword).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (session?.Lifetime.IsCancellationRequested == true)
+        {
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to create syncshell");
-            _errorGroupCreate = true;
-            _lastCreatedGroup = null;
+            failed = true;
         }
         finally
         {
-            _isCreating = false;
+            QueueUiAction(() =>
+            {
+                if (version != _requestVersion) return;
+                _isCreating = false;
+                if (!ReferenceEquals(session, _apiController.ConnectionSession)) return;
+                _errorGroupCreate = failed;
+                _lastCreatedGroup = created;
+            });
         }
     }
 

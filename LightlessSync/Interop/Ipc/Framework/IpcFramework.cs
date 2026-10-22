@@ -1,6 +1,8 @@
 using Dalamud.Plugin;
 using Dalamud.Plugin.Ipc;
+using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Interop.Ipc.Framework;
@@ -39,27 +41,30 @@ public interface IIpcService : IDisposable
 
 public abstract class IpcInteropBase(ILogger logger) : IDisposable
 {
+    private int _closed;
+    private volatile IpcConnectionState _state = IpcConnectionState.Unknown;
+
     protected ILogger Logger { get; } = logger;
 
-    protected IpcConnectionState State { get; private set; } = IpcConnectionState.Unknown;
+    protected IpcConnectionState State => Volatile.Read(ref _closed) != 0 ? IpcConnectionState.PluginDisabled : _state;
 
     protected bool IsAvailable => State == IpcConnectionState.Available;
 
     public void OnConnectionStateChanged(IpcConnectionState state)
     {
-        if (State == state)
+        if (Volatile.Read(ref _closed) != 0 || State == state)
         {
             return;
         }
 
         var previous = State;
-        State = state;
+        _state = state;
         HandleStateChange(previous, state);
     }
 
     protected abstract void HandleStateChange(IpcConnectionState previous, IpcConnectionState current);
 
-    public virtual void Dispose() { }
+    public virtual void Dispose() => Interlocked.Exchange(ref _closed, 1);
 }
 
 public abstract class IpcServiceBase(
@@ -68,12 +73,14 @@ public abstract class IpcServiceBase(
     IDalamudPluginInterface pluginInterface,
     IpcServiceDescriptor descriptor) : DisposableMediatorSubscriberBase(logger, mediator), IIpcService
 {
-    private readonly List<IpcInteropBase> _interops = new();
-    private readonly List<Action> _disposeActions = new();
+    private readonly SnapshotList<IpcInteropBase> _interops = new();
+    private readonly SnapshotList<Action> _disposeActions = new();
+    private int _closed;
+    private volatile IpcConnectionState _state = IpcConnectionState.Unknown;
 
     public IpcServiceDescriptor Descriptor { get; } = descriptor;
 
-    public IpcConnectionState State { get; private set; } = IpcConnectionState.Unknown;
+    public IpcConnectionState State => Volatile.Read(ref _closed) != 0 ? IpcConnectionState.PluginDisabled : _state;
 
     public bool APIAvailable => State == IpcConnectionState.Available;
 
@@ -102,18 +109,13 @@ public abstract class IpcServiceBase(
         }
     }
 
-    protected async Task<T> CaptureAuthoritativeAsync<T>(Func<Task<T>> capture)
+    protected async Task<T> CaptureAuthoritativeAsync<T>(DalamudUtilService dalamudUtil, Func<T> capture,
+        CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         EnsureCaptureAvailable();
-        try
-        {
-            return await capture().ConfigureAwait(false);
-        }
-        catch (Exception exception)
-        {
-            ThrowIfCaptureBecameUnavailable(exception);
-            throw;
-        }
+        return await dalamudUtil.RunOnFrameworkThread(() => CaptureAuthoritative(capture), cancellationToken)
+            .WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private void ThrowIfCaptureBecameUnavailable(Exception captureFailure)
@@ -132,11 +134,17 @@ public abstract class IpcServiceBase(
 
     public virtual void CheckAPI()
     {
+        if (Volatile.Read(ref _closed) != 0)
+            return;
+
         UpdateState(EvaluateState());
     }
 
     public virtual void CheckPluginState()
     {
+        if (Volatile.Read(ref _closed) != 0)
+            return;
+
         var pluginState = EvaluatePluginState();
         if (pluginState != IpcConnectionState.Available)
         {
@@ -254,13 +262,16 @@ public abstract class IpcServiceBase(
 
     private void UpdateState(IpcConnectionState newState)
     {
-        if (State == newState)
+        if (Volatile.Read(ref _closed) != 0 || State == newState)
         {
             return;
         }
 
         var previous = State;
-        State = newState;
+        _state = newState;
+        if (Volatile.Read(ref _closed) != 0)
+            return;
+
         OnConnectionStateChanged(previous, newState);
 
         foreach (var interop in _interops)
@@ -277,6 +288,8 @@ public abstract class IpcServiceBase(
 
     protected override void Dispose(bool disposing)
     {
+        if (disposing)
+            Interlocked.Exchange(ref _closed, 1);
         base.Dispose(disposing);
 
         if (!disposing)
@@ -284,9 +297,10 @@ public abstract class IpcServiceBase(
             return;
         }
 
-        for (var i = _interops.Count - 1; i >= 0; --i)
+        var interops = _interops.Snapshot;
+        for (var i = interops.Count - 1; i >= 0; --i)
         {
-            _interops[i].Dispose();
+            interops[i].Dispose();
         }
 
         _interops.Clear();

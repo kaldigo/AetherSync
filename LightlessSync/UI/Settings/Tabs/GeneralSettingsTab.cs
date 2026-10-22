@@ -2145,13 +2145,17 @@ public sealed partial class GeneralSettingsTab
     {
         var overrides = _ctx.ThemeConfigService.Current.StyleOverrides;
 
-        if (!overrides.TryGetValue(key, out var entry))
-            entry = new UiStyleOverride();
-
+        overrides.TryGetValue(key, out var current);
+        var entry = new UiStyleOverride
+        {
+            Color = current?.Color,
+            Float = current?.Float,
+            Vector2 = current?.Vector2,
+        };
         updater(entry);
 
         if (entry.IsEmpty)
-            overrides.Remove(key);
+            overrides.TryRemove(key, out _);
         else
             overrides[key] = entry;
 

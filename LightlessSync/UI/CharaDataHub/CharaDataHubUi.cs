@@ -53,6 +53,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
     private string _importCode = string.Empty;
     private bool _isHandlingSelf = false;
     private DateTime _lastFavoriteUpdateTime = DateTime.UtcNow;
+    private long _favoriteFilterRequest;
     private PoseEntryExtended? _nearbyHovered;
     private bool _openMcdOnlineOnNextRun = false;
     private bool _readExport;
@@ -162,8 +163,8 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
 
         _animatedHeader.Height = 130f;
 
-        Mediator.Subscribe<GposeStartMessage>(this, (_) => IsOpen |= _configService.Current.OpenLightlessHubOnGposeStart);
-        Mediator.Subscribe<OpenCharaDataHubWithFilterMessage>(this, (msg) =>
+        SubscribeUi<GposeStartMessage>((_) => IsOpen |= _configService.Current.OpenLightlessHubOnGposeStart);
+        SubscribeUi<OpenCharaDataHubWithFilterMessage>((msg) =>
         {
             IsOpen = true;
             _openDataApplicationShared = true;
@@ -296,7 +297,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         if (DateTime.UtcNow.Subtract(_lastFavoriteUpdateTime).TotalSeconds > 2)
         {
             _lastFavoriteUpdateTime = DateTime.UtcNow;
-            UpdateFilteredFavoritesAsync();
+            _ = UpdateFilteredFavoritesAsync();
         }
 
         if (!_charaDataManager.BrioAvailable)
@@ -482,7 +483,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         }
         if (ImGui.IsItemClicked(ImGuiMouseButton.Left))
         {
-            if (isFavorite) _configService.Current.FavoriteCodes.Remove(id);
+            if (isFavorite) _configService.Current.FavoriteCodes.TryRemove(id, out _);
             else _configService.Current.FavoriteCodes[id] = new();
             _configService.Save();
         }

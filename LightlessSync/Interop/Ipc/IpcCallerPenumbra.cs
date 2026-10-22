@@ -177,9 +177,9 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
         return _resources.GetCharacterDataAsync(handler);
     }
 
-    public Task<Dictionary<string, HashSet<string>>?> GetGameObjectResourcePathsAsync(ILogger logger, ushort objectIndex)
+    public Task<Dictionary<string, HashSet<string>>?> GetGameObjectResourcePathsAsync(ushort objectIndex)
     {
-        return _resources.GetGameObjectResourcePathsAsync(logger, objectIndex);
+        return _resources.GetGameObjectResourcePathsAsync(objectIndex);
     }
 
     internal string GetPlayerMetaManipulationsForCapture()

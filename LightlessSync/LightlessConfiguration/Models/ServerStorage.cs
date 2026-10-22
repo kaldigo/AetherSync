@@ -1,5 +1,8 @@
 using Microsoft.AspNetCore.Http.Connections;
 
+using LightlessSync.Utils;
+using System.Collections.Concurrent;
+
 namespace LightlessSync.LightlessConfiguration.Models;
 
 public enum AuthProvider
@@ -14,9 +17,9 @@ public class ServerStorage
 {
     private string? _oauthToken;
 
-    public List<Authentication> Authentications { get; set; } = [];
+    public SnapshotList<Authentication> Authentications { get; set; } = [];
     public bool FullPause { get; set; } = false;
-    public Dictionary<int, SecretKey> SecretKeys { get; set; } = [];
+    public ConcurrentDictionary<int, SecretKey> SecretKeys { get; set; } = [];
     public string ServerName { get; set; } = string.Empty;
     public string ServerUri { get; set; } = string.Empty;
     public bool EnableGateways { get; set; } = false;
@@ -30,6 +33,15 @@ public class ServerStorage
     }
 
     public HttpTransportType HttpTransportType { get; set; } = HttpTransportType.WebSockets;
+
+    public int AddSecretKey(SecretKey key)
+    {
+        var keys = SecretKeys.Keys;
+        var index = keys.Count == 0 ? 0 : keys.Max() + 1;
+        while (!SecretKeys.TryAdd(index, key))
+            ++index;
+        return index;
+    }
 
     internal bool IsCurrentOAuthToken(string? expectedToken)
         => expectedToken is not null

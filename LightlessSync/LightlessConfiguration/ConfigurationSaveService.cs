@@ -157,7 +157,7 @@ public class ConfigurationSaveService : IHostedService
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
-        _saveTask = RunSaveLoopAsync(_saveCts.Token);
+        _saveTask = Task.Run(() => RunSaveLoopAsync(_saveCts.Token));
         return Task.CompletedTask;
     }
 
@@ -170,7 +170,7 @@ public class ConfigurationSaveService : IHostedService
             await _saveTask.ConfigureAwait(false);
         }
 
-        await SaveConfigs().ConfigureAwait(false);
+        await Task.Run(SaveConfigs).ConfigureAwait(false);
         _saveCts.Dispose();
     }
 }

@@ -548,25 +548,13 @@ internal sealed partial class PapHavokRuntimeService
     }
 
     internal bool TryGetSkeletonReferencePosesOnFrameworkThread(SkeletonDefinition definition,
-        IReadOnlyCollection<AnimationSkeletonSourceFile> incomingFiles, out hkQsTransformf[] poses, out string failureReason)
+        out hkQsTransformf[] poses, out string failureReason)
     {
         failureReason = string.Empty;
         if (TryGetCachedReferencePoses(definition.Identity, out poses))
             return true;
-
-        if (!TryResolveSkeletonReferenceSource(definition, incomingFiles, out var source))
-        {
-            failureReason = $"Reference pose source for skeleton '{definition.Identity}' was not available";
-            return false;
-        }
-
-        var read = AnimationSkeletonUtility.IsVanillaSkeletonIdentity(definition.Identity)
-            ? TryReadHavokBytesFromGameSklb(source.GamePath, out var bytes, out failureReason)
-            : TryReadHavokBytesFromSklb(source.ResolvedPath, out bytes, out failureReason);
-        if (!read || bytes == null)
-            return false;
-
-        return TryLoadSkeletonReferencePosesOnFrameworkThread(definition, source, bytes, out poses, out failureReason);
+        failureReason = $"Reference poses for skeleton '{definition.Identity}' were not prepared";
+        return false;
     }
 
     private bool TryLoadSkeletonReferencePosesOnFrameworkThread(SkeletonDefinition definition,
@@ -587,7 +575,8 @@ internal sealed partial class PapHavokRuntimeService
         failureReason = string.Empty;
         if (!AnimationSkeletonUtility.HasSameBoneLayout(definition, loaded))
         {
-            _skeletonReferencePoseCache.Remove(definition.Identity);
+            lock (_skeletonReferencePoseCache)
+                _skeletonReferencePoseCache.Remove(definition.Identity);
             failureReason = $"Reference pose skeleton '{definition.Identity}' did not match its cached bone layout";
             return false;
         }
@@ -654,15 +643,18 @@ internal sealed partial class PapHavokRuntimeService
         string key,
         out TValue value)
     {
-        if (cache.TryGetValue(key, out var cached))
+        lock (cache)
         {
-            cached.LastAccessUtc = DateTime.UtcNow;
-            value = cached.Value;
-            return true;
-        }
+            if (cache.TryGetValue(key, out var cached))
+            {
+                cached.LastAccessUtc = DateTime.UtcNow;
+                value = cached.Value;
+                return true;
+            }
 
-        value = default!;
-        return false;
+            value = default!;
+            return false;
+        }
     }
 
     private static void StoreAccessCachedValue<TValue>(
@@ -671,8 +663,11 @@ internal sealed partial class PapHavokRuntimeService
         TValue value,
         int maxEntries)
     {
-        cache[key] = new AccessCacheEntry<TValue>(value);
-        TrimAccessOrderedCache(cache, maxEntries);
+        lock (cache)
+        {
+            cache[key] = new AccessCacheEntry<TValue>(value);
+            TrimAccessOrderedCache(cache, maxEntries);
+        }
     }
 
     private static void TrimAccessOrderedCache<TValue>(
@@ -693,45 +688,38 @@ internal sealed partial class PapHavokRuntimeService
     }
 
     private bool TryGetOrParseSkeletonDefinition(
-        string identity,
-        string rawName,
-        string hashTag,
-        string? gamePath,
-        string? resolvedPath,
-        TryReadSkeletonHavokBytesDelegate tryReadHavokBytes,
+        SkeletonDefinitionSource source,
+        byte[]? havokBytes,
         out SkeletonDefinition? definition,
         out string failureReason)
     {
         definition = null;
         failureReason = string.Empty;
 
-        if (TryGetCachedSkeletonDefinition(identity, out var cached))
+        if (TryGetCachedSkeletonDefinition(source.Identity, out var cached))
         {
             definition = cached;
             return true;
         }
 
-        if (!tryReadHavokBytes(out var havokBytes, out failureReason)
-            || havokBytes is not { Length: > 8 })
+        if (havokBytes is not { Length: > 8 })
         {
-            if (string.IsNullOrWhiteSpace(failureReason))
-                failureReason = "Skeleton Havok bytes were not available";
-
+            failureReason = "Skeleton Havok bytes were not available";
             return false;
         }
 
         definition = ParseSkeletonDefinitionFromHavokBytesOnFrameworkThread(
             havokBytes,
-            rawName,
-            hashTag,
-            identity,
-            gamePath,
-            resolvedPath,
+            source.GamePath,
+            source.HashTag,
+            source.Identity,
+            source.GamePath,
+            source.LocalPath,
             out failureReason);
         if (definition == null)
         {
             if (string.IsNullOrWhiteSpace(failureReason))
-                failureReason = $"Could not parse skeleton data for '{rawName}'";
+                failureReason = $"Could not parse skeleton data for '{source.GamePath}'";
 
             return false;
         }
@@ -739,32 +727,6 @@ internal sealed partial class PapHavokRuntimeService
         definition = AnimationSkeletonUtility.NormalizeSkeletonDefinitionForCache(definition);
         StoreSkeletonDefinition(definition);
         return true;
-    }
-
-    private bool TryGetOrParseSkeletonDefinitionFromIncoming(
-        AnimationSkeletonSourceFile source,
-        out SkeletonDefinition? definition)
-    {
-        definition = null;
-
-        if (string.IsNullOrWhiteSpace(source.Hash))
-            return false;
-
-        if (!AnimationSkeletonUtility.TryBuildIncomingSkeletonIdentity(source, out var identity))
-            return false;
-
-        bool TryReadIncomingHavokBytes(out byte[]? havokBytes, out string failureReason)
-            => TryReadHavokBytesFromSklb(source.ResolvedPath, out havokBytes, out failureReason);
-
-        return TryGetOrParseSkeletonDefinition(
-            identity,
-            source.GamePath,
-            source.Hash,
-            source.GamePath,
-            source.ResolvedPath,
-            TryReadIncomingHavokBytes,
-            out definition,
-            out _);
     }
 
     internal async Task<ushort[]?> GetIncomingSkeletonReportBoneIndicesAsync(
@@ -816,124 +778,16 @@ internal sealed partial class PapHavokRuntimeService
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        bool TryReadPreparedHavokBytes(out byte[]? bytes, out string failureReason)
-        {
-            bytes = havokBytes;
-            failureReason = string.Empty;
-            return true;
-        }
-
         ushort[]? indices = null;
         if (AnimationSkeletonUtility.TryBuildIncomingSkeletonIdentity(source, out string identity)
-         && TryGetOrParseSkeletonDefinition(identity, source.GamePath, source.Hash!, source.GamePath, source.ResolvedPath,
-                TryReadPreparedHavokBytes, out SkeletonDefinition? definition, out _)
+         && TryGetOrParseSkeletonDefinition(new(identity, source.GamePath, source.ResolvedPath, source.Hash!),
+                havokBytes, out SkeletonDefinition? definition, out _)
          && definition != null)
         {
             indices = definition.BoneNameToIndex.Values.ToArray();
         }
         cancellationToken.ThrowIfCancellationRequested();
         return indices;
-    }
-
-    private bool TryGetOrParseVanillaSkeletonDefinition(
-        string gamePath,
-        out SkeletonDefinition? definition,
-        out string failureReason)
-    {
-        definition = null;
-        failureReason = string.Empty;
-
-        var normalizedPath = NormalizeGamePath(gamePath);
-        if (string.IsNullOrEmpty(normalizedPath))
-            return false;
-
-        var identity = AnimationSkeletonUtility.BuildVanillaSkeletonIdentity(normalizedPath);
-        bool TryReadVanillaHavokBytes(out byte[]? havokBytes, out string readFailureReason)
-            => TryReadHavokBytesFromGameSklb(normalizedPath, out havokBytes, out readFailureReason);
-
-        return TryGetOrParseSkeletonDefinition(
-            identity,
-            normalizedPath,
-            normalizedPath,
-            normalizedPath,
-            null,
-            TryReadVanillaHavokBytes,
-            out definition,
-            out failureReason);
-    }
-
-    private bool TryLoadIncomingSkeletonDefinitions(
-        IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,
-        IDictionary<string, SkeletonDefinition> incomingExact)
-    {
-        var cacheable = true;
-
-        foreach (var source in incomingSklbFiles
-                     .Where(static entry => !string.IsNullOrWhiteSpace(entry.GamePath) && !string.IsNullOrWhiteSpace(entry.ResolvedPath))
-                     .GroupBy(static entry => entry.GamePath, StringComparer.OrdinalIgnoreCase)
-                     .Select(static group => group.First()))
-        {
-            if (!TryGetOrParseSkeletonDefinitionFromIncoming(source, out var definition) || definition is null)
-            {
-                cacheable = false;
-                continue;
-            }
-
-            incomingExact[definition.NormalizedName] = definition;
-        }
-
-        return cacheable;
-    }
-
-    private IReadOnlyDictionary<string, SkeletonDefinition> GetOrLoadIncomingSkeletonDefinitions(
-        string incomingSkeletonSignature,
-        IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,
-        out bool cacheable)
-    {
-        if (TryGetAccessCachedValue(_incomingSkeletonDefinitionCache, incomingSkeletonSignature, out var cachedDefinitions))
-        {
-            cacheable = true;
-            return cachedDefinitions;
-        }
-
-        var incomingExact = new Dictionary<string, SkeletonDefinition>(StringComparer.OrdinalIgnoreCase);
-        cacheable = TryLoadIncomingSkeletonDefinitions(
-            incomingSklbFiles,
-            incomingExact);
-        if (cacheable)
-            StoreAccessCachedValue(_incomingSkeletonDefinitionCache, incomingSkeletonSignature, incomingExact, MaxIncomingSkeletonDefinitionCacheEntries);
-
-        return incomingExact;
-    }
-
-    private bool TryGetTargetSkeletonDefinitions(
-        IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,
-        IReadOnlyCollection<string> fallbackVanillaSkeletonGamePaths,
-        string targetSkeletonSignature,
-        out TargetSkeletonDefinitionSet targetSkeletons,
-        out string failureReason)
-    {
-        return TryBuildTargetSkeletonDefinitions(
-            targetSkeletonSignature,
-            incomingSklbFiles,
-            fallbackVanillaSkeletonGamePaths,
-            out targetSkeletons,
-            out failureReason);
-    }
-
-    private (TargetSkeletonDefinitionSet? Definitions, string FailureReason) GetTargetSkeletonDefinitionsOnFrameworkThread(
-        int papCount,
-        IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,
-        IReadOnlyCollection<string> fallbackVanillaSkeletonGamePaths,
-        string targetSkeletonSignature)
-    {
-        if (papCount == 0)
-            return (null, string.Empty);
-
-        return TryGetTargetSkeletonDefinitions(incomingSklbFiles, fallbackVanillaSkeletonGamePaths,
-            targetSkeletonSignature, out var targetSkeletons, out var failureReason)
-            ? (targetSkeletons, string.Empty)
-            : (null, failureReason);
     }
 
     private static IReadOnlyList<PapValidationResult> ValidatePapsAgainstTargetSkeletons(
@@ -990,23 +844,11 @@ internal sealed partial class PapHavokRuntimeService
     private unsafe PapHavokFileRebuildResult TryRebuildPapHavokForIncomingSkeletonOnFrameworkThread(
         PreparedPapHavok papHavokBytes,
         PapMetadata papMetadata,
-        IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,
-        IReadOnlyCollection<string> fallbackVanillaSkeletonGamePaths,
-        string targetSkeletonSignature,
+        TargetSkeletonDefinitionSet targetSkeletons,
         string hash,
         bool allowInterleavedTrackStrip,
         string outputPath)
     {
-        if (!TryGetTargetSkeletonDefinitions(
-                incomingSklbFiles,
-                fallbackVanillaSkeletonGamePaths,
-                targetSkeletonSignature,
-                out var targetSkeletons,
-                out var targetSkeletonFailureReason))
-        {
-            return new(false, false, targetSkeletonFailureReason);
-        }
-
         using var scope = new RebuildScope();
         Dictionary<string, TargetSkeletonSelectionCacheEntry> targetSelectionCache = new(StringComparer.Ordinal);
         var strippedTrackCount = 0;
@@ -1095,7 +937,6 @@ internal sealed partial class PapHavokRuntimeService
                             binding,
                             bindingMetadata,
                             targetDefinition,
-                            incomingSklbFiles,
                             stripPlan.KeptTrackIndices,
                             stripPlan.KeptBoneIndices,
                             scope,
@@ -1179,20 +1020,40 @@ internal sealed partial class PapHavokRuntimeService
         bool allowInterleavedTrackStrip,
         CancellationToken cancellationToken)
     {
-        PapHavokRebuildResult result = await RunRebuildWithOutputFileAsync(
-            outputPath => RunOnHavokWorkerAsync(
-                () => TryRebuildPapHavokForIncomingSkeletonOnFrameworkThread(
-                    payload,
-                    papMetadata,
-                    incomingSklbFiles,
-                    fallbackVanillaSkeletonGamePaths,
-                    targetSkeletonSignature,
-                    hash,
-                    allowInterleavedTrackStrip,
-                    outputPath),
-                cancellationToken,
-                $"rebuild PAP HKX {hash}",
-                "penumbra.havok.pap_rebuild"), cancellationToken).ConfigureAwait(false);
+        var targets = await GetTargetSkeletonDefinitionsAsync(1, incomingSklbFiles,
+            fallbackVanillaSkeletonGamePaths, targetSkeletonSignature, cancellationToken).ConfigureAwait(false);
+        if (targets.Definitions == null)
+            return new(false, false, null, targets.FailureReason);
+
+        PreparedSkeletonReferencePose[] referencePoses = allowInterleavedTrackStrip
+            ? await ReadRequiredReferencePosesAsync(papMetadata, targets.Definitions, incomingSklbFiles, cancellationToken).ConfigureAwait(false)
+            : [];
+        PapHavokRebuildResult result;
+        try
+        {
+            result = await RunRebuildWithOutputFileAsync(outputPath => RunOnHavokWorkerAsync(() =>
+            {
+                foreach (var prepared in referencePoses)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (TryGetCachedReferencePoses(prepared.Definition.Identity, out _))
+                        continue;
+                    if (prepared.Bytes == null || prepared.Source is not { } source)
+                        return new PapHavokFileRebuildResult(false, false, prepared.FailureReason);
+                    if (!TryLoadSkeletonReferencePosesOnFrameworkThread(prepared.Definition, source,
+                            prepared.Bytes, out _, out var failureReason))
+                        return new PapHavokFileRebuildResult(false, false, failureReason);
+                }
+
+                return TryRebuildPapHavokForIncomingSkeletonOnFrameworkThread(payload, papMetadata,
+                    targets.Definitions, hash, allowInterleavedTrackStrip, outputPath);
+            }, cancellationToken, $"rebuild PAP HKX {hash}", "penumbra.havok.pap_rebuild"), cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            foreach (var prepared in referencePoses)
+                prepared.Bytes = null;
+        }
         return await payload.CompleteRebuildAsync(result, cancellationToken).ConfigureAwait(false);
     }
 
@@ -1322,7 +1183,6 @@ internal sealed partial class PapHavokRuntimeService
                             binding,
                             BuildBindingMetadata(binding),
                             new SkeletonDefinition("debug", "debug", "debug", maxBoneCount, "debug", null, null, new(), new()),
-                            [],
                             stripPlan.KeptTrackIndices,
                             stripPlan.KeptBoneIndices,
                             scope,
@@ -1384,75 +1244,6 @@ internal sealed partial class PapHavokRuntimeService
         => string.IsNullOrWhiteSpace(rawPath)
             ? string.Empty
             : rawPath.Replace('\\', '/').Trim().TrimStart('/');
-
-    private bool TryBuildTargetSkeletonDefinitions(
-        string targetSkeletonSignature,
-        IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,
-        IReadOnlyCollection<string> fallbackVanillaSkeletonGamePaths,
-        out TargetSkeletonDefinitionSet targetSkeletons,
-        out string failureReason)
-    {
-        if (TryGetAccessCachedValue(_targetSkeletonDefinitionCache, targetSkeletonSignature, out var cachedTargetSkeletons))
-        {
-            targetSkeletons = cachedTargetSkeletons;
-            failureReason = string.Empty;
-            return true;
-        }
-
-        var incomingSkeletonSignature = AnimationCacheUtility.BuildIncomingSkeletonSourceSignature(incomingSklbFiles);
-        var incomingDefinitionCache = GetOrLoadIncomingSkeletonDefinitions(
-            incomingSkeletonSignature,
-            incomingSklbFiles,
-            out var cacheable);
-
-        if (TryBuildIncomingTargetSkeletonDefinitionSet(
-                targetSkeletonSignature,
-                incomingSklbFiles,
-                incomingDefinitionCache,
-                out targetSkeletons,
-                out failureReason))
-        {
-            if (cacheable)
-                StoreAccessCachedValue(_targetSkeletonDefinitionCache, targetSkeletonSignature, targetSkeletons, MaxTargetSkeletonDefinitionCacheEntries);
-
-            return true;
-        }
-
-        if (!string.IsNullOrEmpty(failureReason))
-        {
-            _logger.LogDebug(
-                "Incoming target skeleton selection failed for {signature}: {reason} (incoming={incomingCount}, fallback={fallbackCount})",
-                targetSkeletonSignature,
-                failureReason,
-                incomingSklbFiles.Count,
-                fallbackVanillaSkeletonGamePaths.Count);
-            targetSkeletons = EmptyTargetSkeletonDefinitionSet(targetSkeletonSignature);
-            return false;
-        }
-
-        if (TryBuildVanillaTargetSkeletonDefinitionSet(
-                targetSkeletonSignature,
-                fallbackVanillaSkeletonGamePaths,
-                out targetSkeletons,
-                out var vanillaFailureReason))
-        {
-            if (cacheable)
-                StoreAccessCachedValue(_targetSkeletonDefinitionCache, targetSkeletonSignature, targetSkeletons, MaxTargetSkeletonDefinitionCacheEntries);
-
-            failureReason = string.Empty;
-            return true;
-        }
-
-        targetSkeletons = EmptyTargetSkeletonDefinitionSet(targetSkeletonSignature);
-        _logger.LogDebug(
-            "Vanilla target skeleton selection failed for {signature}: {reason} (incoming={incomingCount}, fallback={fallbackCount})",
-            targetSkeletonSignature,
-            vanillaFailureReason,
-            incomingSklbFiles.Count,
-            fallbackVanillaSkeletonGamePaths.Count);
-        failureReason = vanillaFailureReason;
-        return false;
-    }
 
     private static TargetSkeletonDefinitionSet EmptyTargetSkeletonDefinitionSet(string targetSkeletonSignature)
         => new(
@@ -1582,9 +1373,9 @@ internal sealed partial class PapHavokRuntimeService
         return targetSkeletons.Ordered.Count > 0;
     }
 
-    private bool TryBuildVanillaTargetSkeletonDefinitionSet(
+    private static bool TryBuildVanillaTargetSkeletonDefinitionSet(
         string targetSkeletonSignature,
-        IReadOnlyCollection<string> fallbackVanillaSkeletonGamePaths,
+        IReadOnlyList<SkeletonDefinitionLoad> definitions,
         out TargetSkeletonDefinitionSet targetSkeletons,
         out string failureReason)
     {
@@ -1597,16 +1388,13 @@ internal sealed partial class PapHavokRuntimeService
         string? otherGamePath = null;
         List<string> loadFailures = [];
 
-        foreach (var gamePath in fallbackVanillaSkeletonGamePaths
-                     .Select(NormalizeGamePath)
-                     .Where(static path => !string.IsNullOrWhiteSpace(path))
-                     .OrderBy(static path => path, StringComparer.OrdinalIgnoreCase))
+        foreach (var load in definitions)
         {
-            if (!TryGetOrParseVanillaSkeletonDefinition(gamePath, out var candidate, out var loadFailureReason) || candidate is null)
+            string gamePath = load.Source.GamePath;
+            if (load.Definition is not { } candidate)
             {
-                if (!string.IsNullOrWhiteSpace(loadFailureReason))
-                    loadFailures.Add($"{gamePath}: {loadFailureReason}");
-
+                if (!string.IsNullOrWhiteSpace(load.FailureReason))
+                    loadFailures.Add($"{gamePath}: {load.FailureReason}");
                 continue;
             }
 
@@ -1897,7 +1685,6 @@ internal sealed partial class PapHavokRuntimeService
         hkaAnimationBinding* binding,
         PapBindingMetadata bindingMetadata,
         SkeletonDefinition targetDefinition,
-        IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,
         ReadOnlySpan<int> keptTrackIndices,
         ReadOnlySpan<short> keptBoneIndices,
         RebuildScope scope,
@@ -1930,7 +1717,6 @@ internal sealed partial class PapHavokRuntimeService
             animation,
             bindingMetadata,
             targetDefinition,
-            incomingSklbFiles,
             keptTrackIndices,
             keptBoneIndices,
             scope,
@@ -2157,7 +1943,6 @@ internal sealed partial class PapHavokRuntimeService
         hkaAnimation* sourceAnimation,
         PapBindingMetadata bindingMetadata,
         SkeletonDefinition targetDefinition,
-        IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,
         ReadOnlySpan<int> keptTrackIndices,
         ReadOnlySpan<short> keptBoneIndices,
         RebuildScope scope,
@@ -2183,7 +1968,7 @@ internal sealed partial class PapHavokRuntimeService
         hkaSkeleton* dummySkeleton = null;
         if (RequiresSkeletonForDecompression(sourceAnimation->Type))
         {
-            if (!TryGetSkeletonReferencePosesOnFrameworkThread(targetDefinition, incomingSklbFiles,
+            if (!TryGetSkeletonReferencePosesOnFrameworkThread(targetDefinition,
                     out var targetReferencePoses, out failureReason))
             {
                 _logger.LogDebug("[PapStrip] {reason}", failureReason);

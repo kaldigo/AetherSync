@@ -13,16 +13,14 @@ using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Services;
 using LightlessSync.UI.Style;
 using LightlessSync.WebAPI;
+using LightlessSync.WebAPI.SignalR;
 using Microsoft.Extensions.Logging;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.PixelFormats;
 using System.Numerics;
 
 namespace LightlessSync.UI.CommunityBoard;
 
 public class EditPostingUi : WindowMediatorSubscriberBase
 {
-    private const string ImageFilter = "Images{.png,.jpg,.jpeg,.webp,.bmp}";
 
     private readonly ApiController _apiController;
     private readonly LightlessConfigService _configService;
@@ -68,14 +66,14 @@ public class EditPostingUi : WindowMediatorSubscriberBase
             MaximumSize = new Vector2(900f, 1400f),
         };
 
-        Mediator.Subscribe<OpenEditPostingMessage>(this, msg =>
+        SubscribeUi<OpenEditPostingMessage>(msg =>
         {
             _original = msg.Posting;
             _state = PostingFormState.FromExisting(msg.Posting);
             _preview.Release();
             IsOpen = true;
         });
-        Mediator.Subscribe<DisconnectedMessage>(this, _ => IsOpen = false);
+        SubscribeUi<DisconnectedMessage>(_ => IsOpen = false);
     }
 
     public override void OnOpen()
@@ -219,106 +217,79 @@ public class EditPostingUi : WindowMediatorSubscriberBase
 
     private async Task SubmitAsync()
     {
-        if (_state.IsSubmitting || _original is null) return;
-        _state.IsSubmitting = true;
-        _state.SubmitError = string.Empty;
+        var state = _state;
+        var original = _original;
+        ApiConnectionSession? session = null;
+        string? error = null;
+        bool close = false;
+        if (state.IsSubmitting || original is null) return;
+        state.IsSubmitting = true;
+        state.SubmitError = string.Empty;
 
         try
         {
             var request = new PostingEditRequest
             {
-                Guid = _original.Guid,
-                Title = _state.Title.Trim(),
-                Description = _state.Description.Trim(),
-                StartTime = _state.Start.ToUniversalTime(),
-                EndTime = _original.EndTime.ToUniversalTime(),
-                Tags = _state.SelectedTagIds.ToArray(),
-                IsNSFW = _state.IsNSFW,
-                Open = _state.Open,
-                TempGroupPW = _state.AttachGroup && _state.AttachTempGroup
-                    ? (string.IsNullOrEmpty(_state.TempGroupPassword) ? null : _state.TempGroupPassword)
+                Guid = original.Guid,
+                Title = state.Title.Trim(),
+                Description = state.Description.Trim(),
+                StartTime = state.Start.ToUniversalTime(),
+                EndTime = original.EndTime.ToUniversalTime(),
+                Tags = state.SelectedTagIds.ToArray(),
+                IsNSFW = state.IsNSFW,
+                Open = state.Open,
+                TempGroupPW = state.AttachGroup && state.AttachTempGroup
+                    ? (string.IsNullOrEmpty(state.TempGroupPassword) ? null : state.TempGroupPassword)
                     : null,
-                ImageBase64 = _state.BuildImageBase64(),
-                BannerImageBase64 = _state.BuildBannerBase64(),
-                Location = _state.BuildLocation(),
+                Location = state.BuildLocation(),
             };
 
-            var result = await _apiController.CommunityBoardEditPosting(request).ConfigureAwait(false);
+            session = _apiController.ConnectionSession ?? throw new InvalidOperationException("Not connected");
+            var image = state.QueuedImage;
+            var banner = state.QueuedBanner;
+            var result = await Task.Run(() => _apiController.CommunityBoardEditPosting(session, request with
+            {
+                ImageBase64 = PostingFormState.EncodeImage(image),
+                BannerImageBase64 = PostingFormState.EncodeImage(banner),
+            })).ConfigureAwait(false);
             if (result is null)
             {
-                _state.SubmitError = "Server rejected the edit. Check the fields and try again.";
+                error = "Server rejected the edit. Check the fields and try again.";
                 return;
             }
 
-            _manager.InvalidateImages(_original);
+            if (!_apiController.IsCurrentConnectionSession(session)) return;
+            _manager.InvalidateImages(original);
             if (_dalamudUtilService.TryGetCurrentWorld(out World world))
                 await _manager.RefreshAsync(world, force: true).ConfigureAwait(false);
             Mediator.Publish(new CommunityBoardUpdatedMessage());
-            IsOpen = false;
+            close = true;
+        }
+        catch (OperationCanceledException) when (session?.Lifetime.IsCancellationRequested == true)
+        {
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to edit posting {guid}", _original.Guid);
-            _state.SubmitError = "Something went wrong. Please try again.";
+            _logger.LogError(ex, "Failed to edit posting {guid}", original.Guid);
+            error = "Something went wrong. Please try again.";
         }
         finally
         {
-            _state.IsSubmitting = false;
+            QueueUiAction(() =>
+            {
+                if (!ReferenceEquals(state, _state)) return;
+                state.IsSubmitting = false;
+                if (error is not null)
+                    state.SubmitError = error;
+                if (close && session is not null && _apiController.IsCurrentConnectionSession(session))
+                    IsOpen = false;
+            });
         }
     }
 
     private void PickImage()
-    {
-        _uiSharedService.FileDialogManager.OpenFileDialog("Select posting image", ImageFilter, (success, file) =>
-        {
-            if (!success) return;
-            _ = Task.Run(async () =>
-            {
-                var bytes = await TryReadValidatedImageAsync(file, 512, 512).ConfigureAwait(false);
-                if (bytes is null)
-                {
-                    _state.ImageError = true;
-                    return;
-                }
-                _state.ImageError = false;
-                _state.QueuedImage = bytes;
-            });
-        });
-    }
+        => _state.PickImage(_uiSharedService, QueueUiAction, () => _state);
 
     private void PickBanner()
-    {
-        _uiSharedService.FileDialogManager.OpenFileDialog("Select posting banner", ImageFilter, (success, file) =>
-        {
-            if (!success) return;
-            _ = Task.Run(async () =>
-            {
-                var bytes = await TryReadValidatedImageAsync(file, 840, 260).ConfigureAwait(false);
-                if (bytes is null)
-                {
-                    _state.BannerError = true;
-                    return;
-                }
-                _state.BannerError = false;
-                _state.QueuedBanner = bytes;
-            });
-        });
-    }
-
-    private static async Task<byte[]?> TryReadValidatedImageAsync(string filePath, int maxWidth, int maxHeight)
-    {
-        var fileContent = await File.ReadAllBytesAsync(filePath).ConfigureAwait(false);
-        if (fileContent.Length > 2000 * 1024) return null;
-
-        var stream = new MemoryStream(fileContent);
-        await using (stream.ConfigureAwait(false))
-        {
-            var format = await Image.DetectFormatAsync(stream).ConfigureAwait(false);
-            if (format is null) return null;
-        }
-
-        using var image = Image.Load<Rgba32>(fileContent);
-        if (image.Width > maxWidth || image.Height > maxHeight) return null;
-        return fileContent;
-    }
+        => _state.PickImage(_uiSharedService, QueueUiAction, () => _state, banner: true);
 }

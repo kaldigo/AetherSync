@@ -3,6 +3,7 @@ using Dalamud.Plugin;
 using Dalamud.Plugin.Ipc;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.Interop.Ipc.Framework;
+using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
@@ -70,10 +71,10 @@ public sealed class IpcCallerCustomize : IpcServiceBase, ICustomizePlusCharacter
         CheckAPI();
     }
 
-    public Task<Guid?> SetBodyScaleAsync(nint character, string scale)
+    public Task<Guid?> SetBodyScaleAsync(GameObjectHandler character, string scale, CancellationToken cancellationToken)
     {
         return APIAvailable
-            ? _dalamudUtil.RunOnFrameworkThread(() => SetBodyScaleOnFrameworkThread(character, scale))
+            ? _dalamudUtil.RunOnFrameworkThread(() => SetBodyScaleOnFrameworkThread(character, scale), cancellationToken)
             : Task.FromResult<Guid?>(null);
     }
 
@@ -119,9 +120,13 @@ public sealed class IpcCallerCustomize : IpcServiceBase, ICustomizePlusCharacter
         }
     }
 
-    private Guid? SetBodyScaleOnFrameworkThread(nint character, string scale)
+    private Guid? SetBodyScaleOnFrameworkThread(GameObjectHandler character, string scale)
     {
-        if (!APIAvailable || !IpcTargetResolver.TryGetCharacter(_dalamudUtil, character, out var chara))
+        if (!APIAvailable)
+            return null;
+
+        character.Refresh();
+        if (!IpcTargetResolver.TryGetCharacter(character, out var chara))
         {
             return null;
         }
@@ -159,45 +164,40 @@ public sealed class IpcCallerCustomize : IpcServiceBase, ICustomizePlusCharacter
         return result is (int)CustomizePlusIpcError.Success or (int)CustomizePlusIpcError.ProfileNotFound;
     }
 
-    ValueTask<string> ICustomizePlusCharacterIpc.CaptureScaleAsync(nint character, CancellationToken cancellationToken)
+    async ValueTask<string> ICustomizePlusCharacterIpc.CaptureScaleAsync(nint character, CancellationToken cancellationToken)
     {
-        return new ValueTask<string>(CaptureAuthoritativeAsync(async () =>
+        var scale = await CaptureAuthoritativeAsync(_dalamudUtil, () =>
             {
-                var scale = await _dalamudUtil.RunOnFrameworkThread(() =>
-                    {
-                        if (!IpcTargetResolver.TryGetCharacter(_dalamudUtil, character, out var chara))
-                        {
-                            throw new InvalidOperationException("Customize+ capture target is no longer available.");
-                        }
+                if (!IpcTargetResolver.TryGetCharacter(_dalamudUtil, character, out var chara))
+                {
+                    throw new InvalidOperationException("Customize+ capture target is no longer available.");
+                }
 
-                        var res = _customizePlusGetActiveProfile.InvokeFunc(chara.ObjectIndex);
-                        Logger.LogTrace("CustomizePlus GetActiveProfile returned {err}", res.Item1);
-                        if (res.Item1 == (int)CustomizePlusIpcError.ProfileNotFound)
-                        {
-                            return string.Empty;
-                        }
+                var res = _customizePlusGetActiveProfile.InvokeFunc(chara.ObjectIndex);
+                Logger.LogTrace("CustomizePlus GetActiveProfile returned {err}", res.Item1);
+                if (res.Item1 == (int)CustomizePlusIpcError.ProfileNotFound)
+                {
+                    return string.Empty;
+                }
 
-                        if (res.Item1 != (int)CustomizePlusIpcError.Success || res.Item2 is null)
-                        {
-                            throw new InvalidOperationException(
-                                $"Customize+ could not capture object index {chara.ObjectIndex}: error {res.Item1}.");
-                        }
+                if (res.Item1 != (int)CustomizePlusIpcError.Success || res.Item2 is null)
+                {
+                    throw new InvalidOperationException(
+                        $"Customize+ could not capture object index {chara.ObjectIndex}: error {res.Item1}.");
+                }
 
-                        var profile = _customizePlusGetProfileById.InvokeFunc(res.Item2.Value);
-                        return profile.Item1 switch
-                        {
-                            (int)CustomizePlusIpcError.Success when profile.Item2 is { Length: > 0 } data => data,
-                            (int)CustomizePlusIpcError.Success => throw new InvalidOperationException(
-                                $"Customize+ returned no data for active profile {res.Item2.Value}."),
-                            _ => throw new InvalidOperationException(
-                                $"Customize+ could not read active profile {res.Item2.Value}: error {profile.Item1}.")
-                        };
-                    })
-                    .ConfigureAwait(false);
+                var profile = _customizePlusGetProfileById.InvokeFunc(res.Item2.Value);
+                return profile.Item1 switch
+                {
+                    (int)CustomizePlusIpcError.Success when profile.Item2 is { Length: > 0 } data => data,
+                    (int)CustomizePlusIpcError.Success => throw new InvalidOperationException(
+                        $"Customize+ returned no data for active profile {res.Item2.Value}."),
+                    _ => throw new InvalidOperationException(
+                        $"Customize+ could not read active profile {res.Item2.Value}: error {profile.Item1}.")
+                };
+            }, cancellationToken).ConfigureAwait(false);
 
-                return Convert.ToBase64String(Encoding.UTF8.GetBytes(scale));
-            })
-            .WaitAsync(cancellationToken));
+        return Convert.ToBase64String(Encoding.UTF8.GetBytes(scale));
     }
 
     private enum CustomizePlusIpcError

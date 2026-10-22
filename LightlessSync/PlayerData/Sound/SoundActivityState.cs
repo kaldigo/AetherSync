@@ -15,6 +15,7 @@ namespace LightlessSync.PlayerData.Sound
         private readonly Dictionary<TKey, Dictionary<string, PathState>> _tracked = [];
 
         public IEnumerable<TKey> RegisteredKeys => _tracked.Keys;
+        public bool HasRegistrations => _tracked.Count != 0;
 
         public void Register(TKey key)
         {

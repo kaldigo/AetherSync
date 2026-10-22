@@ -10,6 +10,7 @@ using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI.FreyjaUI;
 using LightlessSync.UI.Optimization;
+using LightlessSync.Utils;
 using LightlessSync.WebAPI.Files;
 using Microsoft.Extensions.Logging;
 using System.Globalization;
@@ -55,8 +56,8 @@ public sealed class DebugSettingsTab
     private string _debugPapInputPath = string.Empty;
     private string _debugPapOutputPath = string.Empty;
     private int _debugPapMaxBoneCount = 100;
-    private string? _debugPapStripResult;
-    private bool _debugPapStripRunning;
+    private readonly ValueProgress<string> _debugPapStripProgress = new();
+    private Task? _debugPapStripTask;
 
     private string _pairDebugFilter = string.Empty;
     private bool _pairDebugVisibleOnly = true;
@@ -65,7 +66,8 @@ public sealed class DebugSettingsTab
     private DateTime _nextTrackingUiStatsAt = DateTime.MinValue;
     private ActorObjectService.TrackingStats _trackingUiStats = default;
     private PairUiStats _pairUiStats = default;
-    private bool _pairClipboardBusy;
+    private Task<string?>? _pairClipboardTask;
+    private bool IsPairClipboardBusy => _pairClipboardTask is { IsCompleted: false };
 
 
     private static readonly JsonSerializerOptions DebugJsonOptions = new() { WriteIndented = true };
@@ -125,8 +127,14 @@ public sealed class DebugSettingsTab
         _debugScrollTarget = label;
     }
 
+    public void OnClose()
+        => _pairClipboardTask = null;
+
     public void Draw(ref string lastTab, string? unifiedSection = null)
     {
+        if (TakePairClipboardResult() is { } clipboard)
+            ImGui.SetClipboardText(clipboard);
+
         lastTab = "Debug";
 
         var section = ResolveSection(unifiedSection);
@@ -398,25 +406,24 @@ public sealed class DebugSettingsTab
         ImGui.InputInt("Max bone count", ref _debugPapMaxBoneCount);
         if (_debugPapMaxBoneCount < 1) _debugPapMaxBoneCount = 1;
 
-        using (ImRaii.Disabled(_debugPapStripRunning
+        using (ImRaii.Disabled(_debugPapStripTask is { IsCompleted: false }
             || string.IsNullOrWhiteSpace(_debugPapInputPath)
             || string.IsNullOrWhiteSpace(_debugPapOutputPath)))
         {
             if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Cut, "Run PAP Strip"))
             {
-                _debugPapStripRunning = true;
-                _debugPapStripResult = null;
+                _debugPapStripProgress.Clear();
                 var input = _debugPapInputPath;
                 var output = _debugPapOutputPath;
                 var maxBones = _debugPapMaxBoneCount;
-                Task.Run(async () =>
+                _debugPapStripTask = Task.Run(async () =>
                 {
                     try
                     {
                         var stripFunc = LightlessSync.Services.Animation.PapHavokRuntimeService.DebugStripPapFunc;
                         if (stripFunc == null)
                         {
-                            _debugPapStripResult = "PapHavokRuntimeService not initialized";
+                            _debugPapStripProgress.Report("PapHavokRuntimeService not initialized");
                             return;
                         }
 
@@ -425,7 +432,7 @@ public sealed class DebugSettingsTab
                             var papFiles = Directory.GetFiles(input, "*.pap", SearchOption.AllDirectories);
                             if (papFiles.Length == 0)
                             {
-                                _debugPapStripResult = $"No .pap files found in {input}";
+                                _debugPapStripProgress.Report($"No .pap files found in {input}");
                                 return;
                             }
 
@@ -442,7 +449,7 @@ public sealed class DebugSettingsTab
                                 if (!string.IsNullOrEmpty(outputDir))
                                     Directory.CreateDirectory(outputDir);
 
-                                _debugPapStripResult = $"Processing {ok + failed + skipped + 1}/{papFiles.Length}: {relativePath}...";
+                                _debugPapStripProgress.Report($"Processing {ok + failed + skipped + 1}/{papFiles.Length}: {relativePath}...");
 
                                 var result = await stripFunc(papFile, outputFile, maxBones, CancellationToken.None).ConfigureAwait(false);
                                 if (result.StartsWith("OK:", StringComparison.Ordinal))
@@ -463,35 +470,31 @@ public sealed class DebugSettingsTab
                             var summary = $"Batch: {papFiles.Length} files, {ok} stripped, {skipped} unchanged, {failed} failed";
                             if (errors.Count > 0)
                                 summary += "\n" + string.Join('\n', errors);
-                            _debugPapStripResult = summary;
+                            _debugPapStripProgress.Report(summary);
                         }
                         else
                         {
-                            _debugPapStripResult = await stripFunc(input, output, maxBones, CancellationToken.None).ConfigureAwait(false);
+                            _debugPapStripProgress.Report(await stripFunc(input, output, maxBones, CancellationToken.None).ConfigureAwait(false));
                         }
                     }
                     catch (Exception ex)
                     {
-                        _debugPapStripResult = $"Exception: {ex.GetType().Name}: {ex.Message}";
-                    }
-                    finally
-                    {
-                        _debugPapStripRunning = false;
+                        _debugPapStripProgress.Report($"Exception: {ex.GetType().Name}: {ex.Message}");
                     }
                 });
             }
         }
 
-        if (_debugPapStripRunning)
+        if (_debugPapStripTask is { IsCompleted: false })
         {
             ImGui.SameLine();
             ImGui.TextUnformatted("Running...");
         }
 
-        if (_debugPapStripResult != null)
+        if (_debugPapStripProgress.Value is { } stripResult)
         {
-            var isOk = _debugPapStripResult.StartsWith("OK:", StringComparison.Ordinal);
-            ImGui.TextColored(isOk ? UIColors.Get("LightlessGreen") : UIColors.Get("DimRed"), _debugPapStripResult);
+            var isOk = stripResult.StartsWith("OK:", StringComparison.Ordinal);
+            ImGui.TextColored(isOk ? UIColors.Get("LightlessGreen") : UIColors.Get("DimRed"), stripResult);
         }
     }
 #endif
@@ -995,7 +998,7 @@ public sealed class DebugSettingsTab
         ImGui.SameLine();
         ImGui.TextColored(statusColor, $"[{(pair.IsVisible ? "Visible" : pair.IsOnline ? "Online" : "Offline")}]");
 
-        if (_pairClipboardBusy)
+        if (IsPairClipboardBusy)
         {
             ImGui.BeginDisabled();
             _ctx.UiShared.IconTextButton(FontAwesomeIcon.Copy, "Copying...##pairDebugCopy");
@@ -1003,20 +1006,8 @@ public sealed class DebugSettingsTab
         }
         else if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Copy, "Copy Pair Diagnostics##pairDebugCopy"))
         {
-            _pairClipboardBusy = true;
-            var capturedDebugInfo = debugInfo;
-            Task.Run(async () =>
-            {
-                try
-                {
-                    var penumbraDump = await BuildPenumbraCollectionDumpAsync(pair, capturedDebugInfo).ConfigureAwait(false);
-                    ImGui.SetClipboardText(BuildPairDiagnosticsClipboard(pair, snapshot, penumbraDump));
-                }
-                finally
-                {
-                    _pairClipboardBusy = false;
-                }
-            });
+            string diagnostics = SettingsHelper.BuildPairDiagnosticsText(pair, snapshot, _ctx.EventAggregator);
+            _pairClipboardTask = PreparePairClipboardAsync(pair, debugInfo, diagnostics);
         }
 
         UiSharedService.AttachToolTip("Copies the current pair diagnostics (including Penumbra collection dump) to the clipboard.");
@@ -1040,7 +1031,7 @@ public sealed class DebugSettingsTab
             ImGui.EndDisabled();
             UiSharedService.AttachToolTip("Pair is not currently visible.");
         }
-        else if (_pairClipboardBusy)
+        else if (IsPairClipboardBusy)
         {
             ImGui.BeginDisabled();
             _ctx.UiShared.IconTextButton(FontAwesomeIcon.Search, "Copying...##pairDumpCollection");
@@ -1048,20 +1039,7 @@ public sealed class DebugSettingsTab
         }
         else if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Search, "Copy Penumbra Collection##pairDumpCollection"))
         {
-            _pairClipboardBusy = true;
-            var capturedDebugInfo = debugInfo;
-            Task.Run(async () =>
-            {
-                try
-                {
-                    var dump = await BuildPenumbraCollectionDumpAsync(pair, capturedDebugInfo).ConfigureAwait(false);
-                    ImGui.SetClipboardText(dump);
-                }
-                finally
-                {
-                    _pairClipboardBusy = false;
-                }
-            });
+            _pairClipboardTask = PreparePairClipboardAsync(pair, debugInfo);
         }
 
         UiSharedService.AttachToolTip("Queries Penumbra for the effective collection and resolved resource paths, then copies to clipboard.");
@@ -1226,8 +1204,30 @@ public sealed class DebugSettingsTab
         DrawPairEventLog(pair);
     }
 
-    private string BuildPairDiagnosticsClipboard(Pair pair, PairCollectionView snapshot, string? penumbraDump = null)
-        => SettingsHelper.BuildPairDiagnosticsText(pair, snapshot, _ctx.EventAggregator, penumbraDump);
+    private Task<string?> PreparePairClipboardAsync(Pair pair, PairDebugInfo debugInfo, string? diagnostics = null)
+        => Task.Run(async () =>
+        {
+            var dump = await SettingsHelper.BuildPenumbraCollectionDumpAsync(pair, debugInfo, _ctx.IpcManager, _ctx.Logger)
+                .ConfigureAwait(false);
+            return diagnostics is null ? dump : diagnostics + (dump is null ? string.Empty : dump + Environment.NewLine);
+        });
+
+    private string? TakePairClipboardResult()
+    {
+        if (_pairClipboardTask is not { IsCompleted: true } completed)
+            return null;
+
+        _pairClipboardTask = null;
+        try
+        {
+            return completed.GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            _ctx.Logger.LogWarning(ex, "Could not prepare pair diagnostics for the clipboard");
+            return null;
+        }
+    }
 
     private void DrawPairApplyMetrics(PairApplyMetricsInfo metrics)
     {
@@ -1269,9 +1269,6 @@ public sealed class DebugSettingsTab
             ImGui.TextDisabled("No stage timings recorded.");
         }
     }
-
-    private Task<string?> BuildPenumbraCollectionDumpAsync(Pair pair, PairDebugInfo debugInfo)
-        => SettingsHelper.BuildPenumbraCollectionDumpAsync(pair, debugInfo, _ctx.IpcManager, _ctx.Logger);
 
     private void DrawPairEventLog(Pair pair)
     {

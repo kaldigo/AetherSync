@@ -84,7 +84,7 @@ public record ZoneSwitchEndMessage : MessageBase;
 public record WorldChangedMessage(ushort PreviousWorldId, ushort CurrentWorldId) : MessageBase;
 public record CutsceneStartMessage : SameThreadMessage;
 public record GposeStartMessage : SameThreadMessage;
-public record GposeEndMessage : MessageBase;
+public record GposeEndMessage : SameThreadMessage;
 
 public record GposeTrackingReconciledMessage : SameThreadMessage;
 public record CutsceneEndMessage : SameThreadMessage;

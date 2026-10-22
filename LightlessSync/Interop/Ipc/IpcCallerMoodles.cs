@@ -94,10 +94,9 @@ public sealed class IpcCallerMoodles : IpcServiceBase, IMoodlesCharacterIpc
 
     ValueTask<string> IMoodlesCharacterIpc.CaptureStatusAsync(nint address, CancellationToken cancellationToken)
     {
-        return new ValueTask<string>(CaptureAuthoritativeAsync(() => _dalamudUtil.RunOnFrameworkThread(() =>
+        return new ValueTask<string>(CaptureAuthoritativeAsync(_dalamudUtil, () =>
                 _moodlesGetStatus.InvokeFunc(address) ??
-                throw new InvalidOperationException("Moodles could not capture the requested rendered player.")))
-            .WaitAsync(cancellationToken));
+                throw new InvalidOperationException("Moodles could not capture the requested rendered player."), cancellationToken));
     }
 
     string? IMoodlesCharacterIpc.GetStatusOnFrameworkThread(nint address)

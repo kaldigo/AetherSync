@@ -36,9 +36,8 @@ public sealed class IpcCallerHonorific : IpcServiceBase, IHonorificCharacterIpc
 
     ValueTask<string> IHonorificCharacterIpc.CaptureTitleAsync(CancellationToken cancellationToken)
     {
-        return new ValueTask<string>(CaptureAuthoritativeAsync(() =>
-                _dalamudUtil.RunOnFrameworkThread(() => EncodeTitleJson(_honorificGetLocalCharacterTitle.InvokeFunc())))
-            .WaitAsync(cancellationToken));
+        return new ValueTask<string>(CaptureAuthoritativeAsync(_dalamudUtil,
+            () => EncodeTitleJson(_honorificGetLocalCharacterTitle.InvokeFunc()), cancellationToken));
     }
 
     bool IHonorificCharacterIpc.TryApplyOnFrameworkThread(int objectIndex, string honorificDataB64)

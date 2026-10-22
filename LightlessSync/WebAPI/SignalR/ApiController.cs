@@ -1108,7 +1108,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         ObserveConnectionConfiguration();
         var charaName = _dalamudUtil.GetPlayerName();
         var worldId = _dalamudUtil.GetHomeWorldId();
-        var auth = _serverManager.CurrentServer.Authentications.Find(f => string.Equals(f.CharacterName, charaName, StringComparison.Ordinal) && f.WorldId == worldId);
+        var auth = _serverManager.CurrentServer.Authentications.Snapshot.Find(f => string.Equals(f.CharacterName, charaName, StringComparison.Ordinal) && f.WorldId == worldId);
 
         // Auto login to new, unregistered characters so that they get an "add a character" button
         // (instead of a prompt saying "this character has auto login disabled" - which isn't 100% true,

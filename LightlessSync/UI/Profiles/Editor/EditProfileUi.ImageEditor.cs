@@ -291,12 +291,6 @@ public partial class EditProfileUi
                 session.Crop,
                 session.Target.Kind,
                 session.WorkCts.Token).ConfigureAwait(false);
-            bool isCurrent = await _dalamudUtilService.RunOnFrameworkThread(
-                () => ReferenceEquals(_profileImageEditorSession, session)
-                    && IsCurrentImageEditorTarget(session.Target)).ConfigureAwait(false);
-            if (!isCurrent)
-                return;
-
             await _dalamudUtilService.RunOnFrameworkThread(() =>
             {
                 if (!ReferenceEquals(_profileImageEditorSession, session)

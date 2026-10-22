@@ -253,6 +253,9 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
 
         _ = _framework.RunOnFrameworkThread(() =>
         {
+            if (!_framework.IsInFrameworkUpdateThread)
+                return;
+
             lock (_trackingWorkLock)
             {
                 if (!_trackingStopped && generation == _trackingGeneration)

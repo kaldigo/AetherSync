@@ -73,7 +73,7 @@ public sealed class IpcCallerGlamourer : IpcServiceBase, IGlamourerCharacterIpc
 
     ValueTask<string> IGlamourerCharacterIpc.CaptureCustomizationAsync(nint character, CancellationToken cancellationToken)
     {
-        return new ValueTask<string>(CaptureAuthoritativeAsync(() => _dalamudUtil.RunOnFrameworkThread(() =>
+        return new ValueTask<string>(CaptureAuthoritativeAsync(_dalamudUtil, () =>
             {
                 if (!IpcTargetResolver.TryGetCharacter(_dalamudUtil, character, out var chara))
                 {
@@ -81,8 +81,7 @@ public sealed class IpcCallerGlamourer : IpcServiceBase, IGlamourerCharacterIpc
                 }
 
                 return CaptureByObjectIndexOnFrameworkThread(chara.ObjectIndex);
-            }))
-            .WaitAsync(cancellationToken));
+            }, cancellationToken));
     }
 
     internal string CaptureByObjectIndexOnFrameworkThread(ushort objectIndex)

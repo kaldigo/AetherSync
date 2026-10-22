@@ -1,4 +1,6 @@
 using LightlessSync.Services;
+using LightlessSync.Utils;
+using System.Collections.Concurrent;
 using System.Text.Json.Serialization;
 
 namespace LightlessSync.LightlessConfiguration.Configurations;
@@ -30,8 +32,8 @@ public class PlayerPerformanceConfig : ILightlessConfiguration
     public bool HeightAutoPauseUseFixedHeightThreshold { get; set; } = false;
     public int HeightAutoPauseFixedHeightCentimetersV2 { get; set; } = 350;
     public HeightThresholdUnit HeightAutoPauseFixedHeightUnit { get; set; } = HeightThresholdUnit.Centimeters;
-    public List<string> HeightAutoPauseIgnoredUIDs { get; set; } = [];
-    public List<string> UIDsToIgnore { get; set; } = [];
+    public SnapshotList<string> HeightAutoPauseIgnoredUIDs { get; set; } = [];
+    public SnapshotList<string> UIDsToIgnore { get; set; } = [];
     public bool PauseInInstanceDuty { get; set; } = false;
     public bool PauseWhilePerforming { get; set; } = true;
     public bool PauseInCombat { get; set; } = true;
@@ -73,8 +75,8 @@ public class PlayerPerformanceConfig : ILightlessConfiguration
     public int AutoPauseExpirationHours { get; set; } = 0;
     // Grace period (in minutes) after manually unpausing a player during which threshold auto-pause is suppressed. 0 = disabled.
     public int AutoPauseGracePeriodMinutes { get; set; } = 0;
-    public Dictionary<string, DateTime> AutoPausedPlayers { get; set; } = new(StringComparer.Ordinal);
-    public List<AutoPauseHistoryEntry> AutoPauseHistory { get; set; } = [];
+    public ConcurrentDictionary<string, DateTime> AutoPausedPlayers { get; set; } = new(StringComparer.Ordinal);
+    public SnapshotList<AutoPauseHistoryEntry> AutoPauseHistory { get; set; } = [];
     public int AutoPauseSnoozeDurationMinutes { get; set; } = 30;
-    public Dictionary<string, DateTime> AutoPauseSnoozedUntil { get; set; } = new(StringComparer.Ordinal);
+    public ConcurrentDictionary<string, DateTime> AutoPauseSnoozedUntil { get; set; } = new(StringComparer.Ordinal);
 }

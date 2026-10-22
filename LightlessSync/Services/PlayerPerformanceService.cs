@@ -72,7 +72,7 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
             Logger.LogDebug("Auto-pause grace period started for UID {uid} ({minutes} minute(s))", uid, graceMinutes);
         }
 
-        if (_playerPerformanceConfigService.Current.AutoPausedPlayers.Remove(uid))
+        if (_playerPerformanceConfigService.Current.AutoPausedPlayers.TryRemove(uid, out _))
         {
             _playerPerformanceConfigService.Save();
         }
@@ -151,7 +151,7 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
             AutoPauseSnoozeDisplay.MinimumMinutes,
             AutoPauseSnoozeDisplay.MaximumMinutes);
         config.AutoPauseSnoozedUntil[uid] = DateTime.UtcNow.AddMinutes(duration);
-        config.AutoPausedPlayers.Remove(uid);
+        config.AutoPausedPlayers.TryRemove(uid, out _);
         _playerPerformanceConfigService.Save();
 
         _pendingHeightAutoPauseUntil.TryRemove(uid, out _);
@@ -175,13 +175,10 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
             ? config.HeightAutoPauseIgnoredUIDs
             : config.UIDsToIgnore;
 
-        if (!whitelist.Contains(uid, StringComparer.Ordinal))
-        {
-            whitelist.Add(uid);
-        }
+        whitelist.AddIfAbsent(uid);
 
-        config.AutoPauseSnoozedUntil.Remove(uid);
-        config.AutoPausedPlayers.Remove(uid);
+        config.AutoPauseSnoozedUntil.TryRemove(uid, out _);
+        config.AutoPausedPlayers.TryRemove(uid, out _);
         _playerPerformanceConfigService.Save();
 
         _pendingHeightAutoPauseUntil.TryRemove(uid, out _);
@@ -199,7 +196,7 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
             return;
         }
 
-        if (_playerPerformanceConfigService.Current.AutoPauseSnoozedUntil.Remove(uid))
+        if (_playerPerformanceConfigService.Current.AutoPauseSnoozedUntil.TryRemove(uid, out _))
         {
             _playerPerformanceConfigService.Save();
         }
@@ -1071,11 +1068,12 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         var config = _playerPerformanceConfigService.Current;
         var now = DateTime.UtcNow;
 
-        config.AutoPauseHistory.Insert(0, new AutoPauseHistoryEntry(name, userData.AliasOrUID, reason, now));
-        if (config.AutoPauseHistory.Count > 20)
+        var entry = new AutoPauseHistoryEntry(name, userData.AliasOrUID, reason, now);
+        config.AutoPauseHistory.Update(history =>
         {
-            config.AutoPauseHistory.RemoveAt(20);
-        }
+            var updated = history.Insert(0, entry);
+            return updated.Count > 20 ? updated.RemoveRange(20, updated.Count - 20) : updated;
+        });
 
         if (config.AutoPauseExpirationHours > 0)
         {
@@ -1133,48 +1131,37 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         if (config.AutoPausedPlayers.Count == 0) return;
 
         var now = DateTime.UtcNow;
-        var toUnpause = new List<string>();
-
-        foreach (var (uid, expiration) in config.AutoPausedPlayers.ToList())
+        bool changed = false;
+        foreach (var entry in config.AutoPausedPlayers.ToArray())
         {
-            if (now >= expiration)
-            {
-                toUnpause.Add(uid);
-            }
+            if (now < entry.Value || !config.AutoPausedPlayers.TryRemove(entry))
+                continue;
+
+            changed = true;
+            Logger.LogInformation("Auto-unpause - Expiration reached for UID {uid}. Sending UnpauseMessage.", entry.Key);
+            Mediator.Publish(new UnpauseMessage(new UserData(entry.Key, Alias: null, IsAdmin: false, IsModerator: false, HasVanity: false, TextColorHex: null, TextGlowColorHex: null)));
         }
 
-        if (toUnpause.Count > 0)
-        {
-            foreach (var uid in toUnpause)
-            {
-                Logger.LogInformation("Auto-unpause - Expiration reached for UID {uid}. Sending UnpauseMessage.", uid);
-                Mediator.Publish(new UnpauseMessage(new UserData(uid, Alias: null, IsAdmin: false, IsModerator: false, HasVanity: false, TextColorHex: null, TextGlowColorHex: null)));
-                config.AutoPausedPlayers.Remove(uid);
-            }
+        if (changed)
             _playerPerformanceConfigService.Save();
-        }
     }
 
     private void ProcessSnoozeExpirations()
     {
         var config = _playerPerformanceConfigService.Current;
-        if (config.AutoPauseSnoozedUntil.Count == 0) return;
-
         var now = DateTime.UtcNow;
-        var expired = config.AutoPauseSnoozedUntil
-            .Where(entry => now >= entry.Value)
-            .Select(entry => entry.Key)
-            .ToList();
-
-        if (expired.Count == 0) return;
-
-        foreach (var uid in expired)
+        bool changed = false;
+        foreach (var entry in config.AutoPauseSnoozedUntil.ToArray())
         {
-            Logger.LogInformation("AUTO-PAUSE SNOOZE: Expired for UID {uid}", uid);
-            config.AutoPauseSnoozedUntil.Remove(uid);
+            if (now < entry.Value || !config.AutoPauseSnoozedUntil.TryRemove(entry))
+                continue;
+
+            changed = true;
+            Logger.LogInformation("AUTO-PAUSE SNOOZE: Expired for UID {uid}", entry.Key);
         }
 
-        _playerPerformanceConfigService.Save();
+        if (changed)
+            _playerPerformanceConfigService.Save();
     }
 
     protected override void Dispose(bool disposing)

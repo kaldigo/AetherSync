@@ -34,9 +34,18 @@ public partial class ApiController
         return await _lightlessHub!.InvokeAsync<PostingDto?>(nameof(CommunityBoardEditPosting), request).ConfigureAwait(false);
     }
 
+    internal Task<PostingDto?> CommunityBoardCreatePosting(ApiConnectionSession session, PostingCreateRequest request)
+        => session.InvokeAsync<PostingDto?>(nameof(CommunityBoardCreatePosting), [request], CancellationToken.None);
+
+    internal Task<PostingDto?> CommunityBoardEditPosting(ApiConnectionSession session, PostingEditRequest request)
+        => session.InvokeAsync<PostingDto?>(nameof(CommunityBoardEditPosting), [request], CancellationToken.None);
+
     public async Task CommunityBoardDeletePosting(Guid postingGuid)
     {
         CheckConnection();
         await _lightlessHub!.InvokeAsync(nameof(CommunityBoardDeletePosting), postingGuid).ConfigureAwait(false);
     }
+
+    internal Task CommunityBoardDeletePosting(ApiConnectionSession session, Guid postingGuid)
+        => session.InvokeAsync(nameof(CommunityBoardDeletePosting), [postingGuid], CancellationToken.None);
 }

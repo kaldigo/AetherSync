@@ -38,6 +38,9 @@ public sealed class PenumbraResource(
 
         return await DalamudUtil.RunOnFrameworkThread(() =>
             {
+                if (!IsAvailable)
+                    return null;
+
                 if (handler.GetGameObject()?.ObjectIndex is not { } objectIndex)
                 {
                     return null;
@@ -48,15 +51,14 @@ public sealed class PenumbraResource(
             .ConfigureAwait(false);
     }
 
-    public async Task<Dictionary<string, HashSet<string>>?> GetGameObjectResourcePathsAsync(ILogger logger,
-        ushort objectIndex)
+    public async Task<Dictionary<string, HashSet<string>>?> GetGameObjectResourcePathsAsync(ushort objectIndex)
     {
         if (!IsAvailable)
         {
             return null;
         }
 
-        return await DalamudUtil.RunOnFrameworkThread(() => _gameObjectResourcePaths.Invoke(objectIndex)[0])
+        return await DalamudUtil.RunOnFrameworkThread(() => IsAvailable ? _gameObjectResourcePaths.Invoke(objectIndex)[0] : null)
             .ConfigureAwait(false);
     }
 

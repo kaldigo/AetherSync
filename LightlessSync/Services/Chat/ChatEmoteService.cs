@@ -62,7 +62,8 @@ public sealed class ChatEmoteService : IDisposable
                 return;
             }
 
-            _loadTask = LoadGlobalEmotesAsync(_lifetimeCts.Token);
+            var token = _lifetimeCts.Token;
+            _loadTask = Task.Run(() => LoadGlobalEmotesAsync(token), token);
         }
     }
 
@@ -385,7 +386,8 @@ public sealed class ChatEmoteService : IDisposable
                 return;
             }
 
-            task = DownloadEmoteAsync(entry, allowAnimation, _lifetimeCts.Token);
+            var token = _lifetimeCts.Token;
+            task = Task.Run(() => DownloadEmoteAsync(entry, allowAnimation, token), token);
             _downloadTasks.Add(task);
         }
 

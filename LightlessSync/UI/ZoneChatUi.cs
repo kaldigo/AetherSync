@@ -1,4 +1,4 @@
-﻿using Dalamud.Bindings.ImGui;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.Textures.TextureWraps;
@@ -96,7 +96,8 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
     private readonly DalamudUtilService _dalamudUtilService;
     private readonly IUiBuilder _uiBuilder;
     private readonly Dictionary<string, string> _draftMessages = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, List<string>> _pendingDraftClears = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, List<(long Request, string Message)>> _pendingDraftClears = new(StringComparer.Ordinal);
+    private long _draftRequest;
     private readonly ImGuiWindowFlags _unpinnedWindowFlags;
     private string? _activeInputChannelKey;
     private int _pendingDraftCursorPos = -1;
@@ -125,6 +126,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
     private bool _reportSubmitting;
     private string? _reportError;
     private ChatReportResult? _reportSubmissionResult;
+    private int _reportRequest;
     private string? _dragChannelKey;
     private string? _dragHoverKey;
     private bool _openEmotePicker;
@@ -192,8 +194,8 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
                 new Vector2(900f, 900f) * ImGuiHelpers.GlobalScale)
             .Apply();
 
-        Mediator.Subscribe<ChatChannelMessageAdded>(this, OnChatChannelMessageAdded);
-        Mediator.Subscribe<ChatChannelsUpdated>(this, _ => _scrollToBottom = true);
+        SubscribeUi<ChatChannelMessageAdded>(OnChatChannelMessageAdded);
+        SubscribeUi<ChatChannelsUpdated>(_ => _scrollToBottom = true);
         Mediator.Subscribe<PriorityFrameworkUpdateMessage>(this, _ => UpdateHideState());
         Mediator.Subscribe<CutsceneFrameworkUpdateMessage>(this, _ => UpdateHideState());
     }
@@ -2367,27 +2369,11 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
 
             if (sanitized is not null)
             {
-                TrackPendingDraftClear(channel.Key, sanitized);
                 draft = string.Empty;
                 _draftMessages[channel.Key] = draft;
                 _scrollToBottom = true;
 
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        var succeeded = await _zoneChatService.SendMessageAsync(channel.Descriptor, sanitized).ConfigureAwait(false);
-                        if (!succeeded)
-                        {
-                            RemovePendingDraftClear(channel.Key, sanitized);
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex, "Failed to send chat message");
-                        RemovePendingDraftClear(channel.Key, sanitized);
-                    }
-                });
+                _ = SendMessageAsync(channel, sanitized);
             }
         }
     }
@@ -2716,6 +2702,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
 
         _reportTargetChannel = channel;
+        ++_reportRequest;
         _reportTargetMessage = message;
         _logger.LogDebug("Opening report popup for channel {ChannelKey}, message {MessageId}", channel.Key, payload.MessageId);
         _reportReason = string.Empty;
@@ -2764,6 +2751,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
 
         _logger.LogDebug("Submitting chat report for channel {ChannelKey}, message {MessageId}", channel.Key, messageId);
+        int request = ++_reportRequest;
         _ = Task.Run(async () =>
         {
             ChatReportResult result;
@@ -2777,7 +2765,11 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
                 result = new ChatReportResult(false, "Failed to submit report. Please try again.");
             }
 
-            _reportSubmissionResult = result;
+            QueueUiAction(() =>
+            {
+                if (request == _reportRequest && _reportPopupOpen)
+                    _reportSubmissionResult = result;
+            });
             if (result.Success)
             {
                 _logger.LogInformation("Chat report submitted successfully for channel {ChannelKey}, message {MessageId}", channel.Key, messageId);
@@ -2799,6 +2791,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
 
     private void ResetReportPopupState()
     {
+        ++_reportRequest;
         _reportTargetChannel = null;
         _reportTargetMessage = null;
         _reportReason = string.Empty;
@@ -3131,7 +3124,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         var matchedPending = false;
         if (_pendingDraftClears.TryGetValue(message.ChannelKey, out var pending))
         {
-            var pendingIndex = pending.FindIndex(text => string.Equals(text, payloadText, StringComparison.Ordinal));
+            var pendingIndex = pending.FindIndex(item => string.Equals(item.Message, payloadText, StringComparison.Ordinal));
             if (pendingIndex >= 0)
             {
                 pending.RemoveAt(pendingIndex);
@@ -3174,30 +3167,52 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         return sanitized;
     }
 
-    private void TrackPendingDraftClear(string channelKey, string message)
+    private Task SendMessageAsync(ChatChannelSnapshot channel, string message)
+    {
+        long request = TrackPendingDraftClear(channel.Key, message);
+        return Task.Run(async () =>
+        {
+            bool succeeded = false;
+            try
+            {
+                succeeded = await _zoneChatService.SendMessageAsync(channel.Descriptor, message).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to send chat message");
+            }
+
+            if (!succeeded)
+                QueueUiAction(() => RemovePendingDraftClear(channel.Key, request));
+        });
+    }
+
+    private long TrackPendingDraftClear(string channelKey, string message)
     {
         if (!_pendingDraftClears.TryGetValue(channelKey, out var pending))
         {
-            pending = new List<string>();
+            pending = [];
             _pendingDraftClears[channelKey] = pending;
         }
 
-        pending.Add(message);
+        long request = ++_draftRequest;
+        pending.Add((request, message));
         const int MaxPendingDrafts = 12;
         if (pending.Count > MaxPendingDrafts)
         {
             pending.RemoveAt(0);
         }
+        return request;
     }
 
-    private void RemovePendingDraftClear(string channelKey, string message)
+    private void RemovePendingDraftClear(string channelKey, long request)
     {
         if (!_pendingDraftClears.TryGetValue(channelKey, out var pending))
         {
             return;
         }
 
-        var index = pending.FindIndex(text => string.Equals(text, message, StringComparison.Ordinal));
+        var index = pending.FindIndex(item => item.Request == request);
         if (index < 0)
         {
             return;
@@ -3256,7 +3271,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
 
     private IReadOnlyList<ChatChannelSnapshot> GetVisibleChannels(IReadOnlyList<ChatChannelSnapshot> channels)
     {
-        Dictionary<string, bool> hiddenChannels = _chatConfigService.Current.HiddenChannels;
+        var hiddenChannels = _chatConfigService.Current.HiddenChannels;
         if (hiddenChannels.Count == 0)
         {
             return channels;
@@ -3285,7 +3300,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
         else
         {
-            _chatConfigService.Current.HiddenChannels.Remove(channelKey);
+            _chatConfigService.Current.HiddenChannels.TryRemove(channelKey, out _);
         }
 
         _chatConfigService.Save();
@@ -4380,7 +4395,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
         else
         {
-            _chatConfigService.Current.PreferNotesForChannels.Remove(channelKey);
+            _chatConfigService.Current.PreferNotesForChannels.TryRemove(channelKey, out _);
         }
 
         _chatConfigService.Save();

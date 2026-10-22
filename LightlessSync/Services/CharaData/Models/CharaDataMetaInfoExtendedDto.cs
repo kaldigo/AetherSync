@@ -1,4 +1,4 @@
-﻿using LightlessSync.API.Dto.CharaData;
+using LightlessSync.API.Dto.CharaData;
 
 namespace LightlessSync.Services.CharaData.Models;
 
@@ -15,17 +15,21 @@ public sealed record CharaDataMetaInfoExtendedDto : CharaDataMetaInfoDto
     public bool IsOwnData { get; private set; }
     public string FullId { get; private set; }
 
-    public async static Task<CharaDataMetaInfoExtendedDto> Create(CharaDataMetaInfoDto baseMeta, DalamudUtilService dalamudUtilService, bool isOwnData = false)
+    public static Task<CharaDataMetaInfoExtendedDto> Create(CharaDataMetaInfoDto baseMeta, DalamudUtilService dalamudUtilService, bool isOwnData = false)
     {
         CharaDataMetaInfoExtendedDto newDto = new(baseMeta);
-
-        foreach (var pose in newDto.PoseData)
-        {
-            newDto.PoseExtended.Add(await PoseEntryExtended.Create(pose, newDto, dalamudUtilService).ConfigureAwait(false));
-        }
-
+        foreach (var pose in baseMeta.PoseData)
+            newDto.PoseExtended.Add(new PoseEntryExtended(pose, newDto));
         newDto.IsOwnData = isOwnData;
+        if (!newDto.HasWorldData)
+            return Task.FromResult(newDto);
 
-        return newDto;
+        return Task.Run(() =>
+        {
+            foreach (var pose in newDto.PoseExtended)
+                pose.ResolveMapData(dalamudUtilService);
+
+            return newDto;
+        });
     }
 }

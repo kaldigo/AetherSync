@@ -138,51 +138,54 @@ internal sealed class CharaDataFileHandler
 
     public Task<(LightlessCharaFileHeader loadedCharaFile, long expectedLength)> LoadCharaFileHeader(string filePath)
     {
-        try
+        return Task.Run(() =>
         {
-            using var unwrapped = File.OpenRead(filePath);
-            using var lz4Stream = new LZ4Stream(unwrapped, LZ4StreamMode.Decompress, LZ4StreamFlags.HighCompression);
-            using var reader = new BinaryReader(lz4Stream);
-            var loadedCharaFile = LightlessCharaFileHeader.FromBinaryReader(filePath, reader);
-
-            _logger.LogInformation("Read Lightless Chara File");
-            _logger.LogInformation("Version: {ver}", (loadedCharaFile?.Version ?? -1));
-            long expectedLength = 0;
-            if (loadedCharaFile != null)
+            try
             {
-                _logger.LogTrace("Data");
-                foreach (var item in loadedCharaFile.CharaFileData.FileSwaps)
-                {
-                    foreach (var gamePath in item.GamePaths)
-                    {
-                        _logger.LogTrace("Swap: {gamePath} => {fileSwapPath}", gamePath, item.FileSwapPath);
-                    }
-                }
+                using var unwrapped = File.OpenRead(filePath);
+                using var lz4Stream = new LZ4Stream(unwrapped, LZ4StreamMode.Decompress, LZ4StreamFlags.HighCompression);
+                using var reader = new BinaryReader(lz4Stream);
+                var loadedCharaFile = LightlessCharaFileHeader.FromBinaryReader(filePath, reader);
 
-                var itemNr = 0;
-                foreach (var item in loadedCharaFile.CharaFileData.Files)
+                _logger.LogInformation("Read Lightless Chara File");
+                _logger.LogInformation("Version: {ver}", (loadedCharaFile?.Version ?? -1));
+                long expectedLength = 0;
+                if (loadedCharaFile != null)
                 {
-                    itemNr++;
-                    expectedLength += item.Length;
-                    foreach (var gamePath in item.GamePaths)
+                    _logger.LogTrace("Data");
+                    foreach (var item in loadedCharaFile.CharaFileData.FileSwaps)
                     {
-                        _logger.LogTrace("File {itemNr}: {gamePath} = {len}", itemNr, gamePath, item.Length.ToByteString());
+                        foreach (var gamePath in item.GamePaths)
+                        {
+                            _logger.LogTrace("Swap: {gamePath} => {fileSwapPath}", gamePath, item.FileSwapPath);
+                        }
                     }
-                }
 
-                _logger.LogInformation("Expected length: {expected}", expectedLength.ToByteString());
+                    var itemNr = 0;
+                    foreach (var item in loadedCharaFile.CharaFileData.Files)
+                    {
+                        itemNr++;
+                        expectedLength += item.Length;
+                        foreach (var gamePath in item.GamePaths)
+                        {
+                            _logger.LogTrace("File {itemNr}: {gamePath} = {len}", itemNr, gamePath, item.Length.ToByteString());
+                        }
+                    }
+
+                    _logger.LogInformation("Expected length: {expected}", expectedLength.ToByteString());
+                }
+                else
+                {
+                    throw new InvalidOperationException("MCDF Header was null");
+                }
+                return (loadedCharaFile, expectedLength);
             }
-            else
+            catch (Exception ex)
             {
-                throw new InvalidOperationException("MCDF Header was null");
+                _logger.LogWarning(ex, "Could not parse MCDF header of file {file}", filePath);
+                throw;
             }
-            return Task.FromResult((loadedCharaFile, expectedLength));
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Could not parse MCDF header of file {file}", filePath);
-            throw;
-        }
+        });
     }
 
     public Dictionary<string, string> McdfExtractFiles(LightlessCharaFileHeader? charaFileHeader, long expectedLength, List<string> extractedFiles)

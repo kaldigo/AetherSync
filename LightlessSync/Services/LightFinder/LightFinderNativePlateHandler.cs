@@ -29,6 +29,7 @@ public unsafe class LightFinderNativePlateHandler : DisposableMediatorSubscriber
 
     private readonly ILogger<LightFinderNativePlateHandler> _logger;
     private readonly IClientState _clientState;
+    private readonly IFramework _framework;
     private readonly LightlessConfigService _configService;
     private readonly PairUiService _pairUiService;
     private readonly ActorObjectService _actors;
@@ -51,6 +52,7 @@ public unsafe class LightFinderNativePlateHandler : DisposableMediatorSubscriber
     public LightFinderNativePlateHandler(
         ILogger<LightFinderNativePlateHandler> logger,
         IClientState clientState,
+        IFramework framework,
         LightlessConfigService configService,
         LightlessMediator mediator,
         PairUiService pairUiService,
@@ -59,6 +61,7 @@ public unsafe class LightFinderNativePlateHandler : DisposableMediatorSubscriber
     {
         _logger = logger;
         _clientState = clientState;
+        _framework = framework;
         _configService = configService;
         _pairUiService = pairUiService;
         _actors = actors;
@@ -87,8 +90,7 @@ public unsafe class LightFinderNativePlateHandler : DisposableMediatorSubscriber
     {
         _nameplateUpdateHookService.NameplateUpdated -= OnNameplateUpdated;
         UnsubscribeAll();
-        TryDestroyNameplateNodes();
-        return Task.CompletedTask;
+        return FrameworkThreadUtility.TryRunAsync(_framework, TryDestroyNameplateNodes);
     }
 
     /// <summary>

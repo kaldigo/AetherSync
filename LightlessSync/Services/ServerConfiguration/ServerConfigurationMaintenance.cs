@@ -11,10 +11,11 @@ internal static class ServerConfigurationMaintenance
     internal static bool RepairMainServiceEntries(ServerConfig config, ILogger? logger = null)
     {
         var changed = false;
-        var storage = config.ServerStorage;
+        var storage = config.ServerStorage.Snapshot.ToList();
         if (storage.Count == 0)
         {
             storage.Add(CreateMainService());
+            config.ServerStorage = [.. storage];
             config.CurrentServer = 0;
             return true;
         }
@@ -31,6 +32,7 @@ internal static class ServerConfigurationMaintenance
         if (mainIndices.Count == 0)
         {
             storage.Insert(0, CreateMainService());
+            config.ServerStorage = [.. storage];
             config.CurrentServer = currentIndex + 1;
             return true;
         }
@@ -68,6 +70,7 @@ internal static class ServerConfigurationMaintenance
         config.CurrentServer = Math.Clamp(config.CurrentServer, 0, storage.Count - 1);
         if (changed)
         {
+            config.ServerStorage = [.. storage];
             logger?.LogInformation("Repaired Lightless main service entries, current server index is {index}", config.CurrentServer);
         }
 
@@ -280,7 +283,6 @@ internal static class ServerConfigurationMaintenance
     private static Dictionary<int, int> MergeSecretKeys(ServerStorage target, ServerStorage source)
     {
         Dictionary<int, int> mapping = [];
-        var nextKey = target.SecretKeys.Count == 0 ? 0 : target.SecretKeys.Keys.Max() + 1;
         foreach (var (sourceIndex, sourceKey) in source.SecretKeys)
         {
             var existing = target.SecretKeys.FirstOrDefault(pair => SecretKeysMatch(pair.Value, sourceKey));
@@ -290,18 +292,11 @@ internal static class ServerConfigurationMaintenance
                 continue;
             }
 
-            while (target.SecretKeys.ContainsKey(nextKey))
-            {
-                nextKey++;
-            }
-
-            target.SecretKeys[nextKey] = new SecretKey
+            mapping[sourceIndex] = target.AddSecretKey(new SecretKey
             {
                 FriendlyName = sourceKey.FriendlyName,
                 Key = sourceKey.Key,
-            };
-            mapping[sourceIndex] = nextKey;
-            nextKey++;
+            });
         }
 
         return mapping;

@@ -27,7 +27,7 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
     {
         get
         {
-            var current = _currentConfigInternal.Value;
+            var current = Volatile.Read(ref _currentConfigInternal).Value;
             if (Interlocked.Exchange(ref _saveDefaultConfigPending, 0) != 0)
             {
                 Save();
@@ -157,7 +157,9 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
                 var lastWriteTime = GetConfigLastWriteTime();
                 if (lastWriteTime != _configLastWriteTime)
                 {
-                    _currentConfigInternal = LazyConfig();
+                    var reloaded = LazyConfig();
+                    _ = reloaded.Value;
+                    Volatile.Write(ref _currentConfigInternal, reloaded);
                     ConfigReload?.Invoke(this, EventArgs.Empty);
                 }
             }

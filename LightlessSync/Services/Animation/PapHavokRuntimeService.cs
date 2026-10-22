@@ -5,6 +5,7 @@ using LightlessSync.PlayerData.Factories;
 using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.Diagnostics.Profiling;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Diagnostics;
@@ -138,16 +139,30 @@ internal sealed partial class PapHavokRuntimeService : IDisposable
         }
     }
 
-    internal Task<string?> ResolveFaceTargetSkeletonGamePathAsync(string? glamourerState, string familyCode,
+    internal async Task<string?> ResolveFaceTargetSkeletonGamePathAsync(string? glamourerState, string familyCode,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        string? Resolve() => AnimationTargetUtility.TryGetPrimaryFaceTargetSkeletonGamePath(glamourerState, familyCode, out var path)
-            ? path : null;
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _havokWorkerDisposed) != 0, this);
+        if (string.IsNullOrWhiteSpace(glamourerState) || !familyCode.StartsWith("c", StringComparison.OrdinalIgnoreCase))
+            return null;
 
-        return _framework.IsInFrameworkUpdateThread
-            ? Task.FromResult(Resolve())
-            : _framework.RunOnTick(Resolve, cancellationToken: cancellationToken);
+        int? ReadFace() => AnimationTargetUtility.TryGetFaceCustomizeValue(glamourerState, out int value) ? value : null;
+        int? face = _framework.IsInFrameworkUpdateThread
+            ? await Task.Run(ReadFace, cancellationToken).ConfigureAwait(false)
+            : ReadFace();
+        cancellationToken.ThrowIfCancellationRequested();
+        if (face is not { } faceValue)
+            return null;
+
+        string? Resolve()
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _havokWorkerDisposed) != 0, this);
+            return AnimationTargetUtility.TryGetPrimaryFaceTargetSkeletonGamePath(familyCode, faceValue, out var path)
+                ? path : null;
+        }
+        return await FrameworkThreadUtility.RunAsync(_framework, Resolve, cancellationToken).ConfigureAwait(false);
     }
 
     internal Task<T> RunOnHavokWorkerAsync<T>(
@@ -354,28 +369,12 @@ internal sealed partial class PapHavokRuntimeService : IDisposable
         AnimationValidationMode mode,
         CancellationToken cancellationToken)
     {
-        var snapshot = await RunOnHavokWorkerAsync(
-            () => GetTargetSkeletonDefinitionsOnFrameworkThread(1, incomingSklbFiles,
-                fallbackVanillaSkeletonGamePaths, targetSkeletonSignature),
-            cancellationToken,
-            "validate PAP target skeletons",
-            "penumbra.havok.pap_validate").ConfigureAwait(false);
-        cancellationToken.ThrowIfCancellationRequested();
-        if (snapshot.Definitions == null)
-            return new(false, snapshot.FailureReason);
-
-        using (OperationTimingProfile.MeasureCurrent("penumbra.pap_validate.match"))
-        {
-            bool valid = PapValidationUtility.IsPapCompatibleWithTargetSkeletons(papMetadata, snapshot.Definitions,
-                mode, out var reason);
-            cancellationToken.ThrowIfCancellationRequested();
-            return valid
-                ? new(true, string.Empty)
-                : new(false, reason);
-        }
+        var results = await ValidatePapsAgainstTargetSkeletonsAsync([papMetadata], incomingSklbFiles,
+            fallbackVanillaSkeletonGamePaths, targetSkeletonSignature, mode, cancellationToken).ConfigureAwait(false);
+        return results[0];
     }
 
-    public async Task<IReadOnlyList<PapValidationResult>> ValidatePapsAgainstTargetSkeletonsAsync(
+    public Task<IReadOnlyList<PapValidationResult>> ValidatePapsAgainstTargetSkeletonsAsync(
         IReadOnlyList<PapMetadata> papMetadataEntries,
         IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,
         IReadOnlyCollection<string> fallbackVanillaSkeletonGamePaths,
@@ -383,43 +382,49 @@ internal sealed partial class PapHavokRuntimeService : IDisposable
         AnimationValidationMode mode,
         CancellationToken cancellationToken)
     {
-        var snapshot = await RunOnHavokWorkerAsync(
-            () => GetTargetSkeletonDefinitionsOnFrameworkThread(papMetadataEntries.Count, incomingSklbFiles,
-                fallbackVanillaSkeletonGamePaths, targetSkeletonSignature),
-            cancellationToken,
-            "validate PAP target skeleton batch",
-            "penumbra.havok.pap_validate").ConfigureAwait(false);
-        cancellationToken.ThrowIfCancellationRequested();
-        if (papMetadataEntries.Count == 0)
-            return Array.Empty<PapValidationResult>();
-        if (snapshot.Definitions == null)
-            return CreateRepeatedResult(new PapValidationResult(false, snapshot.FailureReason), papMetadataEntries.Count);
+        return _framework.IsInFrameworkUpdateThread
+            ? Task.Run(ValidateAsync, cancellationToken)
+            : ValidateAsync();
 
-        using (OperationTimingProfile.MeasureCurrent("penumbra.pap_validate.match"))
-            return ValidatePapsAgainstTargetSkeletons(papMetadataEntries, snapshot.Definitions, mode, cancellationToken);
+        async Task<IReadOnlyList<PapValidationResult>> ValidateAsync()
+        {
+            var snapshot = await GetTargetSkeletonDefinitionsAsync(papMetadataEntries.Count, incomingSklbFiles,
+                fallbackVanillaSkeletonGamePaths, targetSkeletonSignature, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (papMetadataEntries.Count == 0)
+                return Array.Empty<PapValidationResult>();
+            if (snapshot.Definitions == null)
+                return CreateRepeatedResult(new PapValidationResult(false, snapshot.FailureReason), papMetadataEntries.Count);
+
+            using (OperationTimingProfile.MeasureCurrent("penumbra.pap_validate.match"))
+                return ValidatePapsAgainstTargetSkeletons(papMetadataEntries, snapshot.Definitions, mode, cancellationToken);
+        }
     }
 
-    public async Task<IReadOnlyList<PapTargetFitResult>> CheckPapsFitTargetSkeletonsAsync(
+    public Task<IReadOnlyList<PapTargetFitResult>> CheckPapsFitTargetSkeletonsAsync(
         IReadOnlyList<PapMetadata> papMetadataEntries,
         IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,
         IReadOnlyCollection<string> fallbackVanillaSkeletonGamePaths,
         string targetSkeletonSignature,
         CancellationToken cancellationToken)
     {
-        var snapshot = await RunOnHavokWorkerAsync(
-            () => GetTargetSkeletonDefinitionsOnFrameworkThread(papMetadataEntries.Count, incomingSklbFiles,
-                fallbackVanillaSkeletonGamePaths, targetSkeletonSignature),
-            cancellationToken,
-            "check PAP target skeleton fit batch",
-            "penumbra.havok.pap_fit").ConfigureAwait(false);
-        cancellationToken.ThrowIfCancellationRequested();
-        if (papMetadataEntries.Count == 0)
-            return Array.Empty<PapTargetFitResult>();
-        if (snapshot.Definitions == null)
-            return CreateRepeatedResult(new PapTargetFitResult(false, snapshot.FailureReason), papMetadataEntries.Count);
+        return _framework.IsInFrameworkUpdateThread
+            ? Task.Run(ValidateAsync, cancellationToken)
+            : ValidateAsync();
 
-        using (OperationTimingProfile.MeasureCurrent("penumbra.pap_fit.match"))
-            return CheckPapsFitTargetSkeletons(papMetadataEntries, snapshot.Definitions, cancellationToken);
+        async Task<IReadOnlyList<PapTargetFitResult>> ValidateAsync()
+        {
+            var snapshot = await GetTargetSkeletonDefinitionsAsync(papMetadataEntries.Count, incomingSklbFiles,
+                fallbackVanillaSkeletonGamePaths, targetSkeletonSignature, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (papMetadataEntries.Count == 0)
+                return Array.Empty<PapTargetFitResult>();
+            if (snapshot.Definitions == null)
+                return CreateRepeatedResult(new PapTargetFitResult(false, snapshot.FailureReason), papMetadataEntries.Count);
+
+            using (OperationTimingProfile.MeasureCurrent("penumbra.pap_fit.match"))
+                return CheckPapsFitTargetSkeletons(papMetadataEntries, snapshot.Definitions, cancellationToken);
+        }
     }
 
     private static string BuildPapParseFailureReason(

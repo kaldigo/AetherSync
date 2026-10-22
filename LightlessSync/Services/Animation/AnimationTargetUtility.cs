@@ -47,34 +47,25 @@ internal static class AnimationTargetUtility
         return true;
     }
 
-    public static bool TryGetPrimaryFaceTargetSkeletonGamePath(
-        string? glamourerStateBase64,
-        string familyCode,
-        out string gamePath)
+    internal static bool TryGetFaceCustomizeValue(string? glamourerStateBase64, out int faceValue)
+    {
+        faceValue = 0;
+        return TryParseGlamourerState(glamourerStateBase64, out var root)
+            && root["Customize"] is JObject customize
+            && TryReadCustomizeValue(customize, nameof(CustomizeIndex.Face), -1, out faceValue)
+            && faceValue > 0;
+    }
+
+    public static bool TryGetPrimaryFaceTargetSkeletonGamePath(string familyCode, int faceValue, out string gamePath)
     {
         gamePath = string.Empty;
-
-        if (!familyCode.StartsWith("c", StringComparison.OrdinalIgnoreCase))
-            return false;
-
-        if (!TryParseGlamourerState(glamourerStateBase64, out var root))
-            return false;
-
-        var customize = root["Customize"] as JObject;
-        if (customize == null)
-            return false;
-
-        if (!TryReadCustomizeValue(customize, nameof(CustomizeIndex.Face), -1, out int faceValue)
-            || faceValue <= 0)
-            return false;
-
-        if (!TryResolveHumanFaceSkeletonSetId(familyCode, faceValue, out var faceSkeletonSetId))
+        if (!familyCode.StartsWith("c", StringComparison.OrdinalIgnoreCase)
+            || !TryResolveHumanFaceSkeletonSetId(familyCode, faceValue, out var faceSkeletonSetId))
             return false;
 
         gamePath = faceSkeletonSetId == 0
             ? BuildVanillaSkeletonGamePath(familyCode)
             : BuildHumanFaceSkeletonGamePath(familyCode, faceSkeletonSetId);
-
         return !string.IsNullOrWhiteSpace(gamePath);
     }
 

@@ -57,17 +57,16 @@ public sealed class IpcCallerHeels : IpcServiceBase, ISimpleHeelsCharacterIpc
 
     ValueTask<string> ISimpleHeelsCharacterIpc.CaptureOffsetAsync(CancellationToken cancellationToken)
     {
-        return new ValueTask<string>(CaptureAuthoritativeAsync(async () =>
+        return new ValueTask<string>(CaptureAuthoritativeAsync(_dalamudUtil, () =>
             {
-                var offset = await _dalamudUtil.RunOnFrameworkThread(_heelsGetOffset.InvokeFunc).ConfigureAwait(false);
+                var offset = _heelsGetOffset.InvokeFunc();
                 if (string.IsNullOrEmpty(offset))
                 {
                     throw new InvalidOperationException("SimpleHeels returned no data for the local player.");
                 }
 
                 return offset;
-            })
-            .WaitAsync(cancellationToken));
+            }, cancellationToken));
     }
 
     bool ISimpleHeelsCharacterIpc.TryRestoreOnFrameworkThread(int objectIndex)

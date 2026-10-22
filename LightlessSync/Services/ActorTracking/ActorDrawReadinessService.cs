@@ -66,9 +66,7 @@ public sealed class ActorDrawReadinessService(
     private async Task<bool> WaitForReadinessAsync(ILogger callerLogger, GameObjectHandler handler, Guid operationId,
         ActorDrawWaitOptions options, Action<ICharacter>? action, CancellationToken token)
     {
-        if (!clientState.IsLoggedIn)
-            return action is null;
-
+        bool loggedIn = false;
         GameObjectHandler.ObjectIdentity? target = null;
         using var globalDrawBlockWait = options.IncludeGlobalDrawBlock
             ? _globalDrawBlock.BeginWait(options.PollIntervalMs)
@@ -97,7 +95,8 @@ public sealed class ActorDrawReadinessService(
             GameObjectHandler.ObjectIdentity CaptureIdentity()
             {
                 CheckDeadline();
-                return handler.CaptureIdentity();
+                loggedIn = clientState.IsLoggedIn;
+                return loggedIn ? handler.CaptureIdentity() : default;
             }
 
             void InvokeAction(ICharacter character)
@@ -127,9 +126,9 @@ public sealed class ActorDrawReadinessService(
 
                 if (attempt == 1)
                 {
-                    target = framework.IsInFrameworkUpdateThread
-                        ? CaptureIdentity()
-                        : await framework.RunOnTick(CaptureIdentity, cancellationToken: waitToken).ConfigureAwait(false);
+                    target = await FrameworkThreadUtility.RunAsync(framework, CaptureIdentity, waitToken).ConfigureAwait(false);
+                    if (!loggedIn)
+                        return action is null;
                     if (!target.Value.IsPresent)
                         target = null;
 
@@ -150,10 +149,8 @@ public sealed class ActorDrawReadinessService(
                     ActorDrawQuery query;
                     using (OperationTimingProfile.MeasureCurrent("draw.poll"))
                     {
-                        query = framework.IsInFrameworkUpdateThread
-                            ? PollOnFrameworkThread()
-                            : await framework.RunOnTick(PollOnFrameworkThread, cancellationToken: waitToken)
-                                .ConfigureAwait(false);
+                        query = await FrameworkThreadUtility.RunAsync(framework, PollOnFrameworkThread, waitToken)
+                            .ConfigureAwait(false);
                     }
 
                     lastQuery = query;

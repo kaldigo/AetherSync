@@ -25,6 +25,7 @@ public sealed class ImageAssetService : IDisposable
     private readonly CancellationToken _disposeToken;
     private readonly Dictionary<string, CacheEntry> _entries = new(StringComparer.Ordinal);
     private readonly Lock _lock = new();
+    private readonly HashSet<IDalamudTextureWrap> _pendingTextureDisposals = new(ReferenceEqualityComparer.Instance);
 
     private long _cacheBytes;
     private long _useSequence;
@@ -383,13 +384,48 @@ public sealed class ImageAssetService : IDisposable
         if (texture is null)
             return;
 
-        if (_disposed || _framework.IsFrameworkUnloading)
+        bool disposeNow;
+        lock (_lock)
+        {
+            disposeNow = _disposed || _framework.IsFrameworkUnloading;
+            if (!disposeNow && !_pendingTextureDisposals.Add(texture))
+                return;
+        }
+
+        if (disposeNow)
         {
             texture.Dispose();
             return;
         }
 
-        _ = _framework.RunOnTick(texture.Dispose, delayTicks: 2);
+        _ = DisposeAfterDrawAsync(texture);
+    }
+
+    private async Task DisposeAfterDrawAsync(IDalamudTextureWrap texture)
+    {
+        try
+        {
+            await _framework.RunOnTick(() => DisposePendingTexture(texture), delayTicks: 2).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            DisposePendingTexture(texture);
+        }
+        catch (Exception ex)
+        {
+            DisposePendingTexture(texture);
+            _logger.LogWarning(ex, "Failed to defer image texture disposal");
+        }
+    }
+
+    private void DisposePendingTexture(IDalamudTextureWrap texture)
+    {
+        lock (_lock)
+        {
+            if (!_pendingTextureDisposals.Remove(texture))
+                return;
+        }
+        texture.Dispose();
     }
 
     public void Dispose()
@@ -401,7 +437,9 @@ public sealed class ImageAssetService : IDisposable
                 return;
 
             _disposed = true;
-            textures = _entries.Values.Select(entry => entry.Texture).OfType<IDalamudTextureWrap>().ToArray();
+            textures = _entries.Values.Select(entry => entry.Texture).OfType<IDalamudTextureWrap>()
+                .Concat(_pendingTextureDisposals).Distinct<IDalamudTextureWrap>(ReferenceEqualityComparer.Instance).ToArray();
+            _pendingTextureDisposals.Clear();
             _entries.Clear();
             _cacheBytes = 0;
         }

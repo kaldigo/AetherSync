@@ -479,12 +479,12 @@ internal static class PostingFormWidgets
 
     public static void DrawImageSlot(UiSharedService ui, PostingFormState state, Action onPickFile)
         => DrawAssetSlot(ui, "Image", "up to 512×512", "Image rejected. Use PNG/JPG/WEBP ≤ 512×512 and under 2 MiB.",
-            state.QueuedImage, () => state.QueuedImage = null, state.ImageError, state.ExistingImageUrl,
+            state.QueuedImage, () => state.ClearImage(), state.ImageError, state.ExistingImageUrl,
             "##posting_image_pick", onPickFile);
 
     public static void DrawBannerSlot(UiSharedService ui, PostingFormState state, Action onPickFile)
         => DrawAssetSlot(ui, "Banner", "up to 840×260", "Banner rejected. Use PNG/JPG/WEBP ≤ 840×260 and under 2 MiB.",
-            state.QueuedBanner, () => state.QueuedBanner = null, state.BannerError, state.ExistingBannerUrl,
+            state.QueuedBanner, () => state.ClearImage(banner: true), state.BannerError, state.ExistingBannerUrl,
             "##posting_banner_pick", onPickFile);
 
     private static void DrawAssetSlot(UiSharedService ui, string label, string sizeHint, string errorText,

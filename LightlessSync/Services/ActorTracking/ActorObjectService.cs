@@ -1717,6 +1717,9 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
         T RunTrackingWork()
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (!_framework.IsInFrameworkUpdateThread)
+                return expiredResult;
+
             lock (_trackingWorkLock)
                 return !_trackingStopped && generation == _trackingGeneration ? action() : expiredResult;
         }

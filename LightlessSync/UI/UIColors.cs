@@ -119,7 +119,7 @@ namespace LightlessSync.UI
         {
             if (_configService != null)
             {
-                _configService.Current.CustomUIColors.Remove(name);
+                _configService.Current.CustomUIColors.TryRemove(name, out _);
                 _configService.Save();
                 _customParsedCache.Remove(name);
                 SeluneGradientSettings.InvalidateCachedDefault();

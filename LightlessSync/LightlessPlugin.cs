@@ -21,7 +21,6 @@ internal class LightlessPlugin(
     ILogger<LightlessPlugin> logger,
     LightlessConfigService lightlessConfigService,
     ServerConfigurationManager serverConfigurationManager,
-    IClientState clientState,
     DalamudUtilService dalamudUtil,
     FileCacheManager fileCacheManager,
     CharacterAnalyzer characterAnalyzer,
@@ -66,7 +65,7 @@ internal class LightlessPlugin(
         uiBuilder.OpenConfigUi += OnOpenConfigUi;
         uiBuilder.OpenMainUi += OnOpenMainUi;
         uiBuilder.Draw += OnDrawTitleScreen;
-        if (clientState.IsLoggedIn)
+        if (dalamudUtil.IsLoggedIn)
         {
             StartCharacterManager();
         }
@@ -212,7 +211,7 @@ internal class LightlessPlugin(
 
     private void OpenUi(UiOpenRequest request)
     {
-        if (!clientState.IsLoggedIn)
+        if (!dalamudUtil.IsLoggedIn)
         {
             lock (_uiRequestLock)
             {
@@ -252,7 +251,7 @@ internal class LightlessPlugin(
 
     private void StartCharacterManager()
     {
-        if (!clientState.IsLoggedIn)
+        if (!dalamudUtil.IsLoggedIn)
         {
             return;
         }
@@ -348,7 +347,7 @@ internal class LightlessPlugin(
 
     private bool CanContinueRuntimeLaunch(RuntimeScopeLaunchContext launchContext)
     {
-        return clientState.IsLoggedIn && !launchContext.CancellationToken.IsCancellationRequested;
+        return dalamudUtil.IsLoggedIn && !launchContext.CancellationToken.IsCancellationRequested;
     }
 
     private void OpenPendingUi(IServiceScope runtimeScope)

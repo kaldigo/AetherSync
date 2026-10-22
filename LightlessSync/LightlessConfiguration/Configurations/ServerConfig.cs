@@ -1,5 +1,6 @@
 ﻿using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.WebAPI;
+using LightlessSync.Utils;
 
 namespace LightlessSync.LightlessConfiguration.Configurations;
 
@@ -8,7 +9,7 @@ public class ServerConfig : ILightlessConfiguration
 {
     public int CurrentServer { get; set; } = 0;
 
-    public List<ServerStorage> ServerStorage { get; set; } = new()
+    public SnapshotList<ServerStorage> ServerStorage { get; set; } = new()
     {
         { new ServerStorage() { ServerName = ApiController.MainServer, ServerUri = ApiController.MainServiceUri, UseOAuth2 = true, AuthProvider = AuthProvider.Discord } },
     };

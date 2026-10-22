@@ -6,50 +6,91 @@ internal static class FrameworkThreadUtility
 {
     public static T Run<T>(IFramework framework, Func<T> func)
     {
-        if (FrameworkUnloadUtility.IsGameFrameworkExiting())
-        {
-            throw new InvalidOperationException("cannot run framework work while the game framework is exiting");
-        }
-
+        FrameworkUnloadUtility.ThrowIfGameFrameworkExiting();
         if (framework.IsInFrameworkUpdateThread)
-        {
             return func();
-        }
 
-        return framework.RunOnFrameworkThread(func).GetAwaiter().GetResult();
+        return framework.RunOnFrameworkThread(() =>
+        {
+            EnsureFrameworkThread(framework);
+            FrameworkUnloadUtility.ThrowIfGameFrameworkExiting();
+            return func();
+        }).GetAwaiter().GetResult();
     }
 
     public static void Run(IFramework framework, Action action)
     {
-        if (FrameworkUnloadUtility.IsGameFrameworkExiting())
-        {
-            throw new InvalidOperationException("cannot run framework work while the game framework is exiting");
-        }
+        if (!TryRun(framework, action))
+            throw new InvalidOperationException("cannot run native framework work outside the active framework thread");
+    }
 
+    public static async Task RunAsync(IFramework framework, Action action, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        FrameworkUnloadUtility.ThrowIfGameFrameworkExiting();
         if (framework.IsInFrameworkUpdateThread)
         {
             action();
             return;
         }
 
-        framework.RunOnFrameworkThread(action).GetAwaiter().GetResult();
+        await framework.RunOnTick(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            EnsureFrameworkThread(framework);
+            FrameworkUnloadUtility.ThrowIfGameFrameworkExiting();
+            action();
+        }, cancellationToken: cancellationToken).ConfigureAwait(false);
+    }
+
+    public static async Task<T> RunAsync<T>(IFramework framework, Func<T> func, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        FrameworkUnloadUtility.ThrowIfGameFrameworkExiting();
+        if (framework.IsInFrameworkUpdateThread)
+        {
+            return func();
+        }
+
+        return await framework.RunOnTick(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            EnsureFrameworkThread(framework);
+            FrameworkUnloadUtility.ThrowIfGameFrameworkExiting();
+            return func();
+        }, cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
     public static bool TryRun(IFramework framework, Action action)
+        => TryRunAsync(framework, action).GetAwaiter().GetResult();
+
+    public static Task<bool> TryRunAsync(IFramework framework, Action action)
     {
         if (FrameworkUnloadUtility.IsGameFrameworkExiting())
         {
-            return false;
+            return Task.FromResult(false);
         }
 
         if (framework.IsInFrameworkUpdateThread)
         {
             action();
-            return true;
+            return Task.FromResult(true);
         }
 
-        framework.RunOnFrameworkThread(action).GetAwaiter().GetResult();
-        return true;
+        return framework.RunOnFrameworkThread(() =>
+        {
+            if (!framework.IsInFrameworkUpdateThread || FrameworkUnloadUtility.IsGameFrameworkExiting())
+                return false;
+
+            action();
+            return true;
+        });
+    }
+
+    private static void EnsureFrameworkThread(IFramework framework)
+    {
+        if (!framework.IsInFrameworkUpdateThread)
+            throw new InvalidOperationException("cannot run framework work outside the active framework thread");
     }
 
     public static Task RunDuringShutdownAsync(IFramework framework, Action action)
@@ -64,13 +105,5 @@ internal static class FrameworkThreadUtility
     }
 
     public static void RunDuringShutdown(IFramework framework, Action action)
-    {
-        if (framework.IsInFrameworkUpdateThread || FrameworkUnloadUtility.IsGameFrameworkExiting())
-        {
-            action();
-            return;
-        }
-
-        framework.RunOnFrameworkThread(action).GetAwaiter().GetResult();
-    }
+        => RunDuringShutdownAsync(framework, action).GetAwaiter().GetResult();
 }

@@ -45,7 +45,8 @@ namespace LightlessSync.WebAPI.Routing
 
         public async Task<ServiceRoute> SelectAsync(ServerStorage server, CancellationToken cancellationToken)
         {
-            ServiceRoute direct = ServiceRoute.Direct(server.ServerUri);
+            string serviceUri = server.ServerUri;
+            ServiceRoute direct = ServiceRoute.Direct(serviceUri);
             if (!server.EnableGateways)
                 return direct;
             if (!_states.TryGetValue(direct.BaseUri, out ServiceState? state))
@@ -63,7 +64,7 @@ namespace LightlessSync.WebAPI.Routing
 
                 List<(ServiceRoute Route, int Priority)> candidates = [(direct, 0)];
                 foreach (GatewayEndpoint endpoint in state.Approved)
-                    candidates.Add((new ServiceRoute(server.ServerUri, endpoint.BaseUri, endpoint.Id, endpoint.Name), endpoint.Priority));
+                    candidates.Add((new ServiceRoute(serviceUri, endpoint.BaseUri, endpoint.Id, endpoint.Name), endpoint.Priority));
 
                 ServiceRoute? selected = await ProbeCandidatesAsync(candidates, state, deadline.Token).ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();

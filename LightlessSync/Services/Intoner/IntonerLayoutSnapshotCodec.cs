@@ -76,6 +76,13 @@ namespace LightlessSync.Services.Intoner
         private static void ValidateSnapshotQuotas(IntonerLayoutSnapshotDto snapshot,
             IntonerLayoutCapabilitiesDto capabilities)
         {
+            if (snapshot.IntonerApiBreakingVersion != global::Intoner.Objects.Api.ObjectApiVersions.Breaking
+                || snapshot.IntonerApiFeatureVersion > global::Intoner.Objects.Api.ObjectApiVersions.Feature)
+            {
+                throw new InvalidIntonerLayoutSnapshotException(
+                    "This layout requires a different Intoner API version. Update Intoner and Lightless before loading it.");
+            }
+
             var redirectCount = snapshot.Collections.Sum(static collection => collection.Redirects.Count);
             var totalResourceBytes = snapshot.Resources.Sum(static resource => resource.RawBytes);
 

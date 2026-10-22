@@ -20,6 +20,9 @@ internal enum PostingHouseKind
 
 internal sealed class PostingFormState
 {
+    private int _imageRequest;
+    private int _bannerRequest;
+
     public string Title = string.Empty;
     public string Description = string.Empty;
     public DateTimeOffset Start = DateTimeOffset.UtcNow.AddHours(1);
@@ -34,13 +37,13 @@ internal sealed class PostingFormState
     public string? SelectedOwnedGroupGid;
     public string TempGroupPassword = string.Empty;
 
-    public byte[]? QueuedImage;
+    public byte[]? QueuedImage { get; private set; }
     public string? ExistingImageUrl;
-    public bool ImageError;
+    public bool ImageError { get; private set; }
 
-    public byte[]? QueuedBanner;
+    public byte[]? QueuedBanner { get; private set; }
     public string? ExistingBannerUrl;
-    public bool BannerError;
+    public bool BannerError { get; private set; }
 
     public PostingLocationKind LocationKind = PostingLocationKind.None;
 
@@ -58,6 +61,73 @@ internal sealed class PostingFormState
 
     public string SubmitError = string.Empty;
     public bool IsSubmitting;
+
+    internal void PickImage(UiSharedService uiShared, Action<Action> publish, Func<PostingFormState> currentState, bool banner = false)
+    {
+        const string filter = "Images{.png,.jpg,.jpeg,.webp,.bmp}";
+        uiShared.FileDialogManager.OpenFileDialog(banner ? "Select posting banner" : "Select posting image", filter, (success, file) =>
+        {
+            if (!success || !ReferenceEquals(this, currentState())) return;
+            int request = BeginImageChange(banner);
+            _ = Task.Run(async () =>
+            {
+                byte[]? bytes = await PostingTemplate.ReadImageAsync(file, banner ? 840 : 512, banner ? 260 : 512)
+                    .ConfigureAwait(false);
+                publish(() =>
+                {
+                    if (ReferenceEquals(this, currentState()))
+                        TryApplyImage(request, bytes, banner);
+                });
+            });
+        });
+    }
+
+    internal int BeginImageChange(bool banner = false)
+        => banner ? ++_bannerRequest : ++_imageRequest;
+
+    internal bool TryApplyImage(int request, byte[]? bytes, bool banner = false)
+    {
+        if (request != (banner ? _bannerRequest : _imageRequest)) return false;
+        SetImage(bytes ?? (banner ? QueuedBanner : QueuedImage), bytes is null, banner);
+        return true;
+    }
+
+    internal void ClearImage(bool banner = false)
+    {
+        BeginImageChange(banner);
+        SetImage(null, false, banner);
+    }
+
+    internal (int Image, int Banner) BeginTemplateImport()
+        => (BeginImageChange(), BeginImageChange(banner: true));
+
+    internal bool IsCurrentTemplateImport((int Image, int Banner) request)
+        => request == (_imageRequest, _bannerRequest);
+
+    internal bool TryApplyTemplate(PostingTemplateLoadResult input, (int Image, int Banner) request)
+    {
+        if (!IsCurrentTemplateImport(request)) return false;
+        ApplyFromTemplate(input.Template);
+        if (!string.IsNullOrEmpty(input.Template.ImageFileName))
+            SetImage(input.Image.Bytes, input.Image.Status == PostingImageStatus.Invalid, banner: false);
+        if (!string.IsNullOrEmpty(input.Template.BannerFileName))
+            SetImage(input.Banner.Bytes, input.Banner.Status == PostingImageStatus.Invalid, banner: true);
+        return true;
+    }
+
+    private void SetImage(byte[]? bytes, bool error, bool banner)
+    {
+        if (banner)
+        {
+            QueuedBanner = bytes;
+            BannerError = error;
+        }
+        else
+        {
+            QueuedImage = bytes;
+            ImageError = error;
+        }
+    }
 
     public static PostingFormState FromExisting(PostingDto posting)
     {
@@ -87,7 +157,7 @@ internal sealed class PostingFormState
         return state;
     }
 
-    public void ApplyFromTemplate(PostingTemplate template)
+    private void ApplyFromTemplate(PostingTemplate template)
     {
         if (template is null) return;
         Title = template.Title ?? string.Empty;
@@ -236,17 +306,10 @@ internal sealed class PostingFormState
         };
     }
 
-    public string? BuildImageBase64()
+    public static string? EncodeImage(byte[]? bytes)
     {
-        if (QueuedImage is { Length: > 0 })
-            return Convert.ToBase64String(QueuedImage);
-        return null;
-    }
-
-    public string? BuildBannerBase64()
-    {
-        if (QueuedBanner is { Length: > 0 })
-            return Convert.ToBase64String(QueuedBanner);
+        if (bytes is { Length: > 0 })
+            return Convert.ToBase64String(bytes);
         return null;
     }
 }

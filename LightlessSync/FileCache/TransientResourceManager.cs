@@ -93,15 +93,7 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
         // ActorObjectService publishes the identity from the framework. Resource callbacks must
         // not read IPlayerState's storage, including when initializing a minion or mount...
         var key = player.Name + "_" + player.HomeWorldId.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        lock (_semiTransientResourcesLock)
-        {
-            if (!_configurationService.Current.TransientConfigs.TryGetValue(key, out var transientConfig))
-            {
-                _configurationService.Current.TransientConfigs[key] = transientConfig = new();
-            }
-
-            return transientConfig;
-        }
+        return _configurationService.Current.TransientConfigs.GetOrAdd(key, static _ => new());
     }
 
     private Dictionary<ObjectKind, HashSet<string>> TransientResources { get; } = [];
@@ -285,15 +277,7 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
         {
             saveConfig = true;
 
-            if (!playerConfig.JobSpecificPetCache.TryGetValue(_dalamudUtil.ClassJobId, out var petPerma))
-            {
-                playerConfig.JobSpecificPetCache[_dalamudUtil.ClassJobId] = petPerma = [];
-            }
-
-            foreach (var item in newlyAddedGamePaths.Where(f => !string.IsNullOrEmpty(f)))
-            {
-                petPerma.Add(item);
-            }
+            playerConfig.AddPetPaths(_dalamudUtil.ClassJobId, newlyAddedGamePaths);
         }
         if (newlyAddedPlayerEmotePaths.Count != 0)
         {
@@ -673,14 +657,12 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
                 value.Clear();
             }
 
-            PlayerConfig.JobSpecificCache.TryGetValue(classJobId, out var jobSpecificData);
-            semiTransientResources[ObjectKind.Player] = PlayerConfig.GlobalPersistentCache
-                .Concat(jobSpecificData ?? [])
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var playerConfig = PlayerConfig;
+            semiTransientResources[ObjectKind.Player] = playerConfig.CapturePlayerPaths(classJobId);
 
-            PlayerConfig.JobSpecificPetCache.TryGetValue(classJobId, out var petSpecificData);
+            playerConfig.JobSpecificPetCache.TryGetValue(classJobId, out var petSpecificData);
             semiTransientResources[ObjectKind.Pet] = new HashSet<string>(
-                petSpecificData ?? [],
+                petSpecificData?.Snapshot ?? [],
                 StringComparer.OrdinalIgnoreCase);
 
             PublishSemiTransientSnapshotUnsafe();
@@ -1367,12 +1349,10 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
         }
 
         _semiTransientResources = new();
-        playerConfig.JobSpecificCache.TryGetValue(_dalamudUtil.ClassJobId, out var jobSpecificData);
-        _semiTransientResources[ObjectKind.Player] = playerConfig.GlobalPersistentCache.Concat(jobSpecificData ?? [])
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        _semiTransientResources[ObjectKind.Player] = playerConfig.CapturePlayerPaths(_dalamudUtil.ClassJobId);
         playerConfig.JobSpecificPetCache.TryGetValue(_dalamudUtil.ClassJobId, out var petSpecificData);
         _semiTransientResources[ObjectKind.Pet] = new HashSet<string>(
-            petSpecificData ?? [],
+            petSpecificData?.Snapshot ?? [],
             StringComparer.OrdinalIgnoreCase);
         if (_activeMinionOrMountIdentity is { } activeIdentity &&
             playerConfig.TryGetMinionOrMountPaths(ToPersistentIdentity(activeIdentity), out var minionOrMountPaths))

@@ -351,8 +351,8 @@ internal sealed class PlayerDataFactory
         {
             ct.ThrowIfCancellationRequested();
 
-            var obj = await _dalamudUtil.CreateGameObjectAsync(handler.Address).ConfigureAwait(false);
-            if (await _dalamudUtil.IsObjectPresentAsync(obj).ConfigureAwait(false))
+            if (await _dalamudUtil.RunOnFrameworkThread(() => _dalamudUtil.IsGameObjectPresent(handler.Address), ct)
+                    .ConfigureAwait(false))
             {
                 return;
             }

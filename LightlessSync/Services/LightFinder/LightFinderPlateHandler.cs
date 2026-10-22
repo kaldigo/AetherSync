@@ -36,6 +36,7 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
     private readonly IAddonLifecycle _addonLifecycle;
     private readonly IGameGui _gameGui;
     private readonly IClientState _clientState;
+    private readonly IFramework _framework;
     private readonly LightlessConfigService _configService;
     private readonly PairUiService _pairUiService;
     private readonly ActorObjectService _actors;
@@ -77,6 +78,7 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
         IAddonLifecycle addonLifecycle,
         IGameGui gameGui,
         IClientState clientState,
+        IFramework framework,
         LightlessConfigService configService,
         LightlessMediator mediator,
         PairUiService pairUiService,
@@ -87,6 +89,7 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
         _addonLifecycle = addonLifecycle;
         _gameGui = gameGui;
         _clientState = clientState;
+        _framework = framework;
         _configService = configService;
         _mediator = mediator;
         _pairUiService = pairUiService;
@@ -1289,19 +1292,13 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
     /// Starts the LightFinder Plate Handler.
     /// </summary>
     public Task StartAsync(CancellationToken cancellationToken)
-    {
-        Init();
-        return Task.CompletedTask;
-    }
+        => FrameworkThreadUtility.RunAsync(_framework, Init, cancellationToken);
 
     /// <summary>
     /// Stops the LightFinder Plate Handler.
     /// </summary>
     public Task StopAsync(CancellationToken cancellationToken)
-    {
-        Uninit();
-        return Task.CompletedTask;
-    }
+        => FrameworkThreadUtility.RunDuringShutdownAsync(_framework, Uninit);
 
     /// <summary>
     /// Rectangle with float coordinates for intersection testing.

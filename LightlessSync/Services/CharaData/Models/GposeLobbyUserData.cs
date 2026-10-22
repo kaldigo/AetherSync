@@ -44,15 +44,14 @@ public sealed record GposeLobbyUserData
     public string WorldDataDescriptor => _world.Descriptor;
     internal ActorIdentity? AssignedActor => _appearance.Actor;
 
-    public Task SetWorldDataDescriptor(DalamudUtilService dalamudUtilService)
-        => _world.ResolveDescriptorAsync(dalamudUtilService);
+    public void SetWorldDataDescriptor(DalamudUtilService dalamudUtilService)
+        => _world.ResolveDescriptor(dalamudUtilService);
 
     internal GposeUserResources Reset()
     {
         lock (_operationLock)
         {
-            _pose.RequestApply();
-            _world.RequestApply();
+            RequestActorDataApply();
             return new GposeUserResources(_appearance.Reset(), _marker.Take());
         }
     }
@@ -97,27 +96,27 @@ public sealed record GposeLobbyUserData
         }
     }
 
-    internal bool TryTakePendingActorUpdates(ActorIdentity expectedActor,
-        out PoseData? pose, out WorldData? world)
+    internal bool TryTakePendingActorUpdates(ActorIdentity expectedActor, out GposeActorUpdate update)
     {
         lock (_operationLock)
         {
             if (!_appearance.TryGetAssignment(out var actor, out var revision) || actor != expectedActor)
             {
-                pose = null;
-                world = null;
+                update = default;
                 return false;
             }
 
-            pose = _pose.TakePending();
-            world = _world.TakePending();
-            if (_appearance.IsAssignment(actor, revision))
-                return pose != null || world != null;
+            var pose = _pose.TakePending();
+            var world = _world.TakePending();
+            if (_appearance.IsAssignment(actor, revision) && (pose != null || world != null))
+            {
+                update = new GposeActorUpdate(UserData.UID, actor, pose, world, _appearance.ActorUpdateToken);
+                return true;
+            }
 
             _pose.RestorePending(pose);
             _world.RestorePending(world);
-            pose = null;
-            world = null;
+            update = default;
             return false;
         }
     }
@@ -151,3 +150,6 @@ public sealed record GposeLobbyUserData
 }
 
 internal readonly record struct GposeUserResources(GposeAppearanceLease? Appearance, Guid? MarkerId);
+
+internal readonly record struct GposeActorUpdate(string UID, ActorIdentity Actor, PoseData? Pose, WorldData? World,
+    CancellationToken AssignmentToken);

@@ -160,7 +160,8 @@ public sealed class EstateBroadcastCoordinator(
             LastKnownSyncshellName = ShellName(shellName, gid),
             IncludeYard = location.Address.Kind == EstateKind.House && includeYard,
         };
-        var registrations = configService.Current.EstateBroadcastRegistrations;
+        var config = configService.Current;
+        var registrations = new List<EstateBroadcastRegistration>(config.EstateBroadcastRegistrations);
         var index = registrations.FindIndex(item => item.IsFor(serviceUri, userUid, location.Address));
         var updated = index >= 0;
         if (updated)
@@ -168,6 +169,7 @@ public sealed class EstateBroadcastCoordinator(
         else
             registrations.Add(registration);
 
+        config.EstateBroadcastRegistrations = registrations;
         configService.Save();
         Observe(bypassDebounce: true);
         return EstateRegistrationResult.Ok(
@@ -189,7 +191,8 @@ public sealed class EstateBroadcastCoordinator(
             || string.IsNullOrWhiteSpace(gid))
             return;
 
-        var registrations = configService.Current.EstateBroadcastRegistrations;
+        var config = configService.Current;
+        var registrations = new List<EstateBroadcastRegistration>(config.EstateBroadcastRegistrations);
         var index = registrations.FindIndex(item => item.IsFor(serviceUri, userUid, estate));
         if (index < 0)
             return;
@@ -203,6 +206,7 @@ public sealed class EstateBroadcastCoordinator(
             LastKnownSyncshellName = ShellName(shellName, gid),
             IncludeYard = estate.Kind == EstateKind.House && includeYard,
         };
+        config.EstateBroadcastRegistrations = registrations;
         configService.Save();
         Observe(bypassDebounce: true);
     }
@@ -210,10 +214,12 @@ public sealed class EstateBroadcastCoordinator(
     public void RemoveRegistration(string serviceUri, string userUid, EstateAddress estate)
     {
         dalamudUtil.EnsureIsOnFramework();
-        if (configService.Current.EstateBroadcastRegistrations.RemoveAll(item =>
-                item.IsFor(serviceUri, userUid, estate)) == 0)
+        var config = configService.Current;
+        var registrations = new List<EstateBroadcastRegistration>(config.EstateBroadcastRegistrations);
+        if (registrations.RemoveAll(item => item.IsFor(serviceUri, userUid, estate)) == 0)
             return;
 
+        config.EstateBroadcastRegistrations = registrations;
         configService.Save();
         Observe(bypassDebounce: true);
     }

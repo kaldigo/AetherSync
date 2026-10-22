@@ -1,4 +1,4 @@
-﻿using Dalamud.Bindings.ImGui;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.Textures.TextureWraps;
@@ -127,7 +127,7 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         _newPassword = string.Empty;
         _multiInvites = 30;
         IsOpen = true;
-        Mediator.Subscribe<ClearProfileGroupDataMessage>(this, (msg) =>
+        SubscribeUi<ClearProfileGroupDataMessage>((msg) =>
         {
             if (msg.GroupData == null || string.Equals(msg.GroupData.AliasOrGID, GroupFullInfo.Group.AliasOrGID, StringComparison.Ordinal))
             {

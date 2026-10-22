@@ -523,8 +523,8 @@ public sealed partial class PerformanceSettingsTab
         else
         {
             var now = DateTime.UtcNow;
-            var playersList = autoPausedPlayers.ToList();
-            for (int i = 0; i < playersList.Count; i++)
+            var playersList = autoPausedPlayers.ToArray();
+            for (int i = 0; i < playersList.Length; i++)
             {
                 var (uid, expiration) = playersList[i];
                 var remaining = expiration - now;
@@ -559,7 +559,7 @@ public sealed partial class PerformanceSettingsTab
                 if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Unlock, "Unpause##" + uid, buttonWidth))
                 {
                     _ctx.Mediator.Publish(new UnpauseMessage(new UserData(uid, Alias: null, IsAdmin: false, IsModerator: false, HasVanity: false, TextColorHex: null, TextGlowColorHex: null)));
-                    autoPausedPlayers.Remove(uid);
+                    autoPausedPlayers.TryRemove(uid, out _);
                     _ctx.PlayerPerformanceConfigService.Save();
                 }
 
@@ -571,7 +571,7 @@ public sealed partial class PerformanceSettingsTab
                 
                 AddSettingsCardSectionSpacing(layout.ContentStartX);
 
-                if (i < playersList.Count - 1)
+                if (i < playersList.Length - 1)
                 {
                     ImGui.Separator();
                     AddSettingsCardSectionSpacing(layout.ContentStartX);
@@ -603,8 +603,8 @@ public sealed partial class PerformanceSettingsTab
         else
         {
             var now = DateTime.UtcNow;
-            var playersList = snoozedPlayers.OrderBy(entry => entry.Value).ToList();
-            for (int i = 0; i < playersList.Count; i++)
+            var playersList = snoozedPlayers.ToArray().OrderBy(entry => entry.Value).ToArray();
+            for (int i = 0; i < playersList.Length; i++)
             {
                 var (uid, expiration) = playersList[i];
                 var remainingStr = AutoPauseSnoozeDisplay.FormatRemaining(expiration - now);
@@ -635,13 +635,13 @@ public sealed partial class PerformanceSettingsTab
                 ImGui.SetCursorPosX(buttonStartX);
                 if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.TimesCircle, "Revoke##snooze" + uid, buttonWidth))
                 {
-                    snoozedPlayers.Remove(uid);
+                    snoozedPlayers.TryRemove(uid, out _);
                     _ctx.PlayerPerformanceConfigService.Save();
                 }
 
                 AddSettingsCardSectionSpacing(layout.ContentStartX);
 
-                if (i < playersList.Count - 1)
+                if (i < playersList.Length - 1)
                 {
                     ImGui.Separator();
                     AddSettingsCardSectionSpacing(layout.ContentStartX);
@@ -664,14 +664,15 @@ public sealed partial class PerformanceSettingsTab
         var accent = UIColors.Get("LightlessPurple");
         var layout = BeginSettingsCard(title);
 
-        var history = _ctx.PlayerPerformanceConfigService.Current.AutoPauseHistory;
+        var history = _ctx.PlayerPerformanceConfigService.Current.AutoPauseHistory.Snapshot;
         
         if (history.Count > 0)
         {
             ImGui.SetCursorPosX(layout.ContentStartX);
             if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Trash, "Clear History", 140f * layout.Scale))
             {
-                history.Clear();
+                _ctx.PlayerPerformanceConfigService.Current.AutoPauseHistory.Clear();
+                history = [];
                 _ctx.PlayerPerformanceConfigService.Save();
             }
             AddSettingsCardSectionSpacing(layout.ContentStartX);
@@ -710,7 +711,7 @@ public sealed partial class PerformanceSettingsTab
                 {
                     _ctx.Mediator.Publish(new UnpauseMessage(new UserData(entry.UID, Alias: null, IsAdmin: false, IsModerator: false, HasVanity: false, TextColorHex: null, TextGlowColorHex: null)));
 
-                    if (_ctx.PlayerPerformanceConfigService.Current.AutoPausedPlayers.Remove(entry.UID))
+                    if (_ctx.PlayerPerformanceConfigService.Current.AutoPausedPlayers.TryRemove(entry.UID, out _))
                     {
                         _ctx.PlayerPerformanceConfigService.Save();
                     }
@@ -769,14 +770,15 @@ public sealed partial class PerformanceSettingsTab
         float contentWidth,
         string inputId,
         string listLabel,
-        List<string> entries,
+        SnapshotList<string> entries,
         ref string pendingEntry,
         ref int selectedEntry)
     {
         var addButtonLabel = $"Add UID/Vanity ID to whitelist{inputId}-add";
         var deleteButtonLabel = $"Delete selected UID{inputId}-delete";
 
-        if (selectedEntry >= entries.Count)
+        var snapshot = entries.Snapshot;
+        if (selectedEntry >= snapshot.Count)
         {
             selectedEntry = -1;
         }
@@ -789,9 +791,8 @@ public sealed partial class PerformanceSettingsTab
         {
             if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Plus, addButtonLabel))
             {
-                if (!entries.Contains(pendingEntry, StringComparer.Ordinal))
+                if (entries.AddIfAbsent(pendingEntry))
                 {
-                    entries.Add(pendingEntry);
                     _ctx.PlayerPerformanceConfigService.Save();
                 }
 
@@ -799,6 +800,7 @@ public sealed partial class PerformanceSettingsTab
             }
         }
 
+        snapshot = entries.Snapshot;
         AddSettingsCardSectionSpacing(contentStartX);
         ImGui.SetCursorPosX(contentStartX);
         ImGui.SetNextItemWidth(MathF.Min(320f * ImGuiHelpers.GlobalScale, contentWidth));
@@ -806,10 +808,10 @@ public sealed partial class PerformanceSettingsTab
         {
             if (listBox)
             {
-                for (var i = 0; i < entries.Count; i++)
+                for (var i = 0; i < snapshot.Count; i++)
                 {
                     var shouldBeSelected = selectedEntry == i;
-                    if (ImGui.Selectable(entries[i] + "##" + listLabel + i, shouldBeSelected))
+                    if (ImGui.Selectable(snapshot[i] + "##" + listLabel + i, shouldBeSelected))
                     {
                         selectedEntry = i;
                     }
@@ -823,7 +825,7 @@ public sealed partial class PerformanceSettingsTab
         {
             if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Trash, deleteButtonLabel))
             {
-                entries.RemoveAt(selectedEntry);
+                entries.Remove(snapshot[selectedEntry]);
                 selectedEntry = -1;
                 _ctx.PlayerPerformanceConfigService.Save();
             }

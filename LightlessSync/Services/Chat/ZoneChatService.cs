@@ -1,15 +1,16 @@
-using LightlessSync.API.Dto.Chat;
 using LightlessSync.API.Data.Extensions;
+using LightlessSync.API.Dto.Chat;
+using LightlessSync.LightlessConfiguration;
+using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
+using LightlessSync.UI.Services;
 using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.SignalR;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using LightlessSync.UI.Services;
-using LightlessSync.LightlessConfiguration;
-using LightlessSync.LightlessConfiguration.Models;
+using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -1029,8 +1030,6 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
         string? mentionSenderName = null;
         bool publishChannelList = false;
         bool shouldPersistHistory = _chatConfigService.Current.PersistSyncshellHistory;
-        List<PersistedChatMessage>? persistedMessages = null;
-        string? persistedChannelKey = null;
 
         using (_sync.EnterScope())
         {
@@ -1093,17 +1092,11 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
 
             if (shouldPersistHistory && state.Type == ChatChannelType.Group)
             {
-                persistedChannelKey = state.Key;
-                persistedMessages = BuildPersistedHistoryLocked(state);
+                PersistSyncshellHistory(state.Key, BuildPersistedHistoryLocked(state));
             }
         }
 
         Mediator.Publish(new ChatChannelMessageAdded(key, message));
-
-        if (persistedMessages is not null && persistedChannelKey is not null)
-        {
-            PersistSyncshellHistory(persistedChannelKey, persistedMessages);
-        }
 
         if (notifyMention)
         {
@@ -1529,7 +1522,7 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
             return;
         }
 
-        Dictionary<string, string> persisted = _chatConfigService.Current.SyncshellChannelHistory;
+        ConcurrentDictionary<string, string> persisted = _chatConfigService.Current.SyncshellChannelHistory;
         if (persisted.Count == 0)
         {
             return;
@@ -1589,7 +1582,7 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
         {
             foreach (string key in invalidKeys)
             {
-                persisted.Remove(key);
+                persisted.TryRemove(key, out _);
             }
 
             _chatConfigService.Save();
@@ -1626,10 +1619,10 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
             return;
         }
 
-        Dictionary<string, string> persisted = _chatConfigService.Current.SyncshellChannelHistory;
+        ConcurrentDictionary<string, string> persisted = _chatConfigService.Current.SyncshellChannelHistory;
         if (persistedMessages.Count == 0)
         {
-            if (persisted.Remove(channelKey))
+            if (persisted.TryRemove(channelKey, out _))
             {
                 _chatConfigService.Save();
             }
@@ -1640,7 +1633,7 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
         string? base64 = EncodePersistedMessages(persistedMessages);
         if (string.IsNullOrWhiteSpace(base64))
         {
-            if (persisted.Remove(channelKey))
+            if (persisted.TryRemove(channelKey, out _))
             {
                 _chatConfigService.Save();
             }
@@ -1808,7 +1801,7 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
                 }
             }
 
-            Dictionary<string, string> persisted = _chatConfigService.Current.SyncshellChannelHistory;
+            ConcurrentDictionary<string, string> persisted = _chatConfigService.Current.SyncshellChannelHistory;
             if (persisted.Count > 0)
             {
                 persisted.Clear();

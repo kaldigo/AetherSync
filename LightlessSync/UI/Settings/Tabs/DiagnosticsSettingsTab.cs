@@ -27,12 +27,11 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
     ];
 
     private readonly SettingsContext _ctx;
-    private readonly IProgress<(int, int, FileCacheEntity)> _diagValidationProgress;
+    private readonly ValueProgress<(int, int, FileCacheEntity)> _diagValidationProgress = new();
     private readonly RuntimeScopeWorkTracker _workTracker;
 
     private CancellationTokenSource? _diagValidationCts;
     private Task<List<FileCacheManager.ValidationFailure>>? _diagValidationTask;
-    private (int, int, FileCacheEntity) _diagCurrentProgress;
     private bool _diagReadClearCache = false;
     private Task<FileTransferServerList?>? _diagDownloadServersTask = null;
     private Task<List<string>?>? _diagSpeedTestTask = null;
@@ -41,13 +40,18 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
     private string? _diagnosticsReportResult = null;
     private Task<string?>? _doctorTask = null;
     private string? _doctorResult = null;
-    private string? _doctorStatus = null;
+    private readonly ValueProgress<string> _doctorStatus = new();
+
+    private sealed class DoctorStageProgress<T>(ValueProgress<string> status, string stage) : IProgress<(int current, int total, T item)>
+    {
+        public void Report((int current, int total, T item) value)
+            => status.Report($"{stage}: {value.current}/{value.total} files...");
+    }
 
     public DiagnosticsSettingsTab(SettingsContext ctx, RuntimeScopeWorkTracker workTracker)
     {
         _ctx = ctx;
         _workTracker = workTracker;
-        _diagValidationProgress = new Progress<(int, int, FileCacheEntity)>(v => _diagCurrentProgress = v);
     }
 
     internal static string GetSearchSectionKeywords(string sectionKey)
@@ -404,12 +408,13 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
                 }
                 else
                 {
+                    var progress = _diagValidationProgress.Value;
                     UiSharedService.ColorTextWrapped(
-                        $"Validating storage: {_diagCurrentProgress.Item1}/{_diagCurrentProgress.Item2} files...",
+                        $"Validating storage: {progress.Item1}/{progress.Item2} files...",
                         UIColors.Get("LightlessYellow"));
-                    if (_diagCurrentProgress.Item3 != null)
+                    if (progress.Item3 != null)
                     {
-                        UiSharedService.TextWrapped($"Current: {_diagCurrentProgress.Item3.ResolvedFilepath}");
+                        UiSharedService.TextWrapped($"Current: {progress.Item3.ResolvedFilepath}");
                     }
                 }
             }
@@ -604,7 +609,7 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
             if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.UserMd, "Run Doctor Diag"))
             {
                 _doctorResult = null;
-                _doctorStatus = null;
+                _doctorStatus.Clear();
                 _workTracker.TryRun(RunDoctorAsync, out _doctorTask);
             }
         }
@@ -613,7 +618,7 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
         {
             ImGuiHelpers.ScaledDummy(5);
             SetCardContentStart(contentStartX);
-            UiSharedService.ColorTextWrapped(_doctorStatus ?? "Starting doctor...", UIColors.Get("LightlessYellow"), wrapPos);
+            UiSharedService.ColorTextWrapped(_doctorStatus.Value ?? "Starting doctor...", UIColors.Get("LightlessYellow"), wrapPos);
         }
 
         if (_doctorTask != null && _doctorTask.IsCompleted)
@@ -823,7 +828,7 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
                     ["thresholdPercent"] = _ctx.PlayerPerformanceConfigService.Current.HeightAutoPauseThresholdPercentV2,
                     ["fixedHeightCentimeters"] = _ctx.PlayerPerformanceConfigService.Current.HeightAutoPauseFixedHeightCentimetersV2,
                     ["fixedHeightUnit"] = _ctx.PlayerPerformanceConfigService.Current.HeightAutoPauseFixedHeightUnit.ToString(),
-                    ["ignoredUids"] = (_ctx.PlayerPerformanceConfigService.Current.HeightAutoPauseIgnoredUIDs ?? []).ToArray(),
+                    ["ignoredUids"] = (_ctx.PlayerPerformanceConfigService.Current.HeightAutoPauseIgnoredUIDs?.Snapshot ?? []).ToArray(),
                 },
                 ["storageSettings"] = new Dictionary<string, object>
                 {
@@ -1063,14 +1068,11 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
             sb.AppendLine("========================================");
             sb.AppendLine();
 
-            _doctorStatus = "[1/4] Running storage validation...";
+            _doctorStatus.Report("[1/4] Running storage validation...");
             sb.AppendLine("=== STORAGE VALIDATION ===");
             try
             {
-                var validationProgress = new Progress<(int current, int total, FileCacheEntity entity)>(p =>
-                {
-                    _doctorStatus = $"[1/4] Validating storage: {p.current}/{p.total} files...";
-                });
+                var validationProgress = new DoctorStageProgress<FileCacheEntity>(_doctorStatus, "[1/4] Validating storage");
                 var validationResult = await Task.Run(() =>
                         _ctx.FileCacheManager.ValidateLocalIntegrity(validationProgress, cancellationToken))
                     .ConfigureAwait(false);
@@ -1091,15 +1093,12 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
             }
             sb.AppendLine();
 
-            _doctorStatus = "[2/4] Rebuilding file cache index...";
+            _doctorStatus.Report("[2/4] Rebuilding file cache index...");
             cancellationToken.ThrowIfCancellationRequested();
             sb.AppendLine("=== FILE CACHE INDEX REBUILD ===");
             try
             {
-                var rebuildProgress = new Progress<(int current, int total, string? currentFile)>(p =>
-                {
-                    _doctorStatus = $"[2/4] Rebuilding cache index: {p.current}/{p.total} files...";
-                });
+                var rebuildProgress = new DoctorStageProgress<string?>(_doctorStatus, "[2/4] Rebuilding cache index");
 
                 var rebuildResult = await _ctx.FileCacheManager.RebuildFromCacheFolderAsync(rebuildProgress).ConfigureAwait(false);
 
@@ -1123,17 +1122,17 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
             }
             sb.AppendLine();
 
-            _doctorStatus = "[3/4] Running speed test...";
+            _doctorStatus.Report("[3/4] Running speed test...");
             sb.AppendLine("=== SPEED TEST ===");
             try
             {
                 if (_ctx.ApiController.IsConnected)
                 {
-                    _doctorStatus = "[3/4] Fetching server list...";
+                    _doctorStatus.Report("[3/4] Fetching server list...");
                     var servers = await GetDownloadServerList(cancellationToken).ConfigureAwait(false);
                     if (servers is { Servers.Count: > 0 })
                     {
-                        _doctorStatus = $"[3/4] Running speed test on {servers.Servers.Count} servers...";
+                        _doctorStatus.Report($"[3/4] Running speed test on {servers.Servers.Count} servers...");
                         using var speedTestCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                         speedTestCts.CancelAfter(TimeSpan.FromMinutes(5));
                         var speedResults = await RunSpeedTest(servers, speedTestCts.Token).ConfigureAwait(false);
@@ -1169,16 +1168,16 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
             sb.AppendLine("END OF DOCTOR RESULTS");
             sb.AppendLine("========================================");
 
-            _doctorStatus = "[4/4] Generating diagnostics report...";
+            _doctorStatus.Report("[4/4] Generating diagnostics report...");
             cancellationToken.ThrowIfCancellationRequested();
             await File.WriteAllTextAsync(doctorResultsPath, sb.ToString()).ConfigureAwait(false);
 
-            _doctorStatus = "[4/4] Packaging report with logs...";
+            _doctorStatus.Report("[4/4] Packaging report with logs...");
             var reportResult = await GenerateDiagnosticsReportAsync(doctorResultsPath).ConfigureAwait(false);
 
             try { File.Delete(doctorResultsPath); } catch {}
 
-            _doctorStatus = null;
+            _doctorStatus.Clear();
             return reportResult?.Replace("Report saved to:", "Doctor completed. Report saved to:");
         }
         catch (Exception ex)

@@ -471,7 +471,7 @@ public sealed class PairListFlyoutMenuRenderer
             var remaining = AutoPauseSnoozeDisplay.FormatRemaining(snoozedUntil - DateTime.UtcNow);
             if (PopupRenderer.ActionRow(FontAwesomeIcon.TimesCircle, $"End Auto-Pause Snooze ({remaining})"))
             {
-                config.AutoPauseSnoozedUntil.Remove(uid);
+                config.AutoPauseSnoozedUntil.TryRemove(uid, out _);
                 _performanceConfigService.Save();
                 ImGui.CloseCurrentPopup();
             }

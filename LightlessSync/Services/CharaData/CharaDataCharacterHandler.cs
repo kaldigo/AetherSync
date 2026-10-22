@@ -93,6 +93,10 @@ internal sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBa
 
     internal void AddHandledChara(HandledCharaDataEntry handledCharaDataEntry)
     {
+        if (handledCharaDataEntry.Actor.Address == nint.Zero
+            || _gposeActors.ResolveAddress(handledCharaDataEntry.Actor) != handledCharaDataEntry.Actor.Address)
+            throw new InvalidOperationException("The character changed during data application.");
+
         _tempCollectionJanitor.Register(handledCharaDataEntry.PenumbraCollection);
         lock (_handledCharaLock)
         {

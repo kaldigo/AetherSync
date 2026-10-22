@@ -12,18 +12,15 @@ using LightlessSync.Services.Images;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Services;
 using LightlessSync.UI.Style;
-using LightlessSync.Utils;
 using LightlessSync.WebAPI;
+using LightlessSync.WebAPI.SignalR;
 using Microsoft.Extensions.Logging;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.PixelFormats;
 using System.Numerics;
 
 namespace LightlessSync.UI.CommunityBoard;
 
 public class CreatePostingUi : WindowMediatorSubscriberBase
 {
-    private const string ImageFilter = "Images{.png,.jpg,.jpeg,.webp,.bmp}";
 
     private readonly ApiController _apiController;
     private readonly LightlessConfigService _configService;
@@ -42,7 +39,7 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
     private bool _shouldOpenSaveTemplateConfirm;
     private bool _shouldOpenImportMissingPrompt;
     private bool _importMissingPromptOpen;
-    private PostingTemplateLoadResult? _pendingImport;
+    private (PostingTemplateLoadResult Result, (int Image, int Banner) Request)? _pendingImport;
     private List<string> _missingImportFiles = new();
 
     public CreatePostingUi(
@@ -77,11 +74,11 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
             MaximumSize = new Vector2(900f, 1400f),
         };
 
-        Mediator.Subscribe<OpenCreatePostingMessage>(this, _ =>
+        SubscribeUi<OpenCreatePostingMessage>(_ =>
         {
             IsOpen = true;
         });
-        Mediator.Subscribe<DisconnectedMessage>(this, _ => IsOpen = false);
+        SubscribeUi<DisconnectedMessage>(_ => IsOpen = false);
     }
 
     public override void OnOpen()
@@ -274,51 +271,61 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
 
     private void PickImportTemplate()
     {
+        var state = _state;
         _uiSharedService.FileDialogManager.OpenFileDialog(
             "Import posting template", "JSON{.json}", (success, file) =>
         {
-            if (!success || string.IsNullOrEmpty(file)) return;
+            if (!success || string.IsNullOrEmpty(file) || !ReferenceEquals(state, _state)) return;
+            var request = state.BeginTemplateImport();
             _ = Task.Run(async () =>
             {
                 try
                 {
                     var result = await PostingTemplate.LoadAsync(file).ConfigureAwait(false);
-                    if (result is null)
+                    QueueUiAction(() =>
                     {
-                        _templateStatus = "Template file could not be parsed.";
-                        _templateStatusIsError = true;
-                        return;
-                    }
+                        if (!ReferenceEquals(state, _state) || !state.IsCurrentTemplateImport(request)) return;
+                        if (result is null)
+                        {
+                            _templateStatus = "Template file could not be parsed.";
+                            _templateStatusIsError = true;
+                            return;
+                        }
 
-                    var missing = new List<string>();
-                    if (!string.IsNullOrEmpty(result.Template.ImageFileName) && result.ImageBytes is null)
-                        missing.Add(result.Template.ImageFileName);
-                    if (!string.IsNullOrEmpty(result.Template.BannerFileName) && result.BannerBytes is null)
-                        missing.Add(result.Template.BannerFileName);
+                        var missing = new List<string>();
+                        if (!string.IsNullOrEmpty(result.Template.ImageFileName) && result.Image.Status == PostingImageStatus.Missing)
+                            missing.Add(result.Template.ImageFileName);
+                        if (!string.IsNullOrEmpty(result.Template.BannerFileName) && result.Banner.Status == PostingImageStatus.Missing)
+                            missing.Add(result.Template.BannerFileName);
 
-                    if (missing.Count > 0)
-                    {
-                        _pendingImport = result;
-                        _missingImportFiles = missing;
-                        _shouldOpenImportMissingPrompt = true;
-                        return;
-                    }
+                        if (missing.Count > 0)
+                        {
+                            _pendingImport = (result, request);
+                            _missingImportFiles = missing;
+                            _shouldOpenImportMissingPrompt = true;
+                            return;
+                        }
 
-                    await ApplyImportAsync(result).ConfigureAwait(false);
+                        ApplyImport(result, request);
+                    });
                 }
                 catch (Exception ex)
                 {
                     _logger.LogWarning(ex, "Failed to import posting template");
-                    _templateStatus = "Failed to import template.";
-                    _templateStatusIsError = true;
+                    QueueUiAction(() =>
+                    {
+                        if (!ReferenceEquals(state, _state) || !state.IsCurrentTemplateImport(request)) return;
+                        _templateStatus = "Failed to import template.";
+                        _templateStatusIsError = true;
+                    });
                 }
             });
         });
     }
 
-    private async Task ApplyImportAsync(PostingTemplateLoadResult result)
+    private void ApplyImport(PostingTemplateLoadResult result, (int Image, int Banner) request)
     {
-        _state.ApplyFromTemplate(result.Template);
+        if (!_state.TryApplyTemplate(result, request)) return;
         var notes = new List<string>();
 
         if (_state.AttachGroup && !_state.AttachTempGroup && !string.IsNullOrEmpty(_state.SelectedOwnedGroupGid))
@@ -338,44 +345,24 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
 
         if (!string.IsNullOrEmpty(result.Template.ImageFileName))
         {
-            if (result.ImageBytes is null)
+            if (result.Image.Status == PostingImageStatus.Missing)
             {
                 notes.Add($"image '{result.Template.ImageFileName}' missing, skipped");
-                _state.QueuedImage = null;
-                _state.ImageError = false;
             }
-            else if (await PostingTemplate.ValidateImageBytesAsync(result.ImageBytes, 512, 512)
-                         .ConfigureAwait(false))
+            else if (result.Image.Status == PostingImageStatus.Invalid)
             {
-                _state.QueuedImage = result.ImageBytes;
-                _state.ImageError = false;
-            }
-            else
-            {
-                _state.QueuedImage = null;
-                _state.ImageError = true;
                 notes.Add("image rejected (PNG/JPG/WEBP ≤ 512×512, < 2 MiB)");
             }
         }
 
         if (!string.IsNullOrEmpty(result.Template.BannerFileName))
         {
-            if (result.BannerBytes is null)
+            if (result.Banner.Status == PostingImageStatus.Missing)
             {
                 notes.Add($"banner '{result.Template.BannerFileName}' missing, skipped");
-                _state.QueuedBanner = null;
-                _state.BannerError = false;
             }
-            else if (await PostingTemplate.ValidateImageBytesAsync(result.BannerBytes, 840, 260)
-                         .ConfigureAwait(false))
+            else if (result.Banner.Status == PostingImageStatus.Invalid)
             {
-                _state.QueuedBanner = result.BannerBytes;
-                _state.BannerError = false;
-            }
-            else
-            {
-                _state.QueuedBanner = null;
-                _state.BannerError = true;
                 notes.Add("banner rejected (PNG/JPG/WEBP ≤ 840×260, < 2 MiB)");
             }
         }
@@ -450,8 +437,8 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
             _importMissingPromptOpen = false;
             _pendingImport = null;
             _missingImportFiles = new();
-            if (pending != null)
-                _ = Task.Run(async () => await ApplyImportAsync(pending).ConfigureAwait(false));
+            if (pending is { } import)
+                ApplyImport(import.Result, import.Request);
         }
         ImGui.SameLine();
         if (_uiSharedService.IconTextButton(FontAwesomeIcon.Times, "Cancel"))
@@ -467,40 +454,43 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
 
     private void PickSaveTemplate()
     {
+        var state = _state;
         var defaultName = string.IsNullOrWhiteSpace(_state.Title)
             ? "posting-template"
-            : SanitizeFileName(_state.Title);
+            : PostingTemplate.SanitizeFileName(_state.Title);
 
         _uiSharedService.FileDialogManager.SaveFileDialog(
             "Save posting template", "JSON{.json}", defaultName, ".json", (success, file) =>
         {
-            if (!success || string.IsNullOrEmpty(file)) return;
+            if (!success || string.IsNullOrEmpty(file) || !ReferenceEquals(state, _state)) return;
+            var template = PostingTemplate.FromFormState(state);
+            var image = state.QueuedImage;
+            var banner = state.QueuedBanner;
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    var template = PostingTemplate.FromFormState(_state);
                     await PostingTemplate.SaveAsync(file, template,
-                        _state.QueuedImage, _state.QueuedBanner).ConfigureAwait(false);
-                    _templateStatus = "Template saved.";
-                    _templateStatusIsError = false;
+                        image, banner).ConfigureAwait(false);
+                    QueueUiAction(() =>
+                    {
+                        if (!ReferenceEquals(state, _state)) return;
+                        _templateStatus = "Template saved.";
+                        _templateStatusIsError = false;
+                    });
                 }
                 catch (Exception ex)
                 {
                     _logger.LogWarning(ex, "Failed to save posting template");
-                    _templateStatus = "Failed to save template.";
-                    _templateStatusIsError = true;
+                    QueueUiAction(() =>
+                    {
+                        if (!ReferenceEquals(state, _state)) return;
+                        _templateStatus = "Failed to save template.";
+                        _templateStatusIsError = true;
+                    });
                 }
             });
         });
-    }
-
-    private static string SanitizeFileName(string name)
-    {
-        var invalid = Path.GetInvalidFileNameChars();
-        var clean = new string(name.Where(c => !invalid.Contains(c)).ToArray()).Trim();
-        if (clean.Length > 60) clean = clean[..60].TrimEnd();
-        return string.IsNullOrWhiteSpace(clean) ? "posting-template" : clean;
     }
 
     private void DrawFooter()
@@ -575,127 +565,99 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
 
     private async Task SubmitAsync()
     {
-        if (_state.IsSubmitting) return;
-        _state.IsSubmitting = true;
-        _state.SubmitError = string.Empty;
+        var state = _state;
+        ApiConnectionSession? session = null;
+        string? error = null;
+        bool close = false;
+        if (state.IsSubmitting) return;
+        state.IsSubmitting = true;
+        state.SubmitError = string.Empty;
 
         try
         {
             if (!_dalamudUtilService.TryGetCurrentWorld(out World callerWorld))
             {
-                _state.SubmitError = "Could not detect your current world. Log in and try again.";
+                error = "Could not detect your current world. Log in and try again.";
                 return;
             }
 
             IReadOnlyList<World> visible = FfxivTravelMap.GetVisibleWorlds(callerWorld);
-            if (!visible.Contains(_state.SelectedWorld))
+            if (!visible.Contains(state.SelectedWorld))
             {
-                _state.SubmitError = "Select a valid world for this posting.";
+                error = "Select a valid world for this posting.";
                 return;
             }
 
             var maxStart = DateTimeOffset.UtcNow.AddMonths(1);
-            if (_state.Start > maxStart)
+            if (state.Start > maxStart)
             {
-                _state.Start = maxStart;
-                _state.End = _state.End > maxStart.AddHours(24) ? maxStart.AddHours(24) : _state.End;
+                state.Start = maxStart;
+                state.End = state.End > maxStart.AddHours(24) ? maxStart.AddHours(24) : state.End;
             }
 
             var request = new PostingCreateRequest
             {
-                Title = _state.Title.Trim(),
-                Description = _state.Description.Trim(),
-                StartTime = _state.Start.ToUniversalTime(),
-                EndTime = _state.End.ToUniversalTime(),
-                Tags = _state.SelectedTagIds.ToArray(),
-                ServerId = _state.SelectedWorld,
-                IsNSFW = _state.IsNSFW,
-                Open = _state.Open,
-                HasTempGroup = _state.AttachGroup && _state.AttachTempGroup,
-                TempGroupPW = _state.AttachGroup && _state.AttachTempGroup
-                    ? (string.IsNullOrEmpty(_state.TempGroupPassword) ? null : _state.TempGroupPassword)
+                Title = state.Title.Trim(),
+                Description = state.Description.Trim(),
+                StartTime = state.Start.ToUniversalTime(),
+                EndTime = state.End.ToUniversalTime(),
+                Tags = state.SelectedTagIds.ToArray(),
+                ServerId = state.SelectedWorld,
+                IsNSFW = state.IsNSFW,
+                Open = state.Open,
+                HasTempGroup = state.AttachGroup && state.AttachTempGroup,
+                TempGroupPW = state.AttachGroup && state.AttachTempGroup
+                    ? (string.IsNullOrEmpty(state.TempGroupPassword) ? null : state.TempGroupPassword)
                     : null,
-                GroupGID = _state.AttachGroup && !_state.AttachTempGroup ? _state.SelectedOwnedGroupGid : null,
-                ImageBase64 = _state.BuildImageBase64(),
-                BannerImageBase64 = _state.BuildBannerBase64(),
-                Location = _state.BuildLocation(),
+                GroupGID = state.AttachGroup && !state.AttachTempGroup ? state.SelectedOwnedGroupGid : null,
+                Location = state.BuildLocation(),
             };
 
-            var result = await _apiController.CommunityBoardCreatePosting(request).ConfigureAwait(false);
+            session = _apiController.ConnectionSession ?? throw new InvalidOperationException("Not connected");
+            var image = state.QueuedImage;
+            var banner = state.QueuedBanner;
+            var result = await Task.Run(() => _apiController.CommunityBoardCreatePosting(session, request with
+            {
+                ImageBase64 = PostingFormState.EncodeImage(image),
+                BannerImageBase64 = PostingFormState.EncodeImage(banner),
+            })).ConfigureAwait(false);
             if (result is null)
             {
-                _state.SubmitError = "Server rejected the posting. Check the fields and try again.";
+                error = "Server rejected the posting. Check the fields and try again.";
                 return;
             }
 
+            if (!_apiController.IsCurrentConnectionSession(session)) return;
             await _manager.RefreshAsync(callerWorld, force: true).ConfigureAwait(false);
             Mediator.Publish(new CommunityBoardUpdatedMessage());
-            IsOpen = false;
+            close = true;
+        }
+        catch (OperationCanceledException) when (session?.Lifetime.IsCancellationRequested == true)
+        {
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to create posting");
-            _state.SubmitError = "Something went wrong. Please try again.";
+            error = "Something went wrong. Please try again.";
         }
         finally
         {
-            _state.IsSubmitting = false;
-            _confirmOpen = false;
+            QueueUiAction(() =>
+            {
+                if (!ReferenceEquals(state, _state)) return;
+                state.IsSubmitting = false;
+                if (error is not null)
+                    state.SubmitError = error;
+                if (close && session is not null && _apiController.IsCurrentConnectionSession(session))
+                    IsOpen = false;
+                _confirmOpen = false;
+            });
         }
     }
 
     private void PickImage()
-    {
-        _uiSharedService.FileDialogManager.OpenFileDialog("Select posting image", ImageFilter, (success, file) =>
-        {
-            if (!success) return;
-            _ = Task.Run(async () =>
-            {
-                var bytes = await TryReadValidatedImageAsync(file, 512, 512).ConfigureAwait(false);
-                if (bytes is null)
-                {
-                    _state.ImageError = true;
-                    return;
-                }
-                _state.ImageError = false;
-                _state.QueuedImage = bytes;
-            });
-        });
-    }
+        => _state.PickImage(_uiSharedService, QueueUiAction, () => _state);
 
     private void PickBanner()
-    {
-        _uiSharedService.FileDialogManager.OpenFileDialog("Select posting banner", ImageFilter, (success, file) =>
-        {
-            if (!success) return;
-            _ = Task.Run(async () =>
-            {
-                var bytes = await TryReadValidatedImageAsync(file, 840, 260).ConfigureAwait(false);
-                if (bytes is null)
-                {
-                    _state.BannerError = true;
-                    return;
-                }
-                _state.BannerError = false;
-                _state.QueuedBanner = bytes;
-            });
-        });
-    }
-
-    private static async Task<byte[]?> TryReadValidatedImageAsync(string filePath, int maxWidth, int maxHeight)
-    {
-        var fileContent = await File.ReadAllBytesAsync(filePath).ConfigureAwait(false);
-        if (fileContent.Length > 2000 * 1024) return null;
-
-        var stream = new MemoryStream(fileContent);
-        await using (stream.ConfigureAwait(false))
-        {
-            var format = await Image.DetectFormatAsync(stream).ConfigureAwait(false);
-            if (format is null) return null;
-        }
-
-        using var image = Image.Load<Rgba32>(fileContent);
-        if (image.Width > maxWidth || image.Height > maxHeight) return null;
-        return fileContent;
-    }
+        => _state.PickImage(_uiSharedService, QueueUiAction, () => _state, banner: true);
 }

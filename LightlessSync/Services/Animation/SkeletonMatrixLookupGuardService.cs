@@ -38,7 +38,8 @@ internal sealed class SkeletonMatrixLookupGuardService(
                 NativeExecutableCodeMemory.ReadByte,
                 NativeExecutableCodeMemory.WriteByte);
 
-            await RunOnFrameworkThread(() => Install(transaction)).ConfigureAwait(false);
+            await FrameworkThreadUtility.RunAsync(framework, () => Install(transaction), cancellationToken)
+                .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -174,17 +175,6 @@ internal sealed class SkeletonMatrixLookupGuardService(
                 "Removed skeleton inverse matrix fallback with {count} externally changed bytes left untouched",
                 conflicts);
         }
-    }
-
-    private Task RunOnFrameworkThread(Action action)
-    {
-        if (framework.IsInFrameworkUpdateThread)
-        {
-            action();
-            return Task.CompletedTask;
-        }
-
-        return framework.RunOnFrameworkThread(action);
     }
 
     private static void ValidateBranchTarget(

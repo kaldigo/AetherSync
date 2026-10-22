@@ -209,8 +209,7 @@ namespace LightlessSync.UI
             {
                 if (ImGui.Button("Save key & connect"))
                 {
-                    int index = server.SecretKeys.Count == 0 ? 0 : server.SecretKeys.Keys.Max() + 1;
-                    server.SecretKeys.Add(index, new SecretKey { FriendlyName = $"Setup ({DateTime.Now:yyyy-MM-dd})", Key = _secretKey.ToUpperInvariant() });
+                    int index = server.AddSecretKey(new SecretKey { FriendlyName = $"Setup ({DateTime.Now:yyyy-MM-dd})", Key = _secretKey.ToUpperInvariant() });
                     server.UseOAuth2 = false;
                     server.AuthProvider = AuthProvider.SecretKey;
                     _servers.AddCurrentCharacterToServer();

@@ -116,11 +116,7 @@ internal sealed class GposeLobbyPublisher
                 if (localActor is not { } actor)
                     continue;
 
-                var address = await _gposeActors.ResolveAddressAsync(actor).ConfigureAwait(false);
-                if (address == nint.Zero)
-                    continue;
-
-                var poseJson = await _brio.GetPoseAsync(address).ConfigureAwait(false);
+                var poseJson = await _brio.GetPoseAsync(actor).ConfigureAwait(false);
                 if (string.IsNullOrEmpty(poseJson))
                     continue;
 
@@ -181,11 +177,7 @@ internal sealed class GposeLobbyPublisher
             if (localActor is not { } actor)
                 return null;
 
-            var address = await _gposeActors.ResolveAddressAsync(actor).ConfigureAwait(false);
-            if (address == nint.Zero)
-                return null;
-
-            var world = await _brio.GetTransformAsync(address).ConfigureAwait(false);
+            var world = await _brio.GetTransformAsync(actor).ConfigureAwait(false);
             if (world == default)
                 return null;
 

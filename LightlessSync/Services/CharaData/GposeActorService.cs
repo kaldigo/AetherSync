@@ -62,17 +62,13 @@ internal sealed class GposeActorService
         return actors;
     }
 
-    public Task<nint> ResolveAddressAsync(ActorIdentity target)
-        => _dalamudUtil.RunOnFrameworkThread(() => ResolveAddress(target));
-
     public Task<ActorIdentity?> FindActorAsync(nint address)
-        => _dalamudUtil.RunOnFrameworkThread(() => FindActor(address, 0));
-
-    public Task<ActorIdentity?> FindGposeActorAsync(nint address)
-        => _dalamudUtil.RunOnFrameworkThread(() => FindActor(address, GposeIndexUtils.GposeCameraIndex));
-
-    public Task<ActorIdentity?> FindGposeMirrorAsync(string name)
-        => _dalamudUtil.RunOnFrameworkThread(() => FindGposeMirror(name));
+    {
+        bool tracked = _actors.TryGetTrackedDescriptor(address, out var descriptor);
+        return _dalamudUtil.RunOnFrameworkThread(() => tracked
+            ? CreateIdentity(descriptor, 0)
+            : FindActor(address, 0));
+    }
 
     public unsafe ActorIdentity? FindGposeMirror(string name)
     {
@@ -102,6 +98,12 @@ internal sealed class GposeActorService
         if (!_actors.TryResolveDescriptorByAddressOnFrameworkThread(address, out var descriptor))
             return null;
 
+        return CreateIdentity(descriptor, firstIndex);
+    }
+
+    private unsafe ActorIdentity? CreateIdentity(ActorObjectService.ActorDescriptor descriptor, int firstIndex)
+    {
+        _dalamudUtil.EnsureIsOnFramework();
         return _actors.TryGetLiveActor(descriptor, out var actor)
             && actor->ObjectKind == NativeObjectKind.Pc
             && actor->ObjectIndex >= firstIndex

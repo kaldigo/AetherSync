@@ -51,8 +51,6 @@ public sealed class UiService : DisposableMediatorSubscriberBase
         _disposeToken = _disposeCts.Token;
 
         _uiBuilder.DisableGposeUiHide = true;
-        _uiBuilder.Draw += Draw;
-
         foreach (var window in windows)
         {
             _registeredWindows.Add(window);
@@ -158,6 +156,8 @@ public sealed class UiService : DisposableMediatorSubscriberBase
         {
             RemoveManagedWindow(msg.Window);
         }));
+
+        _uiBuilder.Draw += Draw;
     }
 
     public void ToggleMainUi()
@@ -376,6 +376,11 @@ public sealed class UiService : DisposableMediatorSubscriberBase
 
     private void Draw()
     {
+        foreach (var window in _registeredWindows)
+            window.ProcessUiActions();
+        foreach (var window in _createdWindows)
+            window.ProcessUiActions();
+
         MainStyle.PushStyle();
         try
         {

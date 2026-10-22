@@ -91,7 +91,8 @@ public sealed class DtrEntry : IDisposable, IHostedService
     public Task StartAsync(CancellationToken cancellationToken)
     {
         _logger.LogInformation("Starting DtrEntry");
-        _runTask = Task.Run(RunAsync, _cancellationTokenSource.Token);
+        var token = _cancellationTokenSource.Token;
+        _runTask = Task.Run(() => RunAsync(token), token);
         _logger.LogInformation("Started DtrEntry");
         return Task.CompletedTask;
     }
@@ -219,9 +220,8 @@ public sealed class DtrEntry : IDisposable, IHostedService
         }
     }
 
-    private async Task RunAsync()
+    private async Task RunAsync(CancellationToken cancellationToken)
     {
-        var cancellationToken = _cancellationTokenSource.Token;
         while (!cancellationToken.IsCancellationRequested)
         {
             await Task.Delay(1000, cancellationToken).ConfigureAwait(false);

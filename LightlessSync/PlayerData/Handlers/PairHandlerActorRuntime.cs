@@ -159,12 +159,7 @@ internal sealed partial class PairHandler
 
     private Task DispatchVisibleReplacementAsync(Action action, CancellationToken token)
     {
-        if (!_framework.IsInFrameworkUpdateThread)
-            return _framework.RunOnTick(action, cancellationToken: token);
-
-        token.ThrowIfCancellationRequested();
-        action();
-        return Task.CompletedTask;
+        return _dalamudUtil.RunOnFrameworkThread(action, token);
     }
 
     private bool BindLatestPlayerReplacement()

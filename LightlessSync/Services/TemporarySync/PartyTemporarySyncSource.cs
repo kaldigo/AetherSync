@@ -13,7 +13,7 @@ internal sealed class PartyTemporarySyncSource : ITemporarySyncSource, IDisposab
     private readonly IPartyRosterReader           _rosterReader;
     private readonly IClientState                 _clientState;
     private readonly ICondition                   _condition;
-    private readonly PartyRosterTransitionPolicy _transitionPolicy;
+    private PartyRosterTransitionPolicy? _transitionPolicy;
 
     private ulong[] _lastContentIds = []; // used to avoid re-hashing CIDs if they haven't changed
     private string[] _lastHashedCids = [];
@@ -28,8 +28,6 @@ internal sealed class PartyTemporarySyncSource : ITemporarySyncSource, IDisposab
         _rosterReader     = rosterReader;
         _clientState      = clientState;
         _condition        = condition;
-        _transitionPolicy = new(IsInDuty());
-
         _clientState.ZoneInit += OnZoneInitialized;
         _clientState.Logout += OnLogout;
     }
@@ -41,6 +39,7 @@ internal sealed class PartyTemporarySyncSource : ITemporarySyncSource, IDisposab
         if (!_configService.Current.PartySyncEnabled)
             return TemporarySyncObservation.Disabled;
 
+        var transitionPolicy = _transitionPolicy ??= new(IsInDuty());
         Span<ulong> contentIds = stackalloc ulong[PartyRosterLayout.MaxMemberCapacity];
         if (!_rosterReader.TryCapture(contentIds, out int count, out PartyRosterIdentity identity))
         {
@@ -48,7 +47,7 @@ internal sealed class PartyTemporarySyncSource : ITemporarySyncSource, IDisposab
         }
 
         ReadOnlySpan<ulong> peers = contentIds[..count];
-        if (!_transitionPolicy.Accept(identity, peers))
+        if (!transitionPolicy.Accept(identity, peers))
         {
             return TemporarySyncObservation.Unavailable;
         }
@@ -76,13 +75,13 @@ internal sealed class PartyTemporarySyncSource : ITemporarySyncSource, IDisposab
     private void OnZoneInitialized(ZoneInitEventArgs eventArgs)
     {
         bool isInDuty = eventArgs.ContentFinderCondition.RowId != 0;
-        _transitionPolicy.OnZoneChanged(isInDuty);
+        _transitionPolicy?.OnZoneChanged(isInDuty);
     }
 
     private void OnLogout(int _, int __)
     {
         Reset();
-        _transitionPolicy.Reset();
+        _transitionPolicy = null;
     }
 
     private bool IsInDuty()

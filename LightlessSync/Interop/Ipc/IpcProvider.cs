@@ -81,7 +81,7 @@ public class IpcProvider : IHostedService, IMediatorSubscriber
     private bool LoadMcdf(string path, IGameObject target)
     {
         var address = target.Address;
-        _ = Task.Run(() => ApplyFileFromSynchronousIpcAsync(path, address));
+        _ = ApplyFileFromSynchronousIpcAsync(path, address);
 
         return true;
     }

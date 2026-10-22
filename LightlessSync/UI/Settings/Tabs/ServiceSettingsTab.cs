@@ -321,7 +321,7 @@ public sealed partial class ServiceSettingsTab
 
         var worlds = _ctx.UiShared.WorldData.OrderBy(world => world.Value, StringComparer.Ordinal).ToArray();
         var index = 0;
-        foreach (var item in state.SelectedServer.Authentications.ToList())
+        foreach (var item in state.SelectedServer.Authentications.Snapshot)
         {
             DrawCharacterEntryCard(state.SelectedServer, state.SelectedIndex, state.UseOauth, index, item, worlds);
             index++;
@@ -350,7 +350,7 @@ public sealed partial class ServiceSettingsTab
                 "Add a secret key below to start configuring characters for this service.");
         }
 
-        foreach (var item in state.SelectedServer.SecretKeys.ToList())
+        foreach (var item in state.SelectedServer.SecretKeys.ToArray())
         {
             DrawSecretKeyEntryCard(state.SelectedServer, item);
         }
@@ -545,7 +545,7 @@ public sealed partial class ServiceSettingsTab
     {
         var youName = _ctx.DalamudUtilService.GetPlayerName();
         var youWorld = _ctx.DalamudUtilService.GetHomeWorldId();
-        return !selectedServer.Authentications.Exists(a =>
+        return !selectedServer.Authentications.Snapshot.Exists(a =>
             string.Equals(a.CharacterName, youName, StringComparison.Ordinal) && a.WorldId == youWorld);
     }
 
@@ -595,12 +595,12 @@ public sealed partial class ServiceSettingsTab
         }
 
         AddSettingsCardSectionSpacing(layout.ContentStartX);
-        if (!selectedServer.Authentications.Exists(p => p.SecretKeyIdx == item.Key))
+        if (!selectedServer.Authentications.Snapshot.Exists(p => p.SecretKeyIdx == item.Key))
         {
             SetCardContentStart(layout.ContentStartX);
             if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Trash, "Delete Secret Key") && UiSharedService.CtrlPressed())
             {
-                selectedServer.SecretKeys.Remove(item.Key);
+                selectedServer.SecretKeys.TryRemove(item.Key, out _);
                 _ctx.ServerConfigurationManager.Save();
             }
 
@@ -627,9 +627,7 @@ public sealed partial class ServiceSettingsTab
         SetCardContentStart(layout.ContentStartX);
         if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Plus, "Add new Secret Key"))
         {
-            selectedServer.SecretKeys.Add(
-                selectedServer.SecretKeys.Any() ? selectedServer.SecretKeys.Max(p => p.Key) + 1 : 0,
-                new SecretKey { FriendlyName = "New Secret Key" });
+            selectedServer.AddSecretKey(new SecretKey { FriendlyName = "New Secret Key" });
             _ctx.ServerConfigurationManager.Save();
         }
 
@@ -1245,7 +1243,7 @@ public sealed partial class ServiceSettingsTab
 
         if (ImGui.Button("Delete everything", new Vector2(buttonSize, 0)))
         {
-            _ = Task.Run(_ctx.FileTransferManager.DeleteAllFiles);
+            _ = _ctx.FileTransferManager.DeleteAllFiles();
             _deleteFilesPopupModalShown = false;
         }
 
@@ -1279,7 +1277,7 @@ public sealed partial class ServiceSettingsTab
 
         if (ImGui.Button("Delete account", new Vector2(buttonSize, 0)))
         {
-            _ = Task.Run(_ctx.ApiController.UserDelete);
+            _ = _ctx.ApiController.UserDelete();
             _deleteAccountPopupModalShown = false;
             _ctx.Mediator.Publish(new SwitchToIntroUiMessage());
         }
@@ -1318,7 +1316,7 @@ public sealed partial class ServiceSettingsTab
         if (selectedServer.UseOAuth2 && !string.IsNullOrEmpty(selectedServer.OAuthToken))
         {
             bool hasSetSecretKeysButNoUid =
-                selectedServer.Authentications.Exists(u =>
+                selectedServer.Authentications.Snapshot.Exists(u =>
                     u.SecretKeyIdx != -1 && string.IsNullOrEmpty(u.UID));
             if (hasSetSecretKeysButNoUid)
             {
@@ -1383,7 +1381,7 @@ public sealed partial class ServiceSettingsTab
         string youName = _ctx.DalamudUtilService.GetPlayerName();
         uint youWorld = _ctx.DalamudUtilService.GetHomeWorldId();
         ulong youCid = _ctx.DalamudUtilService.GetCID();
-        if (!selectedServer.Authentications.Exists(a =>
+        if (!selectedServer.Authentications.Snapshot.Exists(a =>
                 string.Equals(a.CharacterName, youName, StringComparison.Ordinal) && a.WorldId == youWorld))
         {
             SetCardContentStart(contentStartX);
@@ -1393,7 +1391,7 @@ public sealed partial class ServiceSettingsTab
                 "You have currently no character configured that corresponds to your current name and world.",
                 ImGuiColors.DalamudRed);
             var authWithCid = youCid != 0
-                ? selectedServer.Authentications.Find(f => f.LastSeenCID != 0 && f.LastSeenCID == youCid)
+                ? selectedServer.Authentications.Snapshot.Find(f => f.LastSeenCID != 0 && f.LastSeenCID == youCid)
                 : null;
             if (authWithCid != null)
             {
@@ -1453,7 +1451,7 @@ public sealed partial class ServiceSettingsTab
     {
         string youName = _ctx.DalamudUtilService.GetPlayerName();
         uint youWorld = _ctx.DalamudUtilService.GetHomeWorldId();
-        if (selectedServer.Authentications.Exists(c =>
+        if (selectedServer.Authentications.Snapshot.Exists(c =>
                 string.Equals(c.CharacterName, youName, StringComparison.Ordinal)
                 && c.WorldId == youWorld))
         {
@@ -1474,6 +1472,8 @@ public sealed partial class ServiceSettingsTab
     private async Task<(bool Success, bool partialSuccess, string Result)> ConvertSecretKeysToUIDs(
         ServerStorage serverStorage, CancellationToken token)
     {
+        string serviceUri = serverStorage.ServerUri;
+        string? oauthToken = serverStorage.OAuthToken;
         List<Authentication> failedConversions = [.. serverStorage.Authentications.Where(u => u.SecretKeyIdx == -1 && string.IsNullOrEmpty(u.UID))];
         List<Authentication> conversionsToAttempt = [.. serverStorage.Authentications.Where(u => u.SecretKeyIdx != -1 && string.IsNullOrEmpty(u.UID))];
         List<Authentication> successfulConversions = [];
@@ -1508,10 +1508,9 @@ public sealed partial class ServiceSettingsTab
 
         ServiceRoute route = await _ctx.GatewayRoutes.SelectAsync(serverStorage, token).ConfigureAwait(false);
         var oauthCheckUri = LightlessAuth.GetUIDsBasedOnSecretKeyFullPath(route.BaseUri);
-        var requestContent = JsonContent.Create(secretKeyMapping.Select(k => k.Key).ToList());
-        HttpRequestMessage requestMessage = new(HttpMethod.Post, oauthCheckUri);
-        requestMessage.Headers.Authorization = new AuthenticationHeaderValue("Bearer", serverStorage.OAuthToken);
-        requestMessage.Content = requestContent;
+        using HttpRequestMessage requestMessage = new(HttpMethod.Post, oauthCheckUri);
+        requestMessage.Headers.Authorization = new AuthenticationHeaderValue("Bearer", oauthToken);
+        requestMessage.Content = JsonContent.Create(secretKeyMapping.Keys);
 
         using var response = await _ctx.HttpClient.SendAsync(requestMessage, token).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
@@ -1528,36 +1527,47 @@ public sealed partial class ServiceSettingsTab
             return (false, false, $"Failed to parse the server response. Failed to convert all entries.");
         }
 
-        foreach (var entry in secretKeyMapping)
+        return await _ctx.DalamudUtilService.RunOnFrameworkThread(() =>
         {
-            if (!secretKeyUidMapping.TryGetValue(entry.Key, out var assignedUid) || string.IsNullOrEmpty(assignedUid))
+            if (!string.Equals(serverStorage.ServerUri, serviceUri, StringComparison.Ordinal)
+                || !ReferenceEquals(serverStorage.OAuthToken, oauthToken))
             {
-                failedConversions.AddRange(entry.Value);
-                continue;
+                return (false, false, "The service or login changed. Please try the conversion again.");
             }
 
-            foreach (var auth in entry.Value)
+            foreach (var entry in secretKeyMapping)
             {
-                auth.UID = assignedUid;
-                successfulConversions.Add(auth);
+                foreach (var auth in entry.Value)
+                {
+                    if (!serverStorage.Authentications.Any(current => ReferenceEquals(current, auth))
+                        || !string.IsNullOrEmpty(auth.UID)
+                        || !serverStorage.SecretKeys.TryGetValue(auth.SecretKeyIdx, out var key)
+                        || !string.Equals(key.Key, entry.Key, StringComparison.Ordinal))
+                        continue;
+
+                    if (!secretKeyUidMapping.TryGetValue(entry.Key, out var assignedUid) || string.IsNullOrEmpty(assignedUid))
+                    {
+                        failedConversions.Add(auth);
+                        continue;
+                    }
+                    auth.UID = assignedUid;
+                    successfulConversions.Add(auth);
+                }
             }
-        }
 
-        if (successfulConversions.Count > 0)
-            _ctx.ServerConfigurationManager.Save();
+            if (successfulConversions.Count > 0)
+                _ctx.ServerConfigurationManager.Save();
 
-        StringBuilder sb = new();
-        sb.Append("Conversion complete." + Environment.NewLine);
-        sb.Append($"Successfully converted {successfulConversions.Count} entries." + Environment.NewLine);
-        if (failedConversions.Count > 0)
-        {
-            sb.Append($"Failed to convert {failedConversions.Count} entries, assign those manually: ");
-            sb.Append(string.Join(", ", failedConversions.Select(k => k.CharacterName)));
-        }
-
-        _secretKeysConversionCts?.Dispose();
-        _secretKeysConversionCts = null;
-        return (true, failedConversions.Count != 0, sb.ToString());
+            StringBuilder sb = new();
+            sb.Append("Conversion complete." + Environment.NewLine);
+            sb.Append($"Successfully converted {successfulConversions.Count} entries." + Environment.NewLine);
+            if (failedConversions.Count > 0)
+            {
+                sb.Append($"Failed to convert {failedConversions.Count} entries, assign those manually: ");
+                sb.Append(string.Join(", ", failedConversions.Select(k => k.CharacterName)));
+            }
+            return (true, failedConversions.Count != 0, sb.ToString());
+        }, token).ConfigureAwait(false);
     }
 
 }
