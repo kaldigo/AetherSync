@@ -1,5 +1,6 @@
 using Penumbra.GameData.Data;
 using Penumbra.GameData.Files;
+using Penumbra.GameData.Files.Materials;
 
 namespace LightlessSync.Services.TextureCompression;
 

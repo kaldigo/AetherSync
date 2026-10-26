@@ -1,8 +1,8 @@
+using Lumina.Data.Parsing;
+using Penumbra.GameData.Files.Models;
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using Lumina.Data.Parsing;
-using Penumbra.GameData.Files.ModelStructs;
 
 namespace LightlessSync.FileFormats
 {

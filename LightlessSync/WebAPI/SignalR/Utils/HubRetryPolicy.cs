@@ -20,11 +20,16 @@ public sealed class HubRetryPolicy(Action<Exception?> recoverAuthentication, Act
         if (retryContext.PreviousRetryCount > 3)
             return null;
 
-        return failure.RetryAfter ?? TimeSpan.FromSeconds(retryContext.PreviousRetryCount switch
+        return GetRetryDelay(failure.RetryAfter ?? TimeSpan.FromSeconds(retryContext.PreviousRetryCount switch
         {
             0 => 3,
             1 => 5,
             _ => 10,
-        });
+        }));
+    }
+
+    internal static TimeSpan GetRetryDelay(TimeSpan? retryAfter = null)
+    {
+        return (retryAfter ?? TimeSpan.FromSeconds(5)) + TimeSpan.FromSeconds(Random.Shared.NextDouble() * 15);
     }
 }

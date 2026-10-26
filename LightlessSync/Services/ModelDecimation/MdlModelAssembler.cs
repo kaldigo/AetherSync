@@ -1,6 +1,6 @@
-using System.Buffers.Binary;
 using Lumina.Data.Parsing;
-using MdlFile = Penumbra.GameData.Files.MdlFile;
+using System.Buffers.Binary;
+using MdlFile = Penumbra.GameData.Files.Models.MdlFile;
 
 namespace LightlessSync.Services.ModelDecimation;
 
@@ -24,7 +24,7 @@ internal static class MdlModelAssembler
             return false;
         }
 
-        var meshes = new Penumbra.GameData.Files.ModelStructs.MeshStruct[outputs.Count];
+        var meshes = new Penumbra.GameData.Files.Models.MeshStruct[outputs.Count];
         var subMeshCount = 0;
         var vertexBufferSize = 0;
         var indexBufferSize = 0;

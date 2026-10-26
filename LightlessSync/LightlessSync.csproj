@@ -43,33 +43,33 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Blake3" Version="2.2.1" />
+    <PackageReference Include="Blake3" Version="3.0.2" />
     <PackageReference Include="Brio.API" Version="3.0.1" />
-    <PackageReference Include="Downloader" Version="4.1.1" />
+    <PackageReference Include="Downloader" Version="5.10.1" />
     <PackageReference Include="K4os.Compression.LZ4.Legacy" Version="1.3.8" />
-    <PackageReference Include="MessagePack" Version="3.1.8" />
-    <PackageReference Include="Meziantou.Analyzer" Version="3.0.58">
+    <PackageReference Include="MessagePack" Version="3.1.12" />
+    <PackageReference Include="Meziantou.Analyzer" Version="3.0.317">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
     <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="11.0.0-rc.1.26425.128" />
     <PackageReference Include="Microsoft.AspNetCore.SignalR.Protocols.MessagePack" Version="11.0.0-rc.1.26425.128" />
-    <PackageReference Include="Microsoft.Extensions.Caching.Memory" Version="10.0.7" />
-    <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.7" />
-    <PackageReference Include="Glamourer.Api" Version="2.8.0" />
-    <PackageReference Include="NReco.Logging.File" Version="1.3.1" />
+    <PackageReference Include="Microsoft.Extensions.Caching.Memory" Version="10.0.14" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.14" />
+    <PackageReference Include="Glamourer.Api" Version="2.8.2" />
+    <PackageReference Include="NReco.Logging.File" Version="1.4.0" />
     <PackageReference Include="SixLabors.ImageSharp" Version="3.1.12" />
     <PackageReference Include="SharpDX" Version="4.2.0" />
     <PackageReference Include="SharpDX.Direct3D11" Version="4.2.0" />
     <PackageReference Include="SharpDX.DXGI" Version="4.2.0" />
     <PackageReference Include="SharpDX.Mathematics" Version="4.2.0" />
-    <PackageReference Include="SonarAnalyzer.CSharp" Version="10.25.0.139117">
+    <PackageReference Include="SonarAnalyzer.CSharp" Version="10.35.0.4138">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
-    <PackageReference Include="System.IdentityModel.Tokens.Jwt" Version="8.17.0" />
+    <PackageReference Include="System.IdentityModel.Tokens.Jwt" Version="8.23.0" />
     <PackageReference Include="System.Net.Http.Json" Version="11.0.0-rc.1.26425.128" />
-    <PackageReference Include="YamlDotNet" Version="16.3.0" />
+    <PackageReference Include="YamlDotNet" Version="18.1.0" />
   </ItemGroup>
 
   <PropertyGroup>
@@ -77,7 +77,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <InternalsVisibleTo Include="LightlessSync.Tests"/>
+    <InternalsVisibleTo Include="LightlessSync.Tests" />
   </ItemGroup>
 
   <Target Name="SetLightlessSourceRevisionId" BeforeTargets="InitializeSourceControlInformationFromSourceControlManager;InitializeSourceControlInformation" Condition="'$(SourceRevisionId)' == ''">
@@ -119,13 +119,10 @@
 
   <ItemGroup>
     <ProjectReference Include="..\LightlessAPI\LightlessSyncAPI\LightlessSync.API.csproj" />
-    <ProjectReference Include="..\Pulsar.Api\Pulsar.Api.csproj"/>
+    <ProjectReference Include="..\Pulsar.Api\Pulsar.Api.csproj" />
     <ProjectReference Include="..\ASCF\src\ASCF\ASCF.csproj" />
     <ProjectReference Include="..\LightlessCompactor\LightlessCompactor.csproj" />
-    <ProjectReference Include="..\LightlessCompactorWorker\LightlessCompactorWorker.csproj"
-                      ReferenceOutputAssembly="false"
-                      Private="false"
-                      GlobalPropertiesToRemove="OutputPath" />
+    <ProjectReference Include="..\LightlessCompactorWorker\LightlessCompactorWorker.csproj" ReferenceOutputAssembly="false" Private="false" GlobalPropertiesToRemove="OutputPath" />
     <ProjectReference Include="..\Penumbra.Api\Penumbra.Api.csproj" />
     <ProjectReference Include="..\Penumbra.GameData\Penumbra.GameData.csproj" />
     <ProjectReference Include="..\Penumbra.String\Penumbra.String.csproj" />
@@ -152,8 +149,7 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <TargetPath>xubc7_ldr.dll</TargetPath>
     </None>
-    <None Include="lib\Tracy.dll"
-          Condition="'$(LightlessProfilerEnabled)' == 'true' and '$(LightlessProfilerSkipNativeValidation)' != 'true'">
+    <None Include="lib\Tracy.dll" Condition="'$(LightlessProfilerEnabled)' == 'true' and '$(LightlessProfilerSkipNativeValidation)' != 'true'">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <TargetPath>Tracy.dll</TargetPath>
     </None>
@@ -161,37 +157,28 @@
 
   <ItemGroup>
     <PackageReference Update="DalamudPackager" Version="15.0.0" />
-    <PackageReference Update="DotNet.ReproducibleBuilds" Version="2.0.2" />
+    <PackageReference Update="DotNet.ReproducibleBuilds" Version="2.0.5" />
   </ItemGroup>
 
-  <Target Name="RemovePublishOutputFromDalamudPackage"
-          BeforeTargets="DefaultDalamudPackagerRelease">
+  <Target Name="RemovePublishOutputFromDalamudPackage" BeforeTargets="DefaultDalamudPackagerRelease">
     <!-- DalamudPackager scans OutputPath recursively. A previous `dotnet publish`
          leaves this generated subtree behind, so remove it before constructing the
          flat plugin ZIP; the Publish target recreates it after Build completes. -->
-    <RemoveDir Directories="$(OutputPath)publish"
-               Condition="Exists('$(OutputPath)publish')" />
+    <RemoveDir Directories="$(OutputPath)publish" Condition="Exists('$(OutputPath)publish')" />
   </Target>
 
-  <Target Name="CopyCompactorWorker"
-          BeforeTargets="DefaultDalamudPackagerDebug;DefaultDalamudPackagerRelease">
+  <Target Name="CopyCompactorWorker" BeforeTargets="DefaultDalamudPackagerDebug;DefaultDalamudPackagerRelease">
     <PropertyGroup>
       <CompactorWorkerPlatformPath Condition="'$(PlatformName)' != '' and '$(PlatformName)' != 'AnyCPU'">$(PlatformName)\</CompactorWorkerPlatformPath>
       <CompactorWorkerOutputPath>$(MSBuildProjectDirectory)\..\LightlessCompactorWorker\bin\$(CompactorWorkerPlatformPath)$(Configuration)\net10.0\win-x64</CompactorWorkerOutputPath>
     </PropertyGroup>
   <ItemGroup>
-      <CompactorWorkerRequiredFiles Include="$(CompactorWorkerOutputPath)\LightlessCompactorWorker.exe;
-                                             $(CompactorWorkerOutputPath)\LightlessCompactorWorker.dll;
-                                             $(CompactorWorkerOutputPath)\LightlessCompactorWorker.deps.json;
-                                             $(CompactorWorkerOutputPath)\LightlessCompactorWorker.runtimeconfig.json" />
+      <CompactorWorkerRequiredFiles Include="$(CompactorWorkerOutputPath)\LightlessCompactorWorker.exe;&#xD;&#xA;                                             $(CompactorWorkerOutputPath)\LightlessCompactorWorker.dll;&#xD;&#xA;                                             $(CompactorWorkerOutputPath)\LightlessCompactorWorker.deps.json;&#xD;&#xA;                                             $(CompactorWorkerOutputPath)\LightlessCompactorWorker.runtimeconfig.json" />
       <CompactorWorkerFiles Include="$(CompactorWorkerOutputPath)\**\*.*" />
   </ItemGroup>
-    <Error Condition="!Exists('%(CompactorWorkerRequiredFiles.Identity)')"
-           Text="The compactor worker output is missing %(CompactorWorkerRequiredFiles.Filename)%(CompactorWorkerRequiredFiles.Extension) from $(CompactorWorkerOutputPath)." />
+    <Error Condition="!Exists('%(CompactorWorkerRequiredFiles.Identity)')" Text="The compactor worker output is missing %(CompactorWorkerRequiredFiles.Filename)%(CompactorWorkerRequiredFiles.Extension) from $(CompactorWorkerOutputPath)." />
     <Delete Files="@(CompactorWorkerRequiredFiles->'$(OutputPath)\%(Filename)%(Extension)');$(OutputPath)\LightlessCompactorWorker.pdb;$(OutputPath)\LightlessCompactorWorker.runtimeconfig.dev.json" />
-    <Copy SourceFiles="@(CompactorWorkerFiles)"
-          DestinationFiles="@(CompactorWorkerFiles->'$(OutputPath)\CompactorWorker\%(RecursiveDir)%(Filename)%(Extension)')"
-          SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(CompactorWorkerFiles)" DestinationFiles="@(CompactorWorkerFiles->'$(OutputPath)\CompactorWorker\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
   </Target>
 
   <Target Name="CopyBc7f" AfterTargets="Build">
@@ -202,14 +189,11 @@
     <Copy SourceFiles="lib\xubc7_ldr.dll" DestinationFolder="$(OutputPath)" SkipUnchangedFiles="true" Condition="Exists('lib\\xubc7_ldr.dll')" />
   </Target>
 	
-  <Target Name="ValidateLightlessProfiler" BeforeTargets="PrepareForBuild"
-          Condition="'$(DesignTimeBuild)' != 'true' and '$(LightlessProfilerEnabled)' == 'true' and '$(LightlessProfilerSkipNativeValidation)' != 'true'">
-    <Error Condition="!Exists('lib\Tracy.dll')"
-           Text="Tracy.dll is missing from LightlessSync/lib." />
+  <Target Name="ValidateLightlessProfiler" BeforeTargets="PrepareForBuild" Condition="'$(DesignTimeBuild)' != 'true' and '$(LightlessProfilerEnabled)' == 'true' and '$(LightlessProfilerSkipNativeValidation)' != 'true'">
+    <Error Condition="!Exists('lib\Tracy.dll')" Text="Tracy.dll is missing from LightlessSync/lib." />
   </Target>
 
-  <Target Name="RemoveInactiveLightlessProfiler" BeforeTargets="PrepareForBuild"
-          Condition="'$(DesignTimeBuild)' != 'true' and '$(LightlessProfilerEnabled)' != 'true'">
+  <Target Name="RemoveInactiveLightlessProfiler" BeforeTargets="PrepareForBuild" Condition="'$(DesignTimeBuild)' != 'true' and '$(LightlessProfilerEnabled)' != 'true'">
     <Delete Files="$(OutputPath)\Tracy.dll" />
   </Target>
 	

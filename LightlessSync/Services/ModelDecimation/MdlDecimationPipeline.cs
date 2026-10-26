@@ -3,7 +3,7 @@ using LightlessSync.FileFormats;
 using LightlessSync.Services.ModelDecimation.Engine;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
-using MdlFile = Penumbra.GameData.Files.MdlFile;
+using MdlFile = Penumbra.GameData.Files.Models.MdlFile;
 
 namespace LightlessSync.Services.ModelDecimation;
 

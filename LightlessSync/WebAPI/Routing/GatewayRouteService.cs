@@ -151,14 +151,15 @@ namespace LightlessSync.WebAPI.Routing
             {
                 if (state.FailedUntil.TryGetValue(candidate.Route.BaseUri, out DateTimeOffset until) && until > DateTimeOffset.UtcNow)
                     return null;
-                await concurrency.WaitAsync(cancellationToken).ConfigureAwait(false);
+                bool entered = false;
                 try
                 {
+                    await concurrency.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    entered = true;
                     using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                     deadline.CancelAfter(TimeSpan.FromSeconds(2));
-                    long start = Stopwatch.GetTimestamp();
-                    return await ProbeRouteAsync(candidate.Route, deadline.Token).ConfigureAwait(false)
-                        ? (candidate.Route, candidate.Priority, Stopwatch.GetElapsedTime(start).TotalMilliseconds) : null;
+                    return await ProbeRouteAsync(candidate.Route, deadline.Token).ConfigureAwait(false) is { } latency
+                        ? (candidate.Route, candidate.Priority, latency) : null;
                 }
                 catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or IOException or InvalidDataException or JsonException)
                 {
@@ -166,7 +167,8 @@ namespace LightlessSync.WebAPI.Routing
                 }
                 finally
                 {
-                    concurrency.Release();
+                    if (entered)
+                        concurrency.Release();
                 }
             }
 
@@ -195,25 +197,26 @@ namespace LightlessSync.WebAPI.Routing
             return best;
         }
 
-        private async Task<bool> ProbeRouteAsync(ServiceRoute route, CancellationToken cancellationToken)
+        private async Task<double?> ProbeRouteAsync(ServiceRoute route, CancellationToken cancellationToken)
         {
-            if (route.IsDirect)
+            Uri statusUri = new(route.BaseUri, route.IsDirect ? "/health/ready" : GatewayDirectory.StatusPath);
+            byte[] bytes = await GatewayDiscovery.ReadPublicAsync(_http, statusUri, 4096, cancellationToken).ConfigureAwait(false);
+            if (!route.IsDirect)
             {
-                await GatewayDiscovery.ReadPublicAsync(_http, new Uri(route.BaseUri, "/health/ready"), 4096, cancellationToken).ConfigureAwait(false);
-                return true;
-            }
-            byte[] bytes = await GatewayDiscovery.ReadPublicAsync(_http, new Uri(route.BaseUri, GatewayDirectory.StatusPath), 4096, cancellationToken)
-                .ConfigureAwait(false);
-            GatewayStatusDto? status = JsonSerializer.Deserialize<GatewayStatusDto>(bytes, GatewayDirectory.JsonOptions);
-            DateTimeOffset now = DateTimeOffset.UtcNow;
-            if (status is null || status.Version != GatewayDirectory.Version || !string.Equals(status.GatewayId, route.GatewayId, StringComparison.Ordinal)
-                || status.ServiceUri != route.ServiceOrigin || status.Ready != GatewayCapabilities.All
-                || status.CheckedAt > now.AddSeconds(5) || now - status.CheckedAt > TimeSpan.FromSeconds(15))
-                return false;
-            foreach (string role in GatewayDirectory.Roles.Keys)
-                await GatewayDiscovery.ReadPublicAsync(_http, new Uri(route.BaseUri, GatewayDirectory.ProbePrefix + role), 4096, cancellationToken)
+                GatewayStatusDto? status = JsonSerializer.Deserialize<GatewayStatusDto>(bytes, GatewayDirectory.JsonOptions);
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+                if (status is null || status.Version != GatewayDirectory.Version || !string.Equals(status.GatewayId, route.GatewayId, StringComparison.Ordinal)
+                    || status.ServiceUri != route.ServiceOrigin || status.Ready != GatewayCapabilities.All
+                    || status.CheckedAt > now.AddSeconds(5) || now - status.CheckedAt > TimeSpan.FromSeconds(15))
+                    return null;
+                await Task.WhenAll(GatewayDirectory.Roles.Keys.Where(role => !string.Equals(role, "hub", StringComparison.Ordinal))
+                    .Select(role => GatewayDiscovery.ReadPublicAsync(_http, new Uri(route.BaseUri, GatewayDirectory.ProbePrefix + role), 4096, cancellationToken)))
                     .ConfigureAwait(false);
-            return true;
+            }
+            Uri probe = new(route.BaseUri, route.IsDirect ? "/health/ready" : GatewayDirectory.ProbePrefix + "hub");
+            long start = Stopwatch.GetTimestamp();
+            await GatewayDiscovery.ReadPublicAsync(_http, probe, 4096, cancellationToken).ConfigureAwait(false);
+            return Stopwatch.GetElapsedTime(start).TotalMilliseconds;
         }
     }
 }

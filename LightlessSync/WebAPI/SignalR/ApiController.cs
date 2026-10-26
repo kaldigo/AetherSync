@@ -863,10 +863,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                 Logger.LogWarning(ex, "Connection attempt timed out during {phase}", attemptPhase);
                 RecordFailure(null,
                     $"Connection attempt timed out during {attemptPhase} after {ConnectionAttemptTimeout.TotalSeconds:0} seconds");
-                await StopConnectionCoreAsync(
-                    ServerState.Reconnecting,
-                    ConnectionDisconnectReason.ConnectionUnavailable).ConfigureAwait(false);
-                await Task.Delay(TimeSpan.FromSeconds(Random.Shared.Next(5, 20)), token).ConfigureAwait(false);
+                await WaitForReconnectAsync(token).ConfigureAwait(false);
             }
             catch (OperationCanceledException ex)
             {
@@ -874,10 +871,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                     _routes.ReportFailure(attemptRoute, new TimeoutException());
                 Logger.LogWarning(ex, "Connection operation was canceled during {phase}", attemptPhase);
                 RecordFailure(null, $"Connection operation was canceled during {attemptPhase}");
-                await StopConnectionCoreAsync(
-                    ServerState.Reconnecting,
-                    ConnectionDisconnectReason.ConnectionUnavailable).ConfigureAwait(false);
-                await Task.Delay(TimeSpan.FromSeconds(Random.Shared.Next(5, 20)), token).ConfigureAwait(false);
+                await WaitForReconnectAsync(token).ConfigureAwait(false);
             }
             catch (LightlessAuthFailureException ex)
             {
@@ -904,8 +898,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                     return;
                 }
 
-                ServerState = ServerState.Reconnecting;
-                await Task.Delay(ex.Failure.RetryAfter ?? TimeSpan.FromSeconds(Random.Shared.Next(5, 20)), token).ConfigureAwait(false);
+                await WaitForReconnectAsync(token, ex.Failure.RetryAfter).ConfigureAwait(false);
             }
             catch (HttpRequestException ex)
             {
@@ -934,9 +927,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                     return;
                 }
 
-                ServerState = ServerState.Reconnecting;
-                Logger.LogInformation("Failed to establish connection, retrying");
-                await Task.Delay(failure.RetryAfter ?? TimeSpan.FromSeconds(Random.Shared.Next(5, 20)), token).ConfigureAwait(false);
+                await WaitForReconnectAsync(token, failure.RetryAfter).ConfigureAwait(false);
             }
             catch (InvalidOperationException ex)
             {
@@ -953,10 +944,18 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                 RecordFailure(null, $"Connection failed during {attemptPhase}: {ex.Message}");
                 attemptTransport?.Authentication.RecoverTransportAuthentication(ex);
 
-                Logger.LogInformation("Failed to establish connection, retrying");
-                await Task.Delay(TimeSpan.FromSeconds(Random.Shared.Next(5, 20)), token).ConfigureAwait(false);
+                await WaitForReconnectAsync(token).ConfigureAwait(false);
             }
         }
+    }
+
+    private async Task WaitForReconnectAsync(CancellationToken cancellationToken, TimeSpan? retryAfter = null)
+    {
+        await StopConnectionCoreAsync(ServerState.Reconnecting,
+            ConnectionDisconnectReason.ConnectionUnavailable).ConfigureAwait(false);
+        var delay = HubRetryPolicy.GetRetryDelay(retryAfter);
+        Logger.LogInformation("Retrying connection after {delay}", delay);
+        await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
     }
 
     private void PublishDuplicateCharacterAlert()
@@ -1452,10 +1451,11 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         transport.RetireCallbacks();
         return RunConnectionOperationAsync(async cancellationToken =>
         {
+            transport.Authentication.RecoverTransportAuthentication(arg);
             var failure = AuthFailureClassifier.FromException(arg, context: AuthFailureContext.SignalRTransport);
             _routes.ReportFailure(transport.Route, arg);
             var action = ConnectionRecoveryPolicy.GetConnectionFailureAction(failure);
-            RecordFailure(failure.Status, "SignalR closed: " + (failure.Reason ?? arg?.Message ?? "no error was provided"));
+            RecordFailure(failure.Status, "Connection recovery: " + (failure.Reason ?? arg?.Message ?? "no error was provided"));
             if (action != ConnectionFailureAction.Retry)
             {
                 if (action == ConnectionFailureAction.StopUnauthorized && transport.Identifier.UseOAuth2)
@@ -1464,11 +1464,8 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                     ? ServerState.Forbidden : ServerState.Unauthorized).ConfigureAwait(false);
                 return;
             }
-            await StopConnectionCoreAsync(ServerState.Reconnecting,
-                ConnectionDisconnectReason.ConnectionUnavailable).ConfigureAwait(false);
-            var delay = failure.RetryAfter ?? TimeSpan.FromSeconds(Random.Shared.Next(1, 6));
-            Logger.LogInformation(arg, "Restarting closed connection after {delay}", delay);
-            await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+            Logger.LogInformation(arg, "Restarting connection");
+            await WaitForReconnectAsync(cancellationToken, failure.RetryAfter).ConfigureAwait(false);
             await CreateConnectionsCoreAsync(cancellationToken).ConfigureAwait(false);
         }, transport, ConnectionDisconnectReason.ConnectionUnavailable);
     }
@@ -1511,15 +1508,15 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             Logger.LogWarning(ex, "Reconnected API bootstrap timed out; restarting connection");
             RecordFailure(null,
                 $"Reconnected API bootstrap timed out after {ConnectionAttemptTimeout.TotalSeconds:0} seconds");
-            _ = RunConnectionOperationAsync(CreateConnectionsCoreAsync, origin: transport);
+            _ = LightlessHubOnClosedAsync(transport, ex);
         }
         catch (Exception ex)
         {
-            // Keep retrying connections. With the way our deploys work, the server can be
+            // Keep retrying transient failures. With the way our deploys work, the server can be
             // unstable through the deployment, until it finishes.
-            Logger.LogWarning(ex, "Failure to obtain data after reconnection; restarting connection");
+            Logger.LogWarning(ex, "Failure to obtain data after reconnection");
             RecordFailure(null, "Reconnected API bootstrap failed: " + ex.Message);
-            _ = RunConnectionOperationAsync(CreateConnectionsCoreAsync, origin: transport);
+            _ = LightlessHubOnClosedAsync(transport, ex);
         }
     }
 
@@ -2044,7 +2041,9 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             return;
         }
 
-        _inboundExecutionLock.EnterReadLock();
+        var takeReadLock = !_inboundExecutionLock.IsReadLockHeld;
+        if (takeReadLock)
+            _inboundExecutionLock.EnterReadLock();
         try
         {
             if (!scope.IsActive)
@@ -2066,7 +2065,8 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         }
         finally
         {
-            _inboundExecutionLock.ExitReadLock();
+            if (takeReadLock)
+                _inboundExecutionLock.ExitReadLock();
         }
     }
 

@@ -1,11 +1,11 @@
 using LightlessSync.FileFormats;
 using Lumina.Data.Parsing;
-using Penumbra.GameData.Files.ModelStructs;
+using Penumbra.GameData.Files.Models;
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
-using MdlFile = Penumbra.GameData.Files.MdlFile;
+using MdlFile = Penumbra.GameData.Files.Models.MdlFile;
 
 namespace LightlessSync.Services.ModelDecimation
 {

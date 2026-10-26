@@ -1,6 +1,6 @@
 using Dalamud.Plugin.Services;
 using Microsoft.Extensions.Logging;
-using Penumbra.GameData.Files;
+using Penumbra.GameData.Files.Materials;
 
 namespace LightlessSync.Services.TextureCompression;
 

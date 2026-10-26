@@ -115,8 +115,7 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
             responseMessage.EnsureSuccessStatusCode();
             if (!ServerConfigurationMaintenance.TryReadOAuthToken(response, out var jwtToken))
             {
-                RemoveRenewalToken(identifier, renewalToken);
-                throw new InvalidOperationException("Server returned an unreadable authentication token");
+                throw new InvalidDataException("Server returned an unreadable authentication token");
             }
 
             var expirationClaim = jwtToken.Claims.SingleOrDefault(c => string.Equals(c.Type, "expiration_date", StringComparison.Ordinal));

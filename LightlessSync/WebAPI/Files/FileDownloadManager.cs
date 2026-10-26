@@ -1261,18 +1261,20 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
     }
 
     private static bool ShouldRetryDirectDownloadOnAnotherShard(Exception ex, CancellationToken ct)
-        => ShouldRecordShardFailure(ex, ct);
+        => ShouldRecordShardFailure(ex, ct)
+           || ex is HttpRequestException { StatusCode: HttpStatusCode.NotFound } && !ct.IsCancellationRequested;
 
     internal static bool ShouldRecordDirectDownloadFailure(Exception ex, CancellationToken ct)
         => ex is not OperationCanceledException || !ct.IsCancellationRequested;
 
     internal static bool ShouldRecordShardFailure(Exception ex, CancellationToken ct)
         => ShouldRecordDirectDownloadFailure(ex, ct)
-           && ex is not HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests }
+           && ex is not HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests or HttpStatusCode.NotFound }
            && ex is TimeoutException or TaskCanceledException or HttpRequestException;
 
     // Log 404/403/429/etc concisely, instead of massive stacktraces
-    private static bool IsExpectedDownloadFailure(Exception ex) => ex is InvalidDataException;
+    private static bool IsExpectedDownloadFailure(Exception ex)
+        => ex is InvalidDataException or HttpRequestException { StatusCode: not null };
 
     private void CompleteOwnedDownload(DownloadSession session, string hash, bool success)
     {
@@ -1715,9 +1717,6 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
             {
                 response?.Dispose();
                 Logger.LogWarning("Error during download of {requestUrl}, HttpStatusCode: {code}", requestUrl, ex.StatusCode);
-
-                if (ex.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Unauthorized)
-                    throw new InvalidDataException($"Http error {ex.StatusCode} (cancelled: {ct.IsCancellationRequested}): {requestUrl}", ex);
 
                 throw;
             }

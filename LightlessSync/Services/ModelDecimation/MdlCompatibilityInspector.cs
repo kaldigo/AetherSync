@@ -1,8 +1,8 @@
 using Lumina.Data;
 using Lumina.Data.Parsing;
 using Microsoft.Extensions.Logging;
-using Penumbra.GameData.Files.ModelStructs;
-using MdlFile = Penumbra.GameData.Files.MdlFile;
+using Penumbra.GameData.Files.Models;
+using MdlFile = Penumbra.GameData.Files.Models.MdlFile;
 
 namespace LightlessSync.Services.ModelDecimation;
 
