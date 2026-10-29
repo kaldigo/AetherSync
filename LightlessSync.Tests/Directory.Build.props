@@ -1,6 +1,0 @@
-<Project>
-    <PropertyGroup>
-        <!-- This must be set before Dalamud.NET.Sdk evaluates its props. -->
-        <Use_DalamudPackager>false</Use_DalamudPackager>
-    </PropertyGroup>
-</Project>

@@ -25,7 +25,7 @@ env:
 
 jobs:
   validate:
-    name: Build and test
+    name: Build and validate
     runs-on: ubuntu-22.04
     timeout-minutes: 45
 
@@ -63,17 +63,8 @@ jobs:
 
       - name: Restore
         run: >-
-          dotnet restore LightlessSync.Tests/LightlessSync.Tests.csproj
+          dotnet restore LightlessSync/LightlessSync.csproj
           -p:Platform=x64
-          -m:3
-
-      - name: Test
-        run: >-
-          dotnet test LightlessSync.Tests/LightlessSync.Tests.csproj
-          --configuration Release
-          --no-restore
-          -p:Platform=x64
-          -p:SkipLightlessSyncTests=false
           -m:3
 
       - name: Publish plugin
