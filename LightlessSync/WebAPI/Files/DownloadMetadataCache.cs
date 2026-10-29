@@ -79,7 +79,7 @@ namespace LightlessSync.WebAPI.Files
                 if (!_pending.TryGetValue(request.CacheKey, out Request? current) || !ReferenceEquals(current, request))
                     return null;
 
-                if (metadata is not null)
+                if (metadata is { IsForbidden: true } or { FileExists: true, Size: > 0 })
                     _cached[request.CacheKey] = new(metadata, _time.GetTimestamp());
                 _pending.Remove(request.CacheKey);
                 request.Source.TrySetResult(metadata);

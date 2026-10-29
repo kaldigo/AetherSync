@@ -219,7 +219,7 @@ public sealed partial class TextureDownscaleService
             return;
         }
 
-        TryDelete(sourcePath);
+        _fileCacheManager.TryDeleteCacheFile(sourcePath);
     }
 
     private bool TryReplaceCacheEntryWithDownscaled(string hash, string sourcePath, string destination)
@@ -316,32 +316,5 @@ public sealed partial class TextureDownscaleService
         }
 
         return directory;
-    }
-
-    private void TryDelete(string? path)
-    {
-        if (string.IsNullOrEmpty(path))
-        {
-            return;
-        }
-
-        if (!_fileCacheManager.CanMutateCacheFilePath(path))
-        {
-            _logger.LogWarning("Refusing to delete texture file outside managed cache roots: {Path}", path);
-            return;
-        }
-
-        try
-        {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-                _fileCacheManager.ReportCachePathRemoved(path);
-            }
-        }
-        catch
-        {
-            _fileCacheManager.ReportCacheInventoryDirty();
-        }
     }
 }

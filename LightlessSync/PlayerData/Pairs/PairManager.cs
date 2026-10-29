@@ -92,10 +92,10 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
     private static readonly TimeSpan RuntimeCleanupInterval = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan RuntimeIdleTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan DisconnectedPairRetentionPeriod = TimeSpan.FromSeconds(60);
-    private static readonly TimeSpan SnapshotRefreshDebounceDelay = TimeSpan.FromMilliseconds(33);
+    private static readonly TimeSpan SnapshotRefreshInterval = TimeSpan.FromMilliseconds(33);
     private const int BootstrapPreparationParallelism = 4;
     private const int DisconnectOfflineParallelism = 4;
-    private const int RuntimeActivationsPerDelayedUpdate = 2;
+    private const int RuntimeActivationsPerFrameworkUpdate = 2;
     private static readonly int ReconciliationParallelism = Math.Clamp(Environment.ProcessorCount, 1, 8);
 
     internal PairManager(
@@ -146,6 +146,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
         // the handler or its applied state. Actor address events report actual visibility loss.
         Mediator.Subscribe<FrameworkUpdateMessage>(this, _ =>
         {
+            ProcessQueuedRuntimeActivations();
             _triangleRefreshQueue.Drain();
             if (!_actorObjectService.HooksActive)
             {
@@ -205,7 +206,6 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
 
     private void HandleDelayedFrameworkUpdate()
     {
-        ProcessQueuedRuntimeActivations();
         CleanupIdlePairRuntime();
         _triangleRefreshQueue.Enqueue(SnapshotActiveRuntimes());
         RouteActivePairHandlers(static handler => handler.RouteDelayedFrameworkUpdate());
@@ -1864,14 +1864,8 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
         {
             while (!token.IsCancellationRequested)
             {
-                var requestedVersion = Volatile.Read(ref _snapshotRefreshVersion);
-                await Task.Delay(SnapshotRefreshDebounceDelay, token).ConfigureAwait(false);
-                if (requestedVersion != Volatile.Read(ref _snapshotRefreshVersion))
-                {
-                    continue;
-                }
-
-                lastProcessedVersion = requestedVersion;
+                await Task.Delay(SnapshotRefreshInterval, token).ConfigureAwait(false);
+                lastProcessedVersion = Volatile.Read(ref _snapshotRefreshVersion);
                 PublishSnapshotRefresh(Interlocked.Exchange(ref _pendingGroupCollectionChanged, 0) != 0);
                 if (lastProcessedVersion == Volatile.Read(ref _snapshotRefreshVersion))
                 {
@@ -1911,7 +1905,6 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
 
     private void PublishSnapshotRefresh(bool groupChanged)
     {
-        Mediator.Publish(new RefreshUiMessage());
         Mediator.Publish(new PairDataChangedMessage());
         if (groupChanged)
         {
@@ -2329,7 +2322,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
 
     private void ProcessQueuedRuntimeActivations()
     {
-        for (var i = 0; i < RuntimeActivationsPerDelayedUpdate; i++)
+        for (var i = 0; i < RuntimeActivationsPerFrameworkUpdate; i++)
         {
             RuntimeActivationRequest request;
             lock (_runtimeActivationLock)

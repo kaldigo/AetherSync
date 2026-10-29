@@ -1,5 +1,6 @@
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto.Intoner;
+using LightlessSync.API.Dto.Intoner.Snapshot;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.LightlessConfiguration.Models;
@@ -293,6 +294,13 @@ namespace LightlessSync.Services.Intoner
                         candidate.LocalSavedLayoutId);
                     MarkSavedLayoutsChanged();
                     return;
+                }
+                catch (Exception exception) when (exception is InvalidIntonerLayoutSnapshotException or IntonerLayoutSnapshotContractException)
+                {
+                    _finalFailures.Add(candidate);
+                    NotifyManualReview(exception.Message);
+                    _logger.LogWarning(exception, "Automatic Intoner publication of {LayoutId} failed validation",
+                        candidate.LocalSavedLayoutId);
                 }
                 catch (Exception exception)
                 {

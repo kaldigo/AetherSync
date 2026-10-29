@@ -359,7 +359,7 @@ public sealed class TextureMaterialLookupService
         }
     }
 
-    private static bool IsMaterialPath(string? path)
+    internal static bool IsMaterialPath(string? path)
         => !string.IsNullOrWhiteSpace(path)
             && path.EndsWith(".mtrl", StringComparison.OrdinalIgnoreCase);
 

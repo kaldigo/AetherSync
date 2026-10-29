@@ -126,7 +126,7 @@ public sealed class TextureDerivedCacheService
         if (!TexFileHelper.IsValidBc7TexFile(candidate))
         {
             _logger.LogWarning("Deleting invalid XUBC7 derived texture for {Hash}: {Path}", hash, candidate);
-            TryDelete(candidate);
+            _fileCacheManager.TryDeleteCacheFile(candidate);
             _xubc7Paths.Remove(hash);
             return false;
         }
@@ -245,8 +245,8 @@ public sealed class TextureDerivedCacheService
         }
         finally
         {
-            TryDelete(texStagingPath);
-            TryDelete(ktx2StagingPath);
+            _fileCacheManager.TryDeleteCacheFile(texStagingPath);
+            _fileCacheManager.TryDeleteCacheFile(ktx2StagingPath);
         }
     }
 
@@ -258,7 +258,7 @@ public sealed class TextureDerivedCacheService
         }
 
         var normalizedHash = FileCacheKey.NormalizeHash(hash);
-        var cleared = _xubc7Paths.TryClear(normalizedHash, deleteFile, TryDelete,
+        var cleared = _xubc7Paths.TryClear(normalizedHash, deleteFile, _fileCacheManager.TryDeleteCacheFile,
             () => TryGetExistingXubc7Path(normalizedHash, out var path) ? path : null);
         _xubc7Paths.Remove(normalizedHash);
         cleared |= _xubc7Paths.RemoveByKeyPrefix(Xubc7TextureOutputPolicy.GetVariantPrefix(normalizedHash));
@@ -270,7 +270,7 @@ public sealed class TextureDerivedCacheService
                 foreach (var path in EnumerateXubc7CachePaths(_configService.Current.CacheFolder, normalizedHash).ToArray())
                 {
                     cleared |= File.Exists(path);
-                    TryDelete(path);
+                    _fileCacheManager.TryDeleteCacheFile(path);
                 }
             }
             catch (Exception ex)
@@ -341,31 +341,4 @@ public sealed class TextureDerivedCacheService
 
     private static string NormalizeProfile(string profile)
         => string.IsNullOrWhiteSpace(profile) ? "default" : profile;
-
-    private void TryDelete(string? path)
-    {
-        if (string.IsNullOrWhiteSpace(path))
-        {
-            return;
-        }
-
-        if (!_fileCacheManager.CanMutateCacheFilePath(path))
-        {
-            _logger.LogWarning("Refusing to delete XUBC7 derived texture file outside managed cache roots: {Path}", path);
-            return;
-        }
-
-        try
-        {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-                _fileCacheManager.ReportCachePathRemoved(path);
-            }
-        }
-        catch
-        {
-            _fileCacheManager.ReportCacheInventoryDirty();
-        }
-    }
 }

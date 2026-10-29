@@ -29,8 +29,7 @@ public sealed unsafe class NameplateService : DisposableMediatorSubscriberBase
     private readonly PairUiService          _pairs;
     private readonly ActorObjectService     _actors;
 
-    private readonly HashSet<string> _visibleHashes = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _nextVisibleHashes = new(StringComparer.Ordinal);
+    private IReadOnlySet<string> _visibleHashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     private readonly NameplateColorEntry?[] _entries = new NameplateColorEntry[50];
     private Hook<AtkUnitBase.Delegates.OnRequestedUpdate>? _renderHook;
     private Settings _settings;
@@ -92,18 +91,13 @@ public sealed unsafe class NameplateService : DisposableMediatorSubscriberBase
     private bool RefreshVisibleHashes()
     {
         var version = _pairs.PairStateVersion;
-        _nextVisibleHashes.Clear();
-        foreach (var pair in _pairs.GetSnapshot().PairsByUid.Values)
-        {
-            if (pair.IsVisible && !string.IsNullOrEmpty(pair.Ident))
-                _nextVisibleHashes.Add(pair.Ident);
-        }
+        var visibleHashes = _pairs.GetVisiblePairHashes();
         _pairVersion = version;
-        if (_visibleHashes.SetEquals(_nextVisibleHashes))
+        if (ReferenceEquals(_visibleHashes, visibleHashes))
             return false;
-        _visibleHashes.Clear();
-        _visibleHashes.UnionWith(_nextVisibleHashes);
-        return true;
+        var changed = !_visibleHashes.SetEquals(visibleHashes);
+        _visibleHashes = visibleHashes;
+        return changed;
     }
 
     internal static bool AllowsRelationship(bool isFriend, bool isParty, bool overrideFriend, bool overrideParty)
@@ -160,9 +154,24 @@ public sealed unsafe class NameplateService : DisposableMediatorSubscriberBase
     private static void RequestNativeUpdate()
     {
         var stage = AtkStage.Instance();
-        var numbers = stage == null ? null : stage->GetNumberArrayData(NumberArrayType.NamePlate);
-        if (numbers != null && numbers->UpdateState == 0)
+        if (TryGetArrays(stage == null ? null : stage->AtkArrayDataHolder, out var numbers, out _)
+            && numbers->UpdateState == 0)
             numbers->UpdateState = 1;
+    }
+
+    internal static bool TryGetArrays(AtkArrayDataHolder* holder, out NumberArrayData* numbers, out StringArrayData* names)
+    {
+        numbers = null;
+        names = null;
+        if (holder == null || holder->NumberArrays == null || holder->StringArrays == null
+            || holder->NumberArrayCount <= (int)NumberArrayType.NamePlate
+            || holder->StringArrayCount <= (int)StringArrayType.NamePlate)
+            return false;
+
+        numbers = holder->NumberArrays[(int)NumberArrayType.NamePlate];
+        names = holder->StringArrays[(int)StringArrayType.NamePlate];
+        return numbers != null && numbers->IntArray != null && numbers->Size >= sizeof(NamePlateNumberArray) / sizeof(int)
+            && names != null && names->StringArray != null && names->Size >= 50;
     }
 
     private void RenderNames(AtkUnitBase* addon, NumberArrayData** numbers, StringArrayData** strings)
@@ -174,21 +183,28 @@ public sealed unsafe class NameplateService : DisposableMediatorSubscriberBase
         }
         _rendering = true;
         Span<NameplateStringScope.Change> originals = stackalloc NameplateStringScope.Change[50];
-        var names = strings == null ? null : strings[(int)StringArrayType.NamePlate];
-        var scope = new NameplateStringScope(names == null ? null : names->StringArray, originals);
+        var scope = new NameplateStringScope(null, originals);
+        var stageName = "native arrays";
         try
         {
             try
             {
-                var numeric = numbers == null ? null : numbers[(int)NumberArrayType.NamePlate];
-                var module = RaptureAtkModule.Instance();
-                if (names != null && names->StringArray != null && names->Size >= 50
-                    && numeric != null && numeric->IntArray != null && numeric->Size >= 1056 && module != null)
-                    PrepareNames((NamePlateNumberArray*)numeric->IntArray, names, module, ref scope);
+                var stage = AtkStage.Instance();
+                if (TryGetArrays(stage == null ? null : stage->AtkArrayDataHolder, out var numeric, out var names))
+                {
+                    stageName = "UI module";
+                    var module = RaptureAtkModule.Instance();
+                    if (module != null)
+                    {
+                        stageName = "paired names";
+                        scope = new NameplateStringScope(names->StringArray, originals);
+                        PrepareNames((NamePlateNumberArray*)numeric->IntArray, names, module, ref scope);
+                    }
+                }
             }
             catch (Exception e)
             {
-                Logger.LogError(e, "Could not prepare nameplate colors");
+                Logger.LogError(e, "Could not prepare nameplate colors at {stage}", stageName);
             }
             _renderHook!.Original(addon, numbers, strings);
         }
@@ -262,8 +278,9 @@ public sealed unsafe class NameplateService : DisposableMediatorSubscriberBase
                     {
                         var addon = _gameGui.GetAddonByName("NamePlate");
                         var stage = AtkStage.Instance();
-                        if (!addon.IsNull && stage != null)
-                            RenderNames((AtkUnitBase*)addon.Address, stage->GetNumberArrayData(), stage->GetStringArrayData());
+                        var holder = stage == null ? null : stage->AtkArrayDataHolder;
+                        if (!addon.IsNull && TryGetArrays(holder, out _, out _))
+                            RenderNames((AtkUnitBase*)addon.Address, holder->NumberArrays, holder->StringArrays);
                     }
                 }
                 finally

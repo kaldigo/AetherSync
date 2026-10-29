@@ -448,6 +448,30 @@ public sealed partial class FileCacheManager :
     internal void ReportCacheInventoryDirty()
         => NotifyCacheInventoryDirty();
 
+    internal void TryDeleteCacheFile(string? path)
+    {
+        if (!File.Exists(path))
+        {
+            return;
+        }
+
+        try
+        {
+            if (!CanMutateCacheFilePath(path))
+            {
+                _logger.LogWarning("Refusing to delete file outside managed cache roots: {Path}", path);
+                return;
+            }
+
+            File.Delete(path);
+            NotifyCachePathRemoved(path);
+        }
+        catch
+        {
+            NotifyCacheInventoryDirty();
+        }
+    }
+
     private void ReportCacheInventoryDirty(CacheInventoryNotificationBatch? notificationBatch)
     {
         if (notificationBatch is not null)

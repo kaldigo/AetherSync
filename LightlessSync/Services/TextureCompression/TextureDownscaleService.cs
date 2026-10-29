@@ -54,7 +54,6 @@ public sealed partial class TextureDownscaleService : IDisposable
     private readonly ConcurrentDictionary<string, long> _scheduleDecisionCounts = new(StringComparer.OrdinalIgnoreCase);
     private readonly OptimizationQueueThresholdService _optimizationQueueThresholdService;
     private readonly AdjustableConcurrencyLimiter _downscaleLimiter;
-    private readonly AdjustableConcurrencyLimiter _compressionLimiter;
     private readonly TextureProcessingMemory _memoryLimiter;
     private readonly record struct TextureDownscaleTaskKey(string Hash, string OutputIdentity);
 
@@ -92,7 +91,6 @@ public sealed partial class TextureDownscaleService : IDisposable
 
         var thresholds = optimizationQueueThresholdService.Current;
         _downscaleLimiter = new AdjustableConcurrencyLimiter(_logger, "TextureDownscale", thresholds.TextureDownscaleConcurrency);
-        _compressionLimiter = new AdjustableConcurrencyLimiter(_logger, "TextureCompression", thresholds.TextureCompressionConcurrency);
         _optimizationQueueThresholdService.ThresholdsChanged += HandleThresholdsChanged;
     }
 
@@ -107,7 +105,6 @@ public sealed partial class TextureDownscaleService : IDisposable
         _sizeCache.Clear();
         _optimizationQueueThresholdService.ThresholdsChanged -= HandleThresholdsChanged;
         _downscaleLimiter.Dispose();
-        _compressionLimiter.Dispose();
     }
 
     public void ScheduleDownscale(
@@ -217,7 +214,8 @@ public sealed partial class TextureDownscaleService : IDisposable
         Func<TextureMapKind> mapKindFactory,
         bool preserveOriginal,
         CancellationToken cancellationToken,
-        AssetProcessingPriority priority = AssetProcessingPriority.Background)
+        AssetProcessingPriority priority = AssetProcessingPriority.Background,
+        DownloadCompression? download = null)
     {
         if (!ManagedAssetPathUtils.IsCacheManagedAssetPath(filePath, _configService.Current.CacheFolder, "tex"))
         {
@@ -263,7 +261,8 @@ public sealed partial class TextureDownscaleService : IDisposable
             preserveOriginal || TextureDerivedCacheService.IsXubc7Path(filePath),
             capturedOutput,
             cancellationToken,
-            priority));
+            priority,
+            download?.TakePrepared()));
     }
 
     public bool ShouldScheduleDownscale(string filePath)
@@ -369,7 +368,6 @@ public sealed partial class TextureDownscaleService : IDisposable
     private void HandleThresholdsChanged(OptimizationQueueThresholds thresholds)
     {
         _downscaleLimiter.UpdateLimit(thresholds.TextureDownscaleConcurrency);
-        _compressionLimiter.UpdateLimit(thresholds.TextureCompressionConcurrency);
     }
 
     public IReadOnlyList<string> TrackStoredMaterial(string? gamePath, string filePath)
@@ -383,36 +381,45 @@ public sealed partial class TextureDownscaleService : IDisposable
         bool preserveOriginal,
         Xubc7DownscaleOutput? capturedOutput,
         CancellationToken cancellationToken,
-        AssetProcessingPriority priority)
+        AssetProcessingPriority priority,
+        PreparedDownloadCompression? prepared = null)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        var readinessResult = await _assetReadinessService.WaitForReadyAsync(hash, "tex", cancellationToken).ConfigureAwait(false);
-        if (!readinessResult)
+        try
         {
-            _logger.LogDebug("Downscale readiness completed with failed ownership for texture {Hash}; continuing with current file state.", hash);
+            cancellationToken.ThrowIfCancellationRequested();
+            var readinessResult = await _assetReadinessService.WaitForReadyAsync(hash, "tex", cancellationToken).ConfigureAwait(false);
+            if (!readinessResult)
+            {
+                _logger.LogDebug("Downscale readiness completed with failed ownership for texture {Hash}; continuing with current file state.", hash);
+            }
+
+            await _processingQueue.Enqueue(async token =>
+            {
+                token.ThrowIfCancellationRequested();
+
+                TextureMapKind mapKind;
+                try
+                {
+                    mapKind = mapKindFactory();
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Failed to determine texture map kind for {Hash}; skipping downscale", hash);
+                    return;
+                }
+
+                await DownscaleInternalAsync(hash, filePath, gamePath, mapKind, preserveOriginal, token, capturedOutput, prepared).ConfigureAwait(false);
+            }, cancellationToken, $"Downscale {hash}", priority).ConfigureAwait(false);
         }
-
-        await _processingQueue.Enqueue(async token =>
+        finally
         {
-            token.ThrowIfCancellationRequested();
-
-            TextureMapKind mapKind;
-            try
-            {
-                mapKind = mapKindFactory();
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Failed to determine texture map kind for {Hash}; skipping downscale", hash);
-                return;
-            }
-
-            await DownscaleInternalAsync(hash, filePath, gamePath, mapKind, preserveOriginal, token, capturedOutput).ConfigureAwait(false);
-        }, cancellationToken, $"Downscale {hash}", priority).ConfigureAwait(false);
+            _fileCacheManager.TryDeleteCacheFile(prepared?.Path);
+            prepared?.Write.Dispose();
+        }
     }
 
     private bool TryResolveLiveSourcePath(string hash, string sourcePath, out string resolvedPath)
@@ -598,7 +605,7 @@ public sealed partial class TextureDownscaleService : IDisposable
             return false;
         }
 
-        bool cleared = _downscaledPaths.TryClear(hash, deleteFile, TryDelete, () => GetExistingDownscaledPath(hash));
+        bool cleared = _downscaledPaths.TryClear(hash, deleteFile, _fileCacheManager.TryDeleteCacheFile, () => GetExistingDownscaledPath(hash));
         _downscaledPaths.Remove(hash);
         cleared |= _downscaledPaths.RemoveByKeyPrefix(Xubc7TextureCacheKey.GetOptimizedVariantPrefix(hash));
         if (deleteFile)
@@ -608,7 +615,7 @@ public sealed partial class TextureDownscaleService : IDisposable
                 foreach (var path in EnumerateDownscaledCachePaths(GetCacheRoot(), hash).ToArray())
                 {
                     cleared |= File.Exists(path);
-                    TryDelete(path);
+                    _fileCacheManager.TryDeleteCacheFile(path);
                 }
             }
             catch (Exception ex)

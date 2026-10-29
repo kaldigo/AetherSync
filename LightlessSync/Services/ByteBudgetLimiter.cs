@@ -40,6 +40,22 @@ internal sealed class ByteBudgetLimiter
         }
     }
 
+    internal bool TryAcquire(long bytes, out IAsyncDisposable? lease)
+    {
+        lock (_sync)
+        {
+            if (_waiters.Count != 0 || bytes <= 0 || bytes > _available)
+            {
+                lease = null;
+                return false;
+            }
+
+            _available -= bytes;
+            lease = new Lease(this, bytes);
+            return true;
+        }
+    }
+
     private static async ValueTask<IAsyncDisposable> AwaitWaiterAsync(Waiter waiter)
     {
         try

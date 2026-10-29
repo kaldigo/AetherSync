@@ -62,130 +62,151 @@ namespace LightlessSync.PlayerData.Pairs
             List<FileReplacementData> pendingReplacements = [];
             var resolveAttempts = 0;
             var noProgressAttempts = 0;
-            IAsyncDisposable preparationLease;
-            using (OperationTimingProfile.MeasureCurrent("download.wait_pair_slot"))
+            IAsyncDisposable? preparationLease = null;
+
+            async ValueTask ReleasePreparationAsync()
             {
-                preparationLease = await pairProcessingLimiter
-                    .AcquirePreparationAsync(cancellationToken)
-                    .ConfigureAwait(false);
+                if (preparationLease is not { } lease)
+                    return;
+
+                preparationLease = null;
+                await lease.DisposeAsync().ConfigureAwait(false);
             }
 
-            await using var preparationLeaseScope = preparationLease;
-            cancellationToken.ThrowIfCancellationRequested();
-
-            while (true)
+            try
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                using (OperationTimingProfile.MeasureCurrent("download.resolve"))
+                while (true)
                 {
-                    latestResolution = await assetResolver.RealizePendingAsync(resolutionSession, cancellationToken)
-                        .ConfigureAwait(false);
-                    pendingReplacements = latestResolution.Value.MissingFiles;
-                }
-
-                if (pendingReplacements.Count == 0 || resolveAttempts++ >= 10)
-                {
-                    break;
-                }
-
-                if (!downloadManager.IsReady)
-                {
-                    return Block(PairAssetPreparationFailureKind.FileTransferNotInitialized,
-                        "File transfer not initialized");
-                }
-
-                if (handler is not { Address: not 0 })
-                {
-                    return Block(PairAssetPreparationFailureKind.HandlerUnavailable, "Handler not available for download");
-                }
-
-                DownloadPreparationResult preparation;
-                using (OperationTimingProfile.MeasureCurrent("download.prepare"))
-                {
-                    preparation = await downloadManager
-                        .PrepareDownloadsAsync(handler, pendingReplacements, cachedTransfers, cancellationToken, ownerKey,
-                            optimizationPolicy.OptimizeTextures, originalTextureHashes)
-                        .ConfigureAwait(false);
-                }
-
-                foreach (var transfer in preparation.DiscoveredTransfers)
-                {
-                    if (!string.IsNullOrWhiteSpace(transfer.Hash))
+                    cancellationToken.ThrowIfCancellationRequested();
+                    using (OperationTimingProfile.MeasureCurrent("download.resolve"))
                     {
-                        cachedTransfers[transfer.Hash] = transfer;
+                        latestResolution = await assetResolver.RealizePendingAsync(resolutionSession, cancellationToken)
+                            .ConfigureAwait(false);
+                        pendingReplacements = latestResolution.Value.MissingFiles;
                     }
-                }
 
-                if (preparation.Disposition == DownloadPreparationDisposition.ResolvePending)
-                {
-                    noProgressAttempts = 0;
-                    continue;
-                }
-
-                if (preparation.Disposition == DownloadPreparationDisposition.WaitForStateChange)
-                {
-                    var timeout = ResolveWaitTimeout(preparation.WaitReason, ++noProgressAttempts);
-                    using (OperationTimingProfile.MeasureCurrent("download.wait_state"))
+                    if (pendingReplacements.Count == 0 || resolveAttempts >= 10)
                     {
-                        await downloadManager
-                            .WaitForDownloadStateChangeAsync(preparation.ObservedStateVersion, timeout, cancellationToken)
+                        break;
+                    }
+
+                    if (!downloadManager.IsReady)
+                    {
+                        return Block(PairAssetPreparationFailureKind.FileTransferNotInitialized,
+                            "File transfer not initialized");
+                    }
+
+                    if (handler is not { Address: not 0 })
+                    {
+                        return Block(PairAssetPreparationFailureKind.HandlerUnavailable, "Handler not available for download");
+                    }
+
+                    if (preparationLease is null)
+                    {
+                        using (OperationTimingProfile.MeasureCurrent("download.wait_pair_slot"))
+                        {
+                            preparationLease = await pairProcessingLimiter.AcquirePreparationAsync(cancellationToken)
+                                .ConfigureAwait(false);
+                        }
+
+                        continue;
+                    }
+
+                    resolveAttempts++;
+                    DownloadPreparationResult preparation;
+                    using (OperationTimingProfile.MeasureCurrent("download.prepare"))
+                    {
+                        preparation = await downloadManager
+                            .PrepareDownloadsAsync(handler, pendingReplacements, cachedTransfers, cancellationToken, ownerKey,
+                                optimizationPolicy.OptimizeTextures, originalTextureHashes)
                             .ConfigureAwait(false);
                     }
 
-                    continue;
-                }
-
-                if (preparation.Disposition != DownloadPreparationDisposition.ExecuteTransfers)
-                {
-                    throw new InvalidOperationException(
-                        $"Unsupported download preparation disposition: {preparation.Disposition}");
-                }
-
-                noProgressAttempts = 0;
-                var transfers = preparation.Transfers.ToList();
-                mediator.Publish(new EventMessage(new Event(performanceSubject.PlayerName, performanceSubject.UserData,
-                    nameof(PairHandler), EventSeverity.Informational, $"Starting download for {transfers.Count} files")));
-                foreach (var transfer in transfers)
-                {
-                    if (!string.IsNullOrWhiteSpace(transfer.Hash) && transfer.TotalRaw > 0)
+                    foreach (var transfer in preparation.DiscoveredTransfers)
                     {
-                        fileCacheManager.UpdateSizeInfo(transfer.Hash, transfer.TotalRaw);
+                        if (!string.IsNullOrWhiteSpace(transfer.Hash))
+                        {
+                            cachedTransfers[transfer.Hash] = transfer;
+                        }
                     }
-                }
 
-                if (!playerPerformanceService.ComputeAndAutoPauseOnVRAMUsageThresholds(performanceSubject, plan.DesiredSnapshot,
-                        transfers, false))
-                {
-                    downloadManager.ClearCharacterDownloads(ownerKey);
-                    return Block(PairAssetPreparationFailureKind.VRAMThreshold,
-                        "Auto pause triggered by VRAM usage thresholds");
-                }
-
-                if (handler is not { Address: not 0 } downloadHandler)
-                {
-                    return Block(PairAssetPreparationFailureKind.HandlerUnavailable, "Handler not available for download");
-                }
-
-                using (OperationTimingProfile.MeasureCurrent("download.execute"))
-                {
-                    var downloadResult = await downloadManager.DownloadFiles(
-                            preparation.Connection
-                            ?? throw new InvalidOperationException("Download preparation has no connection"),
-                            downloadHandler,
-                            pendingReplacements,
-                            transfers,
-                            cancellationToken,
-                            true, true, ownerKey, priority,
-                            preparation.Xubc7OutputPolicies, preparation.OriginalTextureHashes)
-                        .ConfigureAwait(false);
-                    if (downloadResult.FailureKind == DownloadExecutionFailureKind.StorageUnavailable)
+                    if (preparation.Disposition == DownloadPreparationDisposition.ResolvePending)
                     {
-                        return Block(PairAssetPreparationFailureKind.StorageUnavailable,
-                            "Storage does not have enough free space for required character files");
+                        noProgressAttempts = 0;
+                        continue;
                     }
-                }
 
-                cancellationToken.ThrowIfCancellationRequested();
+                    if (preparation.Disposition == DownloadPreparationDisposition.WaitForStateChange)
+                    {
+                        await ReleasePreparationAsync().ConfigureAwait(false);
+                        var timeout = ResolveWaitTimeout(preparation.WaitReason, ++noProgressAttempts);
+                        using (OperationTimingProfile.MeasureCurrent("download.wait_state"))
+                        {
+                            await downloadManager
+                                .WaitForDownloadStateChangeAsync(preparation.ObservedStateVersion, timeout, cancellationToken)
+                                .ConfigureAwait(false);
+                        }
+
+                        continue;
+                    }
+
+                    if (preparation.Disposition != DownloadPreparationDisposition.ExecuteTransfers)
+                    {
+                        throw new InvalidOperationException(
+                            $"Unsupported download preparation disposition: {preparation.Disposition}");
+                    }
+
+                    noProgressAttempts = 0;
+                    var transfers = preparation.Transfers.ToList();
+                    mediator.Publish(new EventMessage(new Event(performanceSubject.PlayerName, performanceSubject.UserData,
+                        nameof(PairHandler), EventSeverity.Informational, $"Starting download for {transfers.Count} files")));
+                    foreach (var transfer in transfers)
+                    {
+                        if (!string.IsNullOrWhiteSpace(transfer.Hash) && transfer.TotalRaw > 0)
+                        {
+                            fileCacheManager.UpdateSizeInfo(transfer.Hash, transfer.TotalRaw);
+                        }
+                    }
+
+                    if (!playerPerformanceService.ComputeAndAutoPauseOnVRAMUsageThresholds(performanceSubject, plan.DesiredSnapshot,
+                            transfers, false))
+                    {
+                        downloadManager.ClearCharacterDownloads(ownerKey);
+                        return Block(PairAssetPreparationFailureKind.VRAMThreshold,
+                            "Auto pause triggered by VRAM usage thresholds");
+                    }
+
+                    if (handler is not { Address: not 0 } downloadHandler)
+                    {
+                        return Block(PairAssetPreparationFailureKind.HandlerUnavailable, "Handler not available for download");
+                    }
+
+                    using (OperationTimingProfile.MeasureCurrent("download.execute"))
+                    {
+                        DownloadExecutionResult downloadResult = await downloadManager.DownloadFiles(
+                                preparation.Connection
+                                ?? throw new InvalidOperationException("Download preparation has no connection"),
+                                downloadHandler,
+                                pendingReplacements,
+                                transfers,
+                                cancellationToken,
+                                true, true, ownerKey, priority,
+                                preparation.Xubc7OutputPolicies, preparation.OriginalTextureHashes)
+                            .ConfigureAwait(false);
+                        await ReleasePreparationAsync().ConfigureAwait(false);
+                        if (downloadResult.FailureKind == DownloadExecutionFailureKind.StorageUnavailable)
+                        {
+                            return Block(PairAssetPreparationFailureKind.StorageUnavailable,
+                                "Storage does not have enough free space for required character files");
+                        }
+                    }
+
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+            }
+            finally
+            {
+                await ReleasePreparationAsync().ConfigureAwait(false);
             }
 
             cancellationToken.ThrowIfCancellationRequested();

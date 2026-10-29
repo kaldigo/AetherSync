@@ -32,7 +32,7 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "LightlessCompactorWorker", 
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ASCF", "ASCF\src\ASCF\ASCF.csproj", "{F41CF931-3529-3744-3A23-F8B871F2C82E}"
 EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Intoner.Api.Lightless", "Intoner.Api.Lightless\Intoner.Api.Lightless.csproj", "{8314425E-42E8-40EE-9641-DD4EDC7D253D}"
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Intoner.Api", "Intoner.Api\Intoner.Api.csproj", "{8314425E-42E8-40EE-9641-DD4EDC7D253D}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution

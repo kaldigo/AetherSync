@@ -126,7 +126,7 @@
     <ProjectReference Include="..\Penumbra.Api\Penumbra.Api.csproj" />
     <ProjectReference Include="..\Penumbra.GameData\Penumbra.GameData.csproj" />
     <ProjectReference Include="..\Penumbra.String\Penumbra.String.csproj" />
-    <ProjectReference Include="..\Intoner.Api.Lightless\Intoner.Api.Lightless.csproj" />
+    <ProjectReference Include="..\Intoner.Api\Intoner.Api.csproj" />
   </ItemGroup>
 
   <ItemGroup>

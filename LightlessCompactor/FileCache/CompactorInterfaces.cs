@@ -30,12 +30,13 @@ public interface ICompactorContext
 public interface ICompactionExecutor
 {
     /// <summary> compacts one file or returns an unavailable result when compaction should be skipped </summary>
-    FileCompactionResult Compact(string filePath, CancellationToken token);
+    ValueTask<FileCompactionResult> CompactAsync(string filePath, CancellationToken token);
 }
 
 /// <summary> disables optional file compaction </summary>
 public sealed class NoopCompactionExecutor : ICompactionExecutor
 {
     /// <inheritdoc/>
-    public FileCompactionResult Compact(string filePath, CancellationToken token) => FileCompactionResult.Unavailable;
+    public ValueTask<FileCompactionResult> CompactAsync(string filePath, CancellationToken token)
+        => ValueTask.FromResult(FileCompactionResult.Unavailable);
 }

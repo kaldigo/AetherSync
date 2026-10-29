@@ -8,6 +8,8 @@ using System.Collections.Immutable;
 
 namespace LightlessSync.PlayerData.Integrations;
 
+internal sealed class LocalCaptureUnavailableException(string message) : InvalidOperationException(message);
+
 internal interface ILocalMessageSubscriptionSink
 {
     void Subscribe<TMessage>(Action<TMessage> handler) where TMessage : MessageBase;
@@ -704,7 +706,7 @@ internal readonly struct LocalIncrementalCaptureResult(
     public ObjectKindSet PatchedModKinds { get; } = patchedModKinds;
 
     /// <summary>
-    /// Sources whose capture failed unexpectedly.
+    /// Sources whose capture must be retried without replacing their previous values.
     /// </summary>
     public ImmutableArray<CharacterFieldIntegration> RetrySources { get; } = retrySources?.ToImmutableArray() ?? [];
 }

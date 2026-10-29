@@ -8,6 +8,7 @@ namespace LightlessSync.UI.PairList
         private long _revision = 1;
         private long _builtRevision;
         private DateTime _notBeforeUtc = DateTime.MinValue;
+        private string _filter = string.Empty;
 
         public void Invalidate(DateTime utcNow, bool immediate)
         {
@@ -26,12 +27,22 @@ namespace LightlessSync.UI.PairList
             }
         }
 
-        public bool TryBeginRefresh(DateTime utcNow, bool hasRows, out long revision)
+        public bool TryBeginRefresh(DateTime utcNow, bool hasRows, string filter, out long revision)
         {
             lock (_sync)
             {
+                if (!string.Equals(_filter, filter, StringComparison.OrdinalIgnoreCase))
+                {
+                    _filter = filter;
+                    ++_revision;
+                    _notBeforeUtc = DateTime.MinValue;
+                }
                 revision = _revision;
-                return _builtRevision != revision && (!hasRows || utcNow >= _notBeforeUtc);
+                if (_builtRevision == revision || (hasRows && utcNow < _notBeforeUtc))
+                    return false;
+
+                _notBeforeUtc = utcNow + RefreshDelay;
+                return true;
             }
         }
 

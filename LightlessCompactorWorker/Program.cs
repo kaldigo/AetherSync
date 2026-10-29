@@ -33,8 +33,6 @@ internal static class Program
             return 2;
         }
 
-        TrySetLowPriority();
-
         using ILoggerFactory loggerFactory = LoggerFactory.Create(builder =>
         {
             builder.SetMinimumLevel(options.LogLevel);
@@ -49,6 +47,8 @@ internal static class Program
         var paths = new PlatformPaths(OSPlatform.Windows);
         var fileSystem = new PlatformFileSystem(paths, new UnixCommandRunner(paths));
         var engine = new WofCompactionEngine(logger, options.IsWine, fileSystem);
+
+        TrySetLowPriority();
 
         if (!string.IsNullOrWhiteSpace(options.FilePath))
             return engine.Compact(options.FilePath).Succeeded ? 0 : 1;

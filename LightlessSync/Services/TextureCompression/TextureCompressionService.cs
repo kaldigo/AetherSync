@@ -18,6 +18,8 @@ public sealed partial class TextureCompressionService : IDisposable
     private readonly IpcManager _ipcManager;
     private readonly FileCacheManager _fileCacheManager;
     private readonly Bc7FEncoder _bc7fEncoder;
+    private readonly OptimizationQueueThresholdService _thresholds;
+    private readonly AdjustableConcurrencyLimiter _compressionLimiter;
 
     private readonly bool _isWine;
 
@@ -28,13 +30,17 @@ public sealed partial class TextureCompressionService : IDisposable
         ILogger<TextureCompressionService> logger,
         IpcManager ipcManager,
         FileCacheManager fileCacheManager,
-        IPlatformPaths platformPaths)
+        IPlatformPaths platformPaths,
+        OptimizationQueueThresholdService thresholds)
     {
         _logger = logger;
         _ipcManager = ipcManager;
         _fileCacheManager = fileCacheManager;
         _bc7fEncoder = new Bc7FEncoder(_logger);
         _isWine = platformPaths.IsWine;
+        _thresholds = thresholds;
+        _compressionLimiter = new AdjustableConcurrencyLimiter(_logger, "TextureCompression", thresholds.Current.TextureCompressionConcurrency);
+        _thresholds.ThresholdsChanged += HandleThresholdsChanged;
     }
 
     public bool IsTargetSelectable(TextureCompressionTarget target)
@@ -44,5 +50,14 @@ public sealed partial class TextureCompressionService : IDisposable
         => TextureCompressionCapabilities.Normalize(desired);
 
     public void Dispose()
-    { }
+    {
+        _thresholds.ThresholdsChanged -= HandleThresholdsChanged;
+        _compressionLimiter.Dispose();
+    }
+
+    internal ValueTask<IAsyncDisposable> AcquireEncodingAsync(CancellationToken token)
+        => _compressionLimiter.AcquireAsync(token);
+
+    private void HandleThresholdsChanged(OptimizationQueueThresholds thresholds)
+        => _compressionLimiter.UpdateLimit(thresholds.TextureCompressionConcurrency);
 }

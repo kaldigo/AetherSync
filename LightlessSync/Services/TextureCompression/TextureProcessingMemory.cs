@@ -8,6 +8,9 @@ public sealed class TextureProcessingMemory
     internal ValueTask<IAsyncDisposable> AcquireAsync(long bytes, CancellationToken token)
         => _limiter.AcquireAsync(bytes, token);
 
+    internal bool TryAcquire(long bytes, out IAsyncDisposable? lease)
+        => _limiter.TryAcquire(bytes, out lease);
+
     internal static long EstimateWorkingSetBytes(int width, int height, int depth, long sourceBytes)
     {
         if (width <= 0 || height <= 0 || depth <= 0)

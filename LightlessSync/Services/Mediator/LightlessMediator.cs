@@ -110,22 +110,15 @@ public sealed class LightlessMediator(
             var reader = _messageChannel.Reader;
             while (await reader.WaitToReadAsync(token).ConfigureAwait(false))
             {
-                HashSet<(MessageBase, MediatorExecutionLifetime?)> processedMessages = [];
-                while (reader.TryRead(out var queuedMessage))
+                while (!token.IsCancellationRequested && reader.TryRead(out var queuedMessage))
                 {
                     var message = queuedMessage.Message;
 
                     if (queuedMessage.Guard is { } guard)
                     {
-                        guard.TryRun(() =>
-                        {
-                            if (processedMessages.Add((message, guard.Lifetime)))
-                            {
-                                ExecuteMessage(message);
-                            }
-                        });
+                        guard.TryRun(() => ExecuteMessage(message));
                     }
-                    else if (processedMessages.Add((message, null)))
+                    else
                     {
                         ExecuteMessage(message);
                     }

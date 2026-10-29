@@ -105,7 +105,7 @@ internal sealed class PenumbraCapture(
     {
         if (!penumbra.APIAvailable)
         {
-            throw new InvalidOperationException("Penumbra is not connected");
+            throw new LocalCaptureUnavailableException("Penumbra is not connected");
         }
 
         var captureIdentity = await CaptureCurrentIdentityAsync(handler, token).ConfigureAwait(false);
@@ -113,12 +113,11 @@ internal sealed class PenumbraCapture(
         {
             return purpose == PenumbraCapturePurpose.IncrementalCapture
                 ? (LocalModCaptureSidecar.Empty, null, captureIdentity)
-                : throw new InvalidOperationException($"Cannot capture Penumbra state for absent {handler.ObjectKind}");
+                : throw new LocalCaptureUnavailableException($"Cannot capture Penumbra state for absent {handler.ObjectKind}");
         }
 
         var captureStamp = transientResources.BeginCapture(handler.ObjectKind, captureIdentity.Address);
         var resourceStamp = transientResources.BeginResourceCapture(handler.ObjectKind, captureIdentity.Address);
-        var waitRecordingTask = transientResources.WaitForRecording(token);
         var resolvedPaths = await penumbra.GetCharacterData(handler).ConfigureAwait(false);
         await EnsureCaptureIdentityCurrentAsync(handler, captureIdentity, token).ConfigureAwait(false);
         transientResources.EnsureCaptureCurrent(handler.ObjectKind, captureStamp);
@@ -128,7 +127,7 @@ internal sealed class PenumbraCapture(
         var replacements = BuildStaticReplacements(resolvedPaths);
 
         var resolvedTransientPaths = await ReconcileTransientReplacementsAsync(
-                handler, captureIdentity, replacements, waitRecordingTask, captureStamp, token)
+                handler, captureIdentity, replacements, captureStamp, token)
             .ConfigureAwait(false);
         await EnsureCaptureIdentityCurrentAsync(handler, captureIdentity, token).ConfigureAwait(false);
         transientResources.EnsureCaptureCurrent(handler.ObjectKind, captureStamp);
@@ -157,7 +156,7 @@ internal sealed class PenumbraCapture(
         await EnsureCaptureIdentityCurrentAsync(handler, captureIdentity, token).ConfigureAwait(false);
         if (!resourceStamp.Source.IsCurrent)
         {
-            throw new InvalidOperationException($"The local {handler.ObjectKind} changed during resource capture");
+            throw new LocalCaptureUnavailableException($"The local {handler.ObjectKind} changed during resource capture");
         }
 
         return (new LocalModCaptureSidecar(replacements, activeTransientResources, resourceStamp), captureStamp, captureIdentity);
@@ -179,7 +178,7 @@ internal sealed class PenumbraCapture(
         var currentIdentity = await CaptureCurrentIdentityAsync(handler, token).ConfigureAwait(false);
         if (!IsCaptureIdentityCurrent(captureIdentity, currentIdentity))
         {
-            throw new InvalidOperationException($"The local {handler.ObjectKind} changed during Penumbra capture");
+            throw new LocalCaptureUnavailableException($"The local {handler.ObjectKind} changed during Penumbra capture");
         }
     }
 
@@ -191,7 +190,7 @@ internal sealed class PenumbraCapture(
         Dictionary<string, HashSet<string>>? resolvedPaths)
     {
         return resolvedPaths ??
-               throw new InvalidOperationException("Penumbra became unavailable or returned no character data");
+               throw new LocalCaptureUnavailableException("Penumbra has no resource snapshot yet; the actor may still be redrawing");
     }
 
     internal static HashSet<FileReplacement> BuildStaticReplacements(Dictionary<string, HashSet<string>> resolvedPaths,
@@ -216,10 +215,10 @@ internal sealed class PenumbraCapture(
 
     private async Task<IReadOnlyDictionary<string, string[]>> ReconcileTransientReplacementsAsync(
         GameObjectHandler handler, GameObjectHandler.ObjectIdentity captureIdentity,
-        HashSet<FileReplacement> staticReplacements, Task waitRecordingTask,
+        HashSet<FileReplacement> staticReplacements,
         TransientResourceManager.MinionOrMountCaptureStamp? captureStamp, CancellationToken token)
     {
-        await waitRecordingTask.ConfigureAwait(false);
+        await transientResources.WaitForRecording(token).ConfigureAwait(false);
         await EnsureCaptureIdentityCurrentAsync(handler, captureIdentity, token).ConfigureAwait(false);
         var objectKind = handler.ObjectKind;
         transientResources.EnsureCaptureCurrent(objectKind, captureStamp);

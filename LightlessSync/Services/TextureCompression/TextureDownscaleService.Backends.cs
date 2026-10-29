@@ -153,15 +153,13 @@ public sealed partial class TextureDownscaleService
         try
         {
             _logger.LogDebug("Downscale inline compress target {Target} for {Hash}.", target, hash);
-            var compressed = await RunWithCompressionSemaphoreAsync(
-                    () => _textureCompressionService.TryCompressScratchToFileAsync(
-                        resizedScratch,
-                        destination,
-                        target,
-                        includeMipMaps,
-                        cancellationToken,
-                        restoredMipLevels),
-                    cancellationToken)
+            var compressed = await _textureCompressionService.TryCompressScratchToFileAsync(
+                    resizedScratch,
+                    destination,
+                    target,
+                    includeMipMaps,
+                    cancellationToken,
+                    restoredMipLevels)
                 .ConfigureAwait(false);
 
             if (!compressed)
@@ -189,7 +187,8 @@ public sealed partial class TextureDownscaleService
         TextureMapKind mapKind,
         TexHeaderInfo? headerInfo,
         CancellationToken cancellationToken,
-        bool preserveOriginal)
+        bool preserveOriginal,
+        string? preparedBc7 = null)
     {
         var performanceConfig = _playerPerformanceConfigService.Current;
         if (!performanceConfig.EnableUncompressedTextureCompression)
@@ -312,14 +311,14 @@ public sealed partial class TextureDownscaleService
         try
         {
             var includeMipMaps = !performanceConfig.SkipUncompressedTextureCompressionMipMaps;
-            var compressed = await RunWithCompressionSemaphoreAsync(
-                    () => _textureCompressionService.TryCompressTextureFileToFileAsync(
+            var compressed = preparedBc7 is not null && target == TextureCompressionTarget.BC7
+                ? await _textureCompressionService.CommitPreparedBc7Async(preparedBc7, outputTexturePath, cancellationToken).ConfigureAwait(false)
+                : await _textureCompressionService.TryCompressTextureFileToFileAsync(
                         sourceTexturePath,
                         outputTexturePath,
                         target,
                         includeMipMaps,
-                        cancellationToken),
-                    cancellationToken)
+                        cancellationToken)
                 .ConfigureAwait(false);
 
             if (compressed

@@ -1,0 +1,388 @@
+using System.Runtime.InteropServices;
+using System.Threading.Channels;
+using Lumina.Data.Files;
+using Microsoft.Extensions.Logging;
+using LightlessSync.Utils;
+
+namespace LightlessSync.Services.TextureCompression;
+
+public sealed partial class TextureDownscaleService
+{
+    internal DownloadCompression? TryBeginDownloadCompression(string hash, string gamePath, TextureMapKind mapKind, CancellationToken token)
+    {
+        if (!_playerPerformanceConfigService.Current.EnableUncompressedTextureCompression
+            || _suppressedHashes.ContainsKey(hash) || token.IsCancellationRequested
+            || !Bc7FNativeModule.TryGetBindings(out var bindings, out _))
+            return null;
+        return new DownloadCompression(this, bindings, gamePath, mapKind, token);
+    }
+
+    private bool CanCompressDownload(TexHeaderInfo header, string? gamePath, TextureMapKind mapKind)
+    {
+        var config = _playerPerformanceConfigService.Current;
+        return header.IsSupported2D && header.Format == TexFile.TextureFormat.B8G8R8A8
+            && TextureCompressionCapabilities.SupportsBlockCompressedDimensions(header.Width, header.Height)
+            && (!config.EnableTextureDownscale || Math.Max(header.Width, header.Height) <= ResolveTargetMaxDimension())
+            && TryResolveInlineAutoCompressionTarget(string.Empty, gamePath, mapKind, header, OtterTex.DXGIFormat.Unknown,
+                out var target, out bool includeMips)
+            && target == TextureCompressionTarget.BC7
+            && (!includeMips || header.MipLevels == Math.Min(TexFileHelper.MaxSupportedMipLevels,
+                1 + System.Numerics.BitOperations.Log2((uint)Math.Max(header.Width, header.Height))));
+    }
+
+    internal readonly record struct PreparedDownloadCompression(string Path, TexHeaderInfo Header, IDisposable Write);
+
+    internal sealed class DownloadCompression : IAsyncDisposable
+    {
+        private readonly TextureDownscaleService _owner;
+        private readonly Bc7FNativeModule.Bc7FNativeBindings _bindings;
+        private readonly string _gamePath;
+        private readonly TextureMapKind _mapKind;
+        private readonly CancellationToken _token;
+        private CancellationTokenSource? _stop;
+        private readonly byte[] _header = new byte[80];
+        private Channel<byte>? _changed;
+        private TexFileHelper.TexLayout _layout;
+        private TexHeaderInfo _info;
+        private IAsyncDisposable? _memory;
+        private nint _pixels;
+        private int _sourceBytes;
+        private int[] _outputOffsets = [];
+        private Task _worker = Task.CompletedTask;
+        private MipWork? _work;
+        private int _headerBytes, _mip, _written;
+        private bool _declined, _started;
+        private string? _preparedPath;
+        private IDisposable? _preparedWrite;
+
+        private sealed class MipWork(int mip, int width, int height, int bytes)
+        {
+            internal readonly int Mip = mip, Width = width, Height = height, Bytes = bytes;
+            internal int Available;
+            internal readonly TaskCompletionSource Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        internal DownloadCompression(TextureDownscaleService owner, Bc7FNativeModule.Bc7FNativeBindings bindings,
+            string gamePath, TextureMapKind mapKind, CancellationToken token)
+        {
+            _owner = owner;
+            _bindings = bindings;
+            _gamePath = gamePath;
+            _mapKind = mapKind;
+            _token = token;
+        }
+
+        internal async ValueTask WriteAsync(ReadOnlyMemory<byte> bytes, long rawSize, CancellationToken token)
+        {
+            if (_declined)
+                return;
+            try
+            {
+                await WriteCoreAsync(bytes, rawSize, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                await DeclineAsync(ex).ConfigureAwait(false);
+            }
+        }
+
+        private async ValueTask WriteCoreAsync(ReadOnlyMemory<byte> bytes, long rawSize, CancellationToken token)
+        {
+            if (_worker.IsFaulted)
+                await _worker.ConfigureAwait(false);
+            while (!bytes.IsEmpty)
+            {
+                token.ThrowIfCancellationRequested();
+                if (_headerBytes < _header.Length)
+                {
+                    int count = Math.Min(_header.Length - _headerBytes, bytes.Length);
+                    bytes.Span[..count].CopyTo(_header.AsSpan(_headerBytes));
+                    _headerBytes += count;
+                    bytes = bytes[count..];
+                    if (_headerBytes < _header.Length)
+                        continue;
+                    if (!TryInitialize(rawSize, bytes.Length))
+                    {
+                        _declined = true;
+                        return;
+                    }
+                }
+                if (_mip == _layout.MipCount)
+                    throw new InvalidDataException("Unexpected data after the texture mip chain.");
+                int sourceBytes = _layout.MipSizes[_mip];
+                if (_work is null && bytes.Length >= sourceBytes)
+                {
+                    await using var cpu = await _owner._textureCompressionService.AcquireEncodingAsync(token).ConfigureAwait(false);
+                    do
+                    {
+                        token.ThrowIfCancellationRequested();
+                        sourceBytes = _layout.MipSizes[_mip];
+                        EncodeComplete(bytes.Span[..sourceBytes], Math.Max(1, _layout.Meta.Width >> _mip),
+                            Math.Max(1, _layout.Meta.Height >> _mip), _mip);
+                        bytes = bytes[sourceBytes..];
+                        _mip++;
+                    }
+                    while (_mip < _layout.MipCount && bytes.Length >= _layout.MipSizes[_mip]);
+                    continue;
+                }
+                if (_work is null)
+                {
+                    Volatile.Write(ref _work, new MipWork(_mip, Math.Max(1, _layout.Meta.Width >> _mip),
+                        Math.Max(1, _layout.Meta.Height >> _mip), sourceBytes));
+                    if (!_started)
+                    {
+                        _stop = CancellationTokenSource.CreateLinkedTokenSource(_token);
+                        _changed = Channel.CreateBounded<byte>(new BoundedChannelOptions(1)
+                        {
+                            SingleReader = true, SingleWriter = true, FullMode = BoundedChannelFullMode.DropWrite,
+                        });
+                        _worker = Task.Run(EncodeAsync, CancellationToken.None);
+                        _started = true;
+                    }
+                }
+                int copied = Math.Min(sourceBytes - _written, bytes.Length);
+                bytes.Span[..copied].CopyTo(SourcePixels[_written..]);
+                _written += copied;
+                bytes = bytes[copied..];
+                Volatile.Write(ref _work.Available, _written);
+                _changed!.Writer.TryWrite(0);
+                if (_written == sourceBytes)
+                {
+                    await _work.Completion.Task.WaitAsync(token).ConfigureAwait(false);
+                    _written = 0;
+                    _mip++;
+                    Volatile.Write(ref _work, null);
+                }
+            }
+        }
+
+        private bool TryInitialize(long rawSize, int remaining)
+        {
+            if (!TexFileHelper.TryReadCompleteLayout(_header, rawSize, out _layout))
+                return false;
+            var header = _layout.Header;
+            _info = new TexHeaderInfo(header.Type, header.Width, header.Height, header.Depth, checked((byte)header.MipCount),
+                header.ArraySize, header.Format);
+            if (!_owner.CanCompressDownload(_info, _gamePath, _mapKind))
+                return false;
+            _outputOffsets = new int[_layout.MipCount + 1];
+            for (int mip = 0; mip < _layout.MipCount; mip++)
+                _outputOffsets[mip + 1] = checked(_outputOffsets[mip]
+                    + Math.Max(1, ((_layout.Meta.Width >> mip) + 3) / 4)
+                    * Math.Max(1, ((_layout.Meta.Height >> mip) + 3) / 4) * 16);
+            _sourceBytes = remaining == rawSize - _header.Length ? 0 : _layout.MipSizes[0];
+            long bytes = _sourceBytes + (long)_outputOffsets[^1];
+            long qualityBytes = ((_outputOffsets[1] + 1023L) / 1024) * sizeof(ulong);
+            if (!_owner._memoryLimiter.TryAcquire(bytes + qualityBytes + 128 * 1024, out _memory))
+                return false;
+            AllocatePixels(checked((nuint)bytes));
+            return true;
+        }
+
+        private async Task EncodeAsync()
+        {
+            MipWork? current = null;
+            CancellationToken token = _stop!.Token;
+            try
+            {
+                while (await _changed!.Reader.WaitToReadAsync(token).ConfigureAwait(false))
+                {
+                    while (_changed.Reader.TryRead(out _)) { }
+                    var next = Volatile.Read(ref _work);
+                    if (next is null || ReferenceEquals(current, next))
+                        continue;
+                    current = next;
+                    nint encoder = 0;
+                    try
+                    {
+                        int consumed = 0;
+                        int bandBytes = current.Width * 16;
+                        while (consumed < current.Bytes)
+                        {
+                            int required = Math.Min(current.Bytes, consumed + bandBytes);
+                            while (Volatile.Read(ref current.Available) < required)
+                                await _changed.Reader.ReadAsync(token).ConfigureAwait(false);
+                            await using var cpu = await _owner._textureCompressionService.AcquireEncodingAsync(token).ConfigureAwait(false);
+                            token.ThrowIfCancellationRequested();
+                            int available = Volatile.Read(ref current.Available);
+                            int ready = available == current.Bytes ? available : available / bandBytes * bandBytes;
+                            if (encoder == 0)
+                                encoder = _bindings.CreateBgra((uint)current.Width, (uint)current.Height);
+                            if (encoder == 0)
+                                throw new InvalidOperationException("Could not create BC7 encoder.");
+                            EncodePrefix(encoder, ready, current.Mip);
+                            consumed = ready;
+                        }
+                    }
+                    finally
+                    {
+                        if (encoder != 0)
+                            _bindings.FreeBgra(encoder);
+                    }
+                    current.Completion.TrySetResult();
+                }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                current?.Completion.TrySetCanceled(token);
+                throw;
+            }
+            catch (Exception ex)
+            {
+                current?.Completion.TrySetException(ex);
+                throw;
+            }
+        }
+
+        private void EncodePrefix(nint encoder, int bytes, int mip)
+        {
+            if (_bindings.EncodePrefix(encoder, _pixels, (ulong)bytes,
+                _pixels + _sourceBytes + _outputOffsets[mip], (ulong)(_outputOffsets[mip + 1] - _outputOffsets[mip])) == 0)
+                throw new InvalidDataException("BC7 encoder rejected the texture prefix.");
+        }
+
+        [System.Diagnostics.CodeAnalysis.SuppressMessage("Code Smell", "S6640", Justification = "Pins the borrowed input for the synchronous native encoder call.")]
+        private unsafe void EncodeComplete(ReadOnlySpan<byte> bytes, int width, int height, int mip)
+        {
+            fixed (byte* source = bytes)
+            {
+                if (_bindings.EncodeImage2D((uint)width, (uint)height, (nint)source, (uint)width * 4, 1,
+                    _pixels + _sourceBytes + _outputOffsets[mip], (uint)Math.Max(1, (width + 3) / 4) * 16,
+                    (uint)(_outputOffsets[mip + 1] - _outputOffsets[mip])) == 0)
+                    throw new InvalidDataException("BC7 encoder rejected the texture.");
+            }
+        }
+
+        [System.Diagnostics.CodeAnalysis.SuppressMessage("Code Smell", "S6640", Justification = "One owned native allocation keeps texture pixels off the managed large object heap.")]
+        private unsafe void AllocatePixels(nuint bytes) => _pixels = (nint)NativeMemory.Alloc(bytes);
+
+        [System.Diagnostics.CodeAnalysis.SuppressMessage("Code Smell", "S6640", Justification = "Access is bounded to the current source mip and ends before the encoder allocation is freed.")]
+        private unsafe Span<byte> SourcePixels => new((void*)_pixels, _sourceBytes);
+
+        [System.Diagnostics.CodeAnalysis.SuppressMessage("Code Smell", "S6640", Justification = "Access is bounded to the validated BC7 mip chain and ends before the encoder allocation is freed.")]
+        private unsafe ReadOnlySpan<byte> OutputPixels => new((void*)(_pixels + _sourceBytes), _outputOffsets[^1]);
+
+        [System.Diagnostics.CodeAnalysis.SuppressMessage("Code Smell", "S6640", Justification = "The worker is joined before releasing the allocation it reads and writes.")]
+        private unsafe void FreePixels()
+        {
+            NativeMemory.Free((void*)_pixels);
+            _pixels = 0;
+        }
+
+        internal async Task PrepareAsync(string path, CancellationToken token)
+        {
+            try
+            {
+                if (_declined || _pixels == 0)
+                    return;
+                if (_mip != _layout.MipCount)
+                    throw new InvalidDataException("Incomplete texture mip chain.");
+                _changed?.Writer.TryComplete();
+                await _worker.WaitAsync(token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                string preparedPath = path + ".bc7.tex";
+                _preparedWrite = _owner._fileCacheManager.BeginManagedCacheWrite(preparedPath);
+                using (var output = new FileStream(preparedPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    _preparedPath = preparedPath;
+                    TexFileHelper.SaveBc7(output, _layout.Meta, OutputPixels);
+                }
+                await ReleaseEncoderAsync().ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                await DeclineAsync(ex).ConfigureAwait(false);
+            }
+        }
+
+        private async ValueTask DeclineAsync(Exception exception)
+        {
+            _declined = true;
+            _owner._logger.LogDebug(exception, "Deferring download texture compression for {GamePath}", _gamePath);
+            await ReleaseEncoderAsync().ConfigureAwait(false);
+            ReleasePrepared();
+        }
+
+        private void ReleasePrepared()
+        {
+            _owner._fileCacheManager.TryDeleteCacheFile(_preparedPath);
+            _preparedWrite?.Dispose();
+            _preparedWrite = null;
+            _preparedPath = null;
+        }
+
+        internal PreparedDownloadCompression? TakePrepared()
+        {
+            string? path = _preparedPath;
+            var write = _preparedWrite;
+            _preparedPath = null;
+            _preparedWrite = null;
+            return path is null ? null : new PreparedDownloadCompression(path, _info, write!);
+        }
+
+        internal bool MatchesSelection((string GamePath, TextureMapKind MapKind) selection)
+            => selection == (_gamePath, _mapKind);
+
+        internal bool CanReplaceOriginal(string hash)
+            => _preparedPath is not null && !_owner._playerPerformanceConfigService.Current.KeepOriginalTextureFiles
+                && !_owner._suppressedHashes.ContainsKey(hash) && _owner.CanCompressDownload(_info, _gamePath, _mapKind);
+
+        internal async Task<(string Path, string ContentHash)?> TryPrepareReplacementAsync(string hash, CancellationToken token)
+        {
+            if (!CanReplaceOriginal(hash))
+                return null;
+            try
+            {
+                string path = _preparedPath!;
+                if (!TexFileHelper.IsValidBc7TexFile(path))
+                    throw new InvalidDataException("Invalid prepared BC7 texture.");
+                string contentHash = await Crypto.ComputeFileHashAsync(path, Crypto.DetectAlgo(hash), token).ConfigureAwait(false);
+                return (path, contentHash);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                await DeclineAsync(ex).ConfigureAwait(false);
+                return null;
+            }
+        }
+
+        internal void Schedule(string hash, string path, string gamePath, TextureMapKind kind,
+            AssetProcessingPriority priority, CancellationToken token)
+            => _owner.ScheduleDownscale(hash, path, gamePath, () => kind,
+                _owner._playerPerformanceConfigService.Current.KeepOriginalTextureFiles, token, priority, this);
+
+        private async ValueTask ReleaseEncoderAsync()
+        {
+            _stop?.Cancel();
+            try { await _worker.ConfigureAwait(false); }
+            catch (Exception) { /* The producer observes worker failures before falling back. */ }
+            // A canceled producer may no longer be awaiting this mip's completion.
+            _ = _work?.Completion.Task.Exception;
+            FreePixels();
+            if (_memory is not null)
+            {
+                await _memory.DisposeAsync().ConfigureAwait(false);
+                _memory = null;
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await ReleaseEncoderAsync().ConfigureAwait(false);
+            _stop?.Dispose();
+            ReleasePrepared();
+        }
+    }
+}

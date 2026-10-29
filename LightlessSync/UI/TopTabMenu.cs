@@ -46,7 +46,6 @@ public sealed class TopTabMenu : IDisposable
     private readonly HashSet<string> _nearbySyncshellBuffer = new(StringComparer.Ordinal);
     private readonly DotBackdropRenderer _filterInputDotRenderer = new();
     private readonly DotBackdropRenderer _filterButtonDotRenderer = new();
-    private string _filter = string.Empty;
     private int _globalControlCountdown = 0;
     private float _pairRequestsHeight = 150f;
     private string _pairToAdd = string.Empty;
@@ -118,19 +117,7 @@ public sealed class TopTabMenu : IDisposable
 
     private readonly record struct SyncshellMenuCounts(int Owned, int Total);
 
-    public string Filter
-    {
-        get => _filter;
-        private set
-        {
-            if (!string.Equals(_filter, value, StringComparison.OrdinalIgnoreCase))
-            {
-                _lightlessMediator.Publish(new RefreshUiMessage());
-            }
-
-            _filter = value;
-        }
-    }
+    public string Filter { get; private set; } = string.Empty;
     private SelectedTab TabSelection
     {
         get => _selectedTab; set

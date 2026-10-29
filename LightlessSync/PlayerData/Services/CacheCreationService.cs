@@ -511,6 +511,11 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase, I
             }
 
             var retryDelay = _captureActorState.CompleteFull(attempt, false, DateTimeOffset.UtcNow);
+            if (exception is LocalCaptureUnavailableException)
+            {
+                Logger.LogDebug("Deferring full capture for {retryDelay}: {reason}", retryDelay, exception.Message);
+                return;
+            }
             Logger.LogWarning(exception,
                 "Error during cache creation processing; retaining the last good snapshot and retrying in {retryDelay}",
                 retryDelay);

@@ -344,10 +344,64 @@ internal static class TexFileHelper
         }
     }
 
+    internal static bool TryReadCompleteLayout(ReadOnlySpan<byte> bytes, long length, out TexLayout layout)
+    {
+        layout = default;
+        if (bytes.Length < HeaderSize)
+            return false;
+        try
+        {
+            var header = MemoryMarshal.Read<TexFile.TexHeader>(bytes);
+            if (header.Width == 0 || header.Height == 0 || !TryReadHeaderMetadata(header, out var meta))
+                return false;
+            var offsets = new uint[MaxSupportedMipLevels];
+            var sizes = new int[MaxSupportedMipLevels];
+            int count = ComputeMipLayout(length, header, meta, offsets, sizes);
+            if (!HasCompleteMipChain(length, header.MipCount, count, offsets, sizes))
+                return false;
+            layout = new TexLayout(header, meta, count, offsets, sizes);
+            return true;
+        }
+        catch (Exception ex) when (ex is OverflowException or InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Code Smell", "S6640", Justification = "TEX stores mip offsets in a fixed native header array.")]
+    internal static unsafe void SaveBc7(Stream stream, in TexMeta meta, ReadOnlySpan<byte> pixels)
+    {
+        if (!CanLoadTopMipPartially(meta) || meta.MipLevels > MaxSupportedMipLevels
+            || meta.Width > ushort.MaxValue || meta.Height > ushort.MaxValue
+            || !TextureCompressionCapabilities.SupportsBlockCompressedDimensions(meta.Width, meta.Height))
+            throw new InvalidDataException("Unsupported BC7 texture layout.");
+        var output = meta;
+        output.Format = DXGIFormat.BC7UNorm;
+        var header = BuildHeader(output);
+        int size = 0;
+        for (int mip = 0; mip < output.MipLevels; mip++)
+        {
+            header.OffsetToSurface[mip] = checked((uint)(HeaderSize + size));
+            size = checked(size + Math.Max(1, ((output.Width >> mip) + 3) / 4)
+                * Math.Max(1, ((output.Height >> mip) + 3) / 4) * 16);
+        }
+        if (size != pixels.Length)
+            throw new InvalidDataException("BC7 payload does not match its mip layout.");
+        SetLodOffsets(ref header);
+        using var writer = new BinaryWriter(stream, System.Text.Encoding.UTF8, leaveOpen: true);
+        WriteHeader(writer, header);
+        writer.Write(pixels);
+    }
+
     private static bool TryReadHeaderMetadata(Stream stream, out TexFile.TexHeader header, out TexMeta meta)
     {
         stream.Position = 0;
         header = ReadHeader(stream);
+        return TryReadHeaderMetadata(header, out meta);
+    }
+
+    private static bool TryReadHeaderMetadata(TexFile.TexHeader header, out TexMeta meta)
+    {
         meta = default;
         if (header.MipCount is <= 0 or > MaxSupportedMipLevels
             || !IsSupported2DLayout(header.Type, header.Depth, header.ArraySize))

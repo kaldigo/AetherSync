@@ -968,16 +968,6 @@ namespace LightlessSync.Services.Intoner
                     continue;
                 }
 
-                bool? affectsCurrentLocation = installed.AppliedLayout is null
-                    ? null
-                    : installed.Source.Objects.Any(item =>
-                        item.CreatedIn.WorldId == call.Value.CurrentLocation.WorldId &&
-                        item.CreatedIn.TerritoryId == call.Value.CurrentLocation.TerritoryId &&
-                        item.CreatedIn.DivisionId == call.Value.CurrentLocation.DivisionId &&
-                        item.CreatedIn.WardId == call.Value.CurrentLocation.WardId &&
-                        item.CreatedIn.HouseId == call.Value.CurrentLocation.HouseId &&
-                        item.CreatedIn.RoomId == call.Value.CurrentLocation.RoomId);
-
                 var sceneSource = call.Value.LoadedLayouts.FirstOrDefault(source =>
                     source.Type == IntonerApi.LoadedObjectLayoutType.Temporary &&
                     source.SourceSessionId == installed.Source.SessionId &&
@@ -986,7 +976,18 @@ namespace LightlessSync.Services.Intoner
                     .Select(runtimeByObject.GetValueOrDefault)
                     .OfType<IntonerApi.RuntimeObjectState>()
                     .ToArray();
-                state.SetRuntime(DeriveRuntime(runtime), affectsCurrentLocation);
+                var runtimeState = DeriveRuntime(runtime);
+                bool? affectsCurrentLocation = installed.AppliedLayout is null
+                    || call.Value.CurrentLocation is { Worlds: null } or { TerritoryId: 0 }
+                    ? null
+                    : runtimeState switch
+                    {
+                        IntonerLayoutRuntimeState.ActiveHere or IntonerLayoutRuntimeState.DegradedHere
+                            or IntonerLayoutRuntimeState.PresentButInactive => true,
+                        IntonerLayoutRuntimeState.NotForCurrentLocation => false,
+                        _ => null,
+                    };
+                state.SetRuntime(runtimeState, affectsCurrentLocation);
             }
         }
 

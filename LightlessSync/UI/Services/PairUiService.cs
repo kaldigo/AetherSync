@@ -7,7 +7,7 @@ using System.Collections.ObjectModel;
 
 namespace LightlessSync.UI.Services;
 
-public sealed class PairUiService : DisposableMediatorSubscriberBase
+public sealed class PairUiService : DisposableMediatorSubscriberBase, IHighPriorityMediatorSubscriber
 {
     private readonly PairManager _pairManager;
     private readonly Lock _snapshotLock = new();
@@ -28,6 +28,8 @@ public sealed class PairUiService : DisposableMediatorSubscriberBase
         Mediator.Subscribe<RefreshUiMessage>(this, message => InvalidateSnapshot(
             pairStateChanged: true, collectionChanged: message.PairUid is null));
         Mediator.Subscribe<PairDataChangedMessage>(this, _ => InvalidateSnapshot(pairStateChanged: true));
+        Mediator.Subscribe<VisibilityChange>(this, _ => InvalidateSnapshot(
+            pairStateChanged: true, collectionChanged: false));
         Mediator.Subscribe<PairPerformanceMetricsChangedMessage>(this, _ => Interlocked.Increment(ref _metricsVersion));
     }
 
@@ -43,7 +45,7 @@ public sealed class PairUiService : DisposableMediatorSubscriberBase
                 return _visiblePairHashes;
 
             HashSet<string> hashes = new(StringComparer.OrdinalIgnoreCase);
-            foreach (var pair in GetSnapshot().PairsByUid.Values)
+            foreach (var pair in _pairManager.EnumeratePairs())
             {
                 string ident = pair.Ident;
                 if (pair.IsVisible && !string.IsNullOrEmpty(ident))

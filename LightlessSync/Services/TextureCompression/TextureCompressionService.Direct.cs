@@ -267,9 +267,8 @@ public sealed partial class TextureCompressionService
     {
         try
         {
-            var telemetry = default(TextureTelemetryData);
-            await Task.Run(
-                    () => telemetry = RunCpuTextureCompression(inputPath, stagingPath, targetFormat, includeMipMaps, token),
+            var telemetry = await Task.Run(
+                    () => CompressAndSaveAsync(inputPath, stagingPath, targetFormat, includeMipMaps, token),
                     token)
                 .ConfigureAwait(false);
 
@@ -324,6 +323,19 @@ public sealed partial class TextureCompressionService
             Directory.CreateDirectory(destinationDirectory);
         }
 
+        token.ThrowIfCancellationRequested();
         File.Move(stagingPath, destinationPath, overwrite: true);
+    }
+
+    internal async Task<bool> CommitPreparedBc7Async(string stagingPath, string destinationPath, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (!_fileCacheManager.CanMutateCacheFilePath(stagingPath)
+            || !_fileCacheManager.CanMutateCacheFilePath(destinationPath)
+            || !TexFileHelper.IsValidBc7TexFile(stagingPath))
+            return false;
+        using var outputWrite = _fileCacheManager.BeginManagedCacheWrite(destinationPath);
+        await CommitStagedOutputAsync(stagingPath, destinationPath, token).ConfigureAwait(false);
+        return true;
     }
 }

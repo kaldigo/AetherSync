@@ -13,7 +13,7 @@ public sealed partial class WofCompactionEngine
     private const int OperationFailed = unchecked((int)0x80004005);
     private const int AlreadyDecompacted = 342;
     private const int MaxOpenAttempts = 3;
-    private const long MinimumFileSize = 8 * 1024L;
+    internal const long MinimumFileSize = 8 * 1024L;
 
     private readonly ILogger _logger;
     private readonly bool _isWine;

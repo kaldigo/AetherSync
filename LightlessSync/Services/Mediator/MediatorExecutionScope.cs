@@ -1,7 +1,5 @@
 namespace LightlessSync.Services.Mediator;
 
-internal readonly record struct MediatorExecutionLifetime(object Capability);
-
 /// <summary>
 /// Used by <see cref="LightlessMediator"/> to drop queued messages after their
 /// SignalR connection has been replaced or closed. The mediator captures the
@@ -9,8 +7,6 @@ internal readonly record struct MediatorExecutionLifetime(object Capability);
 /// </summary>
 internal interface IMediatorExecutionGuard
 {
-    MediatorExecutionLifetime Lifetime { get; }
-
     bool TryRun(Action action);
 }
 

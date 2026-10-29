@@ -47,18 +47,26 @@ public sealed class Xubc7TextureDecodePipeline
     {
         try
         {
+            if (scheduler is not null)
+            {
+                return await DecodeReadyTextureAsync(encodedAscf, encodedLength, scheduler,
+                    outputTexPath, profile, maxDimension, token).ConfigureAwait(false);
+            }
+
             if (maxDimension == 0)
             {
-                if (scheduler is not null && encodedLength is { } length)
-                    await scheduler.WaitForBytesAsync(length, token).ConfigureAwait(false);
-
-                await using var fullDecodeLease = await _decodeLimiter.AcquireAsync(token).ConfigureAwait(false);
-                byte[] ktx2 = encodedLength is { } payloadLength
-                    ? await AscfFileReader.DecodeStreamToArrayAsync(encodedAscf, payloadLength, Reader, token).ConfigureAwait(false)
-                    : await AscfFileReader.DecodeStreamToArrayAsync(encodedAscf, Reader, token).ConfigureAwait(false);
-                if (!TryEstimateWorkingSet(ktx2, ktx2.Length, out _))
+                byte[] ktx2;
+                await using (await _decodeLimiter.AcquireAsync(token).ConfigureAwait(false))
+                {
+                    ktx2 = encodedLength is { } payloadLength
+                        ? await AscfFileReader.DecodeStreamToArrayAsync(encodedAscf, payloadLength, Reader, token).ConfigureAwait(false)
+                        : await AscfFileReader.DecodeStreamToArrayAsync(encodedAscf, Reader, token).ConfigureAwait(false);
+                }
+                if (!TryEstimateWorkingSet(ktx2, ktx2.Length, out long bytes))
                     return Xubc7TextureDecodeResult.Failed("decoded payload is not a supported KTX2 texture");
 
+                await using IAsyncDisposable fullMemoryLease = await _memory.AcquireAsync(bytes, token).ConfigureAwait(false);
+                await using IAsyncDisposable decodeLease = await _decodeLimiter.AcquireAsync(token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 Xubc7TextureDecodeResult fullResult = TranscodeToFile(ktx2, outputTexPath, 0);
                 if (!fullResult.Succeeded)
@@ -69,15 +77,8 @@ public sealed class Xubc7TextureDecodePipeline
                 return fullResult;
             }
 
-            if (scheduler is not null)
+            await using (await _decodeLimiter.AcquireAsync(token).ConfigureAwait(false))
             {
-                await AscfFileReader.DecodeReadyStreamToFileAsync(
-                    encodedAscf, encodedLength, decodedKtx2Path, Reader, scheduler, token)
-                    .ConfigureAwait(false);
-            }
-            else
-            {
-                await using var decodeLease = await _decodeLimiter.AcquireAsync(token).ConfigureAwait(false);
                 await AscfFileReader.DecodeStreamToFileAsync(
                     encodedAscf, decodedKtx2Path, transform: null, Reader, token)
                     .ConfigureAwait(false);
@@ -85,8 +86,8 @@ public sealed class Xubc7TextureDecodePipeline
         }
         catch (InvalidDataException ex)
         {
-            _logger.LogDebug(ex, "Rejected XUBC7 derived texture payload because the ASCF file is invalid");
-            return Xubc7TextureDecodeResult.Failed("invalid ASCF payload");
+            _logger.LogDebug(ex, "Rejected invalid XUBC7 derived texture payload");
+            return Xubc7TextureDecodeResult.Failed("invalid ASCF or XUBC7 payload");
         }
 
         using FileStream input = new(decodedKtx2Path, FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -98,9 +99,7 @@ public sealed class Xubc7TextureDecodePipeline
             return Xubc7TextureDecodeResult.Failed("decoded payload is not a supported KTX2 texture");
         }
 
-        await using IAsyncDisposable? memoryLease = firstMip > 0
-            ? await _memory.AcquireAsync(workingSetBytes, token).ConfigureAwait(false)
-            : null;
+        await using IAsyncDisposable memoryLease = await _memory.AcquireAsync(workingSetBytes, token).ConfigureAwait(false);
         await using var transcodeLease = await _decodeLimiter.AcquireAsync(token).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
         Xubc7TextureDecodeResult result = TranscodeMappedFile(input, outputTexPath, firstMip);
@@ -112,6 +111,48 @@ public sealed class Xubc7TextureDecodePipeline
         token.ThrowIfCancellationRequested();
         LogDecoded(profile, (int)input.Length, outputTexPath, firstMip);
         return result;
+    }
+
+    private async Task<Xubc7TextureDecodeResult> DecodeReadyTextureAsync(
+        Stream encoded, long? encodedLength, IAscfStreamDecodeScheduler scheduler,
+        string outputPath, string profile, int maxDimension, CancellationToken token)
+    {
+        Xubc7NativeModule.StreamingDecoder? decoder = null;
+        IAsyncDisposable? memoryLease = null;
+        int firstMip = 0;
+        try
+        {
+            long rawSize = await AscfFileReader.DecodeReadyStreamAsync(
+                encoded, encodedLength, Reader, scheduler, DecodeChunkAsync, token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            if (decoder is null)
+                return Xubc7TextureDecodeResult.Failed("incomplete KTX2 header");
+
+            TexFileHelper.SaveBc7(outputPath, decoder.Output);
+            LogDecoded(profile, checked((int)rawSize), outputPath, firstMip);
+            return Xubc7TextureDecodeResult.Success((int)rawSize);
+        }
+        finally
+        {
+            decoder?.Dispose();
+            if (memoryLease is not null)
+                await memoryLease.DisposeAsync().ConfigureAwait(false);
+        }
+
+        async ValueTask DecodeChunkAsync(ReadOnlyMemory<byte> chunk, long rawSize, CancellationToken cancellation)
+        {
+            if (decoder is null)
+            {
+                if (!TryEstimateWorkingSet(chunk.Span, rawSize, maxDimension, out firstMip, out long bytes))
+                    throw new InvalidDataException("Unsupported KTX2 texture header.");
+                memoryLease = await _memory.AcquireAsync(bytes, cancellation).ConfigureAwait(false);
+                decoder = new Xubc7NativeModule.StreamingDecoder(checked((int)rawSize), firstMip);
+            }
+
+            await using IAsyncDisposable lease = await scheduler.AcquireAsync(cancellation).ConfigureAwait(false);
+            cancellation.ThrowIfCancellationRequested();
+            decoder.Append(chunk.Span);
+        }
     }
 
     private void LogDecoded(string profile, int bytes, string outputTexPath, int firstMip)

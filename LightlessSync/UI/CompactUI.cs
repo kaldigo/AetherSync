@@ -331,7 +331,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
 
             _currentDownloads.TryRemove(msg.DownloadKey, out _);
         });
-        Mediator.Subscribe<RefreshUiMessage>(this, message => InvalidatePairEntries(message.PairUid, immediate: true));
+        Mediator.Subscribe<RefreshUiMessage>(this, message => InvalidatePairEntries(message.PairUid, immediate: message.PairUid is null));
         Mediator.Subscribe<PairListFolderStyleChangedMessage>(this, _ => InvalidatePairList(immediate: true));
         Mediator.Subscribe<PairDataChangedMessage>(this, _ => InvalidatePairEntries());
         Mediator.Subscribe<IntonerLayoutStateChangedMessage>(this, _ => InvalidatePairEntries());
@@ -551,7 +551,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
 
     private void RefreshPairListIfNeeded()
     {
-        if (!_pairListRefresh.TryBeginRefresh(DateTime.UtcNow, _pairList.Rows.Count > 0, out long revision))
+        if (!_pairListRefresh.TryBeginRefresh(DateTime.UtcNow, _pairList.Rows.Count > 0, _tabMenu.Filter, out long revision))
         {
             return;
         }
@@ -564,7 +564,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to refresh compact pair list, will retry next frame");
+            _logger.LogWarning(ex, "Failed to refresh compact pair list, will retry");
         }
     }
 
@@ -691,14 +691,13 @@ public partial class CompactUi : WindowMediatorSubscriberBase
                         lightfinderOverlayOpen))
                 using (ImRaii.Disabled(lightfinderOverlayOpen))
                 {
-                    RefreshPairListIfNeeded();
-
                     using (ImRaii.PushId("compact-main-controls"))
                     {
                         _tabMenu.DrawMainControls(_windowContentWidth);
                     }
 
                     _tabMenu.DrawIncomingPairRequestsSection(_windowContentWidth);
+                    RefreshPairListIfNeeded();
 
                     ImGui.Dummy(new Vector2(1f, style.ItemSpacing.Y));
                     using (ImRaii.PushId("pairlist"))

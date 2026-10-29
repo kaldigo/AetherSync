@@ -18,7 +18,8 @@ public sealed partial class TextureDownscaleService
         TextureMapKind mapKind,
         bool preserveOriginal,
         CancellationToken cancellationToken,
-        Xubc7DownscaleOutput? capturedOutput = null)
+        Xubc7DownscaleOutput? capturedOutput = null,
+        PreparedDownloadCompression? prepared = null)
     {
         var queuedSourcePath = sourcePath;
         TexHeaderInfo? headerInfo = null;
@@ -104,6 +105,16 @@ public sealed partial class TextureDownscaleService
                 }
             }
 
+            if (prepared is { } downloaded && headerInfo is { } downloadedHeader
+                && downloaded.Header.Equals(downloadedHeader) && !_suppressedHashes.ContainsKey(hash)
+                && CanCompressDownload(downloadedHeader, gamePath, mapKind))
+            {
+                _logger.LogDebug("Using BC7 output prepared during download for {Hash}", hash);
+                await TryAutoCompressAsync(hash, sourcePath, gamePath, mapKind, headerInfo,
+                    cancellationToken, preserveOriginal, downloaded.Path).ConfigureAwait(false);
+                return;
+            }
+
             await using var memoryLease = await _memoryLimiter
                 .AcquireAsync(EstimateTextureWorkingSetBytes(sourcePath, headerInfo), cancellationToken)
                 .ConfigureAwait(false);
@@ -149,7 +160,7 @@ public sealed partial class TextureDownscaleService
                 if (capturedOutput.HasValue)
                 {
                     _downscaledPaths.Remove(capturedOutput.Value.CacheKey);
-                    TryDelete(destination);
+                    _fileCacheManager.TryDeleteCacheFile(destination);
                 }
                 else
                 {
@@ -372,7 +383,7 @@ public sealed partial class TextureDownscaleService
         }
         catch (Exception ex)
         {
-            TryDelete(destination);
+            _fileCacheManager.TryDeleteCacheFile(destination);
             _logger.LogWarning(
                 ex,
                 "Texture downscale failed for {Hash} ({MapKind}) from {SourcePath} -> {Destination}. TargetMax={TargetMaxDimension}, OnlyUncompressed={OnlyDownscaleUncompressed}, IsIndex={IsIndexTexture}, HeaderFormat={HeaderFormat}",
@@ -409,12 +420,6 @@ public sealed partial class TextureDownscaleService
         }
 
         await TryAutoCompressAsync(hash, destination, gamePath, mapKind, null, cancellationToken, preserveOriginal).ConfigureAwait(false);
-    }
-
-    private async Task<T> RunWithCompressionSemaphoreAsync<T>(Func<Task<T>> action, CancellationToken cancellationToken)
-    {
-        await using var compressionLease = await _compressionLimiter.AcquireAsync(cancellationToken).ConfigureAwait(false);
-        return await action().ConfigureAwait(false);
     }
 
     private static long EstimateTextureWorkingSetBytes(string sourcePath, TexHeaderInfo? header)

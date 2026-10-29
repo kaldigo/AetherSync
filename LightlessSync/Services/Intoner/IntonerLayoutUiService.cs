@@ -1,8 +1,10 @@
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto.Intoner;
+using LightlessSync.API.Dto.Intoner.Snapshot;
 using LightlessSync.UI.Components;
 using LightlessSync.WebAPI;
 using Microsoft.Extensions.Logging;
+using System.Runtime.CompilerServices;
 
 namespace LightlessSync.Services.Intoner
 {
@@ -15,7 +17,10 @@ namespace LightlessSync.Services.Intoner
         string LocationStatus,
         string StatusMessage,
         string? ServerUnavailableReason,
-        string TerritorySummary = "");
+        string TerritorySummary = "")
+    {
+        internal IReadOnlyList<IntonerLocationView> Locations { get; init; } = [];
+    }
 
     public sealed class IntonerLayoutUiService
     {
@@ -24,6 +29,7 @@ namespace LightlessSync.Services.Intoner
         private readonly IntonerLayoutSnapshotClient _snapshotClient;
         private readonly ApiController _apiController;
         private readonly DalamudUtilService _dalamudUtil;
+        private readonly ConditionalWeakTable<IReadOnlyList<IntonerLayoutLocationDto>, IntonerLocationView[]> _locations = new();
 
         internal IntonerLayoutUiService(ILogger<IntonerLayoutUiService> logger, IntonerLayoutCoordinator coordinator,
             IntonerLayoutSnapshotClient snapshotClient, ApiController apiController, DalamudUtilService dalamudUtil)
@@ -39,6 +45,16 @@ namespace LightlessSync.Services.Intoner
         {
             return Get(new IntonerLayoutActivationKeyDto(IntonerLayoutActivationKind.Pair, uid));
         }
+
+        internal IReadOnlyList<IntonerLocationView> GetLocations(IReadOnlyList<IntonerLayoutLocationDto>? locations)
+        {
+            if (locations is null)
+                return [];
+            return _locations.GetOrAdd(locations, static (source, data) => IntonerLayoutLocations.Format(source, data), _dalamudUtil);
+        }
+
+        internal string GetTerritorySummary(IntonerLayoutSummaryDto? summary)
+            => IntonerLayoutUiText.FormatTerritories(summary, _dalamudUtil.TerritoryData.Value);
 
         internal IntonerLayoutUiState? GetSyncshell(string gid)
         {
@@ -82,7 +98,10 @@ namespace LightlessSync.Services.Intoner
                 availability.IsAvailable, activation.AffectsCurrentLocation,
                 IntonerLayoutUiText.FormatLocationStatus(activation.Runtime, activation.AffectsCurrentLocation),
                 activation.Message, _snapshotClient.UnavailableReason,
-                IntonerLayoutUiText.FormatTerritories(activation.Summary, _dalamudUtil.TerritoryData.Value));
+                GetTerritorySummary(activation.Summary))
+            {
+                Locations = GetLocations(activation.Summary?.PreviewLocations),
+            };
         }
     }
 }

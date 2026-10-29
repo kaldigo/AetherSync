@@ -41,9 +41,8 @@ public sealed partial class TextureCompressionService
 
         try
         {
-            var telemetry = default(TextureTelemetryData);
-            await Task.Run(
-                    () => telemetry = RunCpuTextureCompression(source, stagingPath, targetFormat, includeMipMaps, token, restoredMipLevels),
+            var telemetry = await Task.Run(
+                    () => CompressAndSaveAsync(source, stagingPath, targetFormat, includeMipMaps, token, restoredMipLevels),
                     token)
                 .ConfigureAwait(false);
 
@@ -71,7 +70,7 @@ public sealed partial class TextureCompressionService
         }
     }
 
-    private TextureTelemetryData RunCpuTextureCompression(
+    private async Task<TextureTelemetryData> CompressAndSaveAsync(
         string inputPath,
         string outputPath,
         DXGIFormat targetFormat,
@@ -83,12 +82,12 @@ public sealed partial class TextureCompressionService
         var loadStart = TextureProcessingTelemetry.BeginStage();
         using var source = TexFileHelper.Load(inputPath);
         var loadTicks = TextureProcessingTelemetry.GetElapsedTicks(loadStart);
-        var telemetry = RunCpuTextureCompression(source, outputPath, targetFormat, includeMipMaps, token);
+        var telemetry = await CompressAndSaveAsync(source, outputPath, targetFormat, includeMipMaps, token).ConfigureAwait(false);
         TextureProcessingTelemetry.AddTicks(ref telemetry, TextureTelemetryStage.Load, loadTicks);
         return telemetry;
     }
 
-    private TextureTelemetryData RunCpuTextureCompression(
+    private async Task<TextureTelemetryData> CompressAndSaveAsync(
         ScratchImage source,
         string outputPath,
         DXGIFormat targetFormat,
@@ -98,6 +97,36 @@ public sealed partial class TextureCompressionService
     {
         token.ThrowIfCancellationRequested();
         var telemetry = default(TextureTelemetryData);
+        ScratchImage compressed;
+        await using (var encoding = await AcquireEncodingAsync(token).ConfigureAwait(false))
+        {
+            compressed = EncodeTexture(source, targetFormat, includeMipMaps, token, restoredMipLevels, ref telemetry);
+        }
+
+        using (compressed)
+        {
+            token.ThrowIfCancellationRequested();
+            var saveStart = TextureProcessingTelemetry.BeginStage();
+            TexFileHelper.Save(outputPath, compressed);
+            TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.Save, saveStart);
+        }
+
+        if (targetFormat is DXGIFormat.BC7UNorm)
+        {
+            _logger.LogDebug("CPU BC7 compression for {Path} used bc7f.", outputPath);
+        }
+        return telemetry;
+    }
+
+    private ScratchImage EncodeTexture(
+        ScratchImage source,
+        DXGIFormat targetFormat,
+        bool includeMipMaps,
+        CancellationToken token,
+        int? restoredMipLevels,
+        ref TextureTelemetryData telemetry)
+    {
+        token.ThrowIfCancellationRequested();
         var preparationMipLevels = restoredMipLevels;
         if (targetFormat is DXGIFormat.BC7UNorm && includeMipMaps && restoredMipLevels is > 1
             && source.Meta.Format is DXGIFormat.B4G4R4A4UNorm or DXGIFormat.B5G5R5A1UNorm)
@@ -145,12 +174,11 @@ public sealed partial class TextureCompressionService
                     preparedSource,
                     requestedMipLevels,
                     FilterFlags.ForceNonWIC | FilterFlags.SeparateAlpha,
-                    outputPath,
                     token,
-                    ref telemetry))
+                    ref telemetry) is { } streamed)
             {
                 telemetry.MipLevels = requestedMipLevels;
-                return telemetry;
+                return streamed;
             }
 
             var mipStart = TextureProcessingTelemetry.BeginStage();
@@ -160,22 +188,18 @@ public sealed partial class TextureCompressionService
             telemetry.MipLevels = input.Meta.MipLevels;
             if (targetFormat is DXGIFormat.BC7UNorm)
             {
-                if (TryEncodeBc7WithBc7f(input, outputPath, token, ref telemetry))
+                if (TryEncodeBc7WithBc7f(input, token, ref telemetry) is { } bc7)
                 {
-                    return telemetry;
+                    return bc7;
                 }
 
                 throw new InvalidOperationException("bc7f could not encode the BC7 texture.");
             }
 
             var compressStart = TextureProcessingTelemetry.BeginStage();
-            using var compressed = input.Compress(targetFormat, CompressFlags.Parallel);
+            var compressed = input.Compress(targetFormat, CompressFlags.Parallel);
             TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.Compress, compressStart);
-            token.ThrowIfCancellationRequested();
-            var saveStart = TextureProcessingTelemetry.BeginStage();
-            TexFileHelper.Save(outputPath, compressed);
-            TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.Save, saveStart);
-            return telemetry;
+            return compressed;
         }
         finally
         {
