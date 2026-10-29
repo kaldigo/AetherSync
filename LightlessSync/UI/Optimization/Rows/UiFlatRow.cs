@@ -52,6 +52,12 @@ internal static class UiFlatRow
     public static void End(UiFlatRowFrame frame)
         => ImGui.SetCursorScreenPos(frame.NextCursor);
 
+    public static bool IsMiddleClicked(UiFlatRowFrame frame, bool suppressRowClick)
+        => frame.Hovered
+            && !suppressRowClick
+            && !ImGui.IsAnyItemActive()
+            && ImGui.IsMouseClicked(ImGuiMouseButton.Middle);
+
     public static bool LastItemUsesInput(ImGuiHoveredFlags hoverFlags)
         => ImGui.IsItemActive() || ImGui.IsItemHovered(hoverFlags);
 
@@ -63,14 +69,12 @@ internal static class UiFlatRow
         string id,
         UiFlatRowFrame frame,
         bool suppressRowClick,
-        string text,
-        float wrapEms)
+        string text)
         => uiSharedService.AttachLightlessTextTooltip(
             id,
             frame.Hovered && !suppressRowClick,
             text,
-            delaySeconds: 0.1f,
-            wrapEms: wrapEms);
+            delaySeconds: 0.1f);
 }
 
 internal sealed class UiFlatRowClickState

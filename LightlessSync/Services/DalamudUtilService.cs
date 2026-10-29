@@ -8,12 +8,9 @@ using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Game.Control;
 using FFXIVClientStructs.FFXIV.Client.Game.UI;
-using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
 using FFXIVClientStructs.FFXIV.Client.UI.Agent;
 using LightlessSync.API.Dto.CharaData;
-using LightlessSync.Interop;
 using LightlessSync.LightlessConfiguration;
-using LightlessSync.PlayerData.Handlers;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Diagnostics;
@@ -29,18 +26,15 @@ using System.Text;
 using BattleNpcSubKind = FFXIVClientStructs.FFXIV.Client.Game.Object.BattleNpcSubKind;
 using DalamudObjectKind = Dalamud.Game.ClientState.Objects.Enums.ObjectKind;
 using GameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
-using GameObjectManager = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObjectManager;
 using LightlessObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
 using LightlessWorld = LightlessSync.API.Data.Enum.World;
 using Map = Lumina.Excel.Sheets.Map;
-using VisibilityFlags = FFXIVClientStructs.FFXIV.Client.Game.Object.VisibilityFlags;
 
 namespace LightlessSync.Services;
 
 public class DalamudUtilService : IHostedService, IMediatorSubscriber
 {
     private const int PairApplyPostZoneDelayMs = 2500;
-    private readonly List<uint> _classJobIdsIgnoredForPets = [30];
     private readonly IClientState _clientState;
     private readonly ICondition _condition;
     private readonly IDataManager _gameData;
@@ -65,8 +59,14 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     private uint _lastMapId = 0;
     private bool _sentBetweenAreas = false;
     private long _pairApplyBlockedUntilTick = 0;
-    private Lazy<ulong> _cid;
     private string _hashedCid = string.Empty;
+    private bool _isZoning;
+    private LocalPlayerState _localPlayerState = LocalPlayerState.Empty;
+
+    private sealed record LocalPlayerState(string Name, ulong ContentId, uint HomeWorldId, uint CurrentWorldId)
+    {
+        internal static readonly LocalPlayerState Empty = new(string.Empty, 0, 0, 0);
+    }
 
     public DalamudUtilService(ILogger<DalamudUtilService> logger, IClientState clientState, IObjectTable objectTable, IFramework framework,
         IGameGui gameGui, ICondition condition, IDataManager gameData, ITargetManager targetManager, IGameConfig gameConfig, IPlayerState playerState,
@@ -152,15 +152,11 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
             }).ConfigureAwait(false);
         });
         IsWine = Util.IsWine();
-        _cid = RebuildCID();
     }
-
-    private Lazy<ulong> RebuildCID() => new(GetCID);
 
     private void RefreshCachedCid()
     {
-        _cid = RebuildCID();
-        var cid = _cid.Value;
+        var cid = GetCID();
         Volatile.Write(ref _hashedCid, cid == 0 ? string.Empty : cid.ToString().GetHash256());
     }
 
@@ -243,7 +239,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
             return true;
         }
         if (!string.IsNullOrEmpty(ident)
-            && _actorObjectService.TryGetValidatedActorByHash(ident, out var hashDescriptor)
+            && _actorObjectService.TryGetTrackedActorByHash(ident, out var hashDescriptor)
             && hashDescriptor.Address != nint.Zero)
         {
             address = hashDescriptor.Address;
@@ -284,14 +280,14 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         _ = RunOnFrameworkThread(ReleaseFocusUnsafe);
     }
 
-    public void TargetPlayerByAddress(nint address)
+    public unsafe Task TargetPlayerAsync(ActorObjectService.ActorDescriptor actor)
     {
-        if (address == nint.Zero) return;
-        if (_clientState.IsPvP) return;
-
-        _ = RunOnFrameworkThread(() =>
+        return RunOnFrameworkThread(() =>
         {
-            var gameObject = CreateGameObject(address);
+            if (_clientState.IsPvP || !_actorObjectService.TryGetLiveActor(actor, out _))
+                return;
+
+            var gameObject = CreateGameObject(actor.Address);
             if (gameObject is null) return;
 
             var useFocusTarget = _configService.Current.UseFocusTarget;
@@ -354,7 +350,10 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     public bool IsGameUiHidden => _gameGui.GameUiHidden;
     public bool IsLoggedIn { get; private set; }
     public bool IsOnFrameworkThread => _framework.IsInFrameworkUpdateThread;
-    public bool IsZoning => _condition[ConditionFlag.BetweenAreas] || _condition[ConditionFlag.BetweenAreas51];
+    public bool IsZoning => IsOnFrameworkThread ? ReadIsZoning() : Volatile.Read(ref _isZoning);
+
+    private bool ReadIsZoning()
+        => _condition[ConditionFlag.BetweenAreas] || _condition[ConditionFlag.BetweenAreas51];
 
     /// <summary>Null while zoning, zero when open, or the remaining post-zone cooldown.</summary>
     internal TimeSpan? PairApplyBlockRemaining
@@ -419,7 +418,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     public unsafe IGameObject? CreateGameObject(IntPtr reference)
     {
         EnsureIsOnFramework();
-        return NativeGameObjectUtils.TryGetLiveGameObjectByAddress(reference, IsWine, out var gameObject)
+        return _actorObjectService.TryGetLiveActor(reference, out var gameObject)
             ? _objectTable.CreateObjectReference((nint)gameObject)
             : null;
     }
@@ -435,26 +434,23 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         if (!IsInGpose || reference == IntPtr.Zero)
             return null;
 
-        var manager = GameObjectManager.Instance();
-        if (manager == null)
-            return null;
+        return _actorObjectService.TryGetLiveActor(reference, out var gameObject)
+            ? CreateGposeGameObject(gameObject) : null;
+    }
 
-        var objects = manager->Objects.IndexSorted;
-        for (var i = GposeIndexUtils.GposeCameraIndex;
-             i < Math.Min(GposeIndexUtils.ClientObjectIndexEndExclusive, objects.Length);
-             i++)
-        {
-            var gameObject = objects[i].Value;
-            if ((nint)gameObject != reference
-                || gameObject->ObjectKind != FFXIVClientStructs.FFXIV.Client.Game.Object.ObjectKind.Pc)
-            {
-                continue;
-            }
+    internal unsafe IGameObject? CreateGposeGameObject(ActorObjectService.ActorDescriptor descriptor)
+    {
+        EnsureIsOnFramework();
+        return IsInGpose && _actorObjectService.TryGetLiveActor(descriptor, out var gameObject)
+            ? CreateGposeGameObject(gameObject) : null;
+    }
 
-            return _objectTable.CreateObjectReference(reference);
-        }
-
-        return null;
+    private unsafe IGameObject? CreateGposeGameObject(GameObject* gameObject)
+    {
+        return GposeIndexUtils.IsGposePlayerIndex(gameObject->ObjectIndex)
+            && (DalamudObjectKind)gameObject->ObjectKind == DalamudObjectKind.Pc
+                ? _objectTable.CreateObjectReference((nint)gameObject)
+                : null;
     }
 
     public void EnsureIsOnFramework()
@@ -477,7 +473,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         if (index < 0 || index > ushort.MaxValue)
             return false;
 
-        if (!NativeGameObjectUtils.TryGetGameObjectByIndex((ushort)index, nint.Zero, out var gameObject)
+        if (!_actorObjectService.TryGetLiveActor((ushort)index, nint.Zero, out var gameObject)
             || (DalamudObjectKind)gameObject->ObjectKind != DalamudObjectKind.Pc)
         {
             return false;
@@ -517,12 +513,12 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     public unsafe bool GetIsPlayerPresent()
     {
         EnsureIsOnFramework();
-        return _playerState.IsLoaded && NativeGameObjectUtils.TryGetLocalPlayer(out _);
+        return _playerState.IsLoaded && _actorObjectService.TryGetLiveLocalPlayer(out _);
     }
 
-    public async Task<bool> GetIsPlayerPresentAsync()
+    public async Task<bool> GetIsPlayerPresentAsync(CancellationToken cancellationToken = default)
     {
-        return await RunOnFrameworkThread(GetIsPlayerPresent).ConfigureAwait(false);
+        return await RunOnFrameworkThread(GetIsPlayerPresent, cancellationToken).ConfigureAwait(false);
     }
 
     public unsafe IntPtr GetMinionOrMountPtr(IntPtr? playerPointer = null)
@@ -540,7 +536,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
         var expectedIndex = playerObject->ObjectIndex + 1;
         if (expectedIndex > ushort.MaxValue
-            || !NativeGameObjectUtils.TryGetGameObjectByIndex((ushort)expectedIndex, nint.Zero, out var candidateObj))
+            || !_actorObjectService.TryGetLiveActor((ushort)expectedIndex, nint.Zero, out var candidateObj))
         {
             return IntPtr.Zero;
         }
@@ -569,7 +565,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
         var expectedIndex = playerObject->ObjectIndex + 1;
         if (expectedIndex > ushort.MaxValue
-            || !NativeGameObjectUtils.TryGetGameObjectByIndex((ushort)expectedIndex, nint.Zero, out var candidateObj))
+            || !_actorObjectService.TryGetLiveActor((ushort)expectedIndex, nint.Zero, out var candidateObj))
         {
             return IntPtr.Zero;
         }
@@ -586,12 +582,12 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     public unsafe IntPtr GetPetPtr(IntPtr? playerPointer = null)
     {
         EnsureIsOnFramework();
-        if (_classJobIdsIgnoredForPets.Contains(_classJobId ?? 0)) return IntPtr.Zero;
         playerPointer ??= GetPlayerPtr();
         if (playerPointer == IntPtr.Zero) return IntPtr.Zero;
 
         var ownerAddress = playerPointer.Value;
         if (!TryResolveOwnerEntityId(ownerAddress, out var ownerEntityId, out var ownerObject)) return IntPtr.Zero;
+        if (!PairOwnedObjectTrackingRules.IsPetOwnerSupported(((Character*)ownerObject)->CharacterData.ClassJob)) return IntPtr.Zero;
         if (TryGetTrackedOwnedObject(ownerEntityId, LightlessObjectKind.Pet, out var trackedPet))
         {
             return trackedPet;
@@ -616,6 +612,13 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     public async Task<IntPtr> GetPetAsync(IntPtr? playerPointer = null)
     {
         return await RunOnFrameworkThread(() => GetPetPtr(playerPointer)).ConfigureAwait(false);
+    }
+
+    internal unsafe bool IsPetOwnerSupported(nint ownerAddress)
+    {
+        EnsureIsOnFramework();
+        return TryResolveOwnerEntityId(ownerAddress, out _, out var ownerObject)
+            && PairOwnedObjectTrackingRules.IsPetOwnerSupported(((Character*)ownerObject)->CharacterData.ClassJob);
     }
 
     private static unsafe bool IsPetMatch(GameObject* candidate, uint ownerEntityId)
@@ -678,7 +681,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     {
         ownerEntityId = 0;
         ownerObject = null;
-        if (!NativeGameObjectUtils.TryGetLiveGameObjectByAddress(ownerAddress, IsWine, out ownerObject)
+        if (!_actorObjectService.TryGetLiveActor(ownerAddress, out ownerObject)
             || (DalamudObjectKind)ownerObject->ObjectKind != DalamudObjectKind.Pc)
         {
             return false;
@@ -692,7 +695,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     {
         address = IntPtr.Zero;
         if (!_actorObjectService.TryGetOwnedObject(ownerEntityId, objectKind, out var trackedAddress, out var objectIndex)
-            || !NativeGameObjectUtils.TryGetGameObjectByIndex(objectIndex, trackedAddress, out var candidate))
+            || !_actorObjectService.TryGetLiveActor(objectIndex, trackedAddress, out var candidate))
         {
             return false;
         }
@@ -731,26 +734,26 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
     public IntPtr GetPlayerCharacterFromCachedTableByIdent(string characterName)
     {
-        if (_actorObjectService.TryGetValidatedActorByHash(characterName, out var actor))
+        if (_actorObjectService.TryGetTrackedActorByHash(characterName, out var actor))
             return actor.Address;
         return IntPtr.Zero;
     }
 
     public string GetPlayerName()
     {
-        return _playerState.CharacterName;
+        return IsOnFrameworkThread ? _playerState.CharacterName : Volatile.Read(ref _localPlayerState).Name;
     }
 
-    public unsafe ulong GetCID()
+    public ulong GetCID()
     {
-        return _playerState.ContentId;
+        return IsOnFrameworkThread ? _playerState.ContentId : Volatile.Read(ref _localPlayerState).ContentId;
     }
 
     public string GetPlayerNameHashed()
     {
         return TryGetLocalHashedCid(out var hashedCid)
             ? hashedCid
-            : _cid.Value.ToString().GetHash256();
+            : GetCID().ToString().GetHash256();
     }
 
     public bool TryGetLocalHashedCid(out string hashedCid)
@@ -758,25 +761,6 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         hashedCid = Volatile.Read(ref _hashedCid);
         return !string.IsNullOrEmpty(hashedCid);
     }
-
-    public static unsafe bool TryGetHashedCID(IPlayerCharacter? playerCharacter, out string hashedCid)
-    {
-        hashedCid = string.Empty;
-        if (playerCharacter == null)
-            return false;
-
-        var address = playerCharacter.Address;
-        if (address == nint.Zero)
-            return false;
-
-        var cid = ((BattleChara*)address)->Character.ContentId;
-        if (cid == 0)
-            return false;
-
-        hashedCid = cid.ToString().GetHash256();
-        return true;
-    }
-
     public bool TryGetHashedCIDFromAddress(nint address, out string hashedCid)
     {
         hashedCid = string.Empty;
@@ -785,7 +769,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
         if (_framework.IsInFrameworkUpdateThread)
         {
-            return TryGetHashedCIDFromAddressInternal(address, out hashedCid);
+            return _actorObjectService.TryGetHashedCidFromAddressOnFrameworkThread(address, out hashedCid);
         }
 
         return false;
@@ -798,37 +782,15 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
         return await _framework.RunOnTick(() =>
         {
-            var success = TryGetHashedCIDFromAddressInternal(address, out var resolved);
+            var success = _actorObjectService.TryGetHashedCidFromAddressOnFrameworkThread(address, out var resolved);
             return (success, resolved);
         }).ConfigureAwait(false);
-    }
-
-    private unsafe bool TryGetHashedCIDFromAddressInternal(nint address, out string hashedCid)
-    {
-        hashedCid = string.Empty;
-        if (!NativeGameObjectUtils.TryGetLiveGameObjectByAddress(address, IsWine, out var gameObject)
-            || (DalamudObjectKind)gameObject->ObjectKind != DalamudObjectKind.Pc)
-        {
-            return false;
-        }
-
-        var cid = ((BattleChara*)gameObject)->Character.ContentId;
-        if (cid == 0)
-            return false;
-
-        hashedCid = cid.ToString().GetHash256();
-        return true;
-    }
-
-    public unsafe static string GetHashedCIDFromPlayerPointer(nint ptr)
-    {
-        return ((BattleChara*)ptr)->Character.ContentId.ToString().GetHash256();
     }
 
     public unsafe IntPtr GetPlayerPtr()
     {
         EnsureIsOnFramework();
-        return NativeGameObjectUtils.TryGetLocalPlayer(out var localPlayer)
+        return _actorObjectService.TryGetLiveLocalPlayer(out var localPlayer)
             ? (IntPtr)localPlayer
             : IntPtr.Zero;
     }
@@ -840,12 +802,39 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
     public uint GetHomeWorldId()
     {
-        return _playerState.HomeWorld.RowId;
+        return IsOnFrameworkThread ? _playerState.HomeWorld.RowId : Volatile.Read(ref _localPlayerState).HomeWorldId;
     }
 
     public uint GetWorldId()
     {
-        return _playerState.CurrentWorld.RowId;
+        return IsOnFrameworkThread ? _playerState.CurrentWorld.RowId : Volatile.Read(ref _localPlayerState).CurrentWorldId;
+    }
+
+    private void RefreshLocalPlayerState()
+    {
+        EnsureIsOnFramework();
+        if (!_playerState.IsLoaded)
+        {
+            Volatile.Write(ref _localPlayerState, LocalPlayerState.Empty);
+            return;
+        }
+
+        var current = Volatile.Read(ref _localPlayerState);
+        ulong cid = _playerState.ContentId;
+        if (cid == 0)
+        {
+            Volatile.Write(ref _localPlayerState, LocalPlayerState.Empty);
+            return;
+        }
+        uint homeWorld = _playerState.HomeWorld.RowId;
+        uint currentWorld = _playerState.CurrentWorld.RowId;
+        if (current.ContentId == cid && current.HomeWorldId == homeWorld && current.CurrentWorldId == currentWorld
+            && current.Name.Length != 0)
+            return;
+
+        string name = current.ContentId == cid && current.Name.Length != 0 ? current.Name : _playerState.CharacterName;
+        Volatile.Write(ref _localPlayerState, name.Length == 0
+            ? LocalPlayerState.Empty : new LocalPlayerState(name, cid, homeWorld, currentWorld));
     }
 
     public bool TryGetCurrentWorld(out LightlessWorld world)
@@ -865,11 +854,15 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
     public unsafe LocationInfo GetMapData()
     {
+        EnsureIsOnFramework();
+        if (!IsLoggedIn || IsZoning)
+            return default;
+
         var houseMan = HousingManager.Instance();
 
         var location = new LocationInfo();
         location.ServerId = _playerState.CurrentWorld.RowId;
-        location.InstanceId = UIState.Instance()->PublicInstance.InstanceId;
+        location.InstanceId = GetCurrentInstanceId();
         location.TerritoryId = _clientState.TerritoryType;
         location.MapId = _clientState.MapId;
         if (houseMan != null)
@@ -906,11 +899,13 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
     public unsafe HouseId GetOwnedHouse(EstateType type, int sharedEstateIndex = -1)
     {
+        EnsureIsOnFramework();
         return HousingManager.GetOwnedHouseId(type, sharedEstateIndex);
     }
 
     public unsafe uint GetCurrentInstanceId()
     {
+        EnsureIsOnFramework();
         var uiState = UIState.Instance();
         return uiState == null ? 0u : uiState->PublicInstance.InstanceId;
     }
@@ -990,13 +985,13 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
     public unsafe bool IsGameObjectPresent(IntPtr key)
     {
-        return NativeGameObjectUtils.TryGetLiveGameObjectByAddress(key, IsWine, out _);
+        return _actorObjectService.TryGetLiveActor(key, out _);
     }
 
     public unsafe bool IsObjectPresent(IGameObject? obj)
     {
         EnsureIsOnFramework();
-        return obj != null && NativeGameObjectUtils.TryGetLiveGameObjectByAddress(obj.Address, IsWine, out _);
+        return obj != null && _actorObjectService.TryGetLiveActor(obj.Address, out _);
     }
 
     public async Task<bool> IsObjectPresentAsync(IGameObject? obj)
@@ -1004,105 +999,63 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         return await RunOnFrameworkThread(() => IsObjectPresent(obj)).ConfigureAwait(false);
     }
 
-    public unsafe IPlayerCharacter? GetPlayerByNameAndWorld(string name, ushort homeWorldId)
+    public IPlayerCharacter? GetPlayerByNameAndWorld(string name, ushort homeWorldId)
     {
         EnsureIsOnFramework();
-        var manager = GameObjectManager.Instance();
-        if (manager == null)
-            return null;
-
-        var objects = manager->Objects.IndexSorted;
-        for (var i = 0; i < objects.Length; i++)
-        {
-            var gameObject = objects[i].Value;
-            if (!NativeGameObjectUtils.IsValidObjectTableEntry(gameObject, i)
-                || (DalamudObjectKind)gameObject->ObjectKind != DalamudObjectKind.Pc)
-                continue;
-
-            var character = (Character*)gameObject;
-            if (character->HomeWorld != homeWorldId)
-                continue;
-
-            if (!string.Equals(gameObject->NameString ?? string.Empty, name, StringComparison.Ordinal))
-                continue;
-
-            return _objectTable.CreateObjectReference((nint)gameObject) as IPlayerCharacter;
-        }
-
-        return null;
+        return _actorObjectService.TryGetPlayerByNameAndWorld(name, homeWorldId, out var actor)
+            ? CreateGameObject(actor.Address) as IPlayerCharacter
+            : null;
     }
 
     public Task RunOnFrameworkThread(System.Action act, [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "", [CallerLineNumber] int callerLineNumber = 0)
         => RunOnFrameworkThread(act, CancellationToken.None, callerMember, callerFilePath, callerLineNumber);
 
-    public async Task RunOnFrameworkThread(System.Action act, CancellationToken cancellationToken, [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "", [CallerLineNumber] int callerLineNumber = 0)
-    {
-        var fileName = Path.GetFileNameWithoutExtension(callerFilePath);
-        if (_framework.IsInFrameworkUpdateThread)
+    public Task RunOnFrameworkThread(System.Action act, CancellationToken cancellationToken, [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "", [CallerLineNumber] int callerLineNumber = 0)
+        => RunOnFrameworkThreadCore(() =>
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            using (OperationTimingProfile.MeasureCurrent("framework.work"))
-            {
-                _performanceCollector.LogPerformance(this, $"FrameworkWork:Act/{fileName}>{callerMember}:{callerLineNumber}", act);
-            }
-            return;
-        }
-
-        var queuedAt = OperationTimingProfile.GetTimestamp();
-        await _performanceCollector.LogPerformanceAsync(this, $"RunOnFramework:Act/{fileName}>{callerMember}:{callerLineNumber}", async () =>
-        {
-            await _framework.RunOnTick(() =>
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                OperationTimingProfile.Current?.RecordElapsed("framework.queue", queuedAt);
-                using (OperationTimingProfile.MeasureCurrent("framework.work"))
-                {
-                    _performanceCollector.LogPerformance(
-                        this,
-                        $"FrameworkWork:Act/{fileName}>{callerMember}:{callerLineNumber}",
-                        act);
-                }
-            }, cancellationToken: cancellationToken).ConfigureAwait(false);
-        }).ConfigureAwait(false);
-    }
+            act();
+            return true;
+        }, cancellationToken, $"Act/{Path.GetFileNameWithoutExtension(callerFilePath)}>{callerMember}:{callerLineNumber}");
 
     public Task<T> RunOnFrameworkThread<T>(Func<T> func, [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "", [CallerLineNumber] int callerLineNumber = 0)
         => RunOnFrameworkThread(func, CancellationToken.None, callerMember, callerFilePath, callerLineNumber);
 
-    public async Task<T> RunOnFrameworkThread<T>(Func<T> func, CancellationToken cancellationToken, [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "", [CallerLineNumber] int callerLineNumber = 0)
+    public Task<T> RunOnFrameworkThread<T>(Func<T> func, CancellationToken cancellationToken, [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "", [CallerLineNumber] int callerLineNumber = 0)
+        => RunOnFrameworkThreadCore(func, cancellationToken,
+            $"Func<{typeof(T)}>/{Path.GetFileNameWithoutExtension(callerFilePath)}>{callerMember}:{callerLineNumber}");
+
+    private async Task<T> RunOnFrameworkThreadCore<T>(Func<T> func, CancellationToken cancellationToken, string counterName)
     {
-        var fileName = Path.GetFileNameWithoutExtension(callerFilePath);
-        if (_framework.IsInFrameworkUpdateThread)
+        bool queued = !_framework.IsInFrameworkUpdateThread;
+        long queuedAt = queued ? OperationTimingProfile.GetTimestamp() : 0;
+        T RunWork()
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            using (OperationTimingProfile.MeasureCurrent("framework.work"))
-            {
-                return _performanceCollector.LogPerformance(this, $"FrameworkWork:Func<{typeof(T)}>/{fileName}>{callerMember}:{callerLineNumber}", func);
-            }
+            using (MeasureFrameworkWork(queuedAt))
+                return _performanceCollector.LogPerformance(this, $"FrameworkWork:{counterName}", func);
         }
 
-        var queuedAt = OperationTimingProfile.GetTimestamp();
-        return await _performanceCollector.LogPerformanceAsync(this, $"RunOnFramework:Func<{typeof(T)}>/{fileName}>{callerMember}:{callerLineNumber}", async () =>
-        {
-            return await _framework.RunOnTick(() =>
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                OperationTimingProfile.Current?.RecordElapsed("framework.queue", queuedAt);
-                using (OperationTimingProfile.MeasureCurrent("framework.work"))
-                {
-                    return _performanceCollector.LogPerformance(
-                        this,
-                        $"FrameworkWork:Func<{typeof(T)}>/{fileName}>{callerMember}:{callerLineNumber}",
-                        func);
-                }
-            }, cancellationToken: cancellationToken).ConfigureAwait(false);
-        }).ConfigureAwait(false);
+        return queued
+            ? await _performanceCollector.LogPerformanceAsync(this, $"RunOnFramework:{counterName}",
+                () => FrameworkThreadUtility.RunAsync(_framework, RunWork, cancellationToken)).ConfigureAwait(false)
+            : await FrameworkThreadUtility.RunAsync(_framework, RunWork, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static OperationTimingProfile.TimingScope MeasureFrameworkWork(long queuedAt)
+    {
+        if (queuedAt != 0)
+            OperationTimingProfile.Current?.RecordElapsed("framework.queue", queuedAt);
+        return OperationTimingProfile.MeasureCurrent("framework.work");
     }
 
     /// <summary>
-    /// Runs <paramref name="action"/> on the framework thread. Yielding is forced so that awaiting on this
-    /// method doesn't inadvertently run the continuation on the framework thread too.
+    /// Runs <paramref name="action"/> on the framework thread without selecting the framework
+    /// scheduler for continuations.
     /// </summary>
+    /// <remarks>
+    /// Forces the internal await to yield even when the callback has already completed,
+    /// avoiding a synchronous continuation inside this helper. This does not guarantee that
+    /// the caller's continuation runs off the framework thread; its await can still resume inline.
+    /// </remarks>
     public Task RunOnFrameworkAsync(System.Action action, CancellationToken cancellationToken = default,
         [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "",
         [CallerLineNumber] int callerLineNumber = 0)
@@ -1115,28 +1068,20 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     }
 
     /// <summary>
-    /// Runs <paramref name="func"/> on the framework thread. Yielding is forced so that awaiting on this
-    /// method doesn't inadvertently run the continuation on the framework thread too.
+    /// Runs <paramref name="func"/> on the framework thread without selecting the framework
+    /// scheduler for continuations.
     /// </summary>
-    public Task<T> RunOnFrameworkAsync<T>(Func<T> func, CancellationToken cancellationToken = default,
+    /// <remarks>
+    /// Forces the internal await to yield even when the callback has already completed,
+    /// avoiding a synchronous continuation inside this helper. This does not guarantee that
+    /// the caller's continuation runs off the framework thread; its await can still resume inline.
+    /// </remarks>
+    public async Task<T> RunOnFrameworkAsync<T>(Func<T> func, CancellationToken cancellationToken = default,
         [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "",
         [CallerLineNumber] int callerLineNumber = 0)
     {
-        var fileName = Path.GetFileNameWithoutExtension(callerFilePath);
-        var queuedAt = OperationTimingProfile.GetTimestamp();
-        return _performanceCollector.LogPerformanceAsync(this,
-            $"FrameworkRun:Func<{typeof(T)}>/{fileName}>{callerMember}:{callerLineNumber}", async () =>
-                await _framework.Run(() =>
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        OperationTimingProfile.Current?.RecordElapsed("framework.queue", queuedAt);
-                        using (OperationTimingProfile.MeasureCurrent("framework.work"))
-                        {
-                            return _performanceCollector.LogPerformance(this,
-                                $"FrameworkWork:Func<{typeof(T)}>/{fileName}>{callerMember}:{callerLineNumber}", func);
-                        }
-                    }, cancellationToken)
-                    .ConfigureAwait(ConfigureAwaitOptions.ForceYielding));
+        return await RunOnFrameworkThread(func, cancellationToken, callerMember, callerFilePath, callerLineNumber)
+            .ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
     }
 
     public Task WaitForFrameworkFramesAsync(int frameCount, CancellationToken token = default)
@@ -1149,15 +1094,19 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         return _framework.DelayTicks(frameCount, token);
     }
 
-    public Task StartAsync(CancellationToken cancellationToken)
+    public async Task StartAsync(CancellationToken cancellationToken)
     {
         _logger.LogInformation("Starting DalamudUtilService");
-        _framework.Update += FrameworkOnUpdate;
-        _clientState.Login += OnClientLogin;
-        _clientState.Logout += OnClientLogout;
+        await RunOnFrameworkThread(() =>
+        {
+            Volatile.Write(ref _isZoning, ReadIsZoning());
+            RefreshLocalPlayerState();
+            _framework.Update += FrameworkOnUpdate;
+            _clientState.Login += OnClientLogin;
+            _clientState.Logout += OnClientLogout;
+        }, cancellationToken).ConfigureAwait(false);
 
         _logger.LogInformation("Started DalamudUtilService");
-        return Task.CompletedTask;
     }
 
     public Task StopAsync(CancellationToken cancellationToken)
@@ -1192,7 +1141,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
     private unsafe void InitializeClientLoginFromCurrentPlayer()
     {
-        if (!NativeGameObjectUtils.TryGetLocalPlayer(out var localPlayer))
+        if (!_actorObjectService.TryGetLiveLocalPlayer(out var localPlayer))
             return;
 
         InitializeClientLogin(localPlayer);
@@ -1214,6 +1163,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         _classJobId = localPlayer->CharacterData.ClassJob;
         Utils.PtrGuard.CalibrateFromPlayerAddress((nint)localPlayer, IsWine);
 
+        RefreshLocalPlayerState();
         RefreshCachedCid();
         IsLoggedIn = true;
         Mediator.Publish(new DalamudLoginMessage());
@@ -1230,36 +1180,22 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
             IsLoggedIn = false;
             _lastWorldId = 0;
+            Volatile.Write(ref _localPlayerState, LocalPlayerState.Empty);
             Volatile.Write(ref _hashedCid, string.Empty);
             Mediator.Publish(new DalamudLogoutMessage());
         });
     }
 
-    public unsafe void WaitWhileGposeCharacterIsDrawing(IntPtr characterAddress, int timeOut = 5000)
-    {
-        Thread.Sleep(500);
-        var obj = (GameObject*)characterAddress;
-        const int tick = 250;
-        int curWaitTime = 0;
-        _logger.LogTrace("RenderFlags: {flags}", obj->RenderFlags.ToString("X"));
-        while (NativeGameObjectUtils.IsLoadingRenderFlags(obj->RenderFlags) && curWaitTime < timeOut)
-        {
-            _logger.LogTrace($"Waiting for gpose actor to finish drawing");
-            curWaitTime += tick;
-            Thread.Sleep(tick);
-        }
-        Thread.Sleep(tick * 2);
-    }
-
     public Vector2 WorldToScreen(IGameObject? obj)
     {
+        EnsureIsOnFramework();
         if (obj == null) return Vector2.Zero;
         return _gameGui.WorldToScreen(obj.Position, out var screenPos) ? screenPos : Vector2.Zero;
     }
 
     internal (string Name, nint Address) FindPlayerByNameHash(string ident)
     {
-        if (_actorObjectService.TryGetValidatedActorByHash(ident, out var descriptor))
+        if (_actorObjectService.TryGetTrackedActorByHash(ident, out var descriptor))
         {
             return (descriptor.Name, descriptor.Address);
         }
@@ -1267,18 +1203,18 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         return default;
     }
 
-    public unsafe string? GetWorldNameFromPlayerAddress(nint address)
+    public string? GetWorldNameFromPlayerAddress(nint address)
     {
         if (address == nint.Zero) return null;
 
         EnsureIsOnFramework();
-        if (!NativeGameObjectUtils.TryGetLiveGameObjectByAddress(address, IsWine, out var gameObject)
-            || (DalamudObjectKind)gameObject->ObjectKind != DalamudObjectKind.Pc)
+        if (!_actorObjectService.TryGetTrackedDescriptor(address, out var actor)
+            || actor.ObjectKind != DalamudObjectKind.Pc)
         {
             return null;
         }
 
-        var worldId = ((Character*)gameObject)->HomeWorld;
+        var worldId = actor.HomeWorldId;
         return WorldData.Value.TryGetValue(worldId, out var worldName) ? worldName : null;
     }
 
@@ -1288,13 +1224,18 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         using var profile = LightlessProfiler.Measure(ProfileZone.FrameworkUpdate);
         try
         {
+            Volatile.Write(ref _isZoning, ReadIsZoning());
+            RefreshLocalPlayerState();
             if (!_performanceCollector.IsLoggingEnabled)
             {
                 FrameworkOnUpdateInternal();
-                return;
+            }
+            else
+            {
+                _performanceCollector.LogPerformance(this, $"FrameworkOnUpdate", FrameworkOnUpdateInternal);
             }
 
-            _performanceCollector.LogPerformance(this, $"FrameworkOnUpdate", FrameworkOnUpdateInternal);
+            Mediator.Publish(new FrameworkTickMessage());
         }
         finally
         {
@@ -1304,7 +1245,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
     private unsafe void FrameworkOnUpdateInternal()
     {
-        var localPlayer = NativeGameObjectUtils.TryGetLocalPlayer(out var localPlayerCandidate)
+        var localPlayer = _actorObjectService.TryGetLiveLocalPlayer(out var localPlayerCandidate)
             ? localPlayerCandidate
             : null;
         var clientLoggedIn = _clientState.IsLoggedIn;
@@ -1347,10 +1288,6 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
                 IsLodEnabled = lodEnabled;
             }
 
-            if (IsInCombat || IsPerforming || IsInInstance)
-                _performanceCollector.LogPerformance(this, $"Delayed>FrameworkUpdatePublish",
-                    () => Mediator.Publish(new FrameworkUpdateMessage()));
-
             _performanceCollector.LogPerformance(this, $"Delayed>DelayedFrameworkUpdatePublish",
                 () => Mediator.Publish(new DelayedFrameworkUpdateMessage()));
 
@@ -1382,6 +1319,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
             }
             else
             {
+                _actorObjectService.EndGposeTracking();
                 Mediator.Publish(new GposeEndMessage());
             }
         }
@@ -1466,6 +1404,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
                 {
                     _logger.LogDebug("Zone switch start");
                     _sentBetweenAreas = true;
+                    _actorObjectService.BeginZoneTransition();
                     Mediator.Publish(new ZoneSwitchStartMessage());
                     Mediator.Publish(new HaltScanMessage(nameof(ConditionFlag.BetweenAreas)));
                 }
@@ -1479,6 +1418,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
             _logger.LogDebug("Zone switch end");
             _sentBetweenAreas = false;
             Volatile.Write(ref _pairApplyBlockedUntilTick, Environment.TickCount64 + PairApplyPostZoneDelayMs);
+            _actorObjectService.EndZoneTransition();
             Mediator.Publish(new ZoneSwitchEndMessage());
             Mediator.Publish(new ResumeScanMessage(nameof(ConditionFlag.BetweenAreas)));
         }
@@ -1512,7 +1452,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
             _lastWorldId = 0;
         }
 
-        if (!IsInCombat && !IsPerforming && !IsInInstance)
+        if (!isNormalFrameworkUpdate || (!IsInCombat && !IsPerforming && !IsInInstance))
             Mediator.Publish(new FrameworkUpdateMessage());
 
         Mediator.Publish(new PriorityFrameworkUpdateMessage());

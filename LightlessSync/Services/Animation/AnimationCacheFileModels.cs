@@ -13,12 +13,41 @@ internal sealed class AnimationRuntimeCacheSnapshot
 
 internal sealed class CachedPapMetadataCacheEntry
 {
+    internal const int CurrentRevision = 3;
+    public int Revision { get; set; }
+    public bool RequiresPayloadRepair { get; set; }
     public List<CachedPapBindingMetadataCacheEntry> Bindings { get; set; } = [];
     public int MaxTransformBoneIndex { get; set; } = -1;
     public bool HasCompressedBindings { get; set; }
     public bool HasAnnotationTracks { get; set; }
     public bool HasPartitionIndices { get; set; }
     public DateTime LastSeenUtc { get; set; }
+
+    internal CachedPapMetadataCacheEntry Copy()
+    {
+        var copy = (CachedPapMetadataCacheEntry)MemberwiseClone();
+        copy.Bindings = Bindings.Select(static binding => binding.Copy()).ToList();
+        return copy;
+    }
+
+    internal static CachedPapMetadataCacheEntry FromMetadata(PapMetadata metadata)
+        => new()
+        {
+            Revision = CurrentRevision,
+            RequiresPayloadRepair = metadata.RequiresPayloadRepair,
+            Bindings = metadata.Bindings.Select(CachedPapBindingMetadataCacheEntry.FromMetadata).ToList(),
+            MaxTransformBoneIndex = metadata.MaxTransformBoneIndex,
+            HasCompressedBindings = metadata.HasCompressedBindings,
+            HasAnnotationTracks = metadata.HasAnnotationTracks,
+            HasPartitionIndices = metadata.HasPartitionIndices,
+        };
+
+    internal PapMetadata ToMetadata()
+        => new(Bindings.Select(static binding => binding.ToMetadata()).ToArray(), MaxTransformBoneIndex,
+            HasCompressedBindings, HasAnnotationTracks, HasPartitionIndices)
+        {
+            RequiresPayloadRepair = RequiresPayloadRepair,
+        };
 }
 
 internal sealed class CachedPapBindingMetadataCacheEntry
@@ -33,6 +62,33 @@ internal sealed class CachedPapBindingMetadataCacheEntry
     public bool HasAnnotationTracks { get; set; }
     public string AnimationType { get; set; } = string.Empty;
     public bool IsCompressed { get; set; }
+
+    internal CachedPapBindingMetadataCacheEntry Copy()
+    {
+        var copy = (CachedPapBindingMetadataCacheEntry)MemberwiseClone();
+        copy.TransformBoneIndices = [.. TransformBoneIndices];
+        return copy;
+    }
+
+    internal static CachedPapBindingMetadataCacheEntry FromMetadata(PapBindingMetadata metadata)
+        => new()
+        {
+            RawSkeletonName = metadata.RawSkeletonName,
+            NormalizedSkeletonName = metadata.NormalizedSkeletonName,
+            TransformTrackCount = metadata.TransformTrackCount,
+            MaxTransformBoneIndex = metadata.MaxTransformBoneIndex,
+            TransformBoneIndices = [.. metadata.TransformBoneIndices],
+            HasNegativeTransformBoneIndices = metadata.HasNegativeTransformBoneIndices,
+            HasPartitionIndices = metadata.HasPartitionIndices,
+            HasAnnotationTracks = metadata.HasAnnotationTracks,
+            AnimationType = metadata.AnimationType,
+            IsCompressed = metadata.IsCompressed,
+        };
+
+    internal PapBindingMetadata ToMetadata()
+        => new(RawSkeletonName, NormalizedSkeletonName, TransformTrackCount, MaxTransformBoneIndex,
+            [.. TransformBoneIndices], HasNegativeTransformBoneIndices, HasPartitionIndices,
+            HasAnnotationTracks, AnimationType, IsCompressed);
 }
 
 internal sealed class CachedSkeletonCapabilityCacheEntry

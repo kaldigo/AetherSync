@@ -1,15 +1,16 @@
-using LightlessSync.API.Dto.Chat;
 using LightlessSync.API.Data.Extensions;
+using LightlessSync.API.Dto.Chat;
+using LightlessSync.LightlessConfiguration;
+using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
+using LightlessSync.UI.Services;
 using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.SignalR;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using LightlessSync.UI.Services;
-using LightlessSync.LightlessConfiguration;
-using LightlessSync.LightlessConfiguration.Models;
+using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -608,7 +609,9 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
 
         try
         {
-            var location = _dalamudUtilService.GetMapData();
+            var location = await _dalamudUtilService.RunOnFrameworkThread(_dalamudUtilService.GetMapData).ConfigureAwait(false);
+            if (location.ServerId == 0 || !_chatEnabled || !_isLoggedIn || !_apiController.IsConnected)
+                return;
             var territoryId = (ushort)location.TerritoryId;
             var worldId = (ushort)location.ServerId;
 
@@ -631,12 +634,7 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
                 return;
             }
 
-            var descriptor = await BuildZoneDescriptorAsync(definition.Value).ConfigureAwait(false);
-            if (descriptor is null)
-            {
-                await LeaveCurrentZoneAsync(force, territoryId, worldId).ConfigureAwait(false);
-                return;
-            }
+            var descriptor = definition.Value.Descriptor with { WorldId = worldId };
 
             bool shouldForceSend;
             ChatMessageEntry? zoneSeparatorEntry = null;
@@ -645,13 +643,13 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
             {
                 var state = EnsureZoneStateLocked();
                 state.DisplayName = definition.Value.DisplayName;
-                state.Descriptor = descriptor.Value;
+                state.Descriptor = descriptor;
                 state.IsConnected = _chatEnabled && _isConnected;
                 state.IsAvailable = _chatEnabled;
                 state.StatusText = _chatEnabled ? null : "Chat services disabled";
 
                 var previousDescriptor = _lastZoneDescriptor;
-                var zoneChanged = previousDescriptor.HasValue && !ChannelDescriptorsMatch(previousDescriptor.Value, descriptor.Value);
+                var zoneChanged = previousDescriptor.HasValue && !ChannelDescriptorsMatch(previousDescriptor.Value, descriptor);
 
                 _activeChannelKey = ZoneChannelKey;
                 shouldForceSend = force || !previousDescriptor.HasValue || zoneChanged;
@@ -669,7 +667,7 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
             }
 
             PublishChannelListChanged();
-            await SendPresenceAsync(descriptor.Value, territoryId, isActive: true, force: shouldForceSend).ConfigureAwait(false);
+            await SendPresenceAsync(descriptor, territoryId, isActive: true, force: shouldForceSend).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -727,20 +725,6 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
         if (descriptor.HasValue)
         {
             await SendPresenceAsync(descriptor.Value, territoryId, isActive: false, force: force).ConfigureAwait(false);
-        }
-    }
-
-    private async Task<ChatChannelDescriptor?> BuildZoneDescriptorAsync(ZoneChannelDefinition definition)
-    {
-        try
-        {
-            var worldId = (ushort)_dalamudUtilService.GetWorldId();
-            return definition.Descriptor with { WorldId = worldId };
-        }
-        catch (Exception ex)
-        {
-            Logger.LogDebug(ex, "Failed to obtain world id for zone chat");
-            return null;
         }
     }
 
@@ -1046,8 +1030,6 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
         string? mentionSenderName = null;
         bool publishChannelList = false;
         bool shouldPersistHistory = _chatConfigService.Current.PersistSyncshellHistory;
-        List<PersistedChatMessage>? persistedMessages = null;
-        string? persistedChannelKey = null;
 
         using (_sync.EnterScope())
         {
@@ -1110,17 +1092,11 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
 
             if (shouldPersistHistory && state.Type == ChatChannelType.Group)
             {
-                persistedChannelKey = state.Key;
-                persistedMessages = BuildPersistedHistoryLocked(state);
+                PersistSyncshellHistory(state.Key, BuildPersistedHistoryLocked(state));
             }
         }
 
         Mediator.Publish(new ChatChannelMessageAdded(key, message));
-
-        if (persistedMessages is not null && persistedChannelKey is not null)
-        {
-            PersistSyncshellHistory(persistedChannelKey, persistedMessages);
-        }
 
         if (notifyMention)
         {
@@ -1326,7 +1302,7 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
     {
         var isZone = dto.Channel.Type == ChatChannelType.Zone;
         if (!string.IsNullOrEmpty(dto.Sender.HashedCid) &&
-            _actorObjectService.TryGetValidatedActorByHash(dto.Sender.HashedCid, out var descriptor) &&
+            _actorObjectService.TryGetTrackedActorByHash(dto.Sender.HashedCid, out var descriptor) &&
             !string.IsNullOrWhiteSpace(descriptor.Name))
         {
             return descriptor.Name;
@@ -1546,7 +1522,7 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
             return;
         }
 
-        Dictionary<string, string> persisted = _chatConfigService.Current.SyncshellChannelHistory;
+        ConcurrentDictionary<string, string> persisted = _chatConfigService.Current.SyncshellChannelHistory;
         if (persisted.Count == 0)
         {
             return;
@@ -1606,7 +1582,7 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
         {
             foreach (string key in invalidKeys)
             {
-                persisted.Remove(key);
+                persisted.TryRemove(key, out _);
             }
 
             _chatConfigService.Save();
@@ -1643,10 +1619,10 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
             return;
         }
 
-        Dictionary<string, string> persisted = _chatConfigService.Current.SyncshellChannelHistory;
+        ConcurrentDictionary<string, string> persisted = _chatConfigService.Current.SyncshellChannelHistory;
         if (persistedMessages.Count == 0)
         {
-            if (persisted.Remove(channelKey))
+            if (persisted.TryRemove(channelKey, out _))
             {
                 _chatConfigService.Save();
             }
@@ -1657,7 +1633,7 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
         string? base64 = EncodePersistedMessages(persistedMessages);
         if (string.IsNullOrWhiteSpace(base64))
         {
-            if (persisted.Remove(channelKey))
+            if (persisted.TryRemove(channelKey, out _))
             {
                 _chatConfigService.Save();
             }
@@ -1706,9 +1682,12 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
         }
     }
 
-    private static bool TryBuildRestoredMessage(string channelKey, PersistedChatMessage persistedMessage, [NotNullWhen(true)] out ChatMessageEntry? restoredMessage)
+    internal static bool TryBuildRestoredMessage(string channelKey, PersistedChatMessage? persistedMessage, [NotNullWhen(true)] out ChatMessageEntry? restoredMessage)
     {
         restoredMessage = null;
+        if (persistedMessage is null)
+            return false;
+
         string messageText = persistedMessage.Message;
         DateTime sentAtUtc = persistedMessage.SentAtUtc;
         if (string.IsNullOrWhiteSpace(messageText) && persistedMessage.LegacyPayload is { } legacy)
@@ -1822,7 +1801,7 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
                 }
             }
 
-            Dictionary<string, string> persisted = _chatConfigService.Current.SyncshellChannelHistory;
+            ConcurrentDictionary<string, string> persisted = _chatConfigService.Current.SyncshellChannelHistory;
             if (persisted.Count > 0)
             {
                 persisted.Clear();

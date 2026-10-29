@@ -1,3 +1,5 @@
+using System.Net;
+
 namespace LightlessSync.WebAPI.SignalR.Utils
 {
     internal enum OAuthLoginTokenAction
@@ -24,6 +26,7 @@ namespace LightlessSync.WebAPI.SignalR.Utils
     internal enum TokenRefreshFailureAction
     {
         KeepConnection,
+        Reconnect,
         StopUnauthorized,
         StopForbidden
     }
@@ -32,6 +35,8 @@ namespace LightlessSync.WebAPI.SignalR.Utils
     {
         private static readonly TimeSpan OAuthRenewalWindow = TimeSpan.FromDays(7);
         private static readonly TimeSpan AccessTokenRenewalWindow = TimeSpan.FromMinutes(5);
+        private static readonly TimeSpan ConnectionRefreshSafetyWindow = ConnectionMaintenance.Interval
+            + ConnectionMaintenance.RequestTimeout + TimeSpan.FromSeconds(15);
 
         public static OAuthLoginTokenAction GetOAuthLoginTokenAction(DateTime validTo, DateTime utcNow, bool forced)
         {
@@ -85,19 +90,40 @@ namespace LightlessSync.WebAPI.SignalR.Utils
             };
         }
 
-        public static TokenRefreshFailureAction GetTokenRefreshFailureAction(Exception exception)
+        public static TokenRefreshFailureAction GetTokenRefreshFailureAction(Exception exception,
+            DateTime acknowledgedValidTo, DateTime utcNow)
         {
             if (exception is not LightlessAuthFailureException authFailure)
             {
-                return TokenRefreshFailureAction.KeepConnection;
+                return GetTransientRefreshFailureAction(acknowledgedValidTo, utcNow);
             }
 
             return authFailure.Failure.Kind switch
             {
+                AuthFailureKind.Transient when authFailure.Failure.Status == HttpStatusCode.Conflict
+                    => TokenRefreshFailureAction.Reconnect,
                 AuthFailureKind.Reject => TokenRefreshFailureAction.StopForbidden,
                 AuthFailureKind.Invalidate => TokenRefreshFailureAction.StopUnauthorized,
-                _ => TokenRefreshFailureAction.KeepConnection
+                _ => GetTransientRefreshFailureAction(acknowledgedValidTo, utcNow)
             };
         }
+
+        public static TokenRefreshFailureAction GetHubRefreshFailureAction(HttpStatusCode? status,
+            DateTime acknowledgedValidTo, DateTime utcNow)
+        {
+            if (status is { } response &&
+                (((int)response is >= 400 and < 500 &&
+                  response is not HttpStatusCode.RequestTimeout and not HttpStatusCode.TooManyRequests) ||
+                 response == HttpStatusCode.NotImplemented))
+                return TokenRefreshFailureAction.Reconnect;
+
+            return GetTransientRefreshFailureAction(acknowledgedValidTo, utcNow);
+        }
+
+        private static TokenRefreshFailureAction GetTransientRefreshFailureAction(DateTime acknowledgedValidTo,
+            DateTime utcNow)
+            => acknowledgedValidTo > utcNow + ConnectionRefreshSafetyWindow
+                ? TokenRefreshFailureAction.KeepConnection
+                : TokenRefreshFailureAction.Reconnect;
     }
 }

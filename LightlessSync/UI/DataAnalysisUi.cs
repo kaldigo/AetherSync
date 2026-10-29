@@ -25,6 +25,7 @@ using SixLabors.ImageSharp.Processing;
 using System.Buffers.Binary;
 using System.Globalization;
 using System.Numerics;
+using LightlessSync.UI.Tooltips;
 using ImageSharpImage = SixLabors.ImageSharp.Image;
 
 namespace LightlessSync.UI;
@@ -46,7 +47,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
     private static readonly Vector4 SelectedTextureRowTextColor = new(0f, 0f, 0f, 1f);
 
     private readonly CharacterAnalyzer _characterAnalyzer;
-    private readonly Progress<TextureConversionProgress> _conversionProgress = new();
+    private readonly ValueProgress<TextureConversionProgress> _conversionProgress = new();
     private readonly TextureIconService _ffxivCategoryIconService;
     private readonly IpcManager _ipcManager;
     private readonly UiSharedService _uiSharedService;
@@ -59,6 +60,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
     private readonly TextureMetadataHelper _textureMetadataHelper;
     private readonly TextureProcessingQueue _processingQueue;
     private readonly RuntimeScopeWorkTracker _shutdownWorkTracker = new();
+    private readonly SemaphoreSlim _previewWorker = new(1, 1);
 
     private readonly List<TextureRow> _textureRows = new();
     private readonly Dictionary<string, TextureCompressionTarget> _textureSelections = new(StringComparer.OrdinalIgnoreCase);
@@ -79,14 +81,12 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
     private Task? _conversionTask;
     private Task? _modelDecimationTask;
-    private TextureConversionProgress? _lastConversionProgress;
 
     private float _textureFilterPaneWidth = 320f;
     private float _textureDetailPaneWidth = 360f;
     private float _texturePreviewSize = 360f;
     private float _modelDetailPaneWidth = 720f;
 
-    private string _conversionCurrentFileName = string.Empty;
     private string _selectedFileTypeTab = string.Empty;
     private string _selectedHash = string.Empty;
     private string _textureSearch = string.Empty;
@@ -99,7 +99,6 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
     private string _filterFilePath = string.Empty;
     private string _textureHoverKey = string.Empty;
 
-    private int _conversionCurrentFileProgress = 0;
     private int _conversionTotalJobs;
     private int _modelDecimationCurrentProgress = 0;
     private int _modelDecimationTotalJobs = 0;
@@ -168,7 +167,6 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             .SetSizeConstraints(new Vector2(1240, 680), new Vector2(3840, 2160))
             .Apply();
 
-        _conversionProgress.ProgressChanged += ConversionProgress_ProgressChanged;
         shutdownParticipants.Register(ShutdownAsync);
     }
 
@@ -367,7 +365,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
         if (!string.IsNullOrEmpty(tooltipText) && ImGui.IsItemHovered())
         {
-            UiSharedService.DrawLightlessTooltipText(tooltipText, UIColors.Get("LightlessPurple"), wrapEms: 24f);
+            UiSharedService.DrawLightlessTooltipText(tooltipText);
         }
     }
 
@@ -450,24 +448,11 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             return;
         }
 
-        UiSharedService.DrawLightlessTooltip(() =>
-        {
-            DrawReviewTooltipPathSection("Will change:", item.PrimaryFilePath, UIColors.Get("LightlessYellow"));
-            if (item.GamePaths.Count > 0)
-            {
-                ImGuiHelpers.ScaledDummy(4);
-                DrawReviewTooltipPathSection("Used by:", string.Join(Environment.NewLine, item.GamePaths), UIColors.Get("LightlessBlue"));
-            }
-        }, UIColors.Get("LightlessPurple"), unscaledFixedWidth: 520f);
-    }
-
-    private static void DrawReviewTooltipPathSection(string label, string pathText, Vector4 labelColor)
-    {
-        UiSharedService.ColorText(label, labelColor);
-        using (ImRaii.PushColor(ImGuiCol.Text, ImGuiColors.DalamudWhite))
-        {
-            UiSharedService.TextWrapped(pathText);
-        }
+        TooltipContent content = new();
+        content.Section("Will change:").Text(item.PrimaryFilePath);
+        if (item.GamePaths.Count > 0)
+            content.Section("Used by:").Text(string.Join(Environment.NewLine, item.GamePaths));
+        TooltipRenderer.Draw(content, maximumWidth: 520f);
     }
 
     private void CloseTextureCompressionReviewPopup()
@@ -529,14 +514,14 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         var scale = ImGuiHelpers.GlobalScale;
         TextureConversionProgress? progress;
 #if DEBUG
-        progress = isDebugPreview ? _debugConversionProgress : _lastConversionProgress;
+        progress = isDebugPreview ? _debugConversionProgress : _conversionProgress.Value;
 #else
-        progress = _lastConversionProgress;
+        progress = _conversionProgress.Value;
 #endif
         var total = progress?.Total ?? Math.Max(_conversionTotalJobs, 1);
         var completed = progress != null
             ? Math.Clamp(progress.Completed + 1, 0, total)
-            : Math.Clamp(_conversionCurrentFileProgress, 0, total);
+            : 0;
         var percent = total > 0 ? Math.Clamp(completed / (float)total, 0f, 1f) : 0f;
 
         var job = progress?.CurrentJob;
@@ -544,7 +529,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         var targetLabel = job != null ? job.TargetType.ToString() : "Unknown";
         var currentLabel = !string.IsNullOrEmpty(inputPath)
             ? Path.GetFileName(inputPath)
-            : !string.IsNullOrEmpty(_conversionCurrentFileName) ? _conversionCurrentFileName : "Preparing...";
+            : job != null ? Path.GetFileName(job.OutputFile) : "Preparing...";
         var mapKind = !string.IsNullOrEmpty(inputPath)
             ? _textureMetadataHelper.DetermineMapKind(inputPath)
             : TextureMapKind.Unknown;
@@ -715,9 +700,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         _conversionTask = null;
         _showModal = false;
         _modalOpen = false;
-        _lastConversionProgress = null;
-        _conversionCurrentFileName = string.Empty;
-        _conversionCurrentFileProgress = 0;
+        _conversionProgress.Clear();
         _conversionTotalJobs = 0;
     }
 
@@ -914,18 +897,27 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         {
             using (ImRaii.Group())
             {
-                var selectedList = string.Equals(_selectedJobEntry, "alljobs", StringComparison.Ordinal)
-                    ? config[_selectedStoredCharacter].GlobalPersistentCache
-                    : (string.IsNullOrEmpty(_selectedJobEntry) ? [] : config[_selectedStoredCharacter].JobSpecificCache[uint.Parse(_selectedJobEntry)]);
-                ImGui.TextUnformatted($"Attached Files (Total Files: {selectedList.Count})");
+                uint? selectedJobId = uint.TryParse(_selectedJobEntry, out var jobId) ? jobId : null;
+                SnapshotList<string>? selectedList = null;
+                if (selectedData)
+                {
+                    if (string.Equals(_selectedJobEntry, "alljobs", StringComparison.Ordinal))
+                        selectedList = transientStorage!.GlobalPersistentCache;
+                    else if (selectedJobId is { } selectedJob)
+                        transientStorage!.JobSpecificCache.TryGetValue(selectedJob, out selectedList);
+                }
+
+                var selectedPaths = selectedList?.Snapshot ?? [];
+                ImGui.TextUnformatted($"Attached Files (Total Files: {selectedPaths.Count})");
                 ImGui.Separator();
                 ImGuiHelpers.ScaledDummy(3);
-                using (ImRaii.Disabled(string.IsNullOrEmpty(_selectedJobEntry)))
+                using (ImRaii.Disabled(selectedList is null))
                 {
                     var restContent = availableContentRegion.X - ImGui.GetCursorPosX();
                     using var group = ImRaii.Group();
                     if (_uiSharedService.IconTextButton(FontAwesomeIcon.ArrowRight, "Resolve Game Paths to used File Paths"))
                     {
+                        var paths = selectedPaths.ToArray();
                         _shutdownWorkTracker.TryRun(async token =>
                         {
                             token.ThrowIfCancellationRequested();
@@ -934,7 +926,6 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                                 return;
                             }
 
-                            var paths = selectedList.ToArray();
                             var (forward, _) = await _ipcManager.Penumbra.ResolvePathsAsync(paths, []).ConfigureAwait(false);
                             token.ThrowIfCancellationRequested();
                             for (var i = 0; i < paths.Length && i < forward.Length; i++)
@@ -964,13 +955,10 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                         {
                             foreach (var entry in _storedPathsToRemove)
                             {
-                                config[_selectedStoredCharacter].GlobalPersistentCache.Remove(entry);
-                                foreach (var job in config[_selectedStoredCharacter].JobSpecificCache)
-                                {
-                                    job.Value.Remove(entry);
-                                }
+                                transientStorage!.RemovePath(entry, ObjectKind.Player);
                             }
 
+                            selectedPaths = selectedList!.Snapshot;
                             _storedPathsToRemove.Clear();
                             _transientConfigService.Save();
                             _transientResourceManager.RebuildSemiTransientResources();
@@ -983,7 +971,8 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                     {
                         if (_uiSharedService.IconTextButton(FontAwesomeIcon.Trash, "Clear ALL Game Paths"))
                         {
-                            selectedList.Clear();
+                            transientStorage!.ClearPlayerPaths(selectedJobId);
+                            selectedPaths = [];
                             _transientConfigService.Save();
                             _transientResourceManager.RebuildSemiTransientResources();
                             _filterFilePath = string.Empty;
@@ -1011,7 +1000,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                             ImGui.TableSetupScrollFreeze(0, 1);
                             ImGui.TableHeadersRow();
                             int id = 0;
-                            foreach (var entry in selectedList)
+                            foreach (var entry in selectedPaths)
                             {
                                 if (!string.IsNullOrWhiteSpace(_filterGamePath) && !entry.Contains(_filterGamePath, StringComparison.OrdinalIgnoreCase))
                                     continue;
@@ -1330,6 +1319,24 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         SetTextureFormatSortMode(savedFormatSort, persist: false);
     }
 
+    public override void OnClose()
+    {
+        ClearTexturePreviews();
+        base.OnClose();
+    }
+
+    private void ClearTexturePreviews()
+    {
+        foreach (var preview in _texturePreviews.Values)
+        {
+            preview.Dispose();
+        }
+
+        _texturePreviews.Clear();
+        _textureHoverKey = string.Empty;
+        _textureHoverStartTime = 0;
+    }
+
     protected override void Dispose(bool disposing)
     {
         if (!disposing)
@@ -1346,14 +1353,9 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         finally
         {
             base.Dispose(disposing);
-            foreach (var preview in _texturePreviews.Values)
-            {
-                preview.Texture?.Dispose();
-            }
-
-            _texturePreviews.Clear();
+            ClearTexturePreviews();
+            _previewWorker.Dispose();
             _textureRowsBuildCts?.Dispose();
-            _conversionProgress.ProgressChanged -= ConversionProgress_ProgressChanged;
             _conversionCancellationTokenSource.Dispose();
             _modelDecimationCts.Dispose();
             _transientRecordCts.Dispose();
@@ -1364,14 +1366,6 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
     {
         return ShutdownSequence.RunConcurrentlyAsync(_shutdownWorkTracker.ShutdownAsync,
             () => _transientRecordCts.CancelAsync());
-    }
-
-    private void ConversionProgress_ProgressChanged(object? sender, TextureConversionProgress e)
-    {
-        _lastConversionProgress = e;
-        _conversionTotalJobs = e.Total;
-        _conversionCurrentFileName = Path.GetFileName(e.CurrentJob.OutputFile);
-        _conversionCurrentFileProgress = Math.Min(e.Completed + 1, e.Total);
     }
 
     private void EnsureTextureRows()
@@ -1438,10 +1432,9 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
         foreach (var key in _texturePreviews.Keys.ToArray())
         {
-            if (!result.ValidKeys.Contains(key) && _texturePreviews.TryGetValue(key, out var preview))
+            if (!result.ValidKeys.Contains(key))
             {
-                preview.Texture?.Dispose();
-                _texturePreviews.Remove(key);
+                ResetPreview(key);
             }
         }
 
@@ -1865,14 +1858,6 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         TextureMapKind MapKind,
         TextureCompressionTarget Target,
         long OriginalSize);
-
-    private sealed class TexturePreviewState
-    {
-        public Task? LoadTask { get; set; }
-        public IDalamudTextureWrap? Texture { get; set; }
-        public string? ErrorMessage { get; set; }
-        public DateTime LastAccessUtc { get; set; } = DateTime.UtcNow;
-    }
 
     private readonly struct TextureResolutionInfo
     {
@@ -2359,7 +2344,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
         if (!string.IsNullOrWhiteSpace(tooltip) && ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip(tooltip);
+            UiSharedService.DrawLightlessTooltipText(tooltip);
         }
     }
 
@@ -3687,7 +3672,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip("Click to cycle sort: normal, compressed first, uncompressed first.");
+            UiSharedService.DrawLightlessTooltipText("Click to cycle sort: normal, compressed first, uncompressed first.");
         }
     }
 
@@ -3796,9 +3781,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
         _conversionCancellationTokenSource = _conversionCancellationTokenSource.CancelRecreate();
         _conversionTotalJobs = requests.Count;
-        _lastConversionProgress = null;
-        _conversionCurrentFileName = string.Empty;
-        _conversionCurrentFileProgress = 0;
+        _conversionProgress.Clear();
         _conversionFailed = false;
 
         var conversionToken = _conversionCancellationTokenSource.Token;
@@ -4342,56 +4325,12 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         var key = row.Key;
         if (!_texturePreviews.TryGetValue(key, out var state))
         {
-            state = new TexturePreviewState();
+            state = new TexturePreviewState(_shutdownWorkTracker, token => BuildPreviewAsync(row, token),
+                ex => _logger.LogWarning(ex, "Failed to load preview for {File}", row.PrimaryFilePath));
             _texturePreviews[key] = state;
         }
 
-        state.LastAccessUtc = DateTime.UtcNow;
-
-        if (state.Texture != null)
-        {
-            return (state.Texture, false, state.ErrorMessage);
-        }
-
-        if (state.LoadTask == null)
-        {
-            if (!_shutdownWorkTracker.TryRun(async token =>
-                {
-                    try
-                    {
-                        var texture = await BuildPreviewAsync(row, token).ConfigureAwait(false);
-                        if (token.IsCancellationRequested)
-                        {
-                            texture?.Dispose();
-                            token.ThrowIfCancellationRequested();
-                        }
-
-                        state.Texture = texture;
-                        state.ErrorMessage = texture == null ? "Preview unavailable." : null;
-                    }
-                    catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex, "Failed to load preview for {File}", row.PrimaryFilePath);
-                        state.ErrorMessage = "Failed to load preview.";
-                    }
-                }, out var previewTask))
-            {
-                state.LoadTask = previewTask;
-            }
-            else
-            {
-                return (null, false, "Preview unavailable during shutdown.");
-            }
-        }
-
-        if (state.LoadTask.IsCompleted)
-        {
-            state.LoadTask = null;
-            return (state.Texture, false, state.ErrorMessage);
-        }
-
-        return (null, true, state.ErrorMessage);
+        return state.GetPreview();
     }
 
     private async Task<IDalamudTextureWrap?> BuildPreviewAsync(TextureRow row, CancellationToken token)
@@ -4405,9 +4344,12 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             return null;
         }
 
+        await _previewWorker.WaitAsync(token).ConfigureAwait(false);
         try
         {
+            token.ThrowIfCancellationRequested();
             using var scratch = TexFileHelper.Load(row.PrimaryFilePath);
+            token.ThrowIfCancellationRequested();
             using var rgbaScratch = scratch.GetRGBA(out var rgbaInfo).ThrowIfError(rgbaInfo);
 
             var meta = rgbaInfo.Meta;
@@ -4418,8 +4360,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
             token.ThrowIfCancellationRequested();
 
-            var rgbaPixels = rgbaScratch.Pixels[..requiredLength].ToArray();
-            using var image = ImageSharpImage.LoadPixelData<Rgba32>(rgbaPixels, width, height);
+            using var image = ImageSharpImage.LoadPixelData<Rgba32>(rgbaScratch.Pixels[..requiredLength], width, height);
 
             if (Math.Max(width, height) > PreviewMaxDimension)
             {
@@ -4432,34 +4373,19 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
             using var ms = new MemoryStream();
             await image.SaveAsPngAsync(ms, cancellationToken: token).ConfigureAwait(false);
-            return _uiSharedService.LoadImage(ms.ToArray());
+            return await _uiSharedService.LoadImageAsync(ms.ToArray(), token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        finally
         {
-            return null;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "Preview generation failed for {File}", row.PrimaryFilePath);
-            return null;
+            _previewWorker.Release();
         }
     }
 
     private void ResetPreview(string key)
     {
-        if (_texturePreviews.TryGetValue(key, out var state))
+        if (_texturePreviews.Remove(key, out var state))
         {
-            var loadTask = state.LoadTask;
-            if (loadTask is { IsCompleted: false })
-            {
-                _ = loadTask.ContinueWith(_ =>
-                {
-                    state.Texture?.Dispose();
-                }, TaskScheduler.Default);
-            }
-
-            state.Texture?.Dispose();
-            _texturePreviews.Remove(key);
+            state.Dispose();
         }
     }
 
@@ -4804,36 +4730,38 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
     private void DrawTextureRowTextTooltip(TextureRow row, float progress)
     {
-        ImGui.BeginTooltip();
-        ImGui.SetWindowFontScale(1f);
-        DrawTextureRowTooltipBody(row);
-        ImGuiHelpers.ScaledDummy(4);
-        DrawTextureHoverProgressBar(progress, GetTooltipContentWidth());
-        ImGui.EndTooltip();
+        UiSharedService.DrawLightlessTooltip(() =>
+        {
+            ImGui.SetWindowFontScale(1f);
+            DrawTextureRowTooltipBody(row);
+            ImGuiHelpers.ScaledDummy(4);
+            DrawTextureHoverProgressBar(progress, GetTooltipContentWidth());
+        });
     }
 
     private void DrawTextureRowPreviewTooltip(TextureRow row)
     {
-        ImGui.BeginTooltip();
-        ImGui.SetWindowFontScale(1f);
-
-        DrawTextureRowTooltipBody(row);
-        ImGuiHelpers.ScaledDummy(4);
-
-        var previewSize = new Vector2(TextureHoverPreviewSize * ImGuiHelpers.GlobalScale);
-        var (previewTexture, previewLoading, previewError) = GetTexturePreview(row);
-        if (previewTexture != null)
+        UiSharedService.DrawLightlessTooltip(() =>
         {
-            ImGui.Image(previewTexture.Handle, previewSize);
-        }
-        else
-        {
-            using (ImRaii.Child("textureHoverPreview", previewSize, true))
+            ImGui.SetWindowFontScale(1f);
+
+            DrawTextureRowTooltipBody(row);
+            ImGuiHelpers.ScaledDummy(4);
+
+            var previewSize = new Vector2(TextureHoverPreviewSize * ImGuiHelpers.GlobalScale);
+            var (previewTexture, previewLoading, previewError) = GetTexturePreview(row);
+            if (previewTexture != null)
             {
-                UiSharedService.TextWrapped(previewLoading ? "Loading preview..." : previewError ?? "Preview unavailable.");
+                ImGui.Image(previewTexture.Handle, previewSize);
             }
-        }
-        ImGui.EndTooltip();
+            else
+            {
+                using (ImRaii.Child("textureHoverPreview", previewSize, true))
+                {
+                    UiSharedService.TextWrapped(previewLoading ? "Loading preview..." : previewError ?? "Preview unavailable.");
+                }
+            }
+        });
     }
 
     private static void DrawTextureRowTooltipBody(TextureRow row)

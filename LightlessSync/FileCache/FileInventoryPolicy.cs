@@ -42,7 +42,7 @@ internal readonly struct FileInventoryPolicy
     internal bool IncludesEntry(ref FileSystemEntry entry)
         => !entry.IsDirectory
             && (_source == InventorySource.Cache
-                ? IsCachePath(entry.ToFullPath())
+                ? IsCacheEntry(ref entry)
                 : IsAllowedPenumbraFile(entry.FileName));
 
     internal bool ShouldRecurse(ref FileSystemEntry entry)
@@ -86,6 +86,22 @@ internal readonly struct FileInventoryPolicy
         }
 
         return false;
+    }
+
+    private static bool IsCacheEntry(ref FileSystemEntry entry)
+    {
+        ReadOnlySpan<char> fileName = entry.FileName;
+        ReadOnlySpan<char> extension = Path.GetExtension(fileName);
+        if (extension.Equals(".etag", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> baseName = Path.GetFileNameWithoutExtension(fileName);
+        return !(extension.Equals(".bin", StringComparison.OrdinalIgnoreCase)
+                && IsHashLength(baseName.Length)
+                && File.Exists(entry.ToFullPath() + ".etag"))
+            && (IsHashLength(fileName.Length) || IsHashLength(baseName.Length));
     }
 
     private static bool IsCachePath(string path)

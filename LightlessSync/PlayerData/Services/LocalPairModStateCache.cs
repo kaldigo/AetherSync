@@ -7,33 +7,24 @@ using Microsoft.Extensions.Logging;
 namespace LightlessSync.PlayerData.Services;
 
 /// <summary> stores observed local mod state from live resource events and exposes object snapshots </summary>
-public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
+public sealed partial class LocalPairModStateCache : DisposableMediatorSubscriberBase
 {
-    private sealed class CachedReplacement
-    {
-        public CachedReplacement(string resolvedPath, bool isFileSwap, string hash)
-        {
-            ResolvedPath = resolvedPath;
-            IsFileSwap = isFileSwap;
-            Hash = hash;
-        }
-
-        public HashSet<string> GamePaths { get; } = new(StringComparer.OrdinalIgnoreCase);
-        public HashSet<string> TransientManagedGamePaths { get; } = new(StringComparer.OrdinalIgnoreCase);
-        public string Hash { get; set; }
-        public bool IsFileSwap { get; }
-        public string ResolvedPath { get; }
-    }
-
-    private readonly FileCacheManager _fileCacheManager;
-    private readonly Dictionary<ObjectKind, Dictionary<string, CachedReplacement>> _cachedReplacements = [];
+    private readonly Func<string, string?> _resolveFileHash;
+    private readonly Dictionary<ObjectKind, CachedObjectState> _cachedStates = [];
+    private readonly Dictionary<ObjectKind, long> _invalidatedThrough = [];
     private readonly Lock _stateLock = new();
+    private bool _disposed;
 
     public LocalPairModStateCache(
-        ILogger<LocalPairModStateCache> logger, LightlessMediator mediator, FileCacheManager fileCacheManager) : base(logger,
-        mediator)
+        ILogger<LocalPairModStateCache> logger, LightlessMediator mediator, FileCacheManager fileCacheManager)
+        : this(logger, mediator, path => fileCacheManager.GetFileHashByPath(path))
     {
-        _fileCacheManager = fileCacheManager;
+    }
+
+    internal LocalPairModStateCache(ILogger<LocalPairModStateCache> logger, LightlessMediator mediator,
+        Func<string, string?> resolveFileHash) : base(logger, mediator)
+    {
+        _resolveFileHash = resolveFileHash;
 
         Mediator.Subscribe<TrackedModResourceObservedMessage>(this, HandleTrackedModResourceObserved);
         Mediator.Subscribe<CreateCacheForObjectMessage>(this,
@@ -59,7 +50,12 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
     {
         lock (_stateLock)
         {
-            _cachedReplacements[objectKind] = new(StringComparer.OrdinalIgnoreCase);
+            if (_disposed)
+            {
+                return;
+            }
+            _invalidatedThrough[objectKind] = TransientResourceManager.ResourceObservationStamp.AdvanceSequence();
+            _cachedStates[objectKind] = new CachedObjectState(null);
         }
     }
 
@@ -67,32 +63,95 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
     {
         lock (_stateLock)
         {
-            _cachedReplacements.Remove(objectKind);
+            if (_disposed)
+            {
+                return;
+            }
+            _invalidatedThrough[objectKind] = TransientResourceManager.ResourceObservationStamp.AdvanceSequence();
+            _cachedStates.Remove(objectKind);
         }
     }
 
-    public void ReplaceObjectState(
+    internal void ReplaceObjectState(
         ObjectKind objectKind, IReadOnlyCollection<FileReplacement> replacements,
-        IReadOnlySet<string> activeTransientGamePaths)
+        IReadOnlySet<string> activeTransientGamePaths, TransientResourceManager.ResourceObservationStamp captureStamp)
     {
         lock (_stateLock)
         {
-            ReplaceObjectStateUnsafe(objectKind, replacements, activeTransientGamePaths);
+            if (_disposed || !captureStamp.Source.IsCurrent || captureStamp.Source.ObjectKind != objectKind
+                || _invalidatedThrough.TryGetValue(objectKind, out var invalidated) && captureStamp.Sequence < invalidated)
+            {
+                return;
+            }
+
+            _cachedStates.TryGetValue(objectKind, out var previous);
+            if (previous?.CaptureStamp is { } previousStamp
+                && ReferenceEquals(previousStamp.Source, captureStamp.Source) && previousStamp.Sequence > captureStamp.Sequence)
+            {
+                return;
+            }
+
+            var state = new CachedObjectState(captureStamp.Source, captureStamp);
+            if (previous is not null && ReferenceEquals(previous.Source, captureStamp.Source))
+            {
+                state.LastRefreshCaptureSequence = previous.LastRefreshCaptureSequence;
+            }
+            foreach (var replacement in replacements)
+            {
+                var isFileSwap = replacement.IsFileSwap;
+                foreach (var gamePath in replacement.GamePaths)
+                {
+                    SetMapping(state, gamePath, replacement.ResolvedPath, isFileSwap, replacement.Hash,
+                        activeTransientGamePaths.Contains(gamePath));
+                }
+            }
+
+            if (previous is not null && ReferenceEquals(previous.Source, captureStamp.Source)
+                && previous.LatestObservationSequence > captureStamp.Sequence)
+            {
+                foreach (var (gamePath, sequence) in previous.Observations)
+                {
+                    if (sequence <= captureStamp.Sequence)
+                    {
+                        continue;
+                    }
+
+                    var resolved = previous.IsObservationResolved(gamePath);
+                    if (resolved)
+                    {
+                        var replacement = previous.GamePaths[gamePath];
+                        SetMapping(state, gamePath, replacement.ResolvedPath, replacement.IsFileSwap, replacement.Hash,
+                            previous.IsTransientManaged(gamePath));
+                    }
+                    state.RecordObservation(gamePath, sequence, resolved);
+                }
+            }
+
+            _cachedStates[objectKind] = state;
         }
     }
 
     public bool TryCaptureObjectSnapshot(ObjectKind objectKind, IReadOnlySet<string>? activeTransientGamePaths,
         out HashSet<FileReplacement> snapshot)
     {
+        return TryCaptureObjectSnapshot(objectKind, activeTransientGamePaths, out snapshot, out _);
+    }
+
+    internal bool TryCaptureObjectSnapshot(ObjectKind objectKind, IReadOnlySet<string>? activeTransientGamePaths,
+        out HashSet<FileReplacement> snapshot, out TransientResourceManager.ResourceObservationStamp? captureStamp)
+    {
         lock (_stateLock)
         {
-            if (!_cachedReplacements.TryGetValue(objectKind, out var state))
+            if (_disposed || !_cachedStates.TryGetValue(objectKind, out var state)
+                || state.Source is { IsCurrent: false } || !state.IsComplete)
             {
                 snapshot = [];
+                captureStamp = null;
                 return false;
             }
 
             snapshot = BuildLocalReplacements(state, activeTransientGamePaths);
+            captureStamp = state.CaptureStamp;
             return true;
         }
     }
@@ -101,229 +160,181 @@ public sealed class LocalPairModStateCache : DisposableMediatorSubscriberBase
     {
         lock (_stateLock)
         {
-            _cachedReplacements.Clear();
+            if (_disposed)
+            {
+                return;
+            }
+            _cachedStates.Clear();
+            var sequence = TransientResourceManager.ResourceObservationStamp.AdvanceSequence();
+            foreach (var objectKind in Enum.GetValues<ObjectKind>())
+            {
+                _invalidatedThrough[objectKind] = sequence;
+            }
         }
     }
 
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            lock (_stateLock)
+            {
+                _disposed = true;
+                _cachedStates.Clear();
+                _invalidatedThrough.Clear();
+            }
+        }
+
+        base.Dispose(disposing);
+    }
+
     private void HandleTrackedModResourceObserved(TrackedModResourceObservedMessage message)
+    {
+        if (message.Source.TryTakeObservation(message, out var observation))
+        {
+            HandleTrackedModResourceObserved(observation);
+        }
+    }
+
+    private void HandleTrackedModResourceObserved(TrackedModResourceObservation message)
     {
         if (string.IsNullOrEmpty(message.GamePath) || string.IsNullOrEmpty(message.FilePath))
         {
             return;
         }
 
-        bool hasBaseline;
+        var gamePath = FileReplacement.NormalizeGamePath(message.GamePath);
         lock (_stateLock)
         {
-            hasBaseline = _cachedReplacements.ContainsKey(message.ObjectKind);
-        }
-
-        if (!hasBaseline)
-        {
-            if (message.IsTransientManaged)
+            if (ShouldIgnoreObservationUnsafe(message, gamePath))
             {
-                Mediator.Publish(new TrackedModStateChangedMessage(message.ObjectKind));
+                return;
             }
-
-            return;
         }
 
-        var replacement = new FileReplacement([message.GamePath], message.FilePath);
-        if (!replacement.HasFileReplacement)
+        var resolvedPath = FileReplacement.NormalizeResolvedPath(message.FilePath);
+        if (string.Equals(gamePath, resolvedPath, StringComparison.OrdinalIgnoreCase))
         {
             return;
         }
 
-        if (!replacement.IsFileSwap)
+        var isFileSwap = !Path.IsPathRooted(resolvedPath) && !Path.IsPathRooted(gamePath);
+        string hash;
+        try
         {
-            var hashesByPath = _fileCacheManager.GetFileHashesByPaths([replacement.ResolvedPath]);
-            if (!hashesByPath.TryGetValue(replacement.ResolvedPath, out var hash) || string.IsNullOrEmpty(hash))
+            hash = isFileSwap ? string.Empty : _resolveFileHash(resolvedPath) ?? string.Empty;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            Logger.LogDebug(exception, "Could not read observed resource {filePath}", resolvedPath);
+            hash = string.Empty;
+        }
+        var resolved = isFileSwap || !string.IsNullOrEmpty(hash);
+
+        TrackedModStateChangeReason refreshReason;
+        lock (_stateLock)
+        {
+            if (ShouldIgnoreObservationUnsafe(message, gamePath))
             {
-                if (message.IsTransientManaged)
-                {
-                    Mediator.Publish(new TrackedModStateChangedMessage(message.ObjectKind));
-                }
-
                 return;
             }
 
-            replacement.Hash = hash;
-        }
-
-        bool refreshTrackedState;
-        lock (_stateLock)
-        {
-            if (!_cachedReplacements.TryGetValue(message.ObjectKind, out var state))
+            if (!_cachedStates.TryGetValue(message.ObjectKind, out var objectState)
+                || !ReferenceEquals(objectState.Source, message.Stamp.Source))
             {
-                refreshTrackedState = message.IsTransientManaged;
+                _cachedStates[message.ObjectKind] = objectState = new CachedObjectState(message.Stamp.Source);
             }
-            else
+
+            var hasBaseline = objectState.CaptureStamp.HasValue;
+            objectState.RecordObservation(gamePath, message.Stamp.Sequence, resolved);
+            refreshReason = !hasBaseline ? TrackedModStateChangeReason.MissingBaseline
+                : resolved ? TrackedModStateChangeReason.MappingChanged : TrackedModStateChangeReason.MissingHash;
+            if (resolved)
             {
-                var gamePath = FileReplacement.NormalizeGamePath(message.GamePath);
-                if (GetMatchingObservedReplacement(state, replacement, gamePath) is { } entry)
+                var change = SetMapping(objectState, gamePath, resolvedPath, isFileSwap, hash, message.IsTransientManaged);
+                if (hasBaseline && !change.MappingChanged)
                 {
-                    SetTransientManaged(entry, gamePath, message.IsTransientManaged);
+                    if (change.TrackingChanged)
+                    {
+                        Logger.LogTrace("Observed mod tracking changed for {objectKind}: {gamePath}, transient managed={managed}",
+                            message.ObjectKind, gamePath, message.IsTransientManaged);
+                    }
                     return;
                 }
 
-                RemoveGamePaths(state, replacement.GamePaths);
-                AddReplacement(state, replacement, replacement.GamePaths,
-                    message.IsTransientManaged ? replacement.GamePaths : null);
-                refreshTrackedState = message.IsTransientManaged;
+                if (hasBaseline && message.IsTransientManaged && Logger.IsEnabled(LogLevel.Debug))
+                {
+                    Logger.LogDebug(
+                        "Observed mod mapping updated for {objectKind}: {gamePath}, {previousPath} ({previousHash}) => {filePath} ({hash})",
+                        message.ObjectKind, gamePath, change.PreviousPath ?? "none", change.PreviousHash ?? string.Empty,
+                        resolvedPath, hash);
+                }
             }
         }
 
-        if (refreshTrackedState)
+        if (message.IsTransientManaged)
         {
-            Mediator.Publish(new TrackedModStateChangedMessage(message.ObjectKind));
+            PublishStateChange(message, refreshReason, resolvedPath);
         }
     }
 
-    private static CachedReplacement? GetMatchingObservedReplacement(
-        Dictionary<string, CachedReplacement> state,
-        FileReplacement replacement,
-        string gamePath)
+    private void PublishStateChange(TrackedModResourceObservation message, TrackedModStateChangeReason reason,
+        string filePath)
     {
-        var key = BuildReplacementKey(replacement.IsFileSwap, replacement.ResolvedPath);
-        return state.TryGetValue(key, out var entry) &&
-               entry.GamePaths.Contains(gamePath) &&
-               (entry.IsFileSwap || string.Equals(entry.Hash, replacement.Hash, StringComparison.OrdinalIgnoreCase))
-            ? entry
-            : null;
-    }
-
-    private static void SetTransientManaged(CachedReplacement entry, string gamePath, bool isTransientManaged)
-    {
-        if (isTransientManaged)
+        TrackedModStateChangedMessage refresh;
+        lock (_stateLock)
         {
-            entry.TransientManagedGamePaths.Add(gamePath);
-        }
-        else
-        {
-            entry.TransientManagedGamePaths.Remove(gamePath);
-        }
-    }
-
-    private void ReplaceObjectStateUnsafe(
-        ObjectKind objectKind,
-        IReadOnlyCollection<FileReplacement> replacements,
-        IReadOnlySet<string> activeTransientGamePaths)
-    {
-        var state = new Dictionary<string, CachedReplacement>(StringComparer.OrdinalIgnoreCase);
-        foreach (var replacement in replacements)
-        {
-            AddSeededReplacement(state, replacement, activeTransientGamePaths);
-        }
-
-        _cachedReplacements[objectKind] = state;
-    }
-
-    private static void AddSeededReplacement(
-        Dictionary<string, CachedReplacement> state, FileReplacement replacement,
-        IReadOnlySet<string> activeTransientGamePaths)
-    {
-        List<string>? transientManagedPaths = null;
-        foreach (var gamePath in replacement.GamePaths)
-        {
-            if (activeTransientGamePaths.Contains(gamePath))
+            if (IsStampCoveredOrRetiredUnsafe(message.Stamp))
             {
-                transientManagedPaths ??= [];
-                transientManagedPaths.Add(gamePath);
+                return;
             }
-        }
 
-        AddReplacement(state, replacement, replacement.GamePaths, transientManagedPaths);
-    }
-
-    private static void AddReplacement(
-        Dictionary<string, CachedReplacement> state,
-        FileReplacement replacement, IEnumerable<string> gamePaths, IEnumerable<string>? transientManagedPaths)
-    {
-        var key = BuildReplacementKey(replacement.IsFileSwap, replacement.ResolvedPath);
-        if (!state.TryGetValue(key, out var entry))
-        {
-            entry = new CachedReplacement(replacement.ResolvedPath, replacement.IsFileSwap, replacement.Hash);
-            state[key] = entry;
-        }
-
-        if (!entry.IsFileSwap)
-        {
-            entry.Hash = replacement.Hash;
-        }
-
-        foreach (var gamePath in gamePaths)
-        {
-            entry.GamePaths.Add(gamePath);
-        }
-
-        if (transientManagedPaths == null)
-        {
-            return;
-        }
-
-        foreach (var gamePath in transientManagedPaths)
-        {
-            entry.TransientManagedGamePaths.Add(gamePath);
-        }
-    }
-
-    private static void RemoveGamePaths(Dictionary<string, CachedReplacement>? state, IEnumerable<string> gamePaths)
-    {
-        if (state is null || state.Count == 0)
-        {
-            return;
-        }
-
-        var paths = gamePaths as string[] ?? gamePaths.ToArray();
-        if (paths.Length == 0)
-        {
-            return;
-        }
-
-        foreach (var (key, entry) in state.ToArray())
-        {
-            foreach (var gamePath in paths)
+            var state = _cachedStates[message.ObjectKind];
+            var captureSequence = message.Stamp.Source.CaptureSequence;
+            if (state.LastRefreshCaptureSequence == captureSequence)
             {
-                entry.TransientManagedGamePaths.Remove(gamePath);
-                entry.GamePaths.Remove(gamePath);
+                return;
             }
 
-            if (entry.GamePaths.Count == 0)
-            {
-                state.Remove(key);
-            }
+            state.LastRefreshCaptureSequence = captureSequence;
+            refresh = new TrackedModStateChangedMessage(message.Stamp, reason, message.GamePath, filePath);
         }
+
+        Mediator.Publish(refresh);
     }
 
-    private static string BuildReplacementKey(bool isFileSwap, string resolvedPath)
+    internal bool NeedsRefresh(TransientResourceManager.ResourceObservationStamp stamp)
     {
-        return $"{(isFileSwap ? "swap" : "file")}:{resolvedPath}";
+        lock (_stateLock)
+        {
+            return !IsStampCoveredOrRetiredUnsafe(stamp);
+        }
     }
 
-    private static HashSet<FileReplacement> BuildLocalReplacements(Dictionary<string, CachedReplacement>? state,
-        IReadOnlySet<string>? activeTransientGamePaths = null)
+    private bool IsStampCoveredOrRetiredUnsafe(TransientResourceManager.ResourceObservationStamp stamp)
     {
-        if (state is null || state.Count == 0)
+        if (_disposed || !stamp.Source.IsCurrent
+            || _invalidatedThrough.TryGetValue(stamp.Source.ObjectKind, out var invalidated) && stamp.Sequence <= invalidated)
         {
-            return new HashSet<FileReplacement>(FileReplacementComparer.Instance);
+            return true;
         }
 
-        var localReplacements = new HashSet<FileReplacement>(FileReplacementComparer.Instance);
-        foreach (var entry in state.Values.OrderBy(static entry => entry.ResolvedPath, StringComparer.Ordinal))
+        if (!_cachedStates.TryGetValue(stamp.Source.ObjectKind, out var state) || state.CaptureStamp is not { } captured
+            || !ReferenceEquals(captured.Source, stamp.Source))
         {
-            var gamePaths = activeTransientGamePaths is null
-                ? entry.GamePaths
-                : entry.GamePaths.Where(gamePath =>
-                    !entry.TransientManagedGamePaths.Contains(gamePath) || activeTransientGamePaths.Contains(gamePath));
-            var replacement = new FileReplacement([.. gamePaths], entry.ResolvedPath) { Hash = entry.Hash };
-            if (replacement.GamePaths.Count == 0)
-            {
-                continue;
-            }
-
-            localReplacements.Add(replacement);
+            return false;
         }
 
-        return localReplacements;
+        return stamp.Sequence <= captured.Sequence;
     }
+
+    private bool ShouldIgnoreObservationUnsafe(TrackedModResourceObservation message, string gamePath)
+    {
+        return IsStampCoveredOrRetiredUnsafe(message.Stamp)
+            || _cachedStates.TryGetValue(message.ObjectKind, out var state)
+            && ReferenceEquals(state.Source, message.Stamp.Source)
+            && state.Observations.TryGetValue(gamePath, out var latest)
+            && message.Stamp.Sequence <= latest;
+    }
+
 }

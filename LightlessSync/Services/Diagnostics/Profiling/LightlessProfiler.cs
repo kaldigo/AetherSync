@@ -18,6 +18,7 @@ internal enum ProfileZone : byte
     MediatorDispatch,
     ActorReadinessUpdate,
     GameObjectUpdate,
+    HavokWorkerExecute,
     DownloadHashCollection,
     DownloadCacheLookup,
     DownloadResponseParse,

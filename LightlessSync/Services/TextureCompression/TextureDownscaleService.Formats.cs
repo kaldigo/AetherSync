@@ -1,4 +1,5 @@
 using LightlessSync.FileCache;
+using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.Utils;
 using Lumina.Data.Files;
 using Microsoft.Extensions.Logging;
@@ -74,13 +75,7 @@ public sealed partial class TextureDownscaleService
 
     private int ResolveTargetMaxDimension()
     {
-        var configured = _playerPerformanceConfigService.Current.TextureDownscaleMaxDimension;
-        if (configured <= 0)
-        {
-            return DefaultTargetMaxDimension;
-        }
-
-        return Math.Clamp(configured, BlockMultiple, MaxSupportedTargetDimension);
+        return TextureOptimizationDefaults.ResolveMaxDimension(_playerPerformanceConfigService.Current.TextureDownscaleMaxDimension);
     }
 
     internal readonly struct TexHeaderInfo
@@ -125,8 +120,8 @@ public sealed partial class TextureDownscaleService
         try
         {
             Span<byte> buffer = stackalloc byte[16];
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            var read = stream.Read(buffer);
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: 1);
+            var read = stream.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false);
             if (read < buffer.Length)
             {
                 return false;
@@ -149,6 +144,28 @@ public sealed partial class TextureDownscaleService
         }
     }
 
+    private static FileStream? TryOpenValidTexFile(string path, out TexHeaderInfo header)
+    {
+        header = default;
+        FileStream? stream = null;
+        try
+        {
+            stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 1);
+            if (TexFileHelper.TryReadValidHeader(stream, out var parsed))
+            {
+                header = new TexHeaderInfo(parsed.Type, parsed.Width, parsed.Height, parsed.Depth,
+                    checked((byte)parsed.MipCount), parsed.ArraySize, parsed.Format);
+                return stream;
+            }
+        }
+        catch
+        {
+        }
+
+        stream?.Dispose();
+        return null;
+    }
+
     private static bool IsBlockCompressedFormat(TexFile.TextureFormat format)
         => TryGetCompressionTarget(format, out _);
 
@@ -164,12 +181,22 @@ public sealed partial class TextureDownscaleService
         return false;
     }
 
-    private void RegisterDownscaledTexture(string hash, string sourcePath, string destination, bool preserveOriginal)
+    private void RegisterDownscaledTexture(string hash, string sourcePath, string destination, bool preserveOriginal, bool outputChanged = true)
     {
-        _downscaledPaths.Track(hash, destination);
+        var outputKey = Path.GetFileNameWithoutExtension(destination);
+        var key = outputKey.StartsWith(Xubc7TextureCacheKey.GetOptimizedPrefix(hash), StringComparison.OrdinalIgnoreCase) ? outputKey : hash;
+        _downscaledPaths.Track(key, destination);
+        _sizeCache.InvalidateHash(hash);
         _fileCacheManager.ReportCachePathAddedOrUpdated(destination);
-        _outputVersions.AddOrUpdate(hash, 1, static (_, version) => version + 1);
-        _logger.LogDebug("Downscaled texture {Hash} -> {Path}", hash, destination);
+        if (outputChanged)
+        {
+            _outputVersions.AddOrUpdate(hash, 1, static (_, version) => version + 1);
+            _logger.LogDebug("Downscaled texture {Hash} -> {Path}", hash, destination);
+        }
+        else
+        {
+            _logger.LogTrace("Reusing optimized texture {Hash} -> {Path}", hash, destination);
+        }
 
         if (preserveOriginal)
         {
@@ -192,7 +219,7 @@ public sealed partial class TextureDownscaleService
             return;
         }
 
-        TryDelete(sourcePath);
+        _fileCacheManager.TryDeleteCacheFile(sourcePath);
     }
 
     private bool TryReplaceCacheEntryWithDownscaled(string hash, string sourcePath, string destination)
@@ -211,7 +238,7 @@ public sealed partial class TextureDownscaleService
                 return false;
             }
 
-            if (!destination.StartsWith(cacheFolder, StringComparison.OrdinalIgnoreCase))
+            if (!CachePathUtils.IsCacheManagedPath(destination, cacheFolder))
             {
                 return false;
             }
@@ -289,32 +316,5 @@ public sealed partial class TextureDownscaleService
         }
 
         return directory;
-    }
-
-    private void TryDelete(string? path)
-    {
-        if (string.IsNullOrEmpty(path))
-        {
-            return;
-        }
-
-        if (!_fileCacheManager.CanMutateCacheFilePath(path))
-        {
-            _logger.LogWarning("Refusing to delete texture file outside managed cache roots: {Path}", path);
-            return;
-        }
-
-        try
-        {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-                _fileCacheManager.ReportCachePathRemoved(path);
-            }
-        }
-        catch
-        {
-            _fileCacheManager.ReportCacheInventoryDirty();
-        }
     }
 }

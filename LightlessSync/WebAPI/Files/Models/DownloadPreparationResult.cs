@@ -1,3 +1,5 @@
+using LightlessSync.Services.TextureCompression;
+
 namespace LightlessSync.WebAPI.Files.Models;
 
 internal enum DownloadPreparationDisposition
@@ -20,4 +22,8 @@ internal readonly record struct DownloadPreparationResult(
     IReadOnlyList<DownloadFileTransfer> Transfers,
     IReadOnlyList<DownloadFileTransfer> DiscoveredTransfers,
     long ObservedStateVersion,
-    FileTransferConnection? Connection);
+    FileTransferConnection? Connection)
+{
+    public IReadOnlyDictionary<string, Xubc7TextureOutputPolicy>? Xubc7OutputPolicies { get; init; }
+    public IReadOnlySet<string>? OriginalTextureHashes { get; init; }
+}

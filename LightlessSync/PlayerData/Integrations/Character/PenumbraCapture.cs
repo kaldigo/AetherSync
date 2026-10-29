@@ -47,6 +47,22 @@ internal sealed class PenumbraCapture(
         IReadOnlyDictionary<ObjectKind, GameObjectHandler> trackedObjects, ObjectKindSet objectKinds,
         PenumbraCapturePurpose purpose, bool includeManipulation, CancellationToken token)
     {
+        if (purpose == PenumbraCapturePurpose.CharacterData)
+        {
+            if (!objectKinds.SetEquals(ObjectKindSet.From(ObjectKind.Player))
+                || !trackedObjects.TryGetValue(ObjectKind.Player, out var player))
+                throw new InvalidOperationException("Character data capture requires one player target.");
+
+            var identity = await dalamudUtil.RunOnFrameworkThread(player.CaptureSnapshotIdentity, token).ConfigureAwait(false);
+            var snapshot = await penumbra.GetCharacterSnapshotAsync(player, identity, token).ConfigureAwait(false);
+            var replacements = BuildStaticReplacements(snapshot.ResolvedPaths, characterData: true);
+            await Task.Run(() => PopulateHashes(replacements, token, requireAllFiles: true), token).ConfigureAwait(false);
+            await dalamudUtil.RunOnFrameworkThread(() => player.EnsureSnapshotCurrent(identity), token).ConfigureAwait(false);
+            return new PenumbraCaptureResult(
+                new Dictionary<ObjectKind, LocalModCaptureSidecar> { [ObjectKind.Player] = new(replacements) },
+                includeManipulation ? snapshot.ManipulationData : string.Empty);
+        }
+
         Dictionary<ObjectKind, LocalModCaptureSidecar> captures = [];
         Dictionary<GameObjectHandler, GameObjectHandler.ObjectIdentity> captureIdentities = [];
         TransientResourceManager.MinionOrMountCaptureStamp? minionOrMountStamp = null;
@@ -68,7 +84,7 @@ internal sealed class PenumbraCapture(
         }
 
         token.ThrowIfCancellationRequested();
-        var manipulation = includeManipulation ? penumbra.GetMetaManipulationsForCapture() : string.Empty;
+        var manipulation = includeManipulation ? penumbra.GetPlayerMetaManipulationsForCapture() : string.Empty;
         if (minionOrMountStamp is { } stamp)
         {
             transientResources.EnsureCaptureCurrent(ObjectKind.MinionOrMount, stamp);
@@ -89,7 +105,7 @@ internal sealed class PenumbraCapture(
     {
         if (!penumbra.APIAvailable)
         {
-            throw new InvalidOperationException("Penumbra is not connected");
+            throw new LocalCaptureUnavailableException("Penumbra is not connected");
         }
 
         var captureIdentity = await CaptureCurrentIdentityAsync(handler, token).ConfigureAwait(false);
@@ -97,11 +113,11 @@ internal sealed class PenumbraCapture(
         {
             return purpose == PenumbraCapturePurpose.IncrementalCapture
                 ? (LocalModCaptureSidecar.Empty, null, captureIdentity)
-                : throw new InvalidOperationException($"Cannot capture Penumbra state for absent {handler.ObjectKind}");
+                : throw new LocalCaptureUnavailableException($"Cannot capture Penumbra state for absent {handler.ObjectKind}");
         }
 
         var captureStamp = transientResources.BeginCapture(handler.ObjectKind, captureIdentity.Address);
-        var waitRecordingTask = transientResources.WaitForRecording(token);
+        var resourceStamp = transientResources.BeginResourceCapture(handler.ObjectKind, captureIdentity.Address);
         var resolvedPaths = await penumbra.GetCharacterData(handler).ConfigureAwait(false);
         await EnsureCaptureIdentityCurrentAsync(handler, captureIdentity, token).ConfigureAwait(false);
         transientResources.EnsureCaptureCurrent(handler.ObjectKind, captureStamp);
@@ -111,7 +127,7 @@ internal sealed class PenumbraCapture(
         var replacements = BuildStaticReplacements(resolvedPaths);
 
         var resolvedTransientPaths = await ReconcileTransientReplacementsAsync(
-                handler, captureIdentity, replacements, waitRecordingTask, captureStamp, token)
+                handler, captureIdentity, replacements, captureStamp, token)
             .ConfigureAwait(false);
         await EnsureCaptureIdentityCurrentAsync(handler, captureIdentity, token).ConfigureAwait(false);
         transientResources.EnsureCaptureCurrent(handler.ObjectKind, captureStamp);
@@ -138,7 +154,12 @@ internal sealed class PenumbraCapture(
         token.ThrowIfCancellationRequested();
         var activeTransientResources = transientResources.GetActiveTransientResources(handler.ObjectKind, captureStamp);
         await EnsureCaptureIdentityCurrentAsync(handler, captureIdentity, token).ConfigureAwait(false);
-        return (new LocalModCaptureSidecar(replacements, activeTransientResources), captureStamp, captureIdentity);
+        if (!resourceStamp.Source.IsCurrent)
+        {
+            throw new LocalCaptureUnavailableException($"The local {handler.ObjectKind} changed during resource capture");
+        }
+
+        return (new LocalModCaptureSidecar(replacements, activeTransientResources, resourceStamp), captureStamp, captureIdentity);
     }
 
     private Task<GameObjectHandler.ObjectIdentity> CaptureCurrentIdentityAsync(GameObjectHandler handler,
@@ -157,7 +178,7 @@ internal sealed class PenumbraCapture(
         var currentIdentity = await CaptureCurrentIdentityAsync(handler, token).ConfigureAwait(false);
         if (!IsCaptureIdentityCurrent(captureIdentity, currentIdentity))
         {
-            throw new InvalidOperationException($"The local {handler.ObjectKind} changed during Penumbra capture");
+            throw new LocalCaptureUnavailableException($"The local {handler.ObjectKind} changed during Penumbra capture");
         }
     }
 
@@ -169,24 +190,35 @@ internal sealed class PenumbraCapture(
         Dictionary<string, HashSet<string>>? resolvedPaths)
     {
         return resolvedPaths ??
-               throw new InvalidOperationException("Penumbra became unavailable or returned no character data");
+               throw new LocalCaptureUnavailableException("Penumbra has no resource snapshot yet; the actor may still be redrawing");
     }
 
-    private static HashSet<FileReplacement> BuildStaticReplacements(Dictionary<string, HashSet<string>> resolvedPaths)
+    internal static HashSet<FileReplacement> BuildStaticReplacements(Dictionary<string, HashSet<string>> resolvedPaths,
+        bool characterData = false)
     {
-        return resolvedPaths.Select(static entry => new FileReplacement([.. entry.Value], entry.Key))
-            .Where(static replacement => replacement.HasFileReplacement &&
-                                         replacement.GamePaths.All(static gamePath =>
-                                             FileReplacementFormatPolicy.IsSupportedPath(gamePath)))
-            .ToHashSet(FileReplacementComparer.Instance);
+        HashSet<FileReplacement> replacements = new(FileReplacementComparer.Instance);
+        foreach (var (resolvedPath, gamePaths) in resolvedPaths)
+        {
+            FileReplacement replacement = new([.. gamePaths], resolvedPath);
+            if (characterData)
+            {
+                replacement.GamePaths.RemoveWhere(static path => !FileReplacementFormatPolicy.IsSupportedPath(path)
+                    || !FileReplacementFormatPolicy.IsSupportedCharacterDataPath(path));
+            }
+
+            if (replacement.HasFileReplacement && (characterData || replacement.GamePaths.All(FileReplacementFormatPolicy.IsSupportedPath)))
+                replacements.Add(replacement);
+        }
+
+        return replacements;
     }
 
     private async Task<IReadOnlyDictionary<string, string[]>> ReconcileTransientReplacementsAsync(
         GameObjectHandler handler, GameObjectHandler.ObjectIdentity captureIdentity,
-        HashSet<FileReplacement> staticReplacements, Task waitRecordingTask,
+        HashSet<FileReplacement> staticReplacements,
         TransientResourceManager.MinionOrMountCaptureStamp? captureStamp, CancellationToken token)
     {
-        await waitRecordingTask.ConfigureAwait(false);
+        await transientResources.WaitForRecording(token).ConfigureAwait(false);
         await EnsureCaptureIdentityCurrentAsync(handler, captureIdentity, token).ConfigureAwait(false);
         var objectKind = handler.ObjectKind;
         transientResources.EnsureCaptureCurrent(objectKind, captureStamp);
@@ -285,7 +317,7 @@ internal sealed class PenumbraCapture(
             StringComparer.Ordinal);
     }
 
-    private void PopulateHashes(HashSet<FileReplacement> replacements, CancellationToken token)
+    private void PopulateHashes(HashSet<FileReplacement> replacements, CancellationToken token, bool requireAllFiles = false)
     {
         var toCompute = replacements.Where(static replacement => !replacement.IsFileSwap).ToArray();
         logger.LogDebug("Getting hashes for {amount} files", toCompute.Length);
@@ -293,18 +325,30 @@ internal sealed class PenumbraCapture(
         var hashesByPath = fileCache.GetFileHashesByPaths([
             .. toCompute.Select(static replacement => replacement.ResolvedPath)
         ], token);
-        foreach (var replacement in toCompute)
-        {
-            token.ThrowIfCancellationRequested();
-            replacement.Hash = hashesByPath.TryGetValue(replacement.ResolvedPath, out var hash) ? hash : string.Empty;
-        }
-
-        var removed = replacements.RemoveWhere(static replacement =>
-            !replacement.IsFileSwap && string.IsNullOrEmpty(replacement.Hash));
+        var removed = ApplyHashes(replacements, hashesByPath, token, requireAllFiles);
         if (removed > 0)
         {
             logger.LogDebug("Removed {amount} invalid files", removed);
         }
+    }
+
+    internal static int ApplyHashes(HashSet<FileReplacement> replacements, IReadOnlyDictionary<string, string> hashesByPath,
+        CancellationToken token, bool requireAllFiles)
+    {
+        token.ThrowIfCancellationRequested();
+        foreach (var replacement in replacements)
+        {
+            if (replacement.IsFileSwap)
+                continue;
+
+            token.ThrowIfCancellationRequested();
+            replacement.Hash = hashesByPath.TryGetValue(replacement.ResolvedPath, out var hash) ? hash : string.Empty;
+            if (requireAllFiles && string.IsNullOrEmpty(replacement.Hash))
+                throw new FileNotFoundException("A character file could not be read for export.", replacement.ResolvedPath);
+        }
+
+        return replacements.RemoveWhere(static replacement =>
+            !replacement.IsFileSwap && string.IsNullOrEmpty(replacement.Hash));
     }
 
     private async Task ValidateOutgoingAnimationsAsync(GameObjectHandler handler, HashSet<FileReplacement> replacements,
@@ -336,7 +380,8 @@ internal sealed class PenumbraCapture(
 internal enum PenumbraCapturePurpose
 {
     IncrementalCapture,
-    FullCapture
+    FullCapture,
+    CharacterData
 }
 
 internal sealed record PenumbraCaptureResult(

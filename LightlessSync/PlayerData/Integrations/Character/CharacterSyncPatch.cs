@@ -23,7 +23,7 @@ internal sealed class CharacterSyncPatch(IEnumerable<KeyValuePair<CharacterField
 
     public int Count => _values.Count;
 
-    internal IEnumerable<KeyValuePair<CharacterFieldKey, CharacterFieldValue>> Values => _values;
+    internal ImmutableDictionary<CharacterFieldKey, CharacterFieldValue> Values => _values;
     internal IEnumerable<CharacterFieldKey> Fields => _values.Keys;
 
     internal bool Contains(CharacterFieldKey field)
@@ -38,16 +38,61 @@ internal sealed class CharacterSyncPatch(IEnumerable<KeyValuePair<CharacterField
 
     internal CharacterSyncPatch Transform(Func<CharacterFieldKey, CharacterFieldValue, CharacterFieldValue?> transform)
     {
-        var values = new Dictionary<CharacterFieldKey, CharacterFieldValue>();
+        ImmutableDictionary<CharacterFieldKey, CharacterFieldValue>.Builder? values = null;
         foreach (var (key, current) in _values)
         {
-            if (transform(key, current) is { } value)
+            CharacterFieldValue? transformed = transform(key, current);
+            if (transformed is { } unchanged && unchanged == current)
+            {
+                continue;
+            }
+
+            values ??= _values.ToBuilder();
+            if (transformed is { } value)
             {
                 values[key] = value;
             }
+            else
+            {
+                values.Remove(key);
+            }
         }
 
-        return values.Count == 0 ? Empty : new CharacterSyncPatch(values);
+        return values is null ? this : values.Count == 0 ? Empty : new CharacterSyncPatch(values.ToImmutable());
+    }
+
+    public bool ReferencesFile(string hash, string extension)
+    {
+        if (string.IsNullOrWhiteSpace(hash))
+        {
+            return false;
+        }
+
+        foreach (var (_, value) in _values)
+        {
+            if (!value.IsFile)
+            {
+                continue;
+            }
+
+            foreach (NormalizedFileReplacement replacement in value.Files)
+            {
+                if (!string.Equals(replacement.Hash, hash, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                foreach (string path in replacement.GamePaths)
+                {
+                    if (path.EndsWith(extension, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
     }
 
     public bool TryGetString(PairChangeType type, ObjectKind objectKind, out string value)

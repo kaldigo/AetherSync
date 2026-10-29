@@ -22,12 +22,10 @@ internal sealed class PairOwnedObjectSyncCoordinator(IReadOnlyDictionary<ObjectK
         }
     }
 
-    public async Task RetireAsync(string reason, bool restoreExternalState, CancellationToken cancellationToken)
+    public Task RetireAsync(string reason, bool restoreExternalState, CancellationToken cancellationToken)
     {
-        foreach (var handler in handlers.Values)
-        {
-            await handler.RetireAsync(reason, restoreExternalState, cancellationToken).ConfigureAwait(false);
-        }
+        return Task.WhenAll(handlers.Values.Select(handler =>
+            handler.RetireAsync(reason, restoreExternalState, cancellationToken)));
     }
 
     public void Reset()
@@ -45,11 +43,12 @@ internal sealed class PairOwnedObjectSyncCoordinator(IReadOnlyDictionary<ObjectK
         ForEachHandler(handler => handler.UpdateParentState(state));
     }
 
-    public Task RedrawIfRenderedAsync(ObjectKind kind, Guid applicationId, CancellationToken token)
+    public void RequestRedrawIfRendered(ObjectKind kind, Guid applicationId)
     {
-        return handlers.TryGetValue(kind, out var handler)
-            ? handler.RedrawIfRenderedAsync(applicationId, token)
-            : Task.CompletedTask;
+        if (handlers.TryGetValue(kind, out var handler))
+        {
+            handler.RequestRedrawIfRendered(applicationId);
+        }
     }
 
     public async Task RedrawRenderedForStructuralCleanupAsync(Guid applicationId, CancellationToken cancellationToken)

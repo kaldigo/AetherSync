@@ -450,7 +450,7 @@ public sealed class NotificationsSettingsTab
             _ctx.ConfigService.Save();
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Right click to reset to default (5).");
+            UiSharedService.DrawLightlessTooltipText("Right click to reset to default (5).");
 
         DrawSettingsCardInfoCallout(
             layout.ContentStartX,
@@ -556,7 +556,7 @@ public sealed class NotificationsSettingsTab
             _ctx.ConfigService.Save();
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Right click to reset to default (350 px).");
+            UiSharedService.DrawLightlessTooltipText("Right click to reset to default (350 px).");
 
         AddSettingsCardSectionSpacing(layout.ContentStartX);
         float notifSpacing = _ctx.ConfigService.Current.NotificationSpacing;
@@ -574,7 +574,7 @@ public sealed class NotificationsSettingsTab
             _ctx.ConfigService.Save();
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Right click to reset to default (8 px).");
+            UiSharedService.DrawLightlessTooltipText("Right click to reset to default (8 px).");
 
         DrawSettingsCardInfoCallout(
             layout.ContentStartX,
@@ -629,7 +629,7 @@ public sealed class NotificationsSettingsTab
             _ctx.ConfigService.Save();
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Right click to reset to default (50).");
+            UiSharedService.DrawLightlessTooltipText("Right click to reset to default (50).");
 
         AddSettingsCardSectionSpacing(layout.ContentStartX);
         int offsetX = _ctx.ConfigService.Current.NotificationOffsetX;
@@ -647,7 +647,7 @@ public sealed class NotificationsSettingsTab
             _ctx.ConfigService.Save();
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Right click to reset to default (0).");
+            UiSharedService.DrawLightlessTooltipText("Right click to reset to default (0).");
 
         DrawSettingsCardInfoCallout(
             layout.ContentStartX,
@@ -680,7 +680,7 @@ public sealed class NotificationsSettingsTab
             _ctx.ConfigService.Save();
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Right click to reset to default (10).");
+            UiSharedService.DrawLightlessTooltipText("Right click to reset to default (10).");
 
         AddSettingsCardSectionSpacing(layout.ContentStartX);
         float slideSpeed = _ctx.ConfigService.Current.NotificationSlideSpeed;
@@ -698,7 +698,7 @@ public sealed class NotificationsSettingsTab
             _ctx.ConfigService.Save();
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Right click to reset to default (10).");
+            UiSharedService.DrawLightlessTooltipText("Right click to reset to default (10).");
 
         DrawSettingsCardInfoCallout(
             layout.ContentStartX,
@@ -730,7 +730,7 @@ public sealed class NotificationsSettingsTab
             _ctx.ConfigService.Save();
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Right click to reset to default (3).");
+            UiSharedService.DrawLightlessTooltipText("Right click to reset to default (3).");
 
         DrawSettingsCardInfoCallout(
             layout.ContentStartX,
@@ -793,7 +793,7 @@ public sealed class NotificationsSettingsTab
             onChanged(defaultValue);
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip($"Right click to reset to default ({defaultValue} seconds).");
+            UiSharedService.DrawLightlessTooltipText($"Right click to reset to default ({defaultValue} seconds).");
 
         DrawSettingsCardInfoCallout(
             layout.ContentStartX,

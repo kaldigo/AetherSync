@@ -1,21 +1,17 @@
-using System.Collections.Concurrent;
-using LightlessSync.Utils;
 using LightlessSync.WebAPI.Files.Models;
+using System.Collections.Concurrent;
 
 namespace LightlessSync.WebAPI.Files;
 
-internal sealed record InFlightDownload(long Generation, TaskCompletionSource<DownloadExecutionResult> Completion);
-
 public readonly record struct DownloadClaim(bool IsOwner, Task<DownloadExecutionResult> Completion)
 {
-    internal InFlightDownload? Operation { get; init; }
+    internal TaskCompletionSource<DownloadExecutionResult>? Operation { get; init; }
 }
 
 public sealed class FileDownloadDeduplicator
 {
-    private readonly ConcurrentDictionary<string, InFlightDownload> _inFlight =
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<DownloadExecutionResult>> _inFlight =
         new(StringComparer.OrdinalIgnoreCase);
-    private long _generation;
 
     public DownloadClaim Claim(string hash)
     {
@@ -24,39 +20,14 @@ public sealed class FileDownloadDeduplicator
             return new DownloadClaim(false, Task.FromResult(DownloadExecutionResult.Completed));
         }
 
-        var generation = Volatile.Read(ref _generation);
-        while (true)
+        TaskCompletionSource<DownloadExecutionResult>? created = null;
+        var operation = _inFlight.GetOrAdd(hash,
+            static (_, state) => state[0] = new(TaskCreationOptions.RunContinuationsAsynchronously),
+            new Span<TaskCompletionSource<DownloadExecutionResult>?>(ref created));
+        return new DownloadClaim(ReferenceEquals(operation, created), operation.Task)
         {
-            var completion = new TaskCompletionSource<DownloadExecutionResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var created = new InFlightDownload(generation, completion);
-            var operation = _inFlight.GetOrAdd(hash, created);
-
-            if (generation != Volatile.Read(ref _generation))
-            {
-                if (ReferenceEquals(operation, created) &&
-                    _inFlight.TryRemove(new KeyValuePair<string, InFlightDownload>(hash, created)))
-                {
-                    completion.TrySetResult(DownloadExecutionResult.TransferFailed);
-                }
-
-                return new DownloadClaim(false, Task.FromResult(DownloadExecutionResult.TransferFailed));
-            }
-
-            if (operation.Generation != generation)
-            {
-                if (_inFlight.TryRemove(new KeyValuePair<string, InFlightDownload>(hash, operation)))
-                {
-                    operation.Completion.TrySetResult(DownloadExecutionResult.TransferFailed);
-                }
-
-                continue;
-            }
-
-            return new DownloadClaim(ReferenceEquals(operation, created), operation.Completion.Task)
-            {
-                Operation = operation
-            };
-        }
+            Operation = operation
+        };
     }
 
     public void Complete(string hash, DownloadClaim claim, DownloadExecutionResult result)
@@ -66,26 +37,10 @@ public sealed class FileDownloadDeduplicator
             return;
         }
 
-        if (_inFlight.TryRemove(new KeyValuePair<string, InFlightDownload>(hash, operation)))
+        if (_inFlight.TryRemove(new KeyValuePair<string, TaskCompletionSource<DownloadExecutionResult>>(hash, operation)))
         {
-            operation.Completion.TrySetResult(result);
+            operation.TrySetResult(result);
         }
     }
 
-    public void CompleteAll(DownloadExecutionResult result)
-    {
-        var generation = Interlocked.Increment(ref _generation);
-        foreach (var entry in _inFlight.Snapshot())
-        {
-            if (entry.Value.Generation >= generation)
-            {
-                continue;
-            }
-
-            if (_inFlight.TryRemove(entry))
-            {
-                entry.Value.Completion.TrySetResult(result);
-            }
-        }
-    }
 }

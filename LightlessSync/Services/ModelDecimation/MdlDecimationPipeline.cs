@@ -1,8 +1,9 @@
-using System.Diagnostics;
 using LightlessSync.FileCache;
+using LightlessSync.FileFormats;
 using LightlessSync.Services.ModelDecimation.Engine;
 using Microsoft.Extensions.Logging;
-using MdlFile = Penumbra.GameData.Files.MdlFile;
+using System.Diagnostics;
+using MdlFile = Penumbra.GameData.Files.Models.MdlFile;
 
 namespace LightlessSync.Services.ModelDecimation;
 
@@ -22,19 +23,8 @@ public sealed class MdlDecimationPipeline(
         var stopwatch = Stopwatch.StartNew();
         try
         {
-            var data = await TryReadModelAsync(sourcePath, cancellationToken).ConfigureAwait(false);
-            if (data == null)
-            {
-                return MdlDecimationResult.Skipped("source file remained unavailable");
-            }
-
-            if (MdlCompatibilityInspector.Inspect(data) != MdlDecimationSupport.Supported)
-            {
-                return MdlDecimationResult.Skipped("model header is unsupported by the MDL writer");
-            }
-
-            var mdl = new MdlFile(data);
-            if (!TryValidateModel(mdl, out var reason))
+            var (mdl, metadata, sourceBytes, reason) = await TryReadModelAsync(sourcePath, cancellationToken).ConfigureAwait(false);
+            if (mdl == null || metadata == null)
             {
                 return MdlDecimationResult.Skipped(reason);
             }
@@ -156,21 +146,22 @@ public sealed class MdlDecimationPipeline(
                 return MdlDecimationResult.Skipped("no mesh admitted a safe reduction");
             }
 
-            if (!MdlModelAssembler.TryAssemble(mdl, outputs, out var outputData, out reason))
+            if (!MdlModelAssembler.TryAssemble(mdl, metadata, outputs, out var outputData, out reason))
             {
                 return MdlDecimationResult.Skipped($"assembled model failed validation: {reason}");
             }
 
+            ModelTriangleData? originalTriangles = metadata.ReadTriangles();
             await WriteAtomicAsync(destinationPath, outputData, cancellationToken).ConfigureAwait(false);
             logger.LogDebug(
                 "Model decimation completed: meshes {MeshCount}, triangles {SourceTriangles}->{OutputTriangles}, bytes {SourceBytes}->{OutputBytes}, elapsed {ElapsedMs:0.###}ms",
                 decimatedMeshes,
                 sourceTriangles,
                 outputTriangles,
-                data.Length,
+                sourceBytes,
                 outputData.Length,
                 stopwatch.Elapsed.TotalMilliseconds);
-            return new MdlDecimationResult(true, decimatedMeshes, sourceTriangles, outputTriangles, null);
+            return new MdlDecimationResult(true, decimatedMeshes, sourceTriangles, outputTriangles, null, originalTriangles);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -183,7 +174,8 @@ public sealed class MdlDecimationPipeline(
         }
     }
 
-    private async Task<byte[]?> TryReadModelAsync(string sourcePath, CancellationToken cancellationToken)
+    private async Task<(MdlFile? Model, MdlPreservedMetadata? Metadata, int SourceBytes, string? Reason)> TryReadModelAsync(
+        string sourcePath, CancellationToken cancellationToken)
     {
         Exception? lastError = null;
         for (var attempt = 0; attempt < ReadAttempts; attempt++)
@@ -191,7 +183,7 @@ public sealed class MdlDecimationPipeline(
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                using var stream = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var stream = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
                 var length = stream.Length;
                 if (length is <= 0 or > int.MaxValue)
                 {
@@ -205,7 +197,9 @@ public sealed class MdlDecimationPipeline(
                     throw new IOException("Model file length changed during read.");
                 }
 
-                return data;
+                return MdlPreservedMetadata.TryRead(data, out MdlFile model, out MdlPreservedMetadata metadata, out string? reason)
+                    ? (model, metadata, data.Length, null)
+                    : (null, null, data.Length, reason);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -219,44 +213,7 @@ public sealed class MdlDecimationPipeline(
         }
 
         logger.LogDebug(lastError, "Failed to read model after {Attempts} attempts: {Path}", ReadAttempts, sourcePath);
-        return null;
-    }
-
-    private static bool TryValidateModel(MdlFile mdl, out string? reason)
-    {
-        if (!mdl.Valid)
-        {
-            reason = "model is invalid";
-            return false;
-        }
-
-        if (mdl.LodCount != 1 || mdl.Lods.Length == 0)
-        {
-            reason = "model must contain exactly one LOD";
-            return false;
-        }
-
-        if (mdl.Shapes.Length > 0 || mdl.ShapeMeshes.Length > 0 || mdl.ShapeValues.Length > 0 || mdl.NeckMorphs.Length > 0)
-        {
-            reason = "model contains shape or morph data";
-            return false;
-        }
-
-        if (mdl.Meshes.Length == 0)
-        {
-            reason = "model contains no meshes";
-            return false;
-        }
-
-        var lod = mdl.Lods[0];
-        if (lod.MeshCount == 0 || lod.MeshIndex + lod.MeshCount > mdl.Meshes.Length)
-        {
-            reason = "LOD mesh range is invalid";
-            return false;
-        }
-
-        reason = null;
-        return true;
+        return (null, null, 0, "source file remained unavailable");
     }
 
     private async Task WriteAtomicAsync(string destinationPath, byte[] data, CancellationToken cancellationToken)
@@ -274,7 +231,7 @@ public sealed class MdlDecimationPipeline(
         try
         {
             await File.WriteAllBytesAsync(temporaryPath, data, cancellationToken).ConfigureAwait(false);
-            File.Move(temporaryPath, destinationPath, overwrite: true);
+            await MovePreparedOutputAsync(temporaryPath, destinationPath, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -288,6 +245,25 @@ public sealed class MdlDecimationPipeline(
             }
         }
     }
+
+    internal static async Task MovePreparedOutputAsync(string temporaryPath, string destinationPath, CancellationToken cancellationToken)
+    {
+        for (int attempt = 0; attempt < ReadAttempts; ++attempt)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                File.Move(temporaryPath, destinationPath, overwrite: true);
+                return;
+            }
+            catch (Exception ex) when (attempt + 1 < ReadAttempts
+                && ex is IOException or UnauthorizedAccessException
+                && (ex.HResult & 0xffff) is 5 or 32 or 33)
+            {
+                await Task.Delay(ReadRetryDelayMs, cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
 }
 
 internal readonly record struct MdlDecimationResult(
@@ -295,8 +271,9 @@ internal readonly record struct MdlDecimationResult(
     int DecimatedMeshes,
     int SourceTriangles,
     int OutputTriangles,
-    string? Reason)
+    string? Reason,
+    ModelTriangleData? OriginalTriangles)
 {
     public static MdlDecimationResult Skipped(string? reason)
-        => new(false, 0, 0, 0, reason);
+        => new(false, 0, 0, 0, reason, null);
 }

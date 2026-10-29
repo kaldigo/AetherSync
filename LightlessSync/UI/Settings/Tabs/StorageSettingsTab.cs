@@ -13,12 +13,11 @@ namespace LightlessSync.UI.Settings.Tabs;
 internal sealed class StorageSettingsTab : IDisposable
 {
     private readonly SettingsContext _ctx;
-    private readonly IProgress<(int, int, FileCacheEntity)> _validationProgress;
+    private readonly ValueProgress<(int, int, FileCacheEntity)> _validationProgress = new();
     private readonly RuntimeScopeWorkTracker _workTracker;
 
     private CancellationTokenSource? _validationCts;
     private Task<List<FileCacheManager.ValidationFailure>>? _validationTask;
-    private (int, int, FileCacheEntity) _currentProgress;
     private bool _readClearCache = false;
 
     private CancellationTokenSource? _btrfsDefragCts;
@@ -49,7 +48,6 @@ internal sealed class StorageSettingsTab : IDisposable
     {
         _ctx = ctx;
         _workTracker = workTracker;
-        _validationProgress = new Progress<(int, int, FileCacheEntity)>(v => _currentProgress = v);
     }
 
     internal static string GetSearchSectionKeywords(string sectionKey)
@@ -568,7 +566,8 @@ internal sealed class StorageSettingsTab : IDisposable
             }
             else
             {
-                UiSharedService.TextWrapped($"Storage validation is running: {_currentProgress.Item1}/{_currentProgress.Item2}");
+                var progress = _validationProgress.Value;
+                UiSharedService.TextWrapped($"Storage validation is running: {progress.Item1}/{progress.Item2}");
             }
         }
 

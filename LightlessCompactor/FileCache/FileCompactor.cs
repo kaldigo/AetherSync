@@ -1,7 +1,7 @@
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Threading.Channels;
-using static LightlessSync.Utils.FileSystemHelper;
+using LightlessSync.Platform;
 
 namespace LightlessSync.FileCache;
 
@@ -9,6 +9,8 @@ public sealed class FileCompactor : IDisposable
 {
     private sealed class CompactionWorkItem
     {
+        private int _state;
+
         public CompactionWorkItem(string filePath)
         {
             FilePath = filePath;
@@ -17,6 +19,9 @@ public sealed class FileCompactor : IDisposable
         public string FilePath { get; }
         public TaskCompletionSource Completion { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public bool TryStart() => Interlocked.CompareExchange(ref _state, 1, 0) == 0;
+        public bool TryCancelQueued() => Interlocked.CompareExchange(ref _state, 2, 0) == 0;
     }
 
     private const int Sha1HashStringLength = 40;
@@ -29,6 +34,7 @@ public sealed class FileCompactor : IDisposable
     private readonly ICompactorContext _context;
     private readonly ICompactionExecutor _compactionExecutor;
     private readonly WofCompactionEngine _wofEngine;
+    private readonly IPlatformFileSystem _fileSystem;
     private readonly Channel<CompactionWorkItem> _compactionQueue;
     private readonly CancellationTokenSource _compactionCts = new();
     private readonly SemaphoreSlim _compactionSlots = new(CompactionConcurrency, CompactionConcurrency);
@@ -43,12 +49,14 @@ public sealed class FileCompactor : IDisposable
     public FileCompactor(
         ILogger<FileCompactor> logger,
         ICompactorContext context,
-        ICompactionExecutor compactionExecutor)
+        ICompactionExecutor compactionExecutor,
+        IPlatformFileSystem fileSystem)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _context = context ?? throw new ArgumentNullException(nameof(context));
         _compactionExecutor = compactionExecutor ?? throw new ArgumentNullException(nameof(compactionExecutor));
-        _wofEngine = new WofCompactionEngine(logger, context.IsWine);
+        _fileSystem = fileSystem;
+        _wofEngine = new WofCompactionEngine(logger, context.IsWine, fileSystem);
         _compactionQueue = Channel.CreateUnbounded<CompactionWorkItem>(new UnboundedChannelOptions
         {
             SingleReader = false,
@@ -104,7 +112,7 @@ public sealed class FileCompactor : IDisposable
                     if (compress)
                     {
                         if (_context.UseCompactor)
-                            ExecuteCompaction(file, _compactionCts.Token);
+                            ExecuteCompactionAsync(file, _compactionCts.Token).AsTask().GetAwaiter().GetResult();
                     }
                     else
                     {
@@ -142,19 +150,23 @@ public sealed class FileCompactor : IDisposable
     public async Task CompactWrittenFileAsync(string filePath, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        await EnqueueCompaction(filePath).ConfigureAwait(false);
+        await EnqueueCompaction(filePath, token).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
     }
 
     public long GetFileSizeOnDisk(FileInfo fileInfo) => _wofEngine.GetFileSizeOnDisk(fileInfo);
 
-    private Task EnqueueCompaction(string filePath)
+    private Task EnqueueCompaction(string filePath, CancellationToken token)
     {
-        if (string.IsNullOrWhiteSpace(filePath) || !_context.UseCompactor || !File.Exists(filePath))
+        if (string.IsNullOrWhiteSpace(filePath) || !_context.UseCompactor || _context.IsWine || !OperatingSystem.IsWindows())
             return Task.CompletedTask;
 
-        FilesystemType fileSystem = GetFilesystemType(filePath, _context.IsWine);
-        if (fileSystem != FilesystemType.NTFS || _context.IsWine)
+        var file = new FileInfo(filePath);
+        if (!file.Exists || file.Length < WofCompactionEngine.MinimumFileSize)
+            return Task.CompletedTask;
+
+        FilesystemType fileSystem = _fileSystem.GetFilesystemType(filePath);
+        if (fileSystem != FilesystemType.NTFS)
         {
             _logger.LogTrace("Skip enqueue for unsupported file system {fs}: {file}", fileSystem, filePath);
             return Task.CompletedTask;
@@ -166,11 +178,22 @@ public sealed class FileCompactor : IDisposable
             return pending.Completion.Task;
 
         if (_compactionQueue.Writer.TryWrite(workItem))
-            return workItem.Completion.Task;
+            return AwaitCompactionAsync(workItem, token);
 
         CompleteWorkItem(filePath, workItem);
         _logger.LogTrace("Skip enqueue because the compaction queue is closed: {file}", filePath);
         return workItem.Completion.Task;
+    }
+
+    private async Task AwaitCompactionAsync(CompactionWorkItem workItem, CancellationToken token)
+    {
+        using var registration = token.Register(() =>
+        {
+            if (workItem.TryCancelQueued())
+                CancelWorkItem(workItem.FilePath, workItem, token);
+        });
+        
+        await workItem.Completion.Task.ConfigureAwait(false);
     }
 
     private async Task ProcessQueueAsync(CancellationToken token)
@@ -184,8 +207,8 @@ public sealed class FileCompactor : IDisposable
                     await _compactionSlots.WaitAsync(token).ConfigureAwait(false);
                     try
                     {
-                        if (_context.UseCompactor && File.Exists(workItem.FilePath))
-                            ExecuteCompaction(workItem.FilePath, token);
+                        if (workItem.TryStart() && _context.UseCompactor && File.Exists(workItem.FilePath))
+                            await ExecuteCompactionAsync(workItem.FilePath, token).ConfigureAwait(false);
                     }
                     finally
                     {
@@ -214,26 +237,19 @@ public sealed class FileCompactor : IDisposable
         }
     }
 
-    private FileCompactionResult ExecuteCompaction(string filePath, CancellationToken token)
+    private async ValueTask<FileCompactionResult> ExecuteCompactionAsync(string filePath, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        IAsyncDisposable? mutationLease = AcquireMutationLeaseForPath(filePath, token);
-        try
-        {
-            FileCompactionResult result = _compactionExecutor.Compact(filePath, token);
-            NotifySizeChange(filePath, result);
-            return result;
-        }
-        finally
-        {
-            ReleaseMutationLease(mutationLease);
-        }
+        await using IAsyncDisposable? mutationLease = await AcquireMutationLeaseForPathAsync(filePath, token).ConfigureAwait(false);
+        FileCompactionResult result = await _compactionExecutor.CompactAsync(filePath, token).ConfigureAwait(false);
+        NotifySizeChange(filePath, result);
+        return result;
     }
 
     private void ExecuteDecompaction(string filePath, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        IAsyncDisposable? mutationLease = AcquireMutationLeaseForPath(filePath, token);
+        IAsyncDisposable? mutationLease = AcquireMutationLeaseForPathAsync(filePath, token).AsTask().GetAwaiter().GetResult();
         try
         {
             FileCompactionResult result = _wofEngine.Decompact(filePath);
@@ -280,13 +296,13 @@ public sealed class FileCompactor : IDisposable
             workItem.Completion.TrySetException(exception);
     }
 
-    private IAsyncDisposable? AcquireMutationLeaseForPath(string filePath, CancellationToken token)
+    private ValueTask<IAsyncDisposable?> AcquireMutationLeaseForPathAsync(string filePath, CancellationToken token)
     {
         IAssetMutationLeaseCoordinator? coordinator = _context.MutationLeaseCoordinator;
         if (coordinator is null || !TryExtractAssetKey(filePath, out string hash, out string extension))
-            return null;
+            return ValueTask.FromResult<IAsyncDisposable?>(null);
 
-        return coordinator.AcquireMutationLeaseAsync(hash, extension, token).AsTask().GetAwaiter().GetResult();
+        return coordinator.AcquireMutationLeaseAsync(hash, extension, token);
     }
 
     private static void ReleaseMutationLease(IAsyncDisposable? lease)

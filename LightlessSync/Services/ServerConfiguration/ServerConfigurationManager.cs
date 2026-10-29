@@ -1,18 +1,24 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Utility;
 using LightlessSync.API.Routes;
+using LightlessSync.API.Routing;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.OAuth;
 using LightlessSync.Utils;
+using LightlessSync.WebAPI.Routing;
 using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.AspNetCore.Http.Connections;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Collections.Immutable;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text.Json;
+using ServerConfig = LightlessSync.LightlessConfiguration.Configurations.ServerConfig;
 
 namespace LightlessSync.Services.ServerConfiguration;
 
@@ -25,16 +31,22 @@ public class ServerConfigurationManager
     private readonly DalamudUtilService _dalamudUtil;
     private readonly LightlessConfigService _lightlessConfigService;
     private readonly HttpClient _httpClient;
+    private readonly GatewayRouteService _routes;
     private readonly ILogger<ServerConfigurationManager> _logger;
     private readonly LightlessMediator _lightlessMediator;
     private readonly NotesConfigService _notesConfig;
     private readonly PairTagConfigService _pairTagConfig;
     private readonly SyncshellTagConfigService _syncshellTagConfig;
     private readonly int _maxCharactersFolder = 20;
+    private readonly Lock _serverStorageLock = new();
+    private ServerConfig? _preparedConfig;
+    private SnapshotList<ServerStorage>? _preparedStorage;
+    private int _preparedStorageCount;
 
     public ServerConfigurationManager(ILogger<ServerConfigurationManager> logger, ServerConfigService configService,
         PairTagConfigService pairTagConfig, SyncshellTagConfigService syncshellTagConfig, NotesConfigService notesConfig, DalamudUtilService dalamudUtil,
-        LightlessConfigService lightlessConfigService, HttpClient httpClient, LightlessMediator lightlessMediator)
+        LightlessConfigService lightlessConfigService, [FromKeyedServices(GatewayDirectory.HttpClientKey)] HttpClient httpClient,
+        LightlessMediator lightlessMediator, GatewayRouteService routes)
     {
         _logger = logger;
         _configService = configService;
@@ -44,17 +56,29 @@ public class ServerConfigurationManager
         _dalamudUtil = dalamudUtil;
         _lightlessConfigService = lightlessConfigService;
         _httpClient = httpClient;
+        _routes = routes;
         _lightlessMediator = lightlessMediator;
-        EnsureMainExists();
+        GetCurrentConfig();
     }
 
     public string CurrentApiUrl => CurrentServer.ServerUri;
+    public Task<ServiceRoute> GetRouteAsync(string serverUri, CancellationToken cancellationToken)
+    {
+        ServerStorage server = GetCurrentConfig().ServerStorage.FirstOrDefault(entry =>
+            string.Equals(entry.ServerUri, serverUri, StringComparison.OrdinalIgnoreCase))
+            ?? new ServerStorage { ServerUri = serverUri };
+        return _routes.SelectAsync(server, cancellationToken);
+    }
     public ServerStorage CurrentServer
     {
         get
         {
-            EnsureMainExists();
-            return _configService.Current.ServerStorage[CurrentServerIndex];
+            lock (_serverStorageLock)
+            {
+                var config = GetCurrentConfig();
+                var storage = config.ServerStorage.Snapshot;
+                return storage[GetCurrentServerIndex(config, storage.Count)];
+            }
         }
     }
     public bool SendCensusData
@@ -69,6 +93,8 @@ public class ServerConfigurationManager
             _configService.Save();
         }
     }
+
+    public bool SetupPending => _lightlessConfigService.Current.SetupPending;
 
     public bool ShownCensusPopup
     {
@@ -87,25 +113,20 @@ public class ServerConfigurationManager
     {
         set
         {
-            EnsureMainExists();
-            _configService.Current.CurrentServer = Math.Clamp(value, 0, _configService.Current.ServerStorage.Count - 1);
+            lock (_serverStorageLock)
+            {
+                var config = GetCurrentConfig();
+                config.CurrentServer = Math.Clamp(value, 0, config.ServerStorage.Count - 1);
+            }
             _configService.Save();
         }
         get
         {
-            EnsureMainExists();
-            if (_configService.Current.CurrentServer < 0)
+            lock (_serverStorageLock)
             {
-                _configService.Current.CurrentServer = 0;
-                _configService.Save();
+                var config = GetCurrentConfig();
+                return GetCurrentServerIndex(config, config.ServerStorage.Count);
             }
-            else if (_configService.Current.CurrentServer >= _configService.Current.ServerStorage.Count)
-            {
-                _configService.Current.CurrentServer = Math.Max(0, _configService.Current.ServerStorage.Count - 1);
-                _configService.Save();
-            }
-
-            return _configService.Current.CurrentServer;
         }
     }
 
@@ -136,7 +157,7 @@ public class ServerConfigurationManager
         var worldId = _dalamudUtil.GetHomeWorldId();
         var cid = _dalamudUtil.GetCID();
 
-        var auth = server.Authentications.FindAll(f => string.Equals(f.CharacterName, charaName, StringComparison.Ordinal) && f.WorldId == worldId);
+        var auth = server.Authentications.Snapshot.FindAll(f => string.Equals(f.CharacterName, charaName, StringComparison.Ordinal) && f.WorldId == worldId);
         if (auth.Count >= 2)
         {
             _logger.LogTrace("GetOAuth2 accessed, returning null because multiple ({count}) identical characters.", auth.Count);
@@ -196,20 +217,22 @@ public class ServerConfigurationManager
         var charaName = _dalamudUtil.GetPlayerName();
         var worldId = _dalamudUtil.GetHomeWorldId();
         var cid = _dalamudUtil.GetCID();
-        if (!server.Authentications.Any() && server.SecretKeys.Any())
+        var secretKeys = server.SecretKeys.ToArray();
+        if (server.Authentications.Count == 0 && secretKeys.Length != 0)
         {
-            server.Authentications.Add(new Authentication()
+            var authentication = new Authentication()
             {
                 CharacterName = charaName,
                 WorldId = worldId,
                 LastSeenCID = cid,
-                SecretKeyIdx = server.SecretKeys.Last().Key,
-            });
+                SecretKeyIdx = secretKeys.Max(static entry => entry.Key),
+            };
 
-            Save();
+            if (server.Authentications.Update(authentications => authentications.IsEmpty ? authentications.Add(authentication) : authentications))
+                Save();
         }
 
-        var auth = server.Authentications.FindAll(f => string.Equals(f.CharacterName, charaName, StringComparison.Ordinal) && f.WorldId == worldId);
+        var auth = server.Authentications.Snapshot.FindAll(f => string.Equals(f.CharacterName, charaName, StringComparison.Ordinal) && f.WorldId == worldId);
         if (auth.Count >= 2)
         {
             _logger.LogTrace("GetSecretKey accessed, returning null because multiple ({count}) identical characters.", auth.Count);
@@ -243,14 +266,19 @@ public class ServerConfigurationManager
 
     public string[] GetServerApiUrls()
     {
-        EnsureMainExists();
-        return _configService.Current.ServerStorage.Select(v => v.ServerUri).ToArray();
+        return GetCurrentConfig().ServerStorage.Select(v => v.ServerUri).ToArray();
     }
 
     public string[] GetServerDisplayEntries()
     {
-        EnsureMainExists();
-        var storage = _configService.Current.ServerStorage;
+        ImmutableList<ServerStorage> storage;
+        int currentIndex;
+        lock (_serverStorageLock)
+        {
+            var config = GetCurrentConfig();
+            storage = config.ServerStorage.Snapshot;
+            currentIndex = GetCurrentServerIndex(config, storage.Count);
+        }
         var displayNames = storage.Select(GetServerDisplayName).ToArray();
         var duplicateNames = displayNames
             .GroupBy(name => name, StringComparer.OrdinalIgnoreCase)
@@ -266,7 +294,7 @@ public class ServerConfigurationManager
                 displayName += $" ({storage[i].ServerUri})";
             }
 
-            displayEntries[i] = i == CurrentServerIndex
+            displayEntries[i] = i == currentIndex
                 ? displayName + " [Current]"
                 : displayName;
         }
@@ -344,15 +372,16 @@ public class ServerConfigurationManager
 
     public ServerStorage GetServerByIndex(int idx)
     {
-        try
+        lock (_serverStorageLock)
         {
-            return _configService.Current.ServerStorage[idx];
-        }
-        catch
-        {
-            _configService.Current.CurrentServer = 0;
-            EnsureMainExists();
-            return CurrentServer!;
+            var config = GetCurrentConfig();
+            var storage = config.ServerStorage.Snapshot;
+            if ((uint)idx < storage.Count)
+                return storage[idx];
+
+            config.CurrentServer = 0;
+            _configService.Save();
+            return storage[0];
         }
     }
 
@@ -361,8 +390,7 @@ public class ServerConfigurationManager
 
     public string[] GetServerNames()
     {
-        EnsureMainExists();
-        return _configService.Current.ServerStorage.Select(v => v.ServerName).ToArray();
+        return GetCurrentConfig().ServerStorage.Select(v => v.ServerName).ToArray();
     }
 
     public bool HasValidConfig()
@@ -372,7 +400,16 @@ public class ServerConfigurationManager
 
     public void Save()
     {
-        var caller = new StackTrace().GetFrame(1)?.GetMethod()?.ReflectedType?.Name ?? "Unknown";
+        lock (_serverStorageLock)
+        {
+            PrepareServerConfig(_configService.Current);
+        }
+        SaveCurrentConfig();
+    }
+
+    private void SaveCurrentConfig()
+    {
+        var caller = new StackTrace().GetFrame(2)?.GetMethod()?.ReflectedType?.Name ?? "Unknown";
         _logger.LogDebug("{caller} Calling config save", caller);
         _configService.Save();
         _lightlessMediator.Publish(new LightlessConfigurationSavedMessage());
@@ -380,15 +417,23 @@ public class ServerConfigurationManager
 
     public void SelectServer(int idx)
     {
-        var previousIndex = _configService.Current.CurrentServer;
-        _configService.Current.CurrentServer = idx;
-        CurrentServer!.FullPause = false;
+        ServerStorage server;
+        bool changed;
+        lock (_serverStorageLock)
+        {
+            var config = GetCurrentConfig();
+            var previousIndex = config.CurrentServer;
+            var storage = config.ServerStorage.Snapshot;
+            config.CurrentServer = Math.Clamp(idx, 0, storage.Count - 1);
+            server = storage[config.CurrentServer];
+            server.FullPause = false;
+            changed = previousIndex != config.CurrentServer;
+        }
         Save();
 
-        if (previousIndex != idx)
+        if (changed)
         {
-            var serverUrl = CurrentServer.ServerUri;
-            _lightlessMediator.Publish(new ActiveServerChangedMessage(serverUrl));
+            _lightlessMediator.Publish(new ActiveServerChangedMessage(server.ServerUri));
         }
     }
 
@@ -396,26 +441,28 @@ public class ServerConfigurationManager
     {
         if (serverSelectionIndex == -1) serverSelectionIndex = CurrentServerIndex;
         var server = GetServerByIndex(serverSelectionIndex);
-        if (server.Authentications.Exists(c => string.Equals(c.CharacterName, _dalamudUtil.GetPlayerName(), StringComparison.Ordinal)
-                && c.WorldId == _dalamudUtil.GetHomeWorldId()))
-            return;
-
-        server.Authentications.Add(new Authentication()
+        var secretKeys = server.SecretKeys.ToArray();
+        var authentication = new Authentication()
         {
             CharacterName = _dalamudUtil.GetPlayerName(),
             WorldId = _dalamudUtil.GetHomeWorldId(),
-            SecretKeyIdx = !server.UseOAuth2 && server.SecretKeys.Count != 0 ? server.SecretKeys.Last().Key : -1,
+            SecretKeyIdx = !server.UseOAuth2 && secretKeys.Length != 0 ? secretKeys.Max(static entry => entry.Key) : -1,
             LastSeenCID = _dalamudUtil.GetCID()
-        });
+        };
+        if (!server.Authentications.Update(authentications => authentications.Exists(c =>
+                string.Equals(c.CharacterName, authentication.CharacterName, StringComparison.Ordinal)
+                && c.WorldId == authentication.WorldId) ? authentications : authentications.Add(authentication)))
+            return;
         Save();
     }
 
     internal void AddEmptyCharacterToServer(int serverSelectionIndex)
     {
         var server = GetServerByIndex(serverSelectionIndex);
+        var secretKeys = server.SecretKeys.ToArray();
         server.Authentications.Add(new Authentication()
         {
-            SecretKeyIdx = !server.UseOAuth2 && server.SecretKeys.Count != 0 ? server.SecretKeys.First().Key : -1,
+            SecretKeyIdx = !server.UseOAuth2 && secretKeys.Length != 0 ? secretKeys.Min(static entry => entry.Key) : -1,
         });
         Save();
     }
@@ -428,7 +475,10 @@ public class ServerConfigurationManager
 
     internal void AddServer(ServerStorage serverStorage)
     {
-        _configService.Current.ServerStorage.Add(serverStorage);
+        lock (_serverStorageLock)
+        {
+            GetCurrentConfig().ServerStorage.Add(serverStorage);
+        }
         Save();
     }
 
@@ -462,36 +512,18 @@ public class ServerConfigurationManager
 
     internal void AddTagForUid(string uid, string tagName)
     {
-        if (CurrentPairTagStorage().UidServerPairedUserTags.TryGetValue(uid, out var tags))
-        {
-            if (!tags.Contains(tagName))
-            {
-                tags.Add(tagName);
-                _lightlessMediator.Publish(new RefreshUiMessage());
-            }
-        }
-        else
-        {
-            CurrentPairTagStorage().UidServerPairedUserTags[uid] = [tagName];
-        }
+        var tags = CurrentPairTagStorage().UidServerPairedUserTags.GetOrAdd(uid, static _ => new());
+        if (tags.AddIfAbsent(tagName))
+            _lightlessMediator.Publish(new RefreshUiMessage());
 
         _pairTagConfig.Save();
     }
 
     internal void AddTagForSyncshell(string syncshellName, string tagName)
     {
-        if (CurrentSyncshellTagStorage().SyncshellPairedTags.TryGetValue(syncshellName, out var tags))
-        {
-            if (!tags.Contains(tagName))
-            {
-                tags.Add(tagName);
-                _lightlessMediator.Publish(new RefreshUiMessage());
-            }
-        }
-        else
-        {
-            CurrentSyncshellTagStorage().SyncshellPairedTags[syncshellName] = [tagName];
-        }
+        var tags = CurrentSyncshellTagStorage().SyncshellPairedTags.GetOrAdd(syncshellName, static _ => new());
+        if (tags.AddIfAbsent(tagName))
+            _lightlessMediator.Publish(new RefreshUiMessage());
 
         _syncshellTagConfig.Save();
     }
@@ -523,18 +555,19 @@ public class ServerConfigurationManager
         if (ServerConfigurationMaintenance.IsCanonicalMainService(selectedServer))
             return;
 
-        var storage = _configService.Current.ServerStorage;
-        var index = storage.IndexOf(selectedServer);
-        if (index < 0)
-            return;
-
-        if (index <= _configService.Current.CurrentServer)
+        lock (_serverStorageLock)
         {
-            _configService.Current.CurrentServer--;
-        }
+            var config = GetCurrentConfig();
+            var storage = config.ServerStorage.Snapshot;
+            var index = storage.IndexOf(selectedServer);
+            if (index < 0)
+                return;
 
-        storage.RemoveAt(index);
-        ServerConfigurationMaintenance.RepairMainServiceEntries(_configService.Current, _logger);
+            if (index <= config.CurrentServer)
+                config.CurrentServer--;
+
+            config.ServerStorage.Remove(selectedServer);
+        }
         Save();
     }
 
@@ -562,22 +595,14 @@ public class ServerConfigurationManager
     internal IReadOnlyDictionary<string, string> GetCurrentUidNotes()
         => CurrentNotesStorage().UidServerComments;
 
-    internal HashSet<string> GetServerAvailablePairTags() => CurrentPairTagStorage().ServerAvailablePairTags;
+    internal IReadOnlySet<string> GetServerAvailablePairTags() => CurrentPairTagStorage().ServerAvailablePairTags.Snapshot;
 
     internal uint? GetPairTagColor(string tag)
         => CurrentPairTagStorage().PairTagColors.TryGetValue(tag, out var color) ? color : null;
 
     internal void SetPairTagColor(string tag, uint? color, bool save = true)
     {
-        var storage = CurrentPairTagStorage();
-        if (color is { } value)
-        {
-            storage.PairTagColors[tag] = value;
-        }
-        else
-        {
-            storage.PairTagColors.Remove(tag);
-        }
+        SetFolderStyle(CurrentPairTagStorage().PairTagColors, tag, color);
         
         if (save)
         {
@@ -590,15 +615,7 @@ public class ServerConfigurationManager
 
     internal void SetPairTagIcon(string tag, int? icon, bool save = true)
     {
-        var storage = CurrentPairTagStorage();
-        if (icon is { } value)
-        {
-            storage.PairTagIcons[tag] = value;
-        }
-        else
-        {
-            storage.PairTagIcons.Remove(tag);
-        }
+        SetFolderStyle(CurrentPairTagStorage().PairTagIcons, tag, icon);
 
         if (save)
         {
@@ -611,15 +628,7 @@ public class ServerConfigurationManager
 
     internal void SetSyncshellColor(string gid, uint? color, bool save = true)
     {
-        var storage = CurrentSyncshellTagStorage();
-        if (color is { } value)
-        {
-            storage.SyncshellColors[gid] = value;
-        }
-        else
-        {
-            storage.SyncshellColors.Remove(gid);
-        }
+        SetFolderStyle(CurrentSyncshellTagStorage().SyncshellColors, gid, color);
 
         if (save)
         {
@@ -632,15 +641,7 @@ public class ServerConfigurationManager
 
     internal void SetSyncshellTagColor(string tag, uint? color, bool save = true)
     {
-        var storage = CurrentSyncshellTagStorage();
-        if (color is { } value)
-        {
-            storage.SyncshellTagColors[tag] = value;
-        }
-        else
-        {
-            storage.SyncshellTagColors.Remove(tag);
-        }
+        SetFolderStyle(CurrentSyncshellTagStorage().SyncshellTagColors, tag, color);
 
         if (save)
         {
@@ -653,15 +654,7 @@ public class ServerConfigurationManager
 
     internal void SetSyncshellIcon(string gid, int? icon, bool save = true)
     {
-        var storage = CurrentSyncshellTagStorage();
-        if (icon is { } value)
-        {
-            storage.SyncshellIcons[gid] = value;
-        }
-        else
-        {
-            storage.SyncshellIcons.Remove(gid);
-        }
+        SetFolderStyle(CurrentSyncshellTagStorage().SyncshellIcons, gid, icon);
 
         if (save)
         {
@@ -674,15 +667,7 @@ public class ServerConfigurationManager
 
     internal void SetSyncshellTagIcon(string tag, int? icon, bool save = true)
     {
-        var storage = CurrentSyncshellTagStorage();
-        if (icon is { } value)
-        {
-            storage.SyncshellTagIcons[tag] = value;
-        }
-        else
-        {
-            storage.SyncshellTagIcons.Remove(tag);
-        }
+        SetFolderStyle(CurrentSyncshellTagStorage().SyncshellTagIcons, tag, icon);
 
         if (save)
         {
@@ -761,7 +746,8 @@ public class ServerConfigurationManager
 
     internal void MoveFolder(string key, bool up, IReadOnlyList<string> visibleOrderKeys)
     {
-        var list = CurrentPairTagStorage().FolderOrder;
+        var storage = CurrentPairTagStorage();
+        var list = new List<string>(storage.FolderOrder);
         var visibleIndex = IndexOfFolderKey(visibleOrderKeys, key);
         if (visibleIndex < 0)
         {
@@ -783,13 +769,15 @@ public class ServerConfigurationManager
         }
 
         (list[idx], list[swap]) = (list[swap], list[idx]);
+        storage.FolderOrder = list;
         _pairTagConfig.Save();
         _lightlessMediator.Publish(new RefreshUiMessage());
     }
 
     internal void MoveFolderToEdge(string key, bool top, IReadOnlyList<string> visibleOrderKeys)
     {
-        var list = CurrentPairTagStorage().FolderOrder;
+        var storage = CurrentPairTagStorage();
+        var list = new List<string>(storage.FolderOrder);
         var visibleIndex = IndexOfFolderKey(visibleOrderKeys, key);
         if (visibleIndex < 0 || (top && visibleIndex == 0) || (!top && visibleIndex == visibleOrderKeys.Count - 1))
         {
@@ -823,6 +811,7 @@ public class ServerConfigurationManager
             list.Insert(insertIndex, key);
         }
 
+        storage.FolderOrder = list;
         _pairTagConfig.Save();
         _lightlessMediator.Publish(new RefreshUiMessage());
     }
@@ -840,9 +829,9 @@ public class ServerConfigurationManager
         return -1;
     }
 
-    internal HashSet<string> GetServerAvailableSyncshellTags() => CurrentSyncshellTagStorage().ServerAvailableSyncshellTags;
+    internal IReadOnlySet<string> GetServerAvailableSyncshellTags() => CurrentSyncshellTagStorage().ServerAvailableSyncshellTags.Snapshot;
 
-    internal Dictionary<string, List<string>> GetUidServerPairedUserTags() => CurrentPairTagStorage().UidServerPairedUserTags;
+    internal IReadOnlyDictionary<string, SnapshotList<string>> GetUidServerPairedUserTags() => CurrentPairTagStorage().UidServerPairedUserTags;
 
     internal HashSet<string> GetUidsForPairTag(string tag) => CurrentPairTagStorage().UidServerPairedUserTags.Where(p => p.Value.Contains(tag, StringComparer.Ordinal)).Select(p => p.Key).ToHashSet(StringComparer.Ordinal);
 
@@ -869,8 +858,8 @@ public class ServerConfigurationManager
     {
         RemoveTag(CurrentPairTagStorage().ServerAvailablePairTags, tag);
         RemoveFolderOrderKey(PairListFolderOrderKey.PairTag(tag));
-        CurrentPairTagStorage().PairTagColors.Remove(tag);
-        CurrentPairTagStorage().PairTagIcons.Remove(tag);
+        CurrentPairTagStorage().PairTagColors.TryRemove(tag, out _);
+        CurrentPairTagStorage().PairTagIcons.TryRemove(tag, out _);
         _pairTagConfig.Save();
         _lightlessMediator.Publish(new RefreshUiMessage());
     }
@@ -879,8 +868,8 @@ public class ServerConfigurationManager
     {
         RemoveTag(CurrentSyncshellTagStorage().ServerAvailableSyncshellTags, tag, true);
         var orderChanged = RemoveFolderOrderKey(PairListFolderOrderKey.SyncshellTag(tag));
-        CurrentSyncshellTagStorage().SyncshellTagColors.Remove(tag);
-        CurrentSyncshellTagStorage().SyncshellTagIcons.Remove(tag);
+        CurrentSyncshellTagStorage().SyncshellTagColors.TryRemove(tag, out _);
+        CurrentSyncshellTagStorage().SyncshellTagIcons.TryRemove(tag, out _);
         _syncshellTagConfig.Save();
         if (orderChanged)
         {
@@ -890,7 +879,7 @@ public class ServerConfigurationManager
         _lightlessMediator.Publish(new RefreshUiMessage());
     }
 
-    internal void RemoveTag(HashSet<string> storage, string tag, bool syncshell = false)
+    internal void RemoveTag(SnapshotSet<string> storage, string tag, bool syncshell = false)
     {
         storage.Remove(tag);
         if (syncshell)
@@ -964,7 +953,15 @@ public class ServerConfigurationManager
     }
 
     private bool RemoveFolderOrderKey(string key)
-        => CurrentPairTagStorage().FolderOrder.Remove(key);
+    {
+        var storage = CurrentPairTagStorage();
+        var order = new List<string>(storage.FolderOrder);
+        if (!order.Remove(key))
+            return false;
+
+        storage.FolderOrder = order;
+        return true;
+    }
 
     private bool RenameFolderOrderKey(string oldKey, string newKey)
     {
@@ -973,7 +970,8 @@ public class ServerConfigurationManager
             return false;
         }
 
-        var order = CurrentPairTagStorage().FolderOrder;
+        var storage = CurrentPairTagStorage();
+        var order = new List<string>(storage.FolderOrder);
         var oldIndex = order.IndexOf(oldKey);
         if (oldIndex < 0)
         {
@@ -989,30 +987,41 @@ public class ServerConfigurationManager
             order[oldIndex] = newKey;
         }
 
+        storage.FolderOrder = order;
         return true;
     }
 
-    private void MoveFolderStyle<T>(Dictionary<string, T> styles, string oldName, string newName)
+    private static void SetFolderStyle<T>(ConcurrentDictionary<string, T> styles, string key, T? value) where T : struct
     {
-        if (newName.Length <= _maxCharactersFolder && styles.Remove(oldName, out var style) && !styles.ContainsKey(newName))
+        if (value is { } style)
+            styles[key] = style;
+        else
+            styles.TryRemove(key, out _);
+    }
+
+    private void MoveFolderStyle<T>(ConcurrentDictionary<string, T> styles, string oldName, string newName)
+    {
+        if (newName.Length <= _maxCharactersFolder && styles.TryRemove(oldName, out var style))
         {
-            styles[newName] = style;
+            styles.TryAdd(newName, style);
         }
     }
 
-    internal void RenameTag(Dictionary<string, List<string>> tags, HashSet<string> storage, string oldName, string newName, System.Action saveAction)
+    internal void RenameTag(ConcurrentDictionary<string, SnapshotList<string>> tags, SnapshotSet<string> storage, string oldName, string newName, System.Action saveAction)
     {
         if (newName.Length <= _maxCharactersFolder)
         {
-            storage.Remove(oldName);
-            storage.Add(newName);
+            storage.Update(items => items.Remove(oldName).Add(newName));
             foreach (var existingTags in tags.Select(k => k.Value))
             {
-                if (existingTags.Remove(oldName))
+                existingTags.Update(items =>
                 {
-                    if (!existingTags.Contains(newName))
-                        existingTags.Add(newName);
-                }
+                    if (!items.Contains(oldName))
+                        return items;
+
+                    var updated = items.Remove(oldName);
+                    return updated.Contains(newName) ? updated : updated.Add(newName);
+                });
             }
             saveAction();
             _lightlessMediator.Publish(new RefreshUiMessage());
@@ -1041,65 +1050,82 @@ public class ServerConfigurationManager
         CurrentNotesStorage().UidServerComments[uid] = note;
         if (save)
             _notesConfig.Save();
+        _lightlessMediator.Publish(new RefreshUiMessage(uid));
     }
 
     internal void AutoPopulateNoteForUid(string uid, string note)
     {
-        if (!_lightlessConfigService.Current.AutoPopulateEmptyNotesFromCharaName
-            || GetNoteForUid(uid) != null)
+        if (!_lightlessConfigService.Current.AutoPopulateEmptyNotesFromCharaName || string.IsNullOrEmpty(uid))
             return;
 
-        SetNoteForUid(uid, note, save: true);
+        var notes = CurrentNotesStorage().UidServerComments;
+        if (!notes.TryAdd(uid, note)
+            && (!notes.TryGetValue(uid, out var current) || !string.IsNullOrEmpty(current)
+                || !notes.TryUpdate(uid, note, current)))
+            return;
+
+        _notesConfig.Save();
+        _lightlessMediator.Publish(new RefreshUiMessage(uid));
     }
 
     private ServerNotesStorage CurrentNotesStorage()
     {
-        TryCreateCurrentNotesStorage();
-        return _notesConfig.Current.ServerNotes[CurrentApiUrl];
+        var notes = _notesConfig.Current.ServerNotes;
+        var serverUri = CurrentApiUrl;
+        return notes.GetOrAdd(serverUri, static _ => new ServerNotesStorage());
     }
 
     private PairTagStorage CurrentPairTagStorage()
     {
-        TryCreateCurrentPairTagStorage();
-        return _pairTagConfig.Current.ServerTagStorage[CurrentApiUrl];
+        var tags = _pairTagConfig.Current.ServerTagStorage;
+        var serverUri = CurrentApiUrl;
+        return tags.GetOrAdd(serverUri, static _ => new());
     }
 
     private SyncshellTagStorage CurrentSyncshellTagStorage()
     {
-        TryCreateCurrentSyncshellTagStorage();
-        return _syncshellTagConfig.Current.ServerTagStorage[CurrentApiUrl];
+        var tags = _syncshellTagConfig.Current.ServerTagStorage;
+        var serverUri = CurrentApiUrl;
+        return tags.GetOrAdd(serverUri, static _ => new());
     }
 
-    private void EnsureMainExists()
+    private ServerConfig GetCurrentConfig()
     {
-        if (ServerConfigurationMaintenance.RepairMainServiceEntries(_configService.Current, _logger))
+        var config = _configService.Current;
+        bool changed;
+        lock (_serverStorageLock)
         {
-            Save();
+            if (ReferenceEquals(config, _preparedConfig)
+                && ReferenceEquals(config.ServerStorage, _preparedStorage)
+                && config.ServerStorage.Count == _preparedStorageCount)
+                return config;
+
+            changed = PrepareServerConfig(config);
         }
+
+        if (changed)
+            SaveCurrentConfig();
+        return config;
     }
 
-    private void TryCreateCurrentNotesStorage()
+    private bool PrepareServerConfig(ServerConfig config)
     {
-        if (!_notesConfig.Current.ServerNotes.ContainsKey(CurrentApiUrl))
-        {
-            _notesConfig.Current.ServerNotes[CurrentApiUrl] = new();
-        }
+        var changed = ServerConfigurationMaintenance.RepairMainServiceEntries(config, _logger);
+        _preparedConfig = config;
+        _preparedStorage = config.ServerStorage;
+        _preparedStorageCount = config.ServerStorage.Count;
+        return changed;
     }
 
-    private void TryCreateCurrentPairTagStorage()
+    private int GetCurrentServerIndex(ServerConfig config, int storageCount)
     {
-        if (!_pairTagConfig.Current.ServerTagStorage.ContainsKey(CurrentApiUrl))
+        var index = Math.Clamp(config.CurrentServer, 0, storageCount - 1);
+        if (index != config.CurrentServer)
         {
-            _pairTagConfig.Current.ServerTagStorage[CurrentApiUrl] = new();
+            config.CurrentServer = index;
+            _configService.Save();
         }
-    }
-
-    private void TryCreateCurrentSyncshellTagStorage()
-    {
-        if (!_syncshellTagConfig.Current.ServerTagStorage.ContainsKey(CurrentApiUrl))
-        {
-            _syncshellTagConfig.Current.ServerTagStorage[CurrentApiUrl] = new();
-        }
+        return index;
     }
 
     private static string GetServerDisplayName(ServerStorage server)
@@ -1114,7 +1140,7 @@ public class ServerConfigurationManager
 
     private bool HasServerUri(string normalizedUri, ServerStorage? except)
     {
-        return _configService.Current.ServerStorage.Any(server =>
+        return GetCurrentConfig().ServerStorage.Any(server =>
             !ReferenceEquals(server, except)
             && ServerConfigurationMaintenance.TryNormalizeServiceUri(server.ServerUri, out var existingUri)
             && string.Equals(existingUri, normalizedUri, StringComparison.OrdinalIgnoreCase));
@@ -1132,7 +1158,8 @@ public class ServerConfigurationManager
     internal async Task<OAuthUidLookupResult> GetOAuthUidLookupForTokenAsync(
         ServerStorage server,
         string? oauthToken,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        ServiceRoute? route = null)
     {
         OAuthUidLookupResult Superseded()
             => OAuthUidLookupResult.TemporarilyUnavailable(new AuthFailure(
@@ -1143,13 +1170,14 @@ public class ServerConfigurationManager
         try
         {
             if (!ServerConfigurationMaintenance.TryReadOAuthToken(oauthToken, out _)
-                || !ServerConfigurationMaintenance.TryGetHttpBaseUri(server.ServerUri, out var baseUri))
+                || !ServerConfigurationMaintenance.TryGetHttpBaseUri(server.ServerUri, out _))
             {
                 return OAuthUidLookupResult.TemporarilyUnavailable(new AuthFailure(AuthFailureKind.Transient, null,
                     "OAuth UID lookup is not configured"));
             }
 
-            var oauthCheckUri = LightlessAuth.GetUIDsFullPath(baseUri);
+            route ??= await _routes.SelectAsync(server, cancellationToken).ConfigureAwait(false);
+            var oauthCheckUri = LightlessAuth.GetUIDsFullPath(route.BaseUri);
             using var request = new HttpRequestMessage(HttpMethod.Get, oauthCheckUri);
             request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", oauthToken);
             using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
@@ -1159,6 +1187,8 @@ public class ServerConfigurationManager
                 return Superseded();
 
             var failure = AuthFailureClassifier.FromResponse(response.StatusCode, body);
+            if (response.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
+                failure = failure with { RetryAfter = ServiceRateLimitException.ReadRetryAfter(response.Headers.RetryAfter) };
             if (failure.Kind != AuthFailureKind.None)
             {
                 var failureResult = OAuthUidLookupResult.FromFailure(failure);
@@ -1218,24 +1248,26 @@ public class ServerConfigurationManager
     public Task<ProviderCapability> CheckDiscordOAuth(string serverUri)
         => CheckOAuthEndpointAsync(serverUri, LightlessAuth.GetDiscordOAuthEndpointFullPath, "Discord Auth");
 
-    public Task<string?> GetDiscordOAuthToken(Uri discordAuthUri, string serverUri, CancellationToken token, OAuth2UrlHandling urlHandling = OAuth2UrlHandling.OpenBrowser)
-        => GetOAuthTokenAsync(discordAuthUri, serverUri, TimeSpan.FromSeconds(60), LightlessAuth.GetDiscordOAuthTokenFullPath, "Discord", token, urlHandling);
+    public Task<string?> GetDiscordOAuthToken(string serverUri, CancellationToken token, OAuth2UrlHandling urlHandling = OAuth2UrlHandling.OpenBrowser, Action<string>? onUrlReady = null)
+        => GetOAuthTokenAsync(serverUri, TimeSpan.FromSeconds(60), OAuth2Provider.Discord, token, urlHandling, onUrlReady);
 
     public Task<ProviderCapability> CheckXIVAuthOAuth(string serverUri)
         => CheckOAuthEndpointAsync(serverUri, LightlessAuth.GetXIVAuthEndpointFullPath, "XIVAuth");
 
-    public Task<string?> GetXIVAuthOAuthToken(Uri xivAuthUri, string serverUri, CancellationToken token, OAuth2UrlHandling urlHandling = OAuth2UrlHandling.OpenBrowser)
-        => GetOAuthTokenAsync(xivAuthUri, serverUri, TimeSpan.FromSeconds(120), LightlessAuth.GetXIVAuthTokenFullPath, "XIVAuth", token, urlHandling);
+    public Task<string?> GetXIVAuthOAuthToken(string serverUri, CancellationToken token, OAuth2UrlHandling urlHandling = OAuth2UrlHandling.OpenBrowser, Action<string>? onUrlReady = null)
+        => GetOAuthTokenAsync(serverUri, TimeSpan.FromSeconds(120), OAuth2Provider.XIVAuth, token, urlHandling, onUrlReady);
 
     private async Task<ProviderCapability> CheckOAuthEndpointAsync(string serverUri, Func<Uri, Uri> endpointFactory, string providerName)
     {
         var now = DateTime.UtcNow;
         try
         {
-            if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(serverUri, out var baseUri))
+            if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(serverUri, out _))
                 return ProviderCapability.OfUnknown(now); // treating as transient
 
-            var uri = await _httpClient.GetFromJsonAsync<Uri?>(endpointFactory(baseUri)).ConfigureAwait(false);
+            using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+            ServiceRoute route = await GetRouteAsync(serverUri, deadline.Token).ConfigureAwait(false);
+            var uri = await _httpClient.GetFromJsonAsync<Uri?>(endpointFactory(route.BaseUri), deadline.Token).ConfigureAwait(false);
             return uri is null
                 ? ProviderCapability.OfUnsupported(now)
                 : ProviderCapability.OfSupported(uri, now);
@@ -1247,55 +1279,77 @@ public class ServerConfigurationManager
         }
     }
 
+    internal Task<Uri?> InitializeXivAuthSessionAsync(Uri baseUri, string sessionId, CancellationToken cancellationToken)
+    {
+        var endpoint = BuildOAuthSessionUri(LightlessAuth.GetXIVAuthEndpointFullPath(baseUri), sessionId);
+        return _httpClient.GetFromJsonAsync<Uri>(endpoint, cancellationToken);
+    }
+
+    internal sealed record OAuthLoginSession(ServiceRoute Route, string BrowserUri, Uri TokenUri);
+
+    internal async Task<OAuthLoginSession?> InitializeOAuthLoginAsync(string serverUri, OAuth2Provider provider,
+        CancellationToken cancellationToken)
+    {
+        ServiceRoute route = await GetRouteAsync(serverUri, cancellationToken).ConfigureAwait(false);
+        string sessionId = Convert.ToHexString(RandomNumberGenerator.GetBytes(64)).ToLowerInvariant();
+        Uri? authUri = provider == OAuth2Provider.XIVAuth
+            ? await InitializeXivAuthSessionAsync(route.BaseUri, sessionId, cancellationToken).ConfigureAwait(false)
+            : await _httpClient.GetFromJsonAsync<Uri?>(LightlessAuth.GetDiscordOAuthEndpointFullPath(route.BaseUri), cancellationToken).ConfigureAwait(false);
+        if (authUri is null)
+            return null;
+        if (!authUri.IsAbsoluteUri
+            || (!string.Equals(authUri.Scheme, Uri.UriSchemeHttps, StringComparison.Ordinal)
+                && !string.Equals(authUri.Scheme, Uri.UriSchemeHttp, StringComparison.Ordinal))
+            || (!route.IsDirect && !GatewayUri.SameOrigin(authUri, route.BaseUri)))
+            throw new InvalidDataException("OAuth login endpoint does not use the selected service origin");
+        Uri tokenUri = provider == OAuth2Provider.XIVAuth
+            ? LightlessAuth.GetXIVAuthTokenFullPath(route.BaseUri, sessionId)
+            : LightlessAuth.GetDiscordOAuthTokenFullPath(route.BaseUri, sessionId);
+        return new OAuthLoginSession(route, BuildOAuthSessionUri(authUri, sessionId), tokenUri);
+    }
+
+    internal async Task<string?> CompleteOAuthLoginAsync(OAuthLoginSession login, CancellationToken cancellationToken)
+    {
+        using HttpResponseMessage response = await _httpClient.GetAsync(login.TokenUri, cancellationToken).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        string token = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        return ServerConfigurationMaintenance.TryReadOAuthToken(token, out _) ? token : null;
+    }
+
     private async Task<string?> GetOAuthTokenAsync(
-        Uri authUri,
         string serverUri,
         TimeSpan timeout,
-        Func<Uri, string, Uri> tokenEndpointFactory,
-        string providerName,
+        OAuth2Provider provider,
         CancellationToken token,
-        OAuth2UrlHandling urlHandling)
+        OAuth2UrlHandling urlHandling,
+        Action<string>? onUrlReady)
     {
-        var sessionId = Convert.ToHexString(RandomNumberGenerator.GetBytes(64)).ToLowerInvariant();
-        var sessionUri = BuildOAuthSessionUri(authUri, sessionId);
-        if (urlHandling == OAuth2UrlHandling.CopyToClipboard)
-            ImGui.SetClipboardText(sessionUri);
-        else
-            Util.OpenLink(sessionUri);
-
-        string? oauthToken = null;
+        string providerName = provider.DisplayName();
         using CancellationTokenSource timeOutCts = new(timeout);
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(timeOutCts.Token, token);
+        ServiceRoute? route = null;
         try
         {
-            if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(serverUri, out var baseUri))
+            OAuthLoginSession? login = await InitializeOAuthLoginAsync(serverUri, provider, linkedCts.Token).ConfigureAwait(false);
+            if (login is null)
                 return null;
-
-            using var response = await _httpClient.GetAsync(tokenEndpointFactory(baseUri, sessionId), linkedCts.Token).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode)
-            {
-                _logger.LogWarning("Failure getting {provider} token, server returned {status}", providerName, response.StatusCode);
-                return null;
-            }
-
-            oauthToken = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+            route = login.Route;
+            linkedCts.Token.ThrowIfCancellationRequested();
+            onUrlReady?.Invoke(login.BrowserUri);
+            if (urlHandling == OAuth2UrlHandling.CopyToClipboard)
+                await _dalamudUtil.RunOnFrameworkThread(() => ImGui.SetClipboardText(login.BrowserUri), linkedCts.Token).ConfigureAwait(false);
+            else
+                Util.OpenLink(login.BrowserUri);
+            return await CompleteOAuthLoginAsync(login, linkedCts.Token).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failure getting {provider} token", providerName);
+            if (route is not null && !token.IsCancellationRequested)
+                _routes.ReportFailure(route, ex is OperationCanceledException ? new TimeoutException() : ex);
             return null;
         }
 
-        if (oauthToken == null)
-            return null;
-
-        if (!ServerConfigurationMaintenance.TryReadOAuthToken(oauthToken, out _))
-        {
-            _logger.LogWarning("Failure getting {provider} token, server returned an unreadable OAuth token", providerName);
-            return null;
-        }
-
-        return oauthToken;
     }
 
     private static string BuildOAuthSessionUri(Uri authUri, string sessionId)

@@ -344,7 +344,7 @@ public sealed class Banner
         if (!string.IsNullOrEmpty(button.TooltipText))
         {
             var hovered = ImGui.IsItemHovered();
-            _uiSharedService.AttachLightlessTextTooltip($"{button.Id}_tooltip", hovered, button.TooltipText, delaySeconds: 0.05f, wrapEms: 48f);
+            _uiSharedService.AttachLightlessTextTooltip($"{button.Id}_tooltip", hovered, button.TooltipText, delaySeconds: 0.05f);
         }
     }
 
@@ -419,7 +419,7 @@ public sealed class Banner
 
         if (!string.IsNullOrEmpty(button.TooltipText))
         {
-            _uiSharedService.AttachLightlessTextTooltip($"{button.Id}_tooltip", hovered, button.TooltipText, delaySeconds: 0.05f, wrapEms: 48f);
+            _uiSharedService.AttachLightlessTextTooltip($"{button.Id}_tooltip", hovered, button.TooltipText, delaySeconds: 0.05f);
         }
     }
 

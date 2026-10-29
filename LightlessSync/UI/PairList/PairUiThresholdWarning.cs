@@ -1,11 +1,13 @@
+using Dalamud.Interface;
 using LightlessSync.LightlessConfiguration.Configurations;
-using System.Text;
+using LightlessSync.UI.Tooltips;
+using System.Globalization;
 
 namespace LightlessSync.UI.PairList;
 
-public sealed record PairUiThresholdWarning(string TooltipId, string Text)
+public sealed record PairUiThresholdWarning(string TooltipId)
 {
-    private const string Header = "WARNING: This user exceeds one or more of your defined thresholds:";
+    internal TooltipContent Content { get; init; } = new();
 
     internal static PairUiThresholdWarning? Create(
         string uid,
@@ -26,23 +28,22 @@ public sealed record PairUiThresholdWarning(string TooltipId, string Text)
             return null;
         }
 
-        var builder = new StringBuilder(192);
+        TooltipContent builder = new("Performance warning", FontAwesomeIcon.ExclamationTriangle);
+        builder.Text("This user exceeds your configured threshold.", TooltipTone.Muted);
         AppendVramWarning(builder, vramBytes, config, canShowPerformance);
         AppendTriangleWarning(builder, triangleCount, config, canShowPerformance);
         AppendHeightWarning(builder, heightDetails, canShowHeight);
 
-        if (builder.Length == 0)
+        if (builder.Blocks.Count == 1)
         {
             return null;
         }
 
-        return new PairUiThresholdWarning(
-            $"compact-pair-warning-{uid}",
-            Header + UiSharedService.TooltipSeparator + builder.ToString());
+        return new PairUiThresholdWarning($"compact-pair-warning-{uid}") { Content = builder };
     }
 
     private static void AppendVramWarning(
-        StringBuilder builder,
+        TooltipContent builder,
         long vramBytes,
         PlayerPerformanceConfig config,
         bool canShow)
@@ -53,15 +54,12 @@ public sealed record PairUiThresholdWarning(string TooltipId, string Text)
             return;
         }
 
-        AppendLine(builder, "Approx. VRAM Usage: Used: "
-            + UiSharedService.ByteToString(vramBytes)
-            + ", Threshold: "
-            + config.VRAMSizeWarningThresholdMiB
-            + " MiB");
+        builder.Row("Approx. VRAM usage", UiSharedService.ByteToString(vramBytes), tone: TooltipTone.Warning,
+            valueSuffix: $" / {config.VRAMSizeWarningThresholdMiB} MiB threshold");
     }
 
     private static void AppendTriangleWarning(
-        StringBuilder builder,
+        TooltipContent builder,
         long triangleCount,
         PlayerPerformanceConfig config,
         bool canShow)
@@ -72,14 +70,12 @@ public sealed record PairUiThresholdWarning(string TooltipId, string Text)
             return;
         }
 
-        AppendLine(builder, "Approx. Triangle count: Used: "
-            + triangleCount
-            + ", Threshold: "
-            + limit);
+        builder.Row("Active triangles", triangleCount.ToString("N0", CultureInfo.InvariantCulture), tone: TooltipTone.Warning,
+            valueSuffix: $" / {limit.ToString("N0", CultureInfo.InvariantCulture)} threshold");
     }
 
     private static void AppendHeightWarning(
-        StringBuilder builder,
+        TooltipContent builder,
         string? details,
         bool canShow)
     {
@@ -88,17 +84,7 @@ public sealed record PairUiThresholdWarning(string TooltipId, string Text)
             return;
         }
 
-        AppendLine(builder, $"Height: {details}");
-    }
-
-    private static void AppendLine(StringBuilder builder, string line)
-    {
-        if (builder.Length > 0)
-        {
-            builder.AppendLine();
-        }
-
-        builder.Append(line);
+        builder.Row("Height", details, tone: TooltipTone.Warning);
     }
 
     private static bool CanShowPerformanceWarning(PlayerPerformanceConfig config, bool hasPreferredPermissions)

@@ -71,9 +71,9 @@ public partial class CommunityBoardUi : WindowMediatorSubscriberBase
             .SetSizeConstraints(new Vector2(900f, 620f), new Vector2(float.MaxValue, float.MaxValue))
             .Apply();
 
-        Mediator.Subscribe<OpenCommunityBoardMessage>(this, _ => Toggle());
-        Mediator.Subscribe<DisconnectedMessage>(this, _ => IsOpen = false);
-        Mediator.Subscribe<CommunityBoardUpdatedMessage>(this, _ => RecomputeEffectiveWorldFilters());
+        SubscribeUi<OpenCommunityBoardMessage>(_ => Toggle());
+        SubscribeUi<DisconnectedMessage>(_ => IsOpen = false);
+        SubscribeUi<CommunityBoardUpdatedMessage>(_ => RecomputeEffectiveWorldFilters());
     }
 
     public override void OnOpen()
@@ -119,6 +119,7 @@ public partial class CommunityBoardUi : WindowMediatorSubscriberBase
 
     private async Task RefreshAsync()
     {
+        if (_isManualRefreshing) return;
         if (!_dalamudUtilService.TryGetCurrentWorld(out World world))
             return;
 
@@ -129,7 +130,7 @@ public partial class CommunityBoardUi : WindowMediatorSubscriberBase
         }
         finally
         {
-            _isManualRefreshing = false;
+            QueueUiAction(() => _isManualRefreshing = false);
         }
     }
 

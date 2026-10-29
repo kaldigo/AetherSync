@@ -1,8 +1,7 @@
+using LightlessSync.Platform;
 using Microsoft.Extensions.Logging;
 using Microsoft.Win32.SafeHandles;
-using System.ComponentModel;
 using System.Runtime.InteropServices;
-using static LightlessSync.Utils.FileSystemHelper;
 
 namespace LightlessSync.FileCache;
 
@@ -14,10 +13,11 @@ public sealed partial class WofCompactionEngine
     private const int OperationFailed = unchecked((int)0x80004005);
     private const int AlreadyDecompacted = 342;
     private const int MaxOpenAttempts = 3;
-    private const long MinimumFileSize = 8 * 1024L;
+    internal const long MinimumFileSize = 8 * 1024L;
 
     private readonly ILogger _logger;
     private readonly bool _isWine;
+    private readonly IPlatformFileSystem _fileSystem;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct WofFileCompressionInfo
@@ -34,10 +34,11 @@ public sealed partial class WofCompactionEngine
         Xpress16K
     }
 
-    public WofCompactionEngine(ILogger logger, bool isWine)
+    public WofCompactionEngine(ILogger logger, bool isWine, IPlatformFileSystem fileSystem)
     {
         _logger = logger;
         _isWine = isWine;
+        _fileSystem = fileSystem;
     }
 
     public FileCompactionResult Compact(string filePath)
@@ -145,25 +146,12 @@ public sealed partial class WofCompactionEngine
 
     public long GetFileSizeOnDisk(FileInfo file)
     {
-        if (!SupportsWof(file.FullName))
+        if (!OperatingSystem.IsWindows() || _isWine)
             return file.Length;
 
         try
         {
-            int blockSize = GetBlockSizeForPath(file.FullName, _logger, _isWine);
-            if (blockSize <= 0)
-                return file.Length;
-
-            uint low = GetCompressedFileSizeW(file.FullName, out uint high);
-            if (low == uint.MaxValue)
-            {
-                int error = Marshal.GetLastWin32Error();
-                if (error != 0)
-                    throw new Win32Exception(error);
-            }
-
-            long size = ((long)high << 32) | low;
-            return ((size + blockSize - 1) / blockSize) * blockSize;
+            return _fileSystem.GetFileSizeOnDisk(file.FullName) ?? file.Length;
         }
         catch (Exception ex)
         {
@@ -173,7 +161,7 @@ public sealed partial class WofCompactionEngine
     }
 
     private bool SupportsWof(string filePath)
-        => !_isWine && GetFilesystemType(filePath, _isWine) == FilesystemType.NTFS;
+        => OperatingSystem.IsWindows() && !_isWine && _fileSystem.GetFilesystemType(filePath) == FilesystemType.NTFS;
 
     private static bool TryGetCompression(string filePath, out bool compacted, out uint provider)
     {
@@ -237,9 +225,6 @@ public sealed partial class WofCompactionEngine
 
         return false;
     }
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    private static partial uint GetCompressedFileSizeW([MarshalAs(UnmanagedType.LPWStr)] string fileName, out uint fileSizeHigh);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

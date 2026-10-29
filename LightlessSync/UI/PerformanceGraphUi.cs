@@ -5,6 +5,7 @@ using Dalamud.Interface.Utility.Raii;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
+using LightlessSync.UI.Tooltips;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Globalization;
@@ -138,8 +139,7 @@ internal sealed class PerformanceGraphUi : WindowMediatorSubscriberBase
 
                     if (ImGui.IsItemHovered())
                     {
-                        using var tooltip = ImRaii.Tooltip();
-                        ImGui.TextUnformatted(counter);
+                        UiSharedService.DrawLightlessTooltipText(counter);
                     }
                 }
             }
@@ -455,25 +455,18 @@ internal sealed class PerformanceGraphUi : WindowMediatorSubscriberBase
             drawList.AddCircleFilled(comparePoint, 3f, compare.Color);
         }
 
-        ImGui.BeginTooltip();
-        ImGui.TextUnformatted(primary.Name);
-        ImGui.TextUnformatted($"{primarySample.Time:HH:mm:ss.fff}  {primarySample.Y:0.000} ms");
-
+        TooltipContent content = new(primary.Name);
+        content.Text($"{primarySample.Time:HH:mm:ss.fff}  {primarySample.Y:0.000} ms");
         if (primaryIndex > 0)
         {
             var prev = primary.Samples[primaryIndex - 1];
             var delta = primarySample.Y - prev.Y;
-            ImGui.TextUnformatted($"Δ {delta:+0.000;-0.000;0.000} ms");
+            content.Text($"Δ {delta:+0.000;-0.000;0.000} ms");
         }
-
         if (compareSample.HasValue)
-        {
-            ImGui.Separator();
-            ImGui.TextUnformatted(series[1].Name);
-            ImGui.TextUnformatted($"{compareSample.Value.Time:HH:mm:ss.fff}  {compareSample.Value.Y:0.000} ms");
-        }
-
-        ImGui.EndTooltip();
+            content.Section(series[1].Name)
+                .Text($"{compareSample.Value.Time:HH:mm:ss.fff}  {compareSample.Value.Y:0.000} ms");
+        TooltipRenderer.Draw(content);
     }
 
     private static Vector2 ToGraphPoint(Vector2 start, Vector2 size, GraphSample sample, float scaleMax)

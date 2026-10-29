@@ -16,14 +16,14 @@ public class EventAggregator : MediatorSubscriberBase, IHostedService
     {
         SingleReader = true,
         SingleWriter = false,
-        AllowSynchronousContinuations = true,
     });
     private readonly CancellationTokenSource _writeCts = new();
     private Task? _writerTask;
     private readonly string _configDirectory;
     private readonly ILogger<EventAggregator> _logger;
+    private Lazy<List<Event>> _eventList;
 
-    public Lazy<List<Event>> EventList { get; private set; }
+    public Lazy<List<Event>> EventList => Volatile.Read(ref _eventList);
     public bool NewEventsAvailable => !EventList.IsValueCreated;
     public string EventLogFolder => Path.Combine(_configDirectory, "eventlog");
     private DateTime _currentTime;
@@ -33,6 +33,7 @@ public class EventAggregator : MediatorSubscriberBase, IHostedService
         _configDirectory = configDirectory;
         _logger = logger;
         _currentTime = DateTime.Now - TimeSpan.FromDays(1);
+        _eventList = CreateEventLazy();
 
         Mediator.Subscribe<EventMessage>(this, (msg) =>
         {
@@ -44,17 +45,8 @@ public class EventAggregator : MediatorSubscriberBase, IHostedService
 
             _writeQueue.Writer.TryWrite(msg.Event);
 
-            RecreateLazy();
+            Volatile.Write(ref _eventList, CreateEventLazy());
         });
-
-        EventList = CreateEventLazy();
-    }
-
-    private void RecreateLazy()
-    {
-        if (!EventList.IsValueCreated) return;
-
-        EventList = CreateEventLazy();
     }
 
     private Lazy<List<Event>> CreateEventLazy()
@@ -116,11 +108,11 @@ public class EventAggregator : MediatorSubscriberBase, IHostedService
     {
         try
         {
-            foreach (var file in Directory.EnumerateFiles(EventLogFolder, "*.log")
-                         .OrderByDescending(File.GetLastWriteTimeUtc)
+            foreach (var file in new DirectoryInfo(EventLogFolder).EnumerateFiles("*.log")
+                         .OrderByDescending(file => file.LastWriteTimeUtc)
                          .Skip(RetainedLogCount))
             {
-                File.Delete(file);
+                file.Delete();
             }
         }
         catch (Exception ex)
@@ -132,7 +124,7 @@ public class EventAggregator : MediatorSubscriberBase, IHostedService
     public Task StartAsync(CancellationToken cancellationToken)
     {
         Logger.LogInformation("Starting EventAggregatorService");
-        _writerTask = WriteLoopAsync(_writeCts.Token);
+        _writerTask = Task.Run(() => WriteLoopAsync(_writeCts.Token));
         Logger.LogInformation("Started EventAggregatorService");
         return Task.CompletedTask;
     }

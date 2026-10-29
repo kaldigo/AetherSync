@@ -3,7 +3,6 @@ using System.Text.Json;
 using LightlessSync.LightlessConfiguration;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using ClientFramework = FFXIVClientStructs.FFXIV.Client.System.Framework.Framework;
 using Task = System.Threading.Tasks.Task;
 
 namespace LightlessSync.Services.Animation;
@@ -29,7 +28,6 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
     private readonly string _currentGameDataVersion;
     private readonly Lock _mutationLock = new();
     private readonly Lock _snapshotLock = new();
-    private readonly SemaphoreSlim _checkpointSemaphore = new(1, 1);
     private readonly Timer _checkpointTimer;
     private readonly ConcurrentDictionary<string, CachedPapMetadataCacheEntry> _papMetadata = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, CachedSkeletonCapabilityCacheEntry> _skeletonCapabilities = new(StringComparer.OrdinalIgnoreCase);
@@ -47,7 +45,7 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
         ILogger<AnimationRuntimeCacheManager> logger,
         LightlessConfigService configService,
         AnimationCacheMutationService mutationService)
-        : this(logger, configService.ConfigurationDirectory, mutationService, ResolveGameDataVersion())
+        : this(logger, configService.ConfigurationDirectory, mutationService, AnimationCacheUtility.ResolveGameDataVersion())
     {
     }
 
@@ -71,7 +69,7 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
         if (_papMetadata.TryGetValue(normalizedHash, out var cachedEntry))
         {
             TouchPapMetadataOnRead(normalizedHash, cachedEntry);
-            metadata = ToPapMetadata(cachedEntry);
+            metadata = cachedEntry.ToMetadata();
             return true;
         }
 
@@ -82,16 +80,16 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
     public void UpsertPapMetadata(string hash, CachedPapMetadataCacheEntry entry, bool persistMutation = true)
     {
         var normalizedHash = AnimationCacheUtility.NormalizeCacheKey(hash);
-        if (string.IsNullOrWhiteSpace(normalizedHash))
+        if (string.IsNullOrWhiteSpace(normalizedHash) || entry.Revision != CachedPapMetadataCacheEntry.CurrentRevision)
             return;
 
-        var clonedEntry = ClonePapMetadataEntry(entry);
+        var clonedEntry = entry.Copy();
         clonedEntry.LastSeenUtc = DateTime.UtcNow;
         lock (_mutationLock)
         {
             _papMetadata[normalizedHash] = clonedEntry;
             if (persistMutation)
-                _mutationService.AppendUpsertPapMetadata(normalizedHash, ClonePapMetadataEntry(clonedEntry));
+                _mutationService.AppendUpsertPapMetadata(normalizedHash, clonedEntry);
 
             MarkMutationPersisted();
         }
@@ -172,7 +170,7 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
         {
             _skeletonCapabilities[normalizedIdentity] = clonedEntry;
             if (persistMutation)
-                _mutationService.AppendUpsertSkeletonCapability(normalizedIdentity, CloneSkeletonCapabilityEntry(clonedEntry), _currentGameDataVersion);
+                _mutationService.AppendUpsertSkeletonCapability(normalizedIdentity, clonedEntry, _currentGameDataVersion);
 
             MarkMutationPersisted();
         }
@@ -196,25 +194,40 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
-        LoadSnapshotAndReplayMutations();
-        _checkpointTimer.Change(CheckpointIntervalMs, CheckpointIntervalMs);
+        lock (_snapshotLock)
+        {
+            if (_disposed)
+                return Task.CompletedTask;
+
+            LoadSnapshotAndReplayMutations();
+            _checkpointTimer.Change(CheckpointIntervalMs, CheckpointIntervalMs);
+        }
         return Task.CompletedTask;
     }
 
-    public async Task StopAsync(CancellationToken cancellationToken)
+    public Task StopAsync(CancellationToken cancellationToken)
     {
-        _checkpointTimer.Change(Timeout.Infinite, Timeout.Infinite);
-        await TryCheckpointAsync(cancellationToken, force: true).ConfigureAwait(false);
+        lock (_snapshotLock)
+        {
+            if (_disposed)
+                return Task.CompletedTask;
+
+            _checkpointTimer.Change(Timeout.Infinite, Timeout.Infinite);
+            TryCheckpoint(cancellationToken, force: true);
+        }
+        return Task.CompletedTask;
     }
 
     public void Dispose()
     {
-        if (_disposed)
-            return;
+        lock (_snapshotLock)
+        {
+            if (_disposed)
+                return;
 
-        _disposed = true;
-        _checkpointTimer.Dispose();
-        _checkpointSemaphore.Dispose();
+            _disposed = true;
+            _checkpointTimer.Dispose();
+        }
     }
 
     private void LoadSnapshotAndReplayMutations()
@@ -228,7 +241,7 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
             foreach (var (hash, entry) in loadedSnapshot.PapMetadata)
             {
                 var normalizedHash = AnimationCacheUtility.NormalizeCacheKey(hash);
-                if (string.IsNullOrWhiteSpace(normalizedHash))
+                if (string.IsNullOrWhiteSpace(normalizedHash) || entry is null || entry.Revision != CachedPapMetadataCacheEntry.CurrentRevision)
                     continue;
 
                 _papMetadata[normalizedHash] = NormalizePapMetadataEntry(entry);
@@ -237,7 +250,7 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
             foreach (var (identity, entry) in loadedSnapshot.SkeletonCapabilities)
             {
                 var normalizedIdentity = AnimationCacheUtility.NormalizeCacheKey(identity);
-                if (string.IsNullOrWhiteSpace(normalizedIdentity))
+                if (string.IsNullOrWhiteSpace(normalizedIdentity) || entry is null)
                     continue;
 
                 if (ignorePersistedVanillaSkeletons && AnimationSkeletonUtility.IsVanillaSkeletonIdentity(normalizedIdentity))
@@ -328,7 +341,10 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
         switch (mutation.Type)
         {
             case AnimationCacheMutationType.UpsertPapMetadata when mutation.PapMetadata != null:
-                _papMetadata[normalizedKey] = NormalizePapMetadataEntry(mutation.PapMetadata);
+                if (mutation.PapMetadata.Revision == CachedPapMetadataCacheEntry.CurrentRevision)
+                    _papMetadata[normalizedKey] = NormalizePapMetadataEntry(mutation.PapMetadata);
+                else
+                    _papMetadata.TryRemove(normalizedKey, out _);
                 break;
             case AnimationCacheMutationType.DeletePapMetadata:
                 _papMetadata.TryRemove(normalizedKey, out _);
@@ -344,7 +360,17 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
 
     private void CheckpointTimerCallback(object? state)
     {
-        _ = TryCheckpointAsync(CancellationToken.None, force: false);
+        if (!_snapshotLock.TryEnter())
+            return;
+
+        try
+        {
+            TryCheckpoint(CancellationToken.None, force: false);
+        }
+        finally
+        {
+            _snapshotLock.Exit();
+        }
     }
 
     private void MarkMutationPersisted()
@@ -372,33 +398,29 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
         }
     }
 
-    private async Task TryCheckpointAsync(CancellationToken cancellationToken, bool force)
+    private void TryCheckpoint(CancellationToken cancellationToken, bool force)
     {
-        if (!_checkpointDirty && !force)
-            return;
-
-        if (!force)
+        lock (_snapshotLock)
         {
-            var now = DateTime.UtcNow;
-            var mutationCount = Interlocked.Read(ref _mutationCountSinceCheckpoint);
-            var enoughMutations = mutationCount >= CheckpointMutationThreshold;
-            var staleCheckpoint = (now - _lastCheckpointUtc) >= CheckpointStaleness;
-            var canAttempt = (now - _lastCheckpointAttemptUtc) >= CheckpointAttemptInterval;
-            if (!canAttempt || (!enoughMutations && !staleCheckpoint))
-                return;
-        }
-
-        _lastCheckpointAttemptUtc = DateTime.UtcNow;
-        await _checkpointSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            if (!_checkpointDirty && !force)
+            if (_disposed || (!_checkpointDirty && !force))
                 return;
 
-            var (snapshot, snapshotMutationVersion) = CaptureCheckpoint();
-
-            lock (_snapshotLock)
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!force)
             {
+                var now = DateTime.UtcNow;
+                var mutationCount = Interlocked.Read(ref _mutationCountSinceCheckpoint);
+                var enoughMutations = mutationCount >= CheckpointMutationThreshold;
+                var staleCheckpoint = (now - _lastCheckpointUtc) >= CheckpointStaleness;
+                var canAttempt = (now - _lastCheckpointAttemptUtc) >= CheckpointAttemptInterval;
+                if (!canAttempt || (!enoughMutations && !staleCheckpoint))
+                    return;
+            }
+
+            _lastCheckpointAttemptUtc = DateTime.UtcNow;
+            try
+            {
+                var (snapshot, snapshotMutationVersion) = CaptureCheckpoint();
                 var directory = Path.GetDirectoryName(_snapshotPath);
                 if (!string.IsNullOrWhiteSpace(directory) && !Directory.Exists(directory))
                     Directory.CreateDirectory(directory);
@@ -422,17 +444,12 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
                     File.Copy(_snapshotPath, _snapshotBakPath, overwrite: true);
 
                 File.Move(tempPath, _snapshotPath, overwrite: true);
+                TryFinalizeCheckpoint(snapshotMutationVersion);
             }
-
-            TryFinalizeCheckpoint(snapshotMutationVersion);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to checkpoint animation runtime cache");
-        }
-        finally
-        {
-            _checkpointSemaphore.Release();
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to checkpoint animation runtime cache");
+            }
         }
     }
 
@@ -447,7 +464,7 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
                 GameDataVersion = _currentGameDataVersion,
                 PapMetadata = _papMetadata.ToDictionary(
                     static kvp => kvp.Key,
-                    static kvp => ClonePapMetadataEntry(kvp.Value),
+                    static kvp => kvp.Value.Copy(),
                     StringComparer.OrdinalIgnoreCase),
                 SkeletonCapabilities = _skeletonCapabilities.ToDictionary(
                     static kvp => kvp.Key,
@@ -579,58 +596,6 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
     private static FileStream OpenSnapshotReadStream(string path)
         => new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 64 * 1024, FileOptions.SequentialScan);
 
-    private static CachedPapMetadataCacheEntry ClonePapMetadataEntry(CachedPapMetadataCacheEntry entry)
-        => new()
-        {
-            Bindings =
-            [
-                .. entry.Bindings.Select(static binding => new CachedPapBindingMetadataCacheEntry
-                {
-                    RawSkeletonName = binding.RawSkeletonName,
-                    NormalizedSkeletonName = binding.NormalizedSkeletonName,
-                    TransformTrackCount = binding.TransformTrackCount,
-                    MaxTransformBoneIndex = binding.MaxTransformBoneIndex,
-                    TransformBoneIndices = [.. binding.TransformBoneIndices],
-                    HasNegativeTransformBoneIndices = binding.HasNegativeTransformBoneIndices,
-                    HasPartitionIndices = binding.HasPartitionIndices,
-                    HasAnnotationTracks = binding.HasAnnotationTracks,
-                    AnimationType = binding.AnimationType,
-                    IsCompressed = binding.IsCompressed,
-                })
-            ],
-            MaxTransformBoneIndex = entry.MaxTransformBoneIndex,
-            HasCompressedBindings = entry.HasCompressedBindings,
-            HasAnnotationTracks = entry.HasAnnotationTracks,
-            HasPartitionIndices = entry.HasPartitionIndices,
-            LastSeenUtc = entry.LastSeenUtc,
-        };
-
-    private static PapMetadata ToPapMetadata(CachedPapMetadataCacheEntry entry)
-    {
-        var bindings = new PapBindingMetadata[entry.Bindings.Count];
-        for (var i = 0; i < entry.Bindings.Count; i++)
-        {
-            var binding = entry.Bindings[i];
-            bindings[i] = new PapBindingMetadata(
-                binding.RawSkeletonName,
-                binding.NormalizedSkeletonName,
-                binding.TransformTrackCount,
-                binding.MaxTransformBoneIndex,
-                [.. binding.TransformBoneIndices],
-                binding.HasNegativeTransformBoneIndices,
-                binding.HasPartitionIndices,
-                binding.HasAnnotationTracks,
-                binding.AnimationType,
-                binding.IsCompressed);
-        }
-
-        return new PapMetadata(
-            bindings,
-            entry.MaxTransformBoneIndex,
-            entry.HasCompressedBindings,
-            entry.HasAnnotationTracks,
-            entry.HasPartitionIndices);
-    }
 
     private static CachedSkeletonCapabilityCacheEntry CloneSkeletonCapabilityEntry(CachedSkeletonCapabilityCacheEntry entry)
         => new()
@@ -676,12 +641,4 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
         return ShouldIgnorePersistedVanillaSkeletons(mutation.GameDataVersion);
     }
 
-    private static unsafe string ResolveGameDataVersion()
-    {
-        var framework = ClientFramework.Instance();
-        if (framework == null)
-            return string.Empty;
-
-        return AnimationCacheUtility.NormalizeGameDataVersion(framework->GameVersionString);
-    }
 }

@@ -79,7 +79,7 @@ public sealed class LightFinderPlayerService : DisposableMediatorSubscriberBase
     }
 
     public void Target(LightFinderPlayer player)
-        => _dalamudUtilService.TargetPlayerByAddress(player.Address);
+        => _ = _dalamudUtilService.TargetPlayerAsync(player.Actor);
 
     public async Task OpenProfileAsync(LightFinderPlayer player)
     {
@@ -122,8 +122,7 @@ public sealed class LightFinderPlayerService : DisposableMediatorSubscriberBase
 
     private IReadOnlyList<LightFinderPlayer> BuildSnapshot()
     {
-        string? localCid = _scannerService.TryGetLocalHashedCid(out string cid) ? cid : null;
-        List<KeyValuePair<string, LightFinderScannerService.BroadcastEntry>> broadcasts = _scannerService.GetActiveBroadcasts(localCid);
+        List<KeyValuePair<string, LightFinderBroadcastEntry>> broadcasts = _scannerService.GetActiveBroadcasts(excludeLocal: true);
         if (broadcasts.Count == 0)
         {
             return [];
@@ -133,7 +132,7 @@ public sealed class LightFinderPlayerService : DisposableMediatorSubscriberBase
         var players = new List<LightFinderPlayer>(broadcasts.Count);
         foreach ((string hashedCid, _) in broadcasts)
         {
-            if (!_actorObjectService.TryGetValidatedActorByHash(hashedCid, out ActorObjectService.ActorDescriptor actor))
+            if (!_actorObjectService.TryGetTrackedActorByHash(hashedCid, out ActorObjectService.ActorDescriptor actor))
             {
                 continue;
             }
@@ -141,9 +140,8 @@ public sealed class LightFinderPlayerService : DisposableMediatorSubscriberBase
             visiblePairs.TryGetValue(hashedCid, out Pair? pair);
             players.Add(new LightFinderPlayer(
                 hashedCid,
-                actor.Name,
                 _dalamudUtilService.GetWorldNameFromPlayerAddress(actor.Address),
-                actor.Address,
+                actor,
                 pair));
         }
 
@@ -192,10 +190,10 @@ public sealed class LightFinderPlayerService : DisposableMediatorSubscriberBase
 
 public readonly record struct LightFinderPlayer(
     string HashedCid,
-    string Name,
     string? World,
-    nint Address,
+    ActorObjectService.ActorDescriptor Actor,
     Pair? Pair)
 {
-    public string DisplayName { get; } = string.IsNullOrEmpty(World) ? Name : $"{Name} ({World})";
+    public string Name => Actor.Name;
+    public string DisplayName { get; } = string.IsNullOrEmpty(World) ? Actor.Name : $"{Actor.Name} ({World})";
 }

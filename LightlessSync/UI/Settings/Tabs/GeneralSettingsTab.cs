@@ -62,8 +62,6 @@ public sealed partial class GeneralSettingsTab
 
     // Lightfinder state
     private string _lightfinderIconInput = string.Empty;
-    private bool _showLightfinderRendererWarning = false;
-    private LightfinderLabelRenderer _pendingLightfinderRenderer = LightfinderLabelRenderer.ImGuiOverlay;
     private bool _lightfinderIconInputInitialized = false;
     private int _lightfinderIconPresetIndex = -1;
     private static readonly (string Label, SeIconChar Icon)[] LightfinderIconPresets =
@@ -775,17 +773,9 @@ public sealed partial class GeneralSettingsTab
                     var selected = option == labelRenderer;
                     if (ImGui.Selectable(optionLabel, selected))
                     {
-                        if (option == LightfinderLabelRenderer.SignatureHook)
-                        {
-                            _pendingLightfinderRenderer = option;
-                            _showLightfinderRendererWarning = true;
-                        }
-                        else
-                        {
-                            _ctx.ConfigService.Current.LightfinderLabelRenderer = option;
-                            _ctx.ConfigService.Save();
-                            _ctx.NameplateService.RequestRedraw();
-                        }
+                        _ctx.ConfigService.Current.LightfinderLabelRenderer = option;
+                        _ctx.ConfigService.Save();
+                        _ctx.NameplateService.RequestRedraw();
                     }
 
                     if (selected)
@@ -799,37 +789,9 @@ public sealed partial class GeneralSettingsTab
         DrawSettingsCardInfoCallout(
             layout.ContentStartX,
             layout.ContentWidth,
-            "Choose how Lightfinder labels render: the default ImGui overlay or native nameplate nodes via signature hook.");
+            "Choose how Lightfinder labels render: native nameplates (default) or an ImGui overlay.");
 
         EndSettingsCard(title, accent, layout);
-
-        if (_showLightfinderRendererWarning)
-        {
-            ImGui.SetNextWindowSize(new Vector2(450f, 0f), ImGuiCond.Appearing);
-            ImGui.OpenPopup("Nameplate Warning");
-        }
-
-        if (ImGui.BeginPopupModal("Nameplate Warning", ref _showLightfinderRendererWarning, ImGuiWindowFlags.AlwaysAutoResize))
-        {
-            ImGui.TextColored(UIColors.Get("DimRed"), "USE AT YOUR RISK!");
-            ImGui.Spacing();
-            ImGui.TextWrapped("Writing on to the native Nameplates is known to be unstable and MAY cause crashes. DO NOT REPORT THOSE CRASHES TO DALAMUD. We will also not be supporting Nameplate crashes. You have been warned.");
-            ImGui.Spacing();
-            ImGui.TextWrapped("By accepting this warning, you understand that you are using this feature at risk of crashing.");
-            ImGui.Spacing();
-
-            var buttonWidth = ImGui.GetContentRegionAvail().X;
-            if (ImGui.Button("I Understand", new Vector2(buttonWidth, 0)))
-            {
-                _ctx.ConfigService.Current.LightfinderLabelRenderer = _pendingLightfinderRenderer;
-                _ctx.ConfigService.Save();
-                _ctx.NameplateService.RequestRedraw();
-                _showLightfinderRendererWarning = false;
-                ImGui.CloseCurrentPopup();
-            }
-
-            ImGui.EndPopup();
-        }
     }
 
     private void DrawLightfinderAlignment(bool autoAlign, ref int offsetX, ref int offsetY, ref float labelScale)
@@ -936,7 +898,7 @@ public sealed partial class GeneralSettingsTab
             }
 
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Right click to reset to default.");
+                UiSharedService.DrawLightlessTooltipText("Right click to reset to default.");
 
             ImGui.SetCursorPosX(contentStartX);
             if (UiSharedService.SliderInt("Label Offset Y", ref offsetY, -200, 200))
@@ -954,7 +916,7 @@ public sealed partial class GeneralSettingsTab
             }
 
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Right click to reset to default.");
+                UiSharedService.DrawLightlessTooltipText("Right click to reset to default.");
         }
 
         DrawSettingsCardInfoCallout(contentStartX, contentWidth, offsetHelpText);
@@ -975,7 +937,7 @@ public sealed partial class GeneralSettingsTab
         }
 
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Right click to reset to default.");
+            UiSharedService.DrawLightlessTooltipText("Right click to reset to default.");
 
         DrawSettingsCardInfoCallout(contentStartX, contentWidth, sizeHelpText);
     }
@@ -1655,6 +1617,14 @@ public sealed partial class GeneralSettingsTab
 
             DrawQuickProfilePlacementCard(ref quickProfileOnRight);
 
+            bool singleProfileWindow = _ctx.ConfigService.Current.SingleProfileWindow;
+            if (UiSharedService.ToggleSwitch("Keep only one profile open", ref singleProfileWindow))
+            {
+                _ctx.ConfigService.Current.SingleProfileWindow = singleProfileWindow;
+                _ctx.ConfigService.Save();
+            }
+            _ctx.UiShared.DrawHelpText("Applies to quick and full profiles for pairs, Lightfinder and syncshells. Hovering a pair does not close an open profile.");
+
             if (UiSharedService.ToggleSwitch("Show profiles marked as NSFW", ref showNsfwProfiles))
             {
                 _ctx.Mediator.Publish(new ClearProfileUserDataMessage());
@@ -1842,7 +1812,7 @@ public sealed partial class GeneralSettingsTab
         }
 
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip($"Right click to reset to default ({_defaultConfig.MainWindowHeaderGradientOpacity:F2}).");
+            UiSharedService.DrawLightlessTooltipText($"Right click to reset to default ({_defaultConfig.MainWindowHeaderGradientOpacity:F2}).");
 
         EndSettingsCard(title, accent, layout);
     }
@@ -1989,7 +1959,7 @@ public sealed partial class GeneralSettingsTab
         }
 
         if (showTooltip && !string.IsNullOrEmpty(tooltip))
-            ImGui.SetTooltip(tooltip);
+            UiSharedService.DrawLightlessTooltipText(tooltip);
 
         var defaultColor = MainStyle.NormalizeColorVector(option.DefaultValue());
         var current = existing?.Color is { } packed ? SettingsHelper.PackedThemeColorToVector4(packed) : defaultColor;
@@ -2025,7 +1995,7 @@ public sealed partial class GeneralSettingsTab
         ImGui.AlignTextToFramePadding();
         ImGui.TextUnformatted(option.Label);
         if (!string.IsNullOrEmpty(option.Description) && ImGui.IsItemHovered())
-            ImGui.SetTooltip(option.Description);
+            UiSharedService.DrawLightlessTooltipText(option.Description);
 
         var overrides = _ctx.ThemeConfigService.Current.StyleOverrides;
         overrides.TryGetValue(option.Key, out var existing);
@@ -2085,7 +2055,7 @@ public sealed partial class GeneralSettingsTab
         ImGui.AlignTextToFramePadding();
         ImGui.TextUnformatted(option.Label);
         if (!string.IsNullOrEmpty(option.Description) && ImGui.IsItemHovered())
-            ImGui.SetTooltip(option.Description);
+            UiSharedService.DrawLightlessTooltipText(option.Description);
 
         var overrides = _ctx.ThemeConfigService.Current.StyleOverrides;
         overrides.TryGetValue(option.Key, out var existing);
@@ -2137,13 +2107,17 @@ public sealed partial class GeneralSettingsTab
     {
         var overrides = _ctx.ThemeConfigService.Current.StyleOverrides;
 
-        if (!overrides.TryGetValue(key, out var entry))
-            entry = new UiStyleOverride();
-
+        overrides.TryGetValue(key, out var current);
+        var entry = new UiStyleOverride
+        {
+            Color = current?.Color,
+            Float = current?.Float,
+            Vector2 = current?.Vector2,
+        };
         updater(entry);
 
         if (entry.IsEmpty)
-            overrides.Remove(key);
+            overrides.TryRemove(key, out _);
         else
             overrides[key] = entry;
 
@@ -2277,8 +2251,18 @@ public sealed partial class GeneralSettingsTab
         using (ImRaii.Disabled(!nameColorsEnabled))
         {
             ImGui.SetCursorPosX(layout.ContentStartX);
-            if (InputDtrColors("Name color", ref nameColors))
+            var textOverride = _ctx.ConfigService.Current.OverrideNameplateTextColor;
+            var outlineOverride = _ctx.ConfigService.Current.OverrideNameplateOutlineColor;
+            var foreground = nameColors.Foreground;
+            var outline = nameColors.Glow;
+            var changed = DrawNameplateColorOverride("Custom text color", ref textOverride, ref foreground);
+            ImGui.SetCursorPosX(layout.ContentStartX);
+            changed |= DrawNameplateColorOverride("Custom outline color", ref outlineOverride, ref outline);
+            if (changed)
             {
+                nameColors = new(foreground, outline);
+                _ctx.ConfigService.Current.OverrideNameplateTextColor = textOverride;
+                _ctx.ConfigService.Current.OverrideNameplateOutlineColor = outlineOverride;
                 _ctx.ConfigService.Current.NameplateColors = nameColors;
                 _ctx.ConfigService.Save();
                 _ctx.NameplateService.RequestRedraw();
@@ -2419,16 +2403,32 @@ public sealed partial class GeneralSettingsTab
         const ImGuiColorEditFlags colorFlags = ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.NoLabel;
         var changed = ImGui.ColorEdit3("###foreground", ref foregroundColor, colorFlags);
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Foreground Color - Set to pure black (#000000) to use the default color");
+            UiSharedService.DrawLightlessTooltipText("Foreground Color - Set to pure black (#000000) to use the default color");
 
         ImGui.SameLine(0.0f, innerSpacing);
         changed |= ImGui.ColorEdit3("###glow", ref glowColor, colorFlags);
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Glow Color - Set to pure black (#000000) to use the default color");
+            UiSharedService.DrawLightlessTooltipText("Glow Color - Set to pure black (#000000) to use the default color");
 
         if (changed)
             colors = new(Vector3ToPackedColor(foregroundColor), Vector3ToPackedColor(glowColor));
 
+        return changed;
+    }
+
+    private static bool DrawNameplateColorOverride(string label, ref bool enabled, ref uint packedColor)
+    {
+        using var id = ImRaii.PushId(label);
+        var changed = ImGui.Checkbox(label, ref enabled);
+        UiSharedService.AttachToolTip("Off: keep the game's color. On: use the selected color.");
+        ImGui.SameLine();
+        using var disabled = ImRaii.Disabled(!enabled);
+        var color = PackedColorToVector3(packedColor);
+        if (ImGui.ColorEdit3("##color", ref color, ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.NoLabel))
+        {
+            packedColor = Vector3ToPackedColor(color);
+            changed = true;
+        }
         return changed;
     }
 
@@ -2640,18 +2640,6 @@ public sealed partial class GeneralSettingsTab
         }
 
         return pressed && !disabled;
-    }
-
-    private static bool InputDtrColors(string label, ref DtrEntry.Colors colors)
-    {
-        using var id = ImRaii.PushId(label);
-        var innerSpacing = ImGui.GetStyle().ItemInnerSpacing.X;
-        var ret = DrawDtrColorEditors(ref colors);
-
-        ImGui.SameLine(0.0f, innerSpacing);
-        ImGui.TextUnformatted(label);
-
-        return ret;
     }
 
     private static DtrEntry.Colors SwapColorChannels(DtrEntry.Colors colors)

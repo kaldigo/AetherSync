@@ -4,12 +4,12 @@ using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Configurations;
-using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Optimization;
 using LightlessSync.UI.Services;
 using LightlessSync.UI.Style;
+using LightlessSync.UI.Tooltips;
 using LightlessSync.UtilsEnum.Enum;
 using LightlessSync.WebAPI.Files;
 using System.Globalization;
@@ -18,7 +18,7 @@ using System.Runtime.InteropServices;
 
 namespace LightlessSync.UI.Components;
 
-public sealed class OptimizationSummaryCard : IDisposable
+public sealed class OptimizationSummaryCard
 {
     private readonly UiSharedService _uiSharedService;
     private readonly PlayerPerformanceConfigService _playerPerformanceConfig;
@@ -32,8 +32,7 @@ public sealed class OptimizationSummaryCard : IDisposable
     private bool _optimizationPopupOpen;
     private bool _optimizationPopupRequest;
     private OptimizationPanelSection _optimizationPopupSection = OptimizationPanelSection.Texture;
-    private PerformanceTotals? _cachedTotals;
-    private PairCollectionView? _cachedTotalsSnapshot;
+    private readonly PairUiService _pairUiService;
     private SeluneGradientSettings? _footerSeluneSettings;
 
     public OptimizationSummaryCard(
@@ -46,6 +45,7 @@ public sealed class OptimizationSummaryCard : IDisposable
         ModelProcessingQueue modelProcessingQueue)
     {
         _uiSharedService = uiSharedService;
+        _pairUiService = pairUiService;
         _playerPerformanceConfig = playerPerformanceConfig;
         _fileTransferManager = fileTransferManager;
         _lightlessMediator = lightlessMediator;
@@ -54,14 +54,10 @@ public sealed class OptimizationSummaryCard : IDisposable
         _optimizationSettingsPanel = new OptimizationSettingsPanel(uiSharedService, playerPerformanceConfig, pairUiService);
     }
 
-    public bool Draw(PairCollectionView snapshot)
-        => Draw(snapshot, default);
 
-    public void Dispose() => _optimizationSettingsPanel.Dispose();
-
-    public bool Draw(PairCollectionView snapshot, DownloadSummary downloadSummary)
+    public bool Draw(DownloadSummary downloadSummary = default)
     {
-        var totals = GetPerformanceTotals(snapshot);
+        var totals = _pairUiService.GetPerformanceTotals();
         var scale = ImGuiHelpers.GlobalScale;
         var accent = UIColors.Get("LightlessPurple");
         var accentBg = new Vector4(accent.X, accent.Y, accent.Z, 0.04f);
@@ -94,8 +90,8 @@ public sealed class OptimizationSummaryCard : IDisposable
         var vramValue = totals.HasVramData
             ? UiSharedService.ByteToString(totals.DisplayVramBytes, addSuffix: true)
             : "n/a";
-        var triangleValue = totals.HasTriangleData
-            ? UiPerformanceText.FormatTriangleCount(totals.DisplayTriangleCount)
+        var triangleValue = totals.Triangles.Metrics is { } triangles
+            ? UiPerformanceText.FormatTriangleCount(triangles.Active)
             : "n/a";
         var textureQueueMetrics = _textureProcessingQueue.GetMetrics();
         var modelQueueMetrics = _modelProcessingQueue.GetMetrics();
@@ -176,9 +172,9 @@ public sealed class OptimizationSummaryCard : IDisposable
                                     ImGui.Dummy(new Vector2(0f, coreVerticalPad));
                                 }
                                 if (DrawOptimizationStatLine(FontAwesomeIcon.Memory, UIColors.Get("LightlessBlue"), "VRAM", vramValue, scale)
-                                    && BuildVramTooltipData(totals, UIColors.Get("LightlessBlue")) is { } vramTooltip)
+                                    && BuildVramTooltipData(totals) is { } vramTooltip)
                                 {
-                                    DrawOptimizationStatTooltip(vramTooltip);
+                                    TooltipRenderer.Draw(vramTooltip);
                                 }
 
                                 if (lineSpacing > 0f)
@@ -187,9 +183,9 @@ public sealed class OptimizationSummaryCard : IDisposable
                                 }
 
                                 if (DrawOptimizationStatLine(FontAwesomeIcon.ProjectDiagram, UIColors.Get("LightlessPurple"), "Triangles", triangleValue, scale)
-                                    && BuildTriangleTooltipData(totals, UIColors.Get("LightlessPurple")) is { } triangleTooltip)
+                                    && BuildTriangleTooltipData(totals) is { } triangleTooltip)
                                 {
-                                    DrawOptimizationStatTooltip(triangleTooltip);
+                                    TooltipRenderer.Draw(triangleTooltip);
                                 }
 
                                 if (coreVerticalPad > 0f)
@@ -217,7 +213,7 @@ public sealed class OptimizationSummaryCard : IDisposable
                                 }
                                 if (DrawOptimizationQueueLine(textureQueueIcon, UIColors.Get("LightlessBlue"), textureQueueValue, queueTextWidth, queueTextSpacing, queueHorizontalPad))
                                 {
-                                    DrawOptimizationStatTooltip(BuildQueueTooltipData("Texture Queue", UIColors.Get("LightlessBlue"), textureQueueMetrics));
+                                    TooltipRenderer.Draw(BuildQueueTooltipData("Texture Queue", textureQueueMetrics));
                                 }
 
                                 if (lineSpacing > 0f)
@@ -227,7 +223,7 @@ public sealed class OptimizationSummaryCard : IDisposable
 
                                 if (DrawOptimizationQueueLine(modelQueueIcon, UIColors.Get("LightlessPurple"), modelQueueValue, queueTextWidth, queueTextSpacing, queueHorizontalPad, secondLineRowDownShift))
                                 {
-                                    DrawOptimizationStatTooltip(BuildQueueTooltipData("Model Queue", UIColors.Get("LightlessPurple"), modelQueueMetrics));
+                                    TooltipRenderer.Draw(BuildQueueTooltipData("Model Queue", modelQueueMetrics));
                                 }
 
                                 if (queueVerticalPad > 0f)
@@ -252,7 +248,7 @@ public sealed class OptimizationSummaryCard : IDisposable
                                 }
                                 if (DrawOptimizationTransferLine(FontAwesomeIcon.ArrowUp, UIColors.Get("LightlessGreen"), uploadValue, transferTextWidth, transferTextSpacing))
                                 {
-                                    DrawTransferTooltip(BuildUploadTooltip(uploadSummary));
+                                    UiSharedService.DrawLightlessTooltipText(BuildUploadTooltip(uploadSummary));
                                 }
 
                                 if (lineSpacing > 0f)
@@ -262,7 +258,7 @@ public sealed class OptimizationSummaryCard : IDisposable
 
                                 if (DrawOptimizationTransferLine(FontAwesomeIcon.ArrowDown, UIColors.Get("LightlessYellow"), downloadValue, transferTextWidth, transferTextSpacing, secondLineRowDownShift))
                                 {
-                                    DrawTransferTooltip(BuildDownloadTooltip(downloadSummary));
+                                    UiSharedService.DrawLightlessTooltipText(BuildDownloadTooltip(downloadSummary));
                                 }
 
                                 if (transferVerticalPad > 0f)
@@ -333,103 +329,6 @@ public sealed class OptimizationSummaryCard : IDisposable
         return true;
     }
 
-    private PerformanceTotals GetPerformanceTotals(PairCollectionView snapshot)
-    {
-        if (_cachedTotals.HasValue && ReferenceEquals(_cachedTotalsSnapshot, snapshot))
-        {
-            return _cachedTotals.Value;
-        }
-
-        _cachedTotalsSnapshot = snapshot;
-        long displayVramBytes = 0;
-        long originalVramBytes = 0;
-        long effectiveVramBytes = 0;
-        bool hasVramData = false;
-        bool hasOriginalVram = false;
-        bool hasEffectiveVram = false;
-
-        long displayTriangles = 0;
-        long originalTriangles = 0;
-        long effectiveTriangles = 0;
-        bool hasTriangleData = false;
-        bool hasOriginalTriangles = false;
-        bool hasEffectiveTriangles = false;
-
-        foreach (var pair in snapshot.PairsByUid.Values)
-        {
-            if (!pair.IsVisible)
-            {
-                continue;
-            }
-
-            var originalVram = pair.LastAppliedApproximateVRAMBytes;
-            var effectiveVram = pair.LastAppliedApproximateEffectiveVRAMBytes;
-
-            if (originalVram >= 0)
-            {
-                originalVramBytes += originalVram;
-                hasOriginalVram = true;
-            }
-
-            if (effectiveVram >= 0)
-            {
-                effectiveVramBytes += effectiveVram;
-                hasEffectiveVram = true;
-            }
-
-            if (effectiveVram >= 0)
-            {
-                displayVramBytes += effectiveVram;
-                hasVramData = true;
-            }
-            else if (originalVram >= 0)
-            {
-                displayVramBytes += originalVram;
-                hasVramData = true;
-            }
-
-            var originalTris = pair.LastAppliedDataTris;
-            var effectiveTris = pair.LastAppliedApproximateEffectiveTris;
-
-            if (originalTris >= 0)
-            {
-                originalTriangles += originalTris;
-                hasOriginalTriangles = true;
-            }
-
-            if (effectiveTris >= 0)
-            {
-                effectiveTriangles += effectiveTris;
-                hasEffectiveTriangles = true;
-            }
-
-            if (effectiveTris >= 0)
-            {
-                displayTriangles += effectiveTris;
-                hasTriangleData = true;
-            }
-            else if (originalTris >= 0)
-            {
-                displayTriangles += originalTris;
-                hasTriangleData = true;
-            }
-        }
-
-        _cachedTotals = new PerformanceTotals(
-            displayVramBytes,
-            originalVramBytes,
-            effectiveVramBytes,
-            displayTriangles,
-            originalTriangles,
-            effectiveTriangles,
-            hasVramData,
-            hasOriginalVram,
-            hasEffectiveVram,
-            hasTriangleData,
-            hasOriginalTriangles,
-            hasEffectiveTriangles);
-        return _cachedTotals.Value;
-    }
 
     private bool DrawOptimizationStatLine(FontAwesomeIcon icon, Vector4 iconColor, string label, string value, float scale)
     {
@@ -460,92 +359,43 @@ public sealed class OptimizationSummaryCard : IDisposable
         return hovered;
     }
 
-    private static OptimizationStatTooltip? BuildVramTooltipData(PerformanceTotals totals, Vector4 titleColor)
+    private static TooltipContent? BuildVramTooltipData(PairPerformanceTotals totals)
     {
         if (!totals.HasOriginalVram && !totals.HasEffectiveVram)
-        {
             return null;
-        }
 
-        var lines = new List<OptimizationTooltipLine>();
-
+        TooltipContent content = new("Total VRAM usage", FontAwesomeIcon.Memory);
+        content.Text("Approximate texture memory across visible users.", TooltipTone.Muted);
         if (totals.HasOriginalVram)
-        {
-            lines.Add(new OptimizationTooltipLine(
-                "Original",
-                UiSharedService.ByteToString(totals.OriginalVramBytes, addSuffix: true),
-                UIColors.Get("LightlessYellow")));
-        }
-
+            content.Row("Original", UiSharedService.ByteToString(totals.OriginalVramBytes), tone: TooltipTone.Warning);
         if (totals.HasEffectiveVram)
-        {
-            lines.Add(new OptimizationTooltipLine(
-                "Effective",
-                UiSharedService.ByteToString(totals.EffectiveVramBytes, addSuffix: true),
-                UIColors.Get("LightlessGreen")));
-        }
-
+            content.Row("Effective", UiSharedService.ByteToString(totals.EffectiveVramBytes), tone: TooltipTone.Positive);
         if (totals.HasOriginalVram && totals.HasEffectiveVram)
         {
-            var savedBytes = Math.Max(0L, totals.OriginalVramBytes - totals.EffectiveVramBytes);
+            long savedBytes = Math.Max(0L, totals.OriginalVramBytes - totals.EffectiveVramBytes);
             if (savedBytes > 0)
-            {
-                lines.Add(new OptimizationTooltipLine(
-                    "Saved",
-                    UiSharedService.ByteToString(savedBytes, addSuffix: true),
-                    titleColor));
-            }
+                content.Row("Saved", UiSharedService.ByteToString(savedBytes), tone: TooltipTone.Accent);
         }
-
-        return new OptimizationStatTooltip(
-            "Total VRAM usage",
-            "Approximate texture memory across visible users.",
-            titleColor,
-            lines);
+        return content;
     }
 
-    private static OptimizationStatTooltip? BuildTriangleTooltipData(PerformanceTotals totals, Vector4 titleColor)
+    private static TooltipContent? BuildTriangleTooltipData(PairPerformanceTotals totals)
     {
-        if (!totals.HasOriginalTriangles && !totals.HasEffectiveTriangles)
-        {
+        PairTriangleTotals triangles = totals.Triangles;
+        if (triangles.Metrics is null && triangles.PendingPairs == 0)
             return null;
-        }
 
-        var lines = new List<OptimizationTooltipLine>();
-
-        if (totals.HasOriginalTriangles)
+        TooltipContent content = new("Total active triangles", FontAwesomeIcon.ProjectDiagram);
+        content.Text("Active triangle count across visible users.", TooltipTone.Muted);
+        if (triangles.Metrics is { } counts)
         {
-            lines.Add(new OptimizationTooltipLine(
-                "Original",
-                $"{UiPerformanceText.FormatTriangleCount(totals.OriginalTriangleCount)} tris",
-                UIColors.Get("LightlessYellow")));
+            content.Row("Active", UiPerformanceText.FormatTriangleCount(counts.Active, includeSuffix: true), tone: TooltipTone.Positive);
+            content.Row("Decimation saved", counts.Saved is { } saved
+                ? UiPerformanceText.FormatTriangleCount(saved, includeSuffix: true) : "n/a", tone: TooltipTone.Accent);
         }
-
-        if (totals.HasEffectiveTriangles)
-        {
-            lines.Add(new OptimizationTooltipLine(
-                "Effective",
-                $"{UiPerformanceText.FormatTriangleCount(totals.EffectiveTriangleCount)} tris",
-                UIColors.Get("LightlessGreen")));
-        }
-
-        if (totals.HasOriginalTriangles && totals.HasEffectiveTriangles)
-        {
-            var savedTris = Math.Max(0L, totals.OriginalTriangleCount - totals.EffectiveTriangleCount);
-            if (savedTris > 0)
-            {
-                lines.Add(new OptimizationTooltipLine(
-                    "Saved",
-                    $"{UiPerformanceText.FormatTriangleCount(savedTris)} tris",
-                    titleColor));
-            }
-        }
-
-        return new OptimizationStatTooltip(
-            "Total triangles",
-            "Approximate triangle count across visible users.",
-            titleColor,
-            lines);
+        if (triangles.PendingPairs > 0)
+            content.Row("Pending pairs", triangles.PendingPairs.ToString(CultureInfo.InvariantCulture), tone: TooltipTone.Accent);
+        return content;
     }
 
     private static bool IsQueueBusy(AssetProcessingQueueMetrics metrics)
@@ -561,21 +411,12 @@ public sealed class OptimizationSummaryCard : IDisposable
         return FormattableString.Invariant($"{metrics.ActiveCount:N0}/{metrics.PendingCount:N0}");
     }
 
-    private static OptimizationStatTooltip BuildQueueTooltipData(string title, Vector4 titleColor, AssetProcessingQueueMetrics metrics)
-    {
-        var lines = new List<OptimizationTooltipLine>
-        {
-            new OptimizationTooltipLine("Pending", metrics.PendingCount.ToString(CultureInfo.InvariantCulture), UIColors.Get("LightlessYellow")),
-            new OptimizationTooltipLine("Running", metrics.ActiveCount.ToString(CultureInfo.InvariantCulture), UIColors.Get("LightlessGreen")),
-            new OptimizationTooltipLine("Workers", metrics.WorkerCount.ToString(CultureInfo.InvariantCulture), UIColors.Get("LightlessBlue")),
-        };
-
-        return new OptimizationStatTooltip(
-            title,
-            "Current optimization queue state.",
-            titleColor,
-            lines);
-    }
+    private static TooltipContent BuildQueueTooltipData(string title, AssetProcessingQueueMetrics metrics)
+        => new TooltipContent(title, FontAwesomeIcon.Tasks)
+            .Text("Current optimization queue state.", TooltipTone.Muted)
+            .Row("Pending", metrics.PendingCount.ToString(CultureInfo.InvariantCulture), tone: TooltipTone.Warning)
+            .Row("Running", metrics.ActiveCount.ToString(CultureInfo.InvariantCulture), tone: TooltipTone.Positive)
+            .Row("Workers", metrics.WorkerCount.ToString(CultureInfo.InvariantCulture), tone: TooltipTone.Accent);
 
     private enum OptimizationStatus
     {
@@ -585,19 +426,9 @@ public sealed class OptimizationSummaryCard : IDisposable
     }
 
     private static OptimizationStatus GetTextureOptimizationStatus(PlayerPerformanceConfig config)
-    {
-        bool trimEnabled = config.EnableNonIndexTextureMipTrim;
-        bool downscaleEnabled = config.EnableIndexTextureDownscale;
-
-        if (!trimEnabled && !downscaleEnabled)
-        {
-            return OptimizationStatus.Off;
-        }
-
-        return trimEnabled && downscaleEnabled
+        => PairOptimizationService.IsTextureOptimizationEnabled(config)
             ? OptimizationStatus.On
-            : OptimizationStatus.Partial;
-    }
+            : OptimizationStatus.Off;
 
     private static OptimizationStatus GetModelOptimizationStatus(PlayerPerformanceConfig config)
     {
@@ -627,22 +458,19 @@ public sealed class OptimizationSummaryCard : IDisposable
         };
     }
 
-    private static OptimizationTooltipLine[] BuildTextureOptimizationStatusLines(PlayerPerformanceConfig config)
+    private static void AddTextureOptimizationStatusRows(TooltipContent content, PlayerPerformanceConfig config)
     {
-        return
-        [
-            new OptimizationTooltipLine("Trim mip levels", FormatOnOff(config.EnableNonIndexTextureMipTrim), GetOnOffColor(config.EnableNonIndexTextureMipTrim)),
-            new OptimizationTooltipLine("Downscale index textures", FormatOnOff(config.EnableIndexTextureDownscale), GetOnOffColor(config.EnableIndexTextureDownscale)),
-            new OptimizationTooltipLine("Max dimension", config.TextureDownscaleMaxDimension.ToString(CultureInfo.InvariantCulture)),
-            new OptimizationTooltipLine("Only downscale uncompressed", FormatOnOff(config.OnlyDownscaleUncompressedTextures), GetOnOffColor(config.OnlyDownscaleUncompressedTextures)),
-            new OptimizationTooltipLine("Compress uncompressed textures", FormatOnOff(config.EnableUncompressedTextureCompression), GetOnOffColor(config.EnableUncompressedTextureCompression)),
-            new OptimizationTooltipLine("Skip auto-compress mipmaps", FormatOnOff(config.SkipUncompressedTextureCompressionMipMaps), GetOnOffColor(config.SkipUncompressedTextureCompressionMipMaps)),
-            new OptimizationTooltipLine("Keep original textures", FormatOnOff(config.KeepOriginalTextureFiles), GetOnOffColor(config.KeepOriginalTextureFiles)),
-            new OptimizationTooltipLine("Skip preferred pairs", FormatOnOff(config.SkipTextureDownscaleForPreferredPairs), GetOnOffColor(config.SkipTextureDownscaleForPreferredPairs)),
-        ];
+        content
+            .Row("Downscale oversized textures", FormatOnOff(config.EnableTextureDownscale), tone: OnOffTone(config.EnableTextureDownscale))
+            .Row("Compress uncompressed textures", FormatOnOff(config.EnableUncompressedTextureCompression), tone: OnOffTone(config.EnableUncompressedTextureCompression))
+            .Row("Max dimension", config.TextureDownscaleMaxDimension.ToString(CultureInfo.InvariantCulture))
+            .Row("Only downscale uncompressed", FormatOnOff(config.OnlyDownscaleUncompressedTextures), tone: OnOffTone(config.OnlyDownscaleUncompressedTextures))
+            .Row("Skip auto-compress mipmaps", FormatOnOff(config.SkipUncompressedTextureCompressionMipMaps), tone: OnOffTone(config.SkipUncompressedTextureCompressionMipMaps))
+            .Row("Keep original textures", FormatOnOff(config.KeepOriginalTextureFiles), tone: OnOffTone(config.KeepOriginalTextureFiles))
+            .Row("Skip preferred pairs", FormatOnOff(config.SkipTextureDownscaleForPreferredPairs), tone: OnOffTone(config.SkipTextureDownscaleForPreferredPairs));
     }
 
-    private static OptimizationTooltipLine[] BuildModelOptimizationStatusLines(PlayerPerformanceConfig config)
+    private static void AddModelOptimizationStatusRows(TooltipContent content, PlayerPerformanceConfig config)
     {
         var targets = new List<string>();
         if (config.ModelDecimationAllowBody)
@@ -671,20 +499,18 @@ public sealed class OptimizationSummaryCard : IDisposable
         }
 
         var targetLabel = targets.Count > 0 ? string.Join(", ", targets) : "None";
-        var targetColor = targets.Count > 0 ? UIColors.Get("LightlessGreen") : UIColors.Get("DimRed");
+        var targetTone = targets.Count > 0 ? TooltipTone.Positive : TooltipTone.Negative;
         var threshold = config.ModelDecimationTriangleThreshold.ToString("N0", CultureInfo.InvariantCulture);
         var targetRatio = FormatPercent(config.ModelDecimationTargetRatio);
 
-        return
-        [
-            new OptimizationTooltipLine("Decimation enabled", FormatOnOff(config.EnableModelDecimation), GetOnOffColor(config.EnableModelDecimation)),
-            new OptimizationTooltipLine("Triangle threshold", threshold),
-            new OptimizationTooltipLine("Target ratio", targetRatio),
-            new OptimizationTooltipLine("Avoid body intersection", FormatOnOff(config.ModelDecimationAvoidBodyIntersection), GetOnOffColor(config.ModelDecimationAvoidBodyIntersection)),
-            new OptimizationTooltipLine("Keep original models", FormatOnOff(config.KeepOriginalModelFiles), GetOnOffColor(config.KeepOriginalModelFiles)),
-            new OptimizationTooltipLine("Skip preferred pairs", FormatOnOff(config.SkipModelDecimationForPreferredPairs), GetOnOffColor(config.SkipModelDecimationForPreferredPairs)),
-            new OptimizationTooltipLine("Targets", targetLabel, targetColor),
-        ];
+        content
+            .Row("Decimation enabled", FormatOnOff(config.EnableModelDecimation), tone: OnOffTone(config.EnableModelDecimation))
+            .Row("Triangle threshold", threshold)
+            .Row("Target ratio", targetRatio)
+            .Row("Avoid body intersection", FormatOnOff(config.ModelDecimationAvoidBodyIntersection), tone: OnOffTone(config.ModelDecimationAvoidBodyIntersection))
+            .Row("Keep original models", FormatOnOff(config.KeepOriginalModelFiles), tone: OnOffTone(config.KeepOriginalModelFiles))
+            .Row("Skip preferred pairs", FormatOnOff(config.SkipModelDecimationForPreferredPairs), tone: OnOffTone(config.SkipModelDecimationForPreferredPairs))
+            .Row("Targets", targetLabel, tone: targetTone);
     }
 
     private static string FormatOnOff(bool value)
@@ -693,8 +519,8 @@ public sealed class OptimizationSummaryCard : IDisposable
     private static string FormatPercent(double value)
         => FormattableString.Invariant($"{value * 100d:0.#}%");
 
-    private static Vector4 GetOnOffColor(bool value)
-        => value ? UIColors.Get("LightlessGreen") : UIColors.Get("DimRed");
+    private static TooltipTone OnOffTone(bool value)
+        => value ? TooltipTone.Positive : TooltipTone.Negative;
 
     private float GetIconWidth(FontAwesomeIcon icon)
         => _uiSharedService.GetIconSize(icon).X;
@@ -832,99 +658,8 @@ public sealed class OptimizationSummaryCard : IDisposable
         return hovered;
     }
 
-    private static void DrawTransferTooltip(string text)
-    {
-        ImGui.BeginTooltip();
-        ImGui.PushTextWrapPos(ImGui.GetFontSize() * 35f);
-        if (text.Contains(UiSharedService.TooltipSeparator, StringComparison.Ordinal))
-        {
-            var splitText = text.Split(UiSharedService.TooltipSeparator, StringSplitOptions.RemoveEmptyEntries);
-            for (int i = 0; i < splitText.Length; i++)
-            {
-                ImGui.TextUnformatted(splitText[i]);
-                if (i != splitText.Length - 1)
-                {
-                    ImGui.Separator();
-                }
-            }
-        }
-        else
-        {
-            ImGui.TextUnformatted(text);
-        }
-        ImGui.PopTextWrapPos();
-        ImGui.EndTooltip();
-    }
-
-    private readonly record struct OptimizationStatTooltip(string Title, string Description, Vector4 TitleColor, IReadOnlyList<OptimizationTooltipLine> Lines);
-
-    private static void DrawOptimizationStatTooltip(OptimizationStatTooltip tooltip)
-    {
-        ImGui.BeginTooltip();
-        ImGui.PushTextWrapPos(ImGui.GetFontSize() * 32f);
-
-        ImGui.TextColored(tooltip.TitleColor, tooltip.Title);
-        ImGui.TextColored(UIColors.Get("LightlessGrey"), tooltip.Description);
-
-        foreach (var line in tooltip.Lines)
-        {
-            ImGui.TextUnformatted($"{line.Label}:");
-            ImGui.SameLine();
-            if (line.ValueColor.HasValue)
-            {
-                ImGui.TextColored(line.ValueColor.Value, line.Value);
-            }
-            else
-            {
-                ImGui.TextUnformatted(line.Value);
-            }
-        }
-
-        ImGui.PopTextWrapPos();
-        ImGui.EndTooltip();
-    }
-
     private static void DrawOptimizationButtonTooltip(string title)
-    {
-        ImGui.BeginTooltip();
-        ImGui.PushTextWrapPos(ImGui.GetFontSize() * 32f);
-
-        ImGui.TextColored(UIColors.Get("LightlessPurple"), title);
-        ImGui.TextColored(UIColors.Get("LightlessGrey"), "Open optimization settings.");
-
-        ImGui.PopTextWrapPos();
-        ImGui.EndTooltip();
-    }
-
-    private readonly record struct OptimizationTooltipLine(string Label, string Value, Vector4? ValueColor = null);
-
-    private static void DrawOptimizationStatusTooltip(string title, string statusLabel, Vector4 statusColor, IReadOnlyList<OptimizationTooltipLine> lines)
-    {
-        ImGui.BeginTooltip();
-        ImGui.PushTextWrapPos(ImGui.GetFontSize() * 32f);
-
-        ImGui.TextColored(UIColors.Get("LightlessPurple"), title);
-        ImGui.TextUnformatted("Status:");
-        ImGui.SameLine();
-        ImGui.TextColored(statusColor, statusLabel);
-
-        foreach (var line in lines)
-        {
-            ImGui.TextUnformatted($"{line.Label}:");
-            ImGui.SameLine();
-            if (line.ValueColor.HasValue)
-            {
-                ImGui.TextColored(line.ValueColor.Value, line.Value);
-            }
-            else
-            {
-                ImGui.TextUnformatted(line.Value);
-            }
-        }
-
-        ImGui.PopTextWrapPos();
-        ImGui.EndTooltip();
-    }
+        => TooltipRenderer.Draw(new TooltipContent(title).Text("Open optimization settings.", TooltipTone.Muted));
 
     private void DrawOptimizationStatusButtonRow(
         string statusTitle,
@@ -946,10 +681,23 @@ public sealed class OptimizationSummaryCard : IDisposable
         _uiSharedService.IconText(statusIcon, statusColor);
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem))
         {
-            var statusLines = section == OptimizationPanelSection.Texture
-                ? BuildTextureOptimizationStatusLines(performanceConfig)
-                : BuildModelOptimizationStatusLines(performanceConfig);
-            DrawOptimizationStatusTooltip(statusTitle, statusLabel, statusColor, statusLines);
+            OptimizationStatus status = section == OptimizationPanelSection.Texture
+                ? GetTextureOptimizationStatus(performanceConfig) : GetModelOptimizationStatus(performanceConfig);
+            TooltipContent content = new(statusTitle, statusIcon)
+            {
+                Status = statusLabel,
+                StatusTone = status switch
+                {
+                    OptimizationStatus.On => TooltipTone.Positive,
+                    OptimizationStatus.Off => TooltipTone.Negative,
+                    _ => TooltipTone.Warning,
+                },
+            };
+            if (section == OptimizationPanelSection.Texture)
+                AddTextureOptimizationStatusRows(content, performanceConfig);
+            else
+                AddModelOptimizationStatusRows(content, performanceConfig);
+            TooltipRenderer.Draw(content);
         }
 
         ImGui.SameLine(0f, iconSpacing);
@@ -993,22 +741,22 @@ public sealed class OptimizationSummaryCard : IDisposable
         }
 
         var scale = ImGuiHelpers.GlobalScale;
-        ImGui.SetNextWindowSize(new Vector2(680f * scale, 640f * scale), ImGuiCond.Appearing);
+        ImGui.SetNextWindowSize(new Vector2(620f * scale, 700f * scale), ImGuiCond.FirstUseEver);
 
-        if (ImGui.BeginPopupModal(OptimizationPopupId, ref _optimizationPopupOpen, UiSharedService.PopupWindowFlags))
+        ImGui.SetNextWindowSizeConstraints(new Vector2(440, 360) * scale, new Vector2(1200, 1200) * scale);
+        using ImRaii.PopupDisposable popup = ImRaii.PopupModal(OptimizationPopupId, ref _optimizationPopupOpen, UiSharedService.PopupWindowFlags & ~ImGuiWindowFlags.NoResize);
+        if (popup)
         {
             DrawOptimizationPopupHeader();
             ImGui.Separator();
             ImGui.Dummy(new Vector2(0f, 4f * scale));
-            using (var child = ImRaii.Child("optimization-popup-body", new Vector2(0f, 0f), false, ImGuiWindowFlags.AlwaysVerticalScrollbar))
+            using (var child = ImRaii.Child("optimization-popup-body", new Vector2(0f, 0f), false))
             {
                 if (child)
                 {
                     _optimizationSettingsPanel.DrawPopup(_optimizationPopupSection);
                 }
             }
-
-            ImGui.EndPopup();
         }
     }
 
@@ -1065,21 +813,6 @@ public sealed class OptimizationSummaryCard : IDisposable
             ? ("Texture Optimization", FontAwesomeIcon.Images, UIColors.Get("LightlessYellow"), OptimizationPanelSection.Texture)
             : ("Model Optimization", FontAwesomeIcon.ProjectDiagram, UIColors.Get("LightlessOrange"), OptimizationPanelSection.Model);
     }
-
-    [StructLayout(LayoutKind.Auto)]
-    private readonly record struct PerformanceTotals(
-        long DisplayVramBytes,
-        long OriginalVramBytes,
-        long EffectiveVramBytes,
-        long DisplayTriangleCount,
-        long OriginalTriangleCount,
-        long EffectiveTriangleCount,
-        bool HasVramData,
-        bool HasOriginalVram,
-        bool HasEffectiveVram,
-        bool HasTriangleData,
-        bool HasOriginalTriangles,
-        bool HasEffectiveTriangles);
 
     [StructLayout(LayoutKind.Auto)]
     public readonly record struct DownloadSummary(int TotalFiles, int TransferredFiles, long TransferredBytes, long TotalBytes)

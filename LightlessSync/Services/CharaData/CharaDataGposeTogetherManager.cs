@@ -44,8 +44,11 @@ internal sealed class CharaDataGposeTogetherManager : DisposableMediatorSubscrib
         Mediator.Subscribe<GposeEndMessage>(this, _ => ResetForGposeTransition());
         Mediator.Subscribe<FrameworkUpdateMessage>(this, _ =>
             _markers.MoveActive(GetSession()?.GetUsers() ?? [], DateTime.UtcNow));
-        Mediator.Subscribe<CutsceneFrameworkUpdateMessage>(this, _ =>
-            _actorUpdates.ApplyPending(GetSession()));
+        Mediator.Subscribe<FrameworkTickMessage>(this, _ =>
+        {
+            if (_dalamud.IsInGpose)
+                _actorUpdates.ApplyPending(GetSession());
+        });
         Mediator.Subscribe<DisconnectedMessage>(this, _ => ClearLobby());
     }
 
@@ -221,14 +224,14 @@ internal sealed class CharaDataGposeTogetherManager : DisposableMediatorSubscrib
             return;
 
         user.WorldData = world;
-        _ = ResolveWorldDescriptorAsync(user);
+        ResolveWorldDescriptor(user);
     }
 
-    private async Task ResolveWorldDescriptorAsync(GposeLobbyUserData user)
+    private void ResolveWorldDescriptor(GposeLobbyUserData user)
     {
         try
         {
-            await user.SetWorldDataDescriptor(_dalamud).ConfigureAwait(false);
+            user.SetWorldDataDescriptor(_dalamud);
         }
         catch (Exception ex)
         {

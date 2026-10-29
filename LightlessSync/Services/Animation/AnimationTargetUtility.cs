@@ -30,9 +30,14 @@ internal static class AnimationTargetUtility
         if (customize == null)
             return false;
 
-        var race = (Race)(customize[nameof(CustomizeIndex.Race)]?["Value"]?.ToObject<byte>() ?? 0);
-        var clan = (SubRace)(customize[nameof(CustomizeIndex.Clan)]?["Value"]?.ToObject<byte>() ?? 0);
-        var gender = (Gender)((customize[nameof(CustomizeIndex.Gender)]?["Value"]?.ToObject<byte>() ?? 0) + 1);
+        if (!TryReadCustomizeValue(customize, nameof(CustomizeIndex.Race), (byte)0, out byte raceValue)
+            || !TryReadCustomizeValue(customize, nameof(CustomizeIndex.Clan), (byte)0, out byte clanValue)
+            || !TryReadCustomizeValue(customize, nameof(CustomizeIndex.Gender), (byte)0, out byte genderValue))
+            return false;
+
+        var race = (Race)raceValue;
+        var clan = (SubRace)clanValue;
+        var gender = (Gender)(genderValue + 1);
 
         var modelRace = ToModelRace(race, clan);
         if (modelRace == ModelRace.Unknown || gender == Gender.Unknown)
@@ -42,32 +47,25 @@ internal static class AnimationTargetUtility
         return true;
     }
 
-    public static bool TryGetPrimaryFaceSkeletonGamePath(
-        string? glamourerStateBase64,
-        string familyCode,
-        out string gamePath)
+    internal static bool TryGetFaceCustomizeValue(string? glamourerStateBase64, out int faceValue)
+    {
+        faceValue = 0;
+        return TryParseGlamourerState(glamourerStateBase64, out var root)
+            && root["Customize"] is JObject customize
+            && TryReadCustomizeValue(customize, nameof(CustomizeIndex.Face), -1, out faceValue)
+            && faceValue > 0;
+    }
+
+    public static bool TryGetPrimaryFaceTargetSkeletonGamePath(string familyCode, int faceValue, out string gamePath)
     {
         gamePath = string.Empty;
-
-        if (!familyCode.StartsWith("c", StringComparison.OrdinalIgnoreCase))
+        if (!familyCode.StartsWith("c", StringComparison.OrdinalIgnoreCase)
+            || !TryResolveHumanFaceSkeletonSetId(familyCode, faceValue, out var faceSkeletonSetId))
             return false;
 
-        if (!TryParseGlamourerState(glamourerStateBase64, out var root))
-            return false;
-
-        var customize = root["Customize"] as JObject;
-        if (customize == null)
-            return false;
-
-        var faceValue = customize[nameof(CustomizeIndex.Face)]?["Value"]?.ToObject<int>() ?? -1;
-        if (faceValue <= 0)
-            return false;
-
-        if (TryResolveHumanFaceSkeletonSetId(familyCode, faceValue, out var faceSkeletonSetId))
-            gamePath = BuildHumanFaceSkeletonGamePath(familyCode, faceSkeletonSetId);
-        else
-            gamePath = BuildHumanFaceSkeletonGamePath(familyCode, faceValue);
-
+        gamePath = faceSkeletonSetId == 0
+            ? BuildVanillaSkeletonGamePath(familyCode)
+            : BuildHumanFaceSkeletonGamePath(familyCode, faceSkeletonSetId);
         return !string.IsNullOrWhiteSpace(gamePath);
     }
 
@@ -188,6 +186,31 @@ internal static class AnimationTargetUtility
             },
         };
 
+    private static bool TryReadCustomizeValue<T>(JObject customize, string name, T defaultValue, out T value)
+        where T : struct
+    {
+        value = defaultValue;
+        JToken? field = customize[name];
+        if (field is null)
+            return true;
+        if (field is not JObject entry)
+            return false;
+        JToken? token = entry["Value"];
+        if (token is null)
+            return true;
+
+        try
+        {
+            value = token.ToObject<T>();
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidCastException or FormatException
+            or OverflowException or Newtonsoft.Json.JsonException)
+        {
+            return false;
+        }
+    }
+
     private static bool TryParseGlamourerState(string? glamourerStateBase64, out JObject root)
     {
         root = null!;
@@ -212,7 +235,7 @@ internal static class AnimationTargetUtility
                 using var zip = new GZipStream(compressed, CompressionMode.Decompress);
                 using var result = new MemoryStream();
                 zip.CopyTo(result);
-                json = Encoding.UTF8.GetString(result.ToArray());
+                json = Encoding.UTF8.GetString(result.GetBuffer().AsSpan(0, (int)result.Length));
             }
 
             root = JObject.Parse(json);
@@ -268,20 +291,21 @@ internal static class AnimationTargetUtility
             return false;
         }
 
-        if (estData.Length < sizeof(int))
+        return TryReadFaceSkeletonSetId(estData, raceSexId, (ushort)facePrimaryId, out faceSkeletonSetId);
+    }
+
+    internal static bool TryReadFaceSkeletonSetId(ReadOnlySpan<byte> estData, ushort raceSexId,
+        ushort faceSetId, out int faceSkeletonSetId)
+    {
+        faceSkeletonSetId = 0;
+        if (raceSexId == 0 || faceSetId == 0 || estData.Length < sizeof(int))
             return false;
 
         var entryCount = BinaryPrimitives.ReadInt32LittleEndian(estData);
-        if (entryCount <= 0)
+        if (entryCount < 0 || sizeof(int) + (long)entryCount * (EstControlEntrySize + EstSkeletonEntrySize) > estData.Length)
             return false;
 
-        var controlTableLength = checked(entryCount * EstControlEntrySize);
-        var skeletonTableOffset = checked(sizeof(int) + controlTableLength);
-        var requiredLength = checked(skeletonTableOffset + entryCount * EstSkeletonEntrySize);
-        if (estData.Length < requiredLength)
-            return false;
-
-        var faceSetId = (ushort)facePrimaryId;
+        var skeletonTableOffset = sizeof(int) + entryCount * EstControlEntrySize;
         for (var i = 0; i < entryCount; i++)
         {
             var controlOffset = sizeof(int) + i * EstControlEntrySize;
@@ -292,9 +316,9 @@ internal static class AnimationTargetUtility
 
             var skeletonOffset = skeletonTableOffset + i * EstSkeletonEntrySize;
             faceSkeletonSetId = BinaryPrimitives.ReadUInt16LittleEndian(estData.Slice(skeletonOffset, sizeof(ushort)));
-            return faceSkeletonSetId > 0;
+            return true;
         }
 
-        return false;
+        return true;
     }
 }

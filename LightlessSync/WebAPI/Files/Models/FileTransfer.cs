@@ -4,7 +4,7 @@ namespace LightlessSync.WebAPI.Files.Models;
 
 public abstract class FileTransfer
 {
-    protected readonly ITransferFileDto TransferDto;
+    protected ITransferFileDto TransferDto { get; set; }
 
     protected FileTransfer(ITransferFileDto transferDto)
     {

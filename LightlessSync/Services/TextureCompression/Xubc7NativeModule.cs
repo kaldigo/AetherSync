@@ -73,16 +73,23 @@ internal static class Xubc7NativeModule
     }
 
     public static unsafe bool TryTranscodeKtx2ToBc7(
-        byte[] ktx2,
+        ReadOnlySpan<byte> ktx2,
+        out Xubc7Bc7Buffer? buffer,
+        out string? failureReason)
+        => TryTranscodeKtx2ToBc7(ktx2, 0, out buffer, out failureReason);
+
+    public static unsafe bool TryTranscodeKtx2ToBc7(
+        ReadOnlySpan<byte> ktx2,
+        int firstMip,
         out Xubc7Bc7Buffer? buffer,
         out string? failureReason)
     {
         buffer = null;
         failureReason = null;
 
-        if (ktx2.Length == 0)
+        if (ktx2.Length == 0 || firstMip is < 0 or >= MaxTexMipLevels)
         {
-            failureReason = "XUBC7 KTX2 payload is empty.";
+            failureReason = "Invalid XUBC7 input or mip range.";
             return false;
         }
 
@@ -104,6 +111,7 @@ internal static class Xubc7NativeModule
                 result = nativeBindings.TranscodeKtx2ToBc7(
                     ktx2Data,
                     (UIntPtr)ktx2.Length,
+                    (uint)firstMip,
                     DefaultBc7TranscodeFlags,
                     out outputData,
                     out outputSize,
@@ -188,18 +196,8 @@ internal static class Xubc7NativeModule
 
         try
         {
-            var getVersion = Marshal.GetDelegateForFunctionPointer<LightlessXubc7GetVersionDelegate>(
-                NativeLibrary.GetExport(libraryHandle, "LightlessXubc7_GetVersion"));
-            var transcodeKtx2ToBc7 = Marshal.GetDelegateForFunctionPointer<LightlessXubc7TranscodeKtx2ToBc7Delegate>(
-                NativeLibrary.GetExport(libraryHandle, "LightlessXubc7_TranscodeKtx2ToBc7"));
-            var freeBuffer = Marshal.GetDelegateForFunctionPointer<LightlessXubc7FreeBufferDelegate>(
-                NativeLibrary.GetExport(libraryHandle, "LightlessXubc7_FreeBuffer"));
-            var getLastError = Marshal.GetDelegateForFunctionPointer<LightlessXubc7GetLastErrorDelegate>(
-                NativeLibrary.GetExport(libraryHandle, "LightlessXubc7_GetLastError"));
-
-            _ = getVersion();
+            bindings = new Xubc7NativeBindings(libraryHandle);
             _libraryHandle = libraryHandle;
-            bindings = new Xubc7NativeBindings(transcodeKtx2ToBc7, freeBuffer, getLastError);
             failureReason = null;
             return true;
         }
@@ -339,12 +337,22 @@ internal static class Xubc7NativeModule
     internal unsafe delegate int LightlessXubc7TranscodeKtx2ToBc7Delegate(
         byte* ktx2Data,
         UIntPtr ktx2Size,
+        uint firstMip,
         uint flags,
         out nint outputData,
         out UIntPtr outputSize,
         ref Xubc7Bc7Info info,
         [In, Out] Xubc7Bc7Level[] levels,
         uint maxLevels);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate int LightlessXubc7CreateBc7DecoderDelegate(
+        nint ktx2Data, nuint ktx2Size, nuint availableBytes, uint firstMip, uint flags,
+        out nint decoder, out nint outputData, out nuint outputSize, ref Xubc7Bc7Info info,
+        [In, Out] Xubc7Bc7Level[] levels, uint maxLevels);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate int LightlessXubc7DecodeBc7PrefixDelegate(nint decoder, nuint availableBytes);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     internal delegate void LightlessXubc7FreeBufferDelegate(nint buffer);
@@ -400,19 +408,26 @@ internal static class Xubc7NativeModule
 
     internal sealed class Xubc7NativeBindings
     {
-        internal Xubc7NativeBindings(
-            LightlessXubc7TranscodeKtx2ToBc7Delegate transcodeKtx2ToBc7,
-            LightlessXubc7FreeBufferDelegate freeBuffer,
-            LightlessXubc7GetLastErrorDelegate getLastError)
+        internal Xubc7NativeBindings(nint library)
         {
-            TranscodeKtx2ToBc7 = transcodeKtx2ToBc7;
-            FreeBuffer = freeBuffer;
-            GetLastError = getLastError;
+            TranscodeKtx2ToBc7 = Export<LightlessXubc7TranscodeKtx2ToBc7Delegate>("LightlessXubc7_TranscodeKtx2MipRangeToBc7");
+            FreeBuffer = Export<LightlessXubc7FreeBufferDelegate>("LightlessXubc7_FreeBuffer");
+            GetLastError = Export<LightlessXubc7GetLastErrorDelegate>("LightlessXubc7_GetLastError");
+            CreateDecoder = Export<LightlessXubc7CreateBc7DecoderDelegate>("LightlessXubc7_CreateBc7Decoder");
+            DecodePrefix = Export<LightlessXubc7DecodeBc7PrefixDelegate>("LightlessXubc7_DecodeBc7Prefix");
+            FreeDecoder = Export<LightlessXubc7FreeBufferDelegate>("LightlessXubc7_FreeBc7Decoder");
+            _ = Export<LightlessXubc7GetVersionDelegate>("LightlessXubc7_GetVersion")();
+
+            T Export<T>(string name) where T : Delegate
+                => Marshal.GetDelegateForFunctionPointer<T>(NativeLibrary.GetExport(library, name));
         }
 
         internal LightlessXubc7TranscodeKtx2ToBc7Delegate TranscodeKtx2ToBc7 { get; }
         internal LightlessXubc7FreeBufferDelegate FreeBuffer { get; }
         internal LightlessXubc7GetLastErrorDelegate GetLastError { get; }
+        internal LightlessXubc7CreateBc7DecoderDelegate CreateDecoder { get; }
+        internal LightlessXubc7DecodeBc7PrefixDelegate DecodePrefix { get; }
+        internal LightlessXubc7FreeBufferDelegate FreeDecoder { get; }
 
         internal string GetLastErrorText()
         {
@@ -420,6 +435,78 @@ internal static class Xubc7NativeModule
             return pointer == 0
                 ? "XUBC7 native transcode failed."
                 : Marshal.PtrToStringUTF8(pointer) ?? "XUBC7 native transcode failed.";
+        }
+    }
+
+    internal sealed unsafe class StreamingDecoder : IDisposable
+    {
+        private readonly Xubc7NativeBindings _native;
+        private readonly int _inputLength;
+        private readonly int _firstMip;
+        private readonly byte* _input;
+        private int _availableBytes;
+        private nint _decoder;
+        private Xubc7Bc7Buffer? _output;
+        private bool _complete;
+        private bool _disposed;
+
+        internal StreamingDecoder(int inputLength, int firstMip)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(inputLength);
+            ArgumentOutOfRangeException.ThrowIfNegative(firstMip);
+            ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(firstMip, MaxTexMipLevels);
+            if (!TryGetBindings(out _native, out string? reason))
+                throw new InvalidDataException(reason);
+            _inputLength = inputLength;
+            _firstMip = firstMip;
+            _input = (byte*)NativeMemory.Alloc((nuint)inputLength);
+        }
+
+        internal Xubc7Bc7Buffer Output => _complete && !_disposed && _output is not null
+            ? _output : throw new InvalidDataException("XUBC7 mip decoding is incomplete.");
+
+        internal void Append(ReadOnlySpan<byte> bytes)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (bytes.Length > _inputLength - _availableBytes)
+                throw new InvalidDataException("XUBC7 input exceeded its declared length.");
+            bytes.CopyTo(new Span<byte>(_input + _availableBytes, bytes.Length));
+            _availableBytes += bytes.Length;
+            if (_decoder == 0)
+            {
+                Xubc7Bc7Level[] levels = CreateLevelBuffer();
+                Xubc7Bc7Info info = Xubc7Bc7Info.Create();
+                int created = _native.CreateDecoder((nint)_input, (nuint)_inputLength,
+                    (nuint)_availableBytes, (uint)_firstMip, DefaultBc7TranscodeFlags, out _decoder,
+                    out nint data, out nuint size, ref info, levels, (uint)levels.Length);
+                if (created == 2)
+                    return;
+                if (created == 0)
+                    throw new InvalidDataException(_native.GetLastErrorText());
+                if (!TryCreateBc7Image(data, size, info, levels, _native.FreeBuffer, out _output, out string? reason))
+                {
+                    _native.FreeDecoder(_decoder);
+                    _decoder = 0;
+                    _native.FreeBuffer(data);
+                    throw new InvalidDataException(reason);
+                }
+            }
+
+            int result = _native.DecodePrefix(_decoder, (nuint)_availableBytes);
+            if (result == 0)
+                throw new InvalidDataException(_native.GetLastErrorText());
+            _complete = result == 2;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            if (_decoder != 0)
+                _native.FreeDecoder(_decoder);
+            _output?.Dispose();
+            NativeMemory.Free(_input);
         }
     }
 

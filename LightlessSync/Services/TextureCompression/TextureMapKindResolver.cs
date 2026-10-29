@@ -1,5 +1,6 @@
 using Penumbra.GameData.Data;
 using Penumbra.GameData.Files;
+using Penumbra.GameData.Files.Materials;
 
 namespace LightlessSync.Services.TextureCompression;
 
@@ -85,16 +86,16 @@ internal static class TextureMapKindResolver
     public static TextureMapKind GuessFromFileName(string path)
     {
         var normalized = Normalize(path);
-        var fileNameWithExtension = Path.GetFileName(normalized);
-        var fileNameWithoutExtension = Path.GetFileNameWithoutExtension(normalized);
-        if (string.IsNullOrEmpty(fileNameWithExtension) && string.IsNullOrEmpty(fileNameWithoutExtension))
+        ReadOnlySpan<char> fileNameWithExtension = Path.GetFileName(normalized.AsSpan());
+        if (fileNameWithExtension.IsEmpty)
             return TextureMapKind.Unknown;
 
         if (normalized.Contains("/eye/eyelids_shadow.tex", StringComparison.Ordinal))
             return TextureMapKind.Normal;
 
-        if (normalized.Contains("/ui/map/", StringComparison.Ordinal) && !string.IsNullOrEmpty(fileNameWithoutExtension))
+        if (normalized.Contains("/ui/map/", StringComparison.Ordinal))
         {
+            ReadOnlySpan<char> fileNameWithoutExtension = Path.GetFileNameWithoutExtension(normalized.AsSpan());
             if (fileNameWithoutExtension.EndsWith("m_m", StringComparison.Ordinal)
                 || fileNameWithoutExtension.EndsWith("m_s", StringComparison.Ordinal))
                 return TextureMapKind.Mask;
@@ -107,12 +108,7 @@ internal static class TextureMapKindResolver
 
         foreach (var (kind, token) in MapTokens)
         {
-            if (!string.IsNullOrEmpty(fileNameWithExtension) &&
-                fileNameWithExtension.Contains(token, StringComparison.OrdinalIgnoreCase))
-                return kind;
-
-            if (!string.IsNullOrEmpty(fileNameWithoutExtension) &&
-                fileNameWithoutExtension.Contains(token, StringComparison.OrdinalIgnoreCase))
+            if (fileNameWithExtension.Contains(token, StringComparison.OrdinalIgnoreCase))
                 return kind;
         }
 

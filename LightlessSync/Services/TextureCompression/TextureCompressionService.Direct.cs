@@ -133,6 +133,67 @@ public sealed partial class TextureCompressionService
         }
     }
 
+    internal async Task<bool?> TrySaveMipChainToFileAsync(
+        string sourcePath, string outputPath, int firstMip,
+        (ushort Width, ushort Height, byte MipLevels, Lumina.Data.Files.TexFile.TextureFormat Format) expectedSource,
+        CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        await EnsureRuntimeTextureBackendsReadyAsync(token).ConfigureAwait(false);
+        if (!_fileCacheManager.CanMutateManagedFilePath(outputPath, false)
+            || !string.Equals(Path.GetExtension(outputPath), ".tex", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var stagingPath = CreateSiblingStagingPath(outputPath, "trim");
+        using var stagingWrite = _fileCacheManager.BeginManagedCacheWrite(stagingPath);
+        using var outputWrite = _fileCacheManager.BeginManagedCacheWrite(outputPath);
+        try
+        {
+            var telemetry = default(TextureTelemetryData);
+            var saveStart = TextureProcessingTelemetry.BeginStage();
+            TexMeta sourceMeta;
+            try
+            {
+                using var source = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                if (!TexFileHelper.TryCopyMipChain(source, stagingPath, firstMip, expectedSource, token, out sourceMeta))
+                {
+                    return null;
+                }
+            }
+            catch (IOException ex) when (IsSharingViolation(ex))
+            {
+                return null;
+            }
+            TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.Save, saveStart);
+            TextureProcessingTelemetry.SetDimensions(ref telemetry, sourceMeta.Width, sourceMeta.Height,
+                Math.Max(1, sourceMeta.Width >> firstMip), Math.Max(1, sourceMeta.Height >> firstMip),
+                sourceMeta.MipLevels - firstMip, sourceMeta.Format);
+            if (!IsValidConversionResult(stagingPath))
+            {
+                throw new InvalidOperationException($"Mip copy produced no valid output for {stagingPath}.");
+            }
+
+            await CommitStagedOutputAsync(stagingPath, outputPath, token).ConfigureAwait(false);
+            TextureProcessingTelemetry.Log(_logger, LogLevel.Debug, "copy mip chain", telemetry, outputPath);
+            return true;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to copy retained texture mips from {SourcePath} to {OutputPath}.", sourcePath, outputPath);
+            return false;
+        }
+        finally
+        {
+            CleanupStagingFile(stagingPath);
+        }
+    }
+
     internal async Task<bool> TrySaveScratchToFileAsync(
         ScratchImage source,
         string outputPath,
@@ -206,9 +267,8 @@ public sealed partial class TextureCompressionService
     {
         try
         {
-            var telemetry = default(TextureTelemetryData);
-            await Task.Run(
-                    () => telemetry = RunCpuTextureCompression(inputPath, stagingPath, targetFormat, includeMipMaps, token),
+            var telemetry = await Task.Run(
+                    () => CompressAndSaveAsync(inputPath, stagingPath, targetFormat, includeMipMaps, token),
                     token)
                 .ConfigureAwait(false);
 
@@ -263,6 +323,19 @@ public sealed partial class TextureCompressionService
             Directory.CreateDirectory(destinationDirectory);
         }
 
+        token.ThrowIfCancellationRequested();
         File.Move(stagingPath, destinationPath, overwrite: true);
+    }
+
+    internal async Task<bool> CommitPreparedBc7Async(string stagingPath, string destinationPath, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (!_fileCacheManager.CanMutateCacheFilePath(stagingPath)
+            || !_fileCacheManager.CanMutateCacheFilePath(destinationPath)
+            || !TexFileHelper.IsValidBc7TexFile(stagingPath))
+            return false;
+        using var outputWrite = _fileCacheManager.BeginManagedCacheWrite(destinationPath);
+        await CommitStagedOutputAsync(stagingPath, destinationPath, token).ConfigureAwait(false);
+        return true;
     }
 }

@@ -1,4 +1,4 @@
-﻿using LightlessSync.API.Data.Enum;
+using LightlessSync.API.Data.Enum;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.PlayerData.Data;
@@ -13,8 +13,10 @@ using System.Runtime.ExceptionServices;
 
 namespace LightlessSync.FileCache;
 
-public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
+public sealed partial class TransientResourceManager : DisposableMediatorSubscriberBase
 {
+    private readonly record struct TrackedResourceOwner(ResourceObservationSource Source, GameObjectHandler? Handler);
+
     internal readonly record struct MinionOrMountCaptureStamp(
         nint Address,
         ActorObjectService.MinionOrMountIdentity Identity,
@@ -30,13 +32,11 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
     private readonly Lock _trackedAddressLock = new();
     private readonly Lock _semiTransientResourcesLock = new();
     private readonly Lock _transientResourcesLock = new();
-    private readonly Lock _recordedTransientsLock = new();
+    private readonly TransientRecording _recording = new();
     private readonly RuntimeScopeWorkTracker _workTracker = new();
     private readonly Dictionary<nint, GameObjectHandler> _ownedHandlers = new();
-    private IReadOnlyDictionary<nint, GameObjectHandler> _playerRelatedByAddressSnapshot = new Dictionary<nint, GameObjectHandler>();
-    private IReadOnlyDictionary<nint, ObjectKind> _cachedAddressesSnapshot = new Dictionary<nint, ObjectKind>();
+    private IReadOnlyDictionary<nint, TrackedResourceOwner> _trackedResourceOwnersSnapshot = new Dictionary<nint, TrackedResourceOwner>();
     private IReadOnlyDictionary<ObjectKind, IReadOnlySet<string>> _semiTransientResourcesSnapshot = new Dictionary<ObjectKind, IReadOnlySet<string>>();
-    private IReadOnlySet<TransientRecord> _recordedTransientsSnapshot = new HashSet<TransientRecord>();
     private Dictionary<ObjectKind, HashSet<string>>? _semiTransientResources = null;
     private ActorObjectService.MinionOrMountIdentity? _activeMinionOrMountIdentity;
     private nint _activeMinionOrMountAddress;
@@ -78,27 +78,24 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         {
             PublishSemiTransientSnapshotUnsafe();
         }
-
-        lock (_recordedTransientsLock)
-        {
-            PublishRecordedTransientsSnapshotUnsafe();
-        }
     }
 
-    private TransientConfig.TransientPlayerConfig PlayerConfig
+    private TransientConfig.TransientPlayerConfig PlayerConfig => TryGetPlayerConfig()
+        ?? throw new InvalidOperationException("The local player is unavailable for transient configuration");
+
+    private TransientConfig.TransientPlayerConfig? TryGetPlayerConfig()
     {
-        get
+        if (!_actorObjectService.TryGetOwnedActor(ObjectKind.Player, out var player) || string.IsNullOrEmpty(player.Name))
         {
-            if (!_configurationService.Current.TransientConfigs.TryGetValue(PlayerPersistentDataKey, out var transientConfig))
-            {
-                _configurationService.Current.TransientConfigs[PlayerPersistentDataKey] = transientConfig = new();
-            }
-
-            return transientConfig;
+            return null;
         }
+
+        // ActorObjectService publishes the identity from the framework. Resource callbacks must
+        // not read IPlayerState's storage, including when initializing a minion or mount...
+        var key = player.Name + "_" + player.HomeWorldId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return _configurationService.Current.TransientConfigs.GetOrAdd(key, static _ => new());
     }
 
-    private string PlayerPersistentDataKey => _dalamudUtil.GetPlayerName() + "_" + _dalamudUtil.GetHomeWorldId();
     private Dictionary<ObjectKind, HashSet<string>> TransientResources { get; } = [];
 
     internal void CleanUpSemiTransientResources(ObjectKind objectKind, IEnumerable<FileReplacement> fileReplacements,
@@ -280,15 +277,7 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         {
             saveConfig = true;
 
-            if (!playerConfig.JobSpecificPetCache.TryGetValue(_dalamudUtil.ClassJobId, out var petPerma))
-            {
-                playerConfig.JobSpecificPetCache[_dalamudUtil.ClassJobId] = petPerma = [];
-            }
-
-            foreach (var item in newlyAddedGamePaths.Where(f => !string.IsNullOrEmpty(f)))
-            {
-                petPerma.Add(item);
-            }
+            playerConfig.AddPetPaths(_dalamudUtil.ClassJobId, newlyAddedGamePaths);
         }
         if (newlyAddedPlayerEmotePaths.Count != 0)
         {
@@ -395,13 +384,21 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
             EnsureCaptureCurrent(objectKind, captureStamp);
             if (TransientResources.TryGetValue(objectKind, out var set))
             {
-                foreach (var file in set.Where(staticPaths.Contains))
+                List<string>? removedPaths = Logger.IsEnabled(LogLevel.Debug) ? [] : null;
+                var removed = set.RemoveWhere(path =>
                 {
-                    Logger.LogTrace("Removing From Transient: {file}", file);
-                }
+                    if (!staticPaths.Contains(path))
+                    {
+                        return false;
+                    }
 
-                var removed = set.RemoveWhere(staticPaths.Contains);
-                Logger.LogDebug("Removed {removed} previously existing transient paths", removed);
+                    removedPaths?.Add(path);
+                    return true;
+                });
+                if (removed > 0)
+                {
+                    LogRemovedTransientPaths(objectKind, "transient", removedPaths);
+                }
             }
 
             lock (_semiTransientResourcesLock)
@@ -413,15 +410,14 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
                 {
                     foreach (var file in semiset.Where(staticPaths.Contains))
                     {
-                        Logger.LogTrace("Removing From SemiTransient: {file}", file);
                         removedSemiTransientPaths.Add(file);
                     }
 
                     var removed = semiset.RemoveWhere(staticPaths.Contains);
-                    Logger.LogDebug("Removed {removed} previously existing semi transient paths", removed);
                     reloadSemiTransient = removed > 0;
                     if (reloadSemiTransient)
                     {
+                        LogRemovedTransientPaths(objectKind, "semi transient", removedSemiTransientPaths);
                         if (objectKind == ObjectKind.MinionOrMount && _activeMinionOrMountIdentity is { } activeIdentity)
                         {
                             playerConfig.RemoveMinionOrMountPaths(ToPersistentIdentity(activeIdentity),
@@ -451,6 +447,20 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         }
 
         EnsureCaptureCurrent(objectKind, captureStamp);
+    }
+
+    private void LogRemovedTransientPaths(ObjectKind objectKind, string source, List<string>? paths)
+    {
+        if (paths is null || !Logger.IsEnabled(LogLevel.Debug))
+        {
+            return;
+        }
+
+        foreach (var batch in paths.Chunk(32))
+        {
+            Logger.LogDebug("Removed {count} {source} paths for {objectKind}: {paths}",
+                batch.Length, source, objectKind, string.Join(", ", batch));
+        }
     }
 
     protected override void Dispose(bool disposing)
@@ -483,11 +493,7 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
             Volatile.Write(ref _semiTransientResourcesSnapshot, new Dictionary<ObjectKind, IReadOnlySet<string>>());
         }
 
-        lock (_recordedTransientsLock)
-        {
-            _recordedTransients.Clear();
-            Volatile.Write(ref _recordedTransientsSnapshot, new HashSet<TransientRecord>());
-        }
+        _recording.Clear();
 
         GameObjectHandler[] ownedHandlers;
         lock (_ownedHandlerLock)
@@ -574,28 +580,63 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
 
     private void PublishTrackedAddressSnapshotsUnsafe()
     {
-        var cachedAddresses = new Dictionary<nint, ObjectKind>(_playerRelatedAddresses.Count + _ownedAddresses.Count);
-        var playerRelatedByAddress = new Dictionary<nint, GameObjectHandler>(_playerRelatedAddresses.Count);
+        var previous = Volatile.Read(ref _trackedResourceOwnersSnapshot);
+        var owners = new Dictionary<nint, TrackedResourceOwner>(_playerRelatedAddresses.Count + _ownedAddresses.Count);
 
         foreach (var (handler, address) in _playerRelatedAddresses)
         {
-            if (address == nint.Zero)
-                continue;
-
-            cachedAddresses[address] = handler.ObjectKind;
-            playerRelatedByAddress[address] = handler;
+            AddOwner(address, handler.ObjectKind, handler);
         }
 
         foreach (var (address, objectKind) in _ownedAddresses)
         {
-            if (address != nint.Zero)
-            {
-                cachedAddresses[address] = objectKind;
-            }
+            AddOwner(address, objectKind, owners.GetValueOrDefault(address).Handler);
         }
 
-        Volatile.Write(ref _cachedAddressesSnapshot, cachedAddresses);
-        Volatile.Write(ref _playerRelatedByAddressSnapshot, playerRelatedByAddress);
+        // Retire the old source while holding the same lock used to accept transient paths.
+        // An inflight callback can then neither update a new actor nor add its old paths afterwards.
+        lock (_transientResourcesLock)
+        {
+            HashSet<ObjectKind>? retiredKinds = null;
+            foreach (var (address, owner) in previous)
+            {
+                if (!owners.TryGetValue(address, out var replacement) || !ReferenceEquals(owner.Source, replacement.Source))
+                {
+                    owner.Source.Retire();
+                    (retiredKinds ??= []).Add(owner.Source.ObjectKind);
+                }
+            }
+
+            if (retiredKinds is not null)
+            {
+                foreach (var kind in retiredKinds)
+                {
+                    // Transient paths are shared by kind. Preserve them while an existing owner
+                    // of that kind is still current, just as CleanupAbsentObject does.
+                    if (!previous.Values.Any(owner => owner.Source.IsCurrent && owner.Source.ObjectKind == kind))
+                    {
+                        TransientResources.Remove(kind);
+                    }
+                }
+            }
+
+            Volatile.Write(ref _trackedResourceOwnersSnapshot, owners);
+        }
+
+        void AddOwner(nint address, ObjectKind objectKind, GameObjectHandler? handler)
+        {
+            if (address == nint.Zero || !_actorObjectService.TryGetTrackedDescriptor(address, out var actor)
+                || actor.Lifetime is null)
+            {
+                return;
+            }
+
+            var source = (owners.TryGetValue(address, out var existing) || previous.TryGetValue(address, out existing))
+                && existing.Source.Matches(objectKind, actor)
+                ? existing.Source
+                : new ResourceObservationSource(objectKind, actor);
+            owners[address] = new TrackedResourceOwner(source, handler);
+        }
     }
 
     private void UpdateClassJobCache(GameObjectHandler handler)
@@ -616,14 +657,12 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
                 value.Clear();
             }
 
-            PlayerConfig.JobSpecificCache.TryGetValue(classJobId, out var jobSpecificData);
-            semiTransientResources[ObjectKind.Player] = PlayerConfig.GlobalPersistentCache
-                .Concat(jobSpecificData ?? [])
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var playerConfig = PlayerConfig;
+            semiTransientResources[ObjectKind.Player] = playerConfig.CapturePlayerPaths(classJobId);
 
-            PlayerConfig.JobSpecificPetCache.TryGetValue(classJobId, out var petSpecificData);
+            playerConfig.JobSpecificPetCache.TryGetValue(classJobId, out var petSpecificData);
             semiTransientResources[ObjectKind.Pet] = new HashSet<string>(
-                petSpecificData ?? [],
+                petSpecificData?.Snapshot ?? [],
                 StringComparer.OrdinalIgnoreCase);
 
             PublishSemiTransientSnapshotUnsafe();
@@ -634,7 +673,7 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
     {
         lock (_transientResourcesLock)
         {
-            if (Volatile.Read(ref _cachedAddressesSnapshot).Any(kvp => kvp.Value == objectKind)
+            if (Volatile.Read(ref _trackedResourceOwnersSnapshot).Any(kvp => kvp.Value.Source.ObjectKind == objectKind)
                 || !TransientResources.Remove(objectKind, out _))
             {
                 return;
@@ -653,6 +692,25 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
 
         return TryActivateMinionOrMountIdentity(address) ??
                throw new InvalidOperationException("The local minion or mount changed before Penumbra capture began");
+    }
+
+    internal ResourceObservationStamp BeginResourceCapture(ObjectKind objectKind, nint address)
+    {
+        if (!TryGetCurrentResourceOwner(Volatile.Read(ref _trackedResourceOwnersSnapshot), address, out var owner)
+            || owner.Source.ObjectKind != objectKind)
+        {
+            throw new InvalidOperationException($"The local {objectKind} changed before resource capture began");
+        }
+
+        return ResourceObservationStamp.Capture(owner.Source);
+    }
+
+    private bool TryGetCurrentResourceOwner(IReadOnlyDictionary<nint, TrackedResourceOwner> owners,
+        nint address, out TrackedResourceOwner owner)
+    {
+        return owners.TryGetValue(address, out owner)
+            && _actorObjectService.TryGetTrackedDescriptor(address, out var actor)
+            && owner.Source.Matches(owner.Source.ObjectKind, actor);
     }
 
     internal void EnsureCaptureCurrent(ObjectKind objectKind, MinionOrMountCaptureStamp? captureStamp)
@@ -706,7 +764,11 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
                 }
 
                 var persistentIdentity = ToPersistentIdentity(identity);
-                var playerConfig = PlayerConfig;
+                var playerConfig = TryGetPlayerConfig();
+                if (playerConfig is null)
+                {
+                    return null;
+                }
                 configChanged = playerConfig.ReplaceMinionOrMountIdentity(persistentIdentity);
                 playerConfig.TryGetMinionOrMountPaths(persistentIdentity, out var persistedPaths);
 
@@ -789,6 +851,13 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         RecordTimeRemaining.Value = TimeSpan.Zero;
         _lastClassJobId = uint.MaxValue;
 
+        lock (_trackedAddressLock)
+        {
+            _playerRelatedAddresses.Clear();
+            _ownedAddresses.Clear();
+            PublishTrackedAddressSnapshotsUnsafe();
+        }
+
         lock (_transientResourcesLock)
         {
             lock (_semiTransientResourcesLock)
@@ -802,11 +871,7 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
             }
         }
 
-        lock (_recordedTransientsLock)
-        {
-            _recordedTransients.Clear();
-            PublishRecordedTransientsSnapshotUnsafe();
-        }
+        _recording.Clear();
     }
 
     public void RebuildSemiTransientResources()
@@ -851,9 +916,9 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
 
     private bool TryGetCachedObjectAddress(ObjectKind objectKind, out nint address)
     {
-        foreach (var kvp in Volatile.Read(ref _cachedAddressesSnapshot))
+        foreach (var kvp in Volatile.Read(ref _trackedResourceOwnersSnapshot))
         {
-            if (kvp.Value != objectKind)
+            if (kvp.Value.Source.ObjectKind != objectKind)
             {
                 continue;
             }
@@ -874,7 +939,7 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         if (!_actorObjectService.IsLocalOwnerEntity(msg.OwnerEntityId))
             return;
 
-        if (!_actorObjectService.TryResolveDescriptorByAddress(msg.Address, out var descriptor))
+        if (!_actorObjectService.TryGetTrackedDescriptor(msg.Address, out var descriptor))
             return;
 
         if (descriptor.IsInGpose)
@@ -1004,10 +1069,7 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
 
     private static string NormalizeGamePath(string path)
     {
-        if (string.IsNullOrEmpty(path))
-            return string.Empty;
-
-        return path.Replace("\\", "/", StringComparison.Ordinal).ToLowerInvariant();
+        return string.IsNullOrEmpty(path) ? string.Empty : FileReplacement.NormalizeGamePath(path);
     }
 
     private static TransientConfig.MinionOrMountIdentity ToPersistentIdentity(
@@ -1018,8 +1080,16 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
 
     private void Manager_PenumbraResourceLoadEvent(PenumbraResourceLoadMessage msg)
     {
-        var gamePath = NormalizeGamePath(msg.GamePath);
+        // ignore files not belonging to anything player related
         var gameObjectAddress = msg.GameObject;
+        var owners = Volatile.Read(ref _trackedResourceOwnersSnapshot);
+        if (!TryGetCurrentResourceOwner(owners, gameObjectAddress, out var trackedOwner))
+        {
+            return;
+        }
+        var objectKind = trackedOwner.Source.ObjectKind;
+
+        var gamePath = NormalizeGamePath(msg.GamePath);
         var filePath = msg.FilePath;
 
         // replace individual mtrl stuff
@@ -1027,18 +1097,11 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         {
             filePath = filePath.Split("|")[2];
         }
-        filePath = NormalizeGamePath(filePath);
+        filePath = FileReplacement.NormalizeResolvedPath(filePath);
 
         // ignore files that are the same
         var replacedGamePath = gamePath;
         if (string.Equals(filePath, replacedGamePath, StringComparison.OrdinalIgnoreCase))
-        {
-            return;
-        }
-
-        // ignore files not belonging to anything player related
-        var cachedAddresses = Volatile.Read(ref _cachedAddressesSnapshot);
-        if (!cachedAddresses.TryGetValue(gameObjectAddress, out var objectKind))
         {
             return;
         }
@@ -1060,11 +1123,19 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
             Logger.LogDebug("Moved human common emote transient {path} from Pet to Player", replacedGamePath);
             objectKind = ObjectKind.Player;
             gameObjectAddress = playerAddress;
+            if (!TryGetCurrentResourceOwner(owners, playerAddress, out trackedOwner))
+            {
+                return;
+            }
         }
 
         // ^ all of the code above is just to sanitize the data
 
         var transientTracking = FileReplacementFormatPolicy.GetTransientTracking(objectKind, gamePath);
+        if (transientTracking == FileReplacementFormatPolicy.TransientTracking.Unsupported)
+        {
+            return;
+        }
         if (objectKind == ObjectKind.Pet
             && transientTracking == FileReplacementFormatPolicy.TransientTracking.StaticCaptureOnly
             && TransientConfig.TransientPlayerConfig.IsPetSnapshotResourcePath(replacedGamePath))
@@ -1083,20 +1154,19 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         var isRecordingObservedType = IsTransientRecording
             && transientTracking == FileReplacementFormatPolicy.TransientTracking.RecordingOnly;
 
-        Mediator.Publish(new TrackedModResourceObservedMessage(objectKind, replacedGamePath, filePath, isManagedTransientType));
-
         if (!isManagedTransientType && !isRecordingObservedType)
         {
+            PublishObservation();
             return;
         }
 
-        Volatile.Read(ref _playerRelatedByAddressSnapshot).TryGetValue(gameObjectAddress, out var owner);
+        var owner = trackedOwner.Handler;
         bool semiTransientContains;
         bool transientContains;
         bool isAdded = false;
         lock (_transientResourcesLock)
         {
-            if (!IsCaptureCurrent(objectKind, captureStamp))
+            if (!trackedOwner.Source.IsCurrent || !IsCaptureCurrent(objectKind, captureStamp))
             {
                 return;
             }
@@ -1110,32 +1180,29 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
             }
         }
 
+        PublishObservation();
+
         var alreadyTransient = transientContains || semiTransientContains;
-        if (transientContains || semiTransientContains)
+        if (!alreadyTransient && !IsTransientRecording && isAdded)
         {
-            if (!IsTransientRecording)
-                Logger.LogTrace("Not adding {replacedPath} => {filePath}, Reason: Transient: {contains}, SemiTransient: {contains2}", replacedGamePath, filePath,
-                    transientContains, semiTransientContains);
-        }
-        else
-        {
-            if (!IsTransientRecording && isAdded)
-            {
-                Logger.LogDebug("Adding {replacedGamePath} for {gameObject} ({filePath})", replacedGamePath, owner?.ToString() ?? gameObjectAddress.ToString("X"), filePath);
-                Mediator.Publish(new TransientResourceChangedMessage(objectKind));
-            }
+            Logger.LogDebug("Adding {replacedGamePath} for {gameObject} ({filePath})", replacedGamePath, owner?.ToString() ?? gameObjectAddress.ToString("X"), filePath);
+            Mediator.Publish(new TransientResourceChangedMessage(objectKind));
         }
 
         if (owner != null && IsTransientRecording)
         {
-            lock (_recordedTransientsLock)
+            _recording.Add(new TransientRecord(owner, replacedGamePath, filePath, alreadyTransient, captureStamp, trackedOwner.Source)
             {
-                _recordedTransients.Add(
-                    new TransientRecord(owner, replacedGamePath, filePath, alreadyTransient, captureStamp)
-                    {
-                        AddTransient = !alreadyTransient
-                    });
-                PublishRecordedTransientsSnapshotUnsafe();
+                AddTransient = !alreadyTransient
+            });
+        }
+
+        void PublishObservation()
+        {
+            if (trackedOwner.Source.IsCurrent)
+            {
+                trackedOwner.Source.PublishObservation(Mediator, new TrackedModResourceObservation(
+                    ResourceObservationStamp.Observe(trackedOwner.Source), replacedGamePath, filePath, isManagedTransientType));
             }
         }
     }
@@ -1152,11 +1219,7 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
             return;
         }
 
-        lock (_recordedTransientsLock)
-        {
-            _recordedTransients.Clear();
-            PublishRecordedTransientsSnapshotUnsafe();
-        }
+        _recording.Clear();
 
         RecordTimeRemaining.Value = TimeSpan.FromSeconds(150);
         if (!_workTracker.TryRun(RunRecordingAsync, token, out _))
@@ -1192,13 +1255,7 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
 
     internal void SaveRecording()
     {
-        List<TransientRecord> recordedTransients;
-        lock (_recordedTransientsLock)
-        {
-            recordedTransients = [.. _recordedTransients];
-            _recordedTransients.Clear();
-            PublishRecordedTransientsSnapshotUnsafe();
-        }
+        var recordedTransients = _recording.TakeSnapshot();
 
         HashSet<ObjectKind> changedObjectKinds = [];
         lock (_transientResourcesLock)
@@ -1206,10 +1263,10 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
             foreach (var item in recordedTransients)
             {
                 if (!item.AddTransient || item.AlreadyTransient) continue;
-                if (!IsCaptureCurrent(item.Owner.ObjectKind, item.CaptureStamp))
+                if (!item.Source.IsCurrent || !IsCaptureCurrent(item.Owner.ObjectKind, item.CaptureStamp))
                 {
-                    Logger.LogDebug("Ignoring recorded transient for a minion or mount that is no longer active: {gamePath}",
-                        item.GamePath);
+                    Logger.LogDebug("Ignoring recorded transient for a {kind} that is no longer active: {gamePath}",
+                        item.Owner.ObjectKind, item.GamePath);
                     continue;
                 }
 
@@ -1232,31 +1289,10 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
 
     internal void SetRecordedTransientSelection(TransientRecord record, bool addTransient)
     {
-        lock (_recordedTransientsLock)
-        {
-            foreach (var existingRecord in _recordedTransients)
-            {
-                if (!existingRecord.Equals(record))
-                {
-                    continue;
-                }
-
-                existingRecord.AddTransient = addTransient;
-                PublishRecordedTransientsSnapshotUnsafe();
-                break;
-            }
-        }
+        _recording.SetSelection(record, addTransient);
     }
 
-    private readonly HashSet<TransientRecord> _recordedTransients = [];
-
-    internal IReadOnlySet<TransientRecord> RecordedTransients
-    {
-        get
-        {
-            return Volatile.Read(ref _recordedTransientsSnapshot);
-        }
-    }
+    internal IReadOnlyList<TransientRecord> RecordedTransients => _recording.Snapshot;
 
     internal static bool IsCurrentPetSnapshotObservation(ObjectKind objectKind, string gamePath,
         nint observedAddress, nint currentPetAddress)
@@ -1269,14 +1305,23 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
 
     public ValueProgress<TimeSpan> RecordTimeRemaining { get; } = new();
 
-    internal record TransientRecord(
+    internal sealed record TransientRecord(
         GameObjectHandler Owner,
         string GamePath,
         string FilePath,
         bool AlreadyTransient,
-        MinionOrMountCaptureStamp? CaptureStamp)
+        MinionOrMountCaptureStamp? CaptureStamp,
+        ResourceObservationSource Source)
     {
-        public bool AddTransient { get; set; }
+        public bool AddTransient { get; init; }
+
+        public bool Equals(TransientRecord? other)
+            => other is not null && Owner == other.Owner && string.Equals(GamePath, other.GamePath, StringComparison.Ordinal)
+             && string.Equals(FilePath, other.FilePath, StringComparison.Ordinal) && AlreadyTransient == other.AlreadyTransient
+             && CaptureStamp == other.CaptureStamp && ReferenceEquals(Source, other.Source);
+
+        public override int GetHashCode()
+            => HashCode.Combine(Owner, GamePath, FilePath, AlreadyTransient, CaptureStamp, Source);
     }
 
     private void PublishSemiTransientSnapshotUnsafe()
@@ -1289,15 +1334,6 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
                 static kvp => (IReadOnlySet<string>)new HashSet<string>(kvp.Value, StringComparer.OrdinalIgnoreCase)));
     }
 
-    private void PublishRecordedTransientsSnapshotUnsafe()
-    {
-        Volatile.Write(
-            ref _recordedTransientsSnapshot,
-            _recordedTransients
-                .Select(static record => record with { AddTransient = record.AddTransient })
-                .ToHashSet());
-    }
-
     private Dictionary<ObjectKind, HashSet<string>> EnsureSemiTransientResourcesUnsafe(
         TransientConfig.TransientPlayerConfig? playerConfig = null)
     {
@@ -1306,14 +1342,17 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
             return _semiTransientResources;
         }
 
-        playerConfig ??= PlayerConfig;
+        playerConfig ??= TryGetPlayerConfig();
+        if (playerConfig is null)
+        {
+            return [];
+        }
+
         _semiTransientResources = new();
-        playerConfig.JobSpecificCache.TryGetValue(_dalamudUtil.ClassJobId, out var jobSpecificData);
-        _semiTransientResources[ObjectKind.Player] = playerConfig.GlobalPersistentCache.Concat(jobSpecificData ?? [])
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        _semiTransientResources[ObjectKind.Player] = playerConfig.CapturePlayerPaths(_dalamudUtil.ClassJobId);
         playerConfig.JobSpecificPetCache.TryGetValue(_dalamudUtil.ClassJobId, out var petSpecificData);
         _semiTransientResources[ObjectKind.Pet] = new HashSet<string>(
-            petSpecificData ?? [],
+            petSpecificData?.Snapshot ?? [],
             StringComparer.OrdinalIgnoreCase);
         if (_activeMinionOrMountIdentity is { } activeIdentity &&
             playerConfig.TryGetMinionOrMountPaths(ToPersistentIdentity(activeIdentity), out var minionOrMountPaths))

@@ -1,16 +1,17 @@
-using System.Text.Json;
-using System.Text.Json.Nodes;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.LightlessConfiguration.Models;
+using LightlessSync.UI.Models;
 using LightlessSync.WebAPI;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace LightlessSync.LightlessConfiguration;
 
 public class ConfigurationMigrator(ILogger<ConfigurationMigrator> logger, TransientConfigService transientConfigService,
     ServerConfigService serverConfigService, TempCollectionConfigService tempCollectionConfigService,
-    LightlessConfigService lightlessConfigService) : IHostedService
+    LightlessConfigService lightlessConfigService, PlayerPerformanceConfigService playerPerformanceConfigService) : IHostedService
 {
     private readonly ILogger<ConfigurationMigrator> _logger = logger;
 
@@ -110,7 +111,7 @@ public class ConfigurationMigrator(ILogger<ConfigurationMigrator> logger, Transi
         if (serverConfigService.Current.Version == 1)
         {
             _logger.LogInformation("Migrating Server Config V1 => V2");
-            var centralServer = serverConfigService.Current.ServerStorage.Find(f => f.ServerName.Equals("Follow the light (Central Server EU)", StringComparison.Ordinal));
+            var centralServer = serverConfigService.Current.ServerStorage.Snapshot.Find(f => f.ServerName.Equals("Follow the light (Central Server EU)", StringComparison.Ordinal));
             if (centralServer != null)
             {
                 centralServer.ServerName = ApiController.MainServer;
@@ -146,6 +147,38 @@ public class ConfigurationMigrator(ILogger<ConfigurationMigrator> logger, Transi
         MigrateTempCollectionConfig(tempCollectionConfigService);
         MigrateAnimationSettings(lightlessConfigService);
         MigrateTransferConcurrencyDefaults(lightlessConfigService);
+        if (MigrateTextureOptimization(playerPerformanceConfigService.Current))
+        {
+            playerPerformanceConfigService.Save();
+            _logger.LogInformation("Migrated texture optimization settings to V2");
+        }
+        if (MigrateTriangleSort(lightlessConfigService.Current))
+            lightlessConfigService.Save();
+    }
+
+    internal static bool MigrateTriangleSort(LightlessConfig config)
+    {
+        if ((int)config.VisiblePairSortMode != 6)
+            return false;
+
+        config.VisiblePairSortMode = VisiblePairSortMode.TriangleCount;
+        return true;
+    }
+
+    internal static bool MigrateTextureOptimization(PlayerPerformanceConfig config)
+    {
+        if (config.Version >= 2)
+            return false;
+
+        bool enabled = config.LegacyNonIndexTextureMipTrim == true
+            || config.LegacyIndexTextureDownscale == true
+            || config.EnableUncompressedTextureCompression;
+        config.EnableTextureDownscale = enabled;
+        config.EnableUncompressedTextureCompression = enabled;
+        config.LegacyNonIndexTextureMipTrim = null;
+        config.LegacyIndexTextureDownscale = null;
+        config.Version = 2;
+        return true;
     }
 
     public Task StartAsync(CancellationToken cancellationToken)

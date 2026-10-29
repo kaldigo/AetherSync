@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 
 namespace LightlessSync.LightlessConfiguration.Configurations;
 
@@ -29,7 +30,7 @@ public sealed class ChatConfig : ILightlessConfiguration
     public bool ShowInGpose { get; set; } = true;
     public bool PersistSyncshellHistory { get; set; } = false;
     public List<string> ChannelOrder { get; set; } = new();
-    public Dictionary<string, bool> HiddenChannels { get; set; } = new(StringComparer.Ordinal);
-    public Dictionary<string, string> SyncshellChannelHistory { get; set; } = new(StringComparer.Ordinal);
-    public Dictionary<string, bool> PreferNotesForChannels { get; set; } = new(StringComparer.Ordinal);
+    public ConcurrentDictionary<string, bool> HiddenChannels { get; set; } = new(StringComparer.Ordinal);
+    public ConcurrentDictionary<string, string> SyncshellChannelHistory { get; set; } = new(StringComparer.Ordinal);
+    public ConcurrentDictionary<string, bool> PreferNotesForChannels { get; set; } = new(StringComparer.Ordinal);
 }

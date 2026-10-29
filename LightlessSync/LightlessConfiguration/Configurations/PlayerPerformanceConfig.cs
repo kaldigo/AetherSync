@@ -1,4 +1,7 @@
 using LightlessSync.Services;
+using LightlessSync.Utils;
+using System.Collections.Concurrent;
+using System.Text.Json.Serialization;
 
 namespace LightlessSync.LightlessConfiguration.Configurations;
 
@@ -9,7 +12,7 @@ namespace LightlessSync.LightlessConfiguration.Configurations;
 /// </summary>
 public class PlayerPerformanceConfig : ILightlessConfiguration
 {
-    public int Version { get; set; } = 1;
+    public int Version { get; set; } = 2;
     public bool ShowPerformanceIndicator { get; set; } = true;
     public bool ShowPerformanceUsageNextToName { get; set; } = false;
     public bool WarnOnExceedingThresholds { get; set; } = true;
@@ -29,13 +32,12 @@ public class PlayerPerformanceConfig : ILightlessConfiguration
     public bool HeightAutoPauseUseFixedHeightThreshold { get; set; } = false;
     public int HeightAutoPauseFixedHeightCentimetersV2 { get; set; } = 350;
     public HeightThresholdUnit HeightAutoPauseFixedHeightUnit { get; set; } = HeightThresholdUnit.Centimeters;
-    public List<string> HeightAutoPauseIgnoredUIDs { get; set; } = [];
-    public List<string> UIDsToIgnore { get; set; } = [];
+    public SnapshotList<string> HeightAutoPauseIgnoredUIDs { get; set; } = [];
+    public SnapshotList<string> UIDsToIgnore { get; set; } = [];
     public bool PauseInInstanceDuty { get; set; } = false;
     public bool PauseWhilePerforming { get; set; } = true;
     public bool PauseInCombat { get; set; } = true;
-    public bool EnableNonIndexTextureMipTrim { get; set; } = TextureOptimizationDefaults.EnableNonIndexTextureMipTrim;
-    public bool EnableIndexTextureDownscale { get; set; } = TextureOptimizationDefaults.EnableIndexTextureDownscale;
+    public bool EnableTextureDownscale { get; set; } = TextureOptimizationDefaults.EnableTextureDownscale;
     public int TextureDownscaleMaxDimension { get; set; } = TextureOptimizationDefaults.TextureDownscaleMaxDimension;
     public bool OnlyDownscaleUncompressedTextures { get; set; } = TextureOptimizationDefaults.OnlyDownscaleUncompressedTextures;
     public bool EnableUncompressedTextureCompression { get; set; } = TextureOptimizationDefaults.EnableUncompressedTextureCompression;
@@ -61,12 +63,20 @@ public class PlayerPerformanceConfig : ILightlessConfiguration
     public bool ModelDecimationAllowClothing { get; set; } = ModelDecimationDefaults.AllowClothing;
     public bool ModelDecimationAllowAccessories { get; set; } = ModelDecimationDefaults.AllowAccessories;
 
+    [JsonPropertyName("EnableNonIndexTextureMipTrim")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? LegacyNonIndexTextureMipTrim { get; set; }
+
+    [JsonPropertyName("EnableIndexTextureDownscale")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? LegacyIndexTextureDownscale { get; set; }
+
     // Auto-pause related settings and data structures for tracking auto-paused players and their history
     public int AutoPauseExpirationHours { get; set; } = 0;
     // Grace period (in minutes) after manually unpausing a player during which threshold auto-pause is suppressed. 0 = disabled.
     public int AutoPauseGracePeriodMinutes { get; set; } = 0;
-    public Dictionary<string, DateTime> AutoPausedPlayers { get; set; } = new(StringComparer.Ordinal);
-    public List<AutoPauseHistoryEntry> AutoPauseHistory { get; set; } = [];
+    public ConcurrentDictionary<string, DateTime> AutoPausedPlayers { get; set; } = new(StringComparer.Ordinal);
+    public SnapshotList<AutoPauseHistoryEntry> AutoPauseHistory { get; set; } = [];
     public int AutoPauseSnoozeDurationMinutes { get; set; } = 30;
-    public Dictionary<string, DateTime> AutoPauseSnoozedUntil { get; set; } = new(StringComparer.Ordinal);
+    public ConcurrentDictionary<string, DateTime> AutoPauseSnoozedUntil { get; set; } = new(StringComparer.Ordinal);
 }

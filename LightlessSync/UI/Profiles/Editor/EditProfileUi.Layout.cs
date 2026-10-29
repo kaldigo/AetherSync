@@ -1,10 +1,9 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
-using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.API.Dto.Profile;
+using LightlessSync.Services.Images;
 using LightlessSync.Services.Profiles;
-using LightlessSync.UI.Style;
 using System.Numerics;
 
 namespace LightlessSync.UI;
@@ -196,11 +195,11 @@ public partial class EditProfileUi
                 DrawUserMediaPage(scale);
                 break;
             case ProfileEditorPage.About:
-                DrawAboutPage(isGroup: false, scale);
+                DrawAboutPage(scale);
                 break;
             case ProfileEditorPage.Appearance:
                 DrawSectionHeader("Colors", scale);
-                if (_profileColorsInitialized)
+                if (Settings.IsInitialized)
                     DrawProfileColorControls(scale);
                 DrawSectionSpacing(scale);
                 DrawSectionHeader("Portrait frame", scale);
@@ -213,7 +212,7 @@ public partial class EditProfileUi
                 DrawProfileLayoutControls(profile);
                 break;
             case ProfileEditorPage.WhereAndWhen:
-                DrawWhereAndWhenPage(isGroup: false, scale);
+                DrawWhereAndWhenPage(scale);
                 break;
             case ProfileEditorPage.Visibility:
                 DrawSectionHeader("Content visibility", scale);
@@ -231,13 +230,13 @@ public partial class EditProfileUi
     private void DrawUserMediaPage(float scale)
     {
         DrawSectionHeader("Avatar", scale);
-        DrawProfileImageControls();
+        DrawImageControls(ProfileImageKind.Avatar);
         DrawSectionSpacing(scale);
         DrawSectionHeader("Banner", scale);
-        DrawProfileBannerControls();
+        DrawImageControls(ProfileImageKind.Banner);
         DrawSectionSpacing(scale);
         DrawSectionHeader("Portrait", scale);
-        DrawProfilePortraitControls();
+        DrawImageControls(ProfileImageKind.Portrait);
     }
 
     private void DrawGroupEditorPage(LightlessGroupProfileData profile, ProfileEditorPage page, float scale)
@@ -262,21 +261,21 @@ public partial class EditProfileUi
         {
             case ProfileEditorPage.Media:
                 DrawSectionHeader("Avatar", scale);
-                DrawGroupProfileImageControls();
+                DrawImageControls(ProfileImageKind.Avatar);
                 DrawSectionSpacing(scale);
                 DrawSectionHeader("Banner", scale);
-                DrawGroupProfileBannerControls();
+                DrawImageControls(ProfileImageKind.Banner);
                 break;
             case ProfileEditorPage.About:
-                DrawAboutPage(isGroup: true, scale);
+                DrawAboutPage(scale);
                 break;
             case ProfileEditorPage.Appearance:
                 DrawSectionHeader("Colors", scale);
-                if (_groupColorsInitialized)
-                    DrawGroupProfileColorControls();
+                if (Settings.IsInitialized)
+                    DrawProfileColorControls(scale);
                 break;
             case ProfileEditorPage.WhereAndWhen:
-                DrawWhereAndWhenPage(isGroup: true, scale);
+                DrawWhereAndWhenPage(scale);
                 break;
             case ProfileEditorPage.Visibility:
                 DrawSectionHeader("Content visibility", scale);
@@ -288,40 +287,26 @@ public partial class EditProfileUi
         }
     }
 
-    private void DrawAboutPage(bool isGroup, float scale)
+    private void DrawAboutPage(float scale)
     {
         DrawSectionHeader("Description", scale);
-        DrawProfileDescriptionEditor(isGroup, scale);
+        DrawProfileDescriptionEditor(scale);
 
         DrawSectionSpacing(scale);
         DrawSectionHeader("Tags", scale);
-        if (isGroup)
-            DrawGroupProfileTagsEditor(scale);
-        else
-            DrawProfileTagsEditor(scale);
+        DrawTagEditor(scale, _mode == ProfileEditorMode.Group ? "group" : "user");
     }
 
-    private void DrawWhereAndWhenPage(bool isGroup, float scale)
+    private void DrawWhereAndWhenPage(float scale)
     {
         DrawSectionHeader("World and server", scale);
-        if (isGroup)
-            DrawGroupProfileWorldControls();
-        else
-            DrawProfileWorldControls(scale);
-
+        DrawWorldControls(Settings.World, scale);
         DrawSectionSpacing(scale);
         DrawSectionHeader("Time zone", scale);
-        if (isGroup)
-            DrawGroupProfileTimeControls();
-        else
-            DrawProfileTimeControls(scale);
-
+        DrawTimeControls(Settings.Time, scale);
         DrawSectionSpacing(scale);
         DrawSectionHeader("House address", scale);
-        if (isGroup)
-            DrawGroupProfileHousingControls();
-        else
-            DrawProfileHousingControls(scale);
+        DrawHousingControls(Settings.Housing, scale);
     }
 
     private void DrawGuidelinesSection()

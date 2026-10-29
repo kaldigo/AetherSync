@@ -28,12 +28,13 @@ internal sealed partial class PairAnimationPolicy
     private static readonly TimeSpan _papRebuildCacheTtl = TimeSpan.FromHours(4);
     private static readonly TimeSpan _papRebuildSharedCacheTtl = TimeSpan.FromMinutes(10);
     private const int MaxPapRebuildSharedCacheEntries = 128;
-    private readonly record struct PapRebuildObjectContext(
+    internal readonly record struct PapRebuildObjectContext(
         string RebuildContextSignature,
         string IncomingSkeletonSignature,
         string TargetSkeletonSignature,
         List<AnimationSkeletonSourceFile> IncomingSklbFiles,
-        List<string> FallbackVanillaSkeletonGamePaths);
+        List<string> FallbackVanillaSkeletonGamePaths,
+        string? FaceTargetSkeletonGamePath = null);
     private readonly record struct PapGroupInfo(
         ObjectKind ObjectKind,
         string DecisionKey,
@@ -210,7 +211,7 @@ internal sealed partial class PairAnimationPolicy
         };
     }
 
-    private static PapRebuildObjectContext BuildPapGroupRebuildContext(
+    internal static PapRebuildObjectContext BuildPapGroupRebuildContext(
         ObjectKind objectKind,
         PapRebuildObjectContext objectContext,
         IReadOnlyCollection<KeyValuePair<(string GamePath, string? Hash), string>> entries,
@@ -230,18 +231,24 @@ internal sealed partial class PairAnimationPolicy
         if (string.IsNullOrWhiteSpace(targetSkeletonKind))
             return objectContext;
 
+        if (string.Equals(targetSkeletonKind, "face", StringComparison.Ordinal)
+            && AnimationTargetUtility.IsBaseSkeletonGamePath(objectContext.FaceTargetSkeletonGamePath))
+            targetSkeletonKind = "base";
+
         var filteredIncomingSklbFiles = FilterSkeletonSourcesByKind(objectContext.IncomingSklbFiles, targetSkeletonKind);
         var filteredFallbackVanillaSkeletonGamePaths = FilterFallbackSkeletonGamePathsByKind(
             objectContext.FallbackVanillaSkeletonGamePaths,
             targetSkeletonKind);
 
-        if (filteredIncomingSklbFiles.Count == 0 && filteredFallbackVanillaSkeletonGamePaths.Count == 0)
+        if (!string.Equals(targetSkeletonKind, "face", StringComparison.Ordinal)
+            && filteredIncomingSklbFiles.Count == 0 && filteredFallbackVanillaSkeletonGamePaths.Count == 0)
             return objectContext;
 
         var incomingSkeletonSignature = BuildIncomingSkeletonSignature(filteredIncomingSklbFiles);
         var targetSkeletonSignature = BuildTargetSkeletonSignature(
             incomingSkeletonSignature,
-            filteredFallbackVanillaSkeletonGamePaths);
+            filteredFallbackVanillaSkeletonGamePaths,
+            objectContext.FaceTargetSkeletonGamePath);
         var rebuildContextSignature = BuildIncomingPapRebuildContextSignature(
             objectKind,
             incomingSkeletonSignature,
@@ -252,7 +259,8 @@ internal sealed partial class PairAnimationPolicy
             incomingSkeletonSignature,
             targetSkeletonSignature,
             filteredIncomingSklbFiles,
-            filteredFallbackVanillaSkeletonGamePaths);
+            filteredFallbackVanillaSkeletonGamePaths,
+            objectContext.FaceTargetSkeletonGamePath);
     }
 
     private static string? ResolvePrimaryTargetFamilyCode(CharacterSyncSnapshot desiredSnapshot,
@@ -271,22 +279,22 @@ internal sealed partial class PairAnimationPolicy
         return familyCodes.Count == 1 ? familyCodes[0] : null;
     }
 
-    private static string? ResolvePrimaryTargetFaceSkeletonGamePath(CharacterSyncSnapshot desiredSnapshot,
+    private Task<string?> ResolvePrimaryFaceTargetSkeletonGamePathAsync(CharacterSyncSnapshot desiredSnapshot,
         string? primaryFamilyCode,
-        ObjectKind objectKind)
+        ObjectKind objectKind,
+        CancellationToken cancellationToken)
     {
         var glamourerString = desiredSnapshot.GetString(PairChangeType.Glamourer, objectKind);
         if (string.IsNullOrWhiteSpace(primaryFamilyCode)
-            || !primaryFamilyCode.StartsWith("c", StringComparison.OrdinalIgnoreCase)
-            || !AnimationTargetUtility.TryGetPrimaryFaceSkeletonGamePath(glamourerString, primaryFamilyCode, out var primaryFaceGamePath))
+            || !primaryFamilyCode.StartsWith("c", StringComparison.OrdinalIgnoreCase))
         {
-            return null;
+            return Task.FromResult<string?>(null);
         }
 
-        return primaryFaceGamePath;
+        return _papAnimationService!.ResolveFaceTargetSkeletonGamePathAsync(glamourerString, primaryFamilyCode, cancellationToken);
     }
 
-    private static List<AnimationSkeletonSourceFile> PreferPrimaryTargetSkeletonSources(
+    internal static List<AnimationSkeletonSourceFile> PreferPrimaryTargetSkeletonSources(
         IReadOnlyCollection<AnimationSkeletonSourceFile> sources,
         string? primaryFamilyCode,
         string? primaryFaceGamePath)
@@ -319,7 +327,7 @@ internal sealed partial class PairAnimationPolicy
             .ToList();
         if (faceSources.Count > 0)
         {
-            List<AnimationSkeletonSourceFile> selectedFaceSources = [];
+            List<AnimationSkeletonSourceFile> selectedFaceSources;
             if (!string.IsNullOrWhiteSpace(primaryFaceGamePath))
             {
                 var normalizedPrimaryFaceGamePath = AnimationSkeletonUtility.NormalizeSkeletonName(primaryFaceGamePath);
@@ -331,14 +339,16 @@ internal sealed partial class PairAnimationPolicy
                     .ToList();
             }
 
-            if (selectedFaceSources.Count == 0)
+            else
                 selectedFaceSources = faceSources.Count == 1 ? [faceSources[0]] : faceSources;
 
             preferredSources.AddRange(selectedFaceSources);
         }
 
         if (preferredSources.Count == 0)
-            return orderedSources;
+            return string.IsNullOrWhiteSpace(primaryFaceGamePath)
+                ? orderedSources
+                : orderedSources.Where(static source => !AnimationTargetUtility.IsFaceSkeletonGamePath(source.GamePath)).ToList();
 
         List<AnimationSkeletonSourceFile> dedupedSources = [];
         HashSet<string> seenGamePaths = new(StringComparer.OrdinalIgnoreCase);
@@ -353,15 +363,15 @@ internal sealed partial class PairAnimationPolicy
 
     private static List<AnimationSkeletonSourceFile> CollectSklbSources(CharacterSyncSnapshot desiredSnapshot,
         Dictionary<(string GamePath, string? Hash), string> animationMappings,
-        ObjectKind objectKind)
+        ObjectKind objectKind,
+        string? primaryFamilyCode,
+        string? primaryFaceGamePath)
     {
         var replacements = desiredSnapshot.GetFiles(PairChangeType.ModdedPaths, objectKind);
         if (replacements.IsDefaultOrEmpty)
             return [];
 
         Dictionary<string, AnimationSkeletonSourceFile> result = new(StringComparer.OrdinalIgnoreCase);
-        var primaryFamilyCode = ResolvePrimaryTargetFamilyCode(desiredSnapshot, objectKind);
-        var primaryFaceGamePath = ResolvePrimaryTargetFaceSkeletonGamePath(desiredSnapshot, primaryFamilyCode, objectKind);
         foreach (var replacement in replacements)
         {
             if (string.IsNullOrWhiteSpace(replacement.Hash))
@@ -389,7 +399,9 @@ internal sealed partial class PairAnimationPolicy
     }
 
     private static List<string> CollectFallbackVanillaSkeletonGamePaths(CharacterSyncSnapshot desiredSnapshot,
-        ObjectKind objectKind)
+        ObjectKind objectKind,
+        string? primaryFamilyCode,
+        string? primaryFaceGamePath)
     {
         List<string> result = [];
         HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
@@ -403,11 +415,10 @@ internal sealed partial class PairAnimationPolicy
         void AddFamilyCode(string familyCode)
             => AddGamePath(AnimationTargetUtility.BuildVanillaSkeletonGamePath(familyCode));
 
-        var primaryFamilyCode = ResolvePrimaryTargetFamilyCode(desiredSnapshot, objectKind);
         if (!string.IsNullOrWhiteSpace(primaryFamilyCode))
         {
             AddFamilyCode(primaryFamilyCode);
-            AddGamePath(ResolvePrimaryTargetFaceSkeletonGamePath(desiredSnapshot, primaryFamilyCode, objectKind));
+            AddGamePath(primaryFaceGamePath);
             return result;
         }
 
@@ -425,10 +436,12 @@ internal sealed partial class PairAnimationPolicy
 
     private static string BuildTargetSkeletonSignature(
         string incomingSkeletonSignature,
-        IReadOnlyCollection<string> fallbackVanillaSkeletonGamePaths)
+        IReadOnlyCollection<string> fallbackVanillaSkeletonGamePaths,
+        string? faceTargetSkeletonGamePath)
     {
         StringBuilder builder = new((fallbackVanillaSkeletonGamePaths.Count + 1) * 64);
         builder.Append(incomingSkeletonSignature).Append('|');
+        builder.Append(AnimationCacheUtility.NormalizeCacheKey(faceTargetSkeletonGamePath ?? string.Empty)).Append('|');
 
         foreach (var gamePath in fallbackVanillaSkeletonGamePaths
                      .Select(static path => path.Replace('\\', '/').Trim().TrimStart('/'))
@@ -441,9 +454,10 @@ internal sealed partial class PairAnimationPolicy
         return AnimationCacheUtility.HashSignature(builder);
     }
 
-    private static Dictionary<ObjectKind, PapRebuildObjectContext> BuildPapRebuildObjectContexts(
+    private async Task<Dictionary<ObjectKind, PapRebuildObjectContext>> BuildPapRebuildObjectContextsAsync(
         CharacterSyncSnapshot desiredSnapshot,
-        Dictionary<(string GamePath, string? Hash), string> animationMappings)
+        Dictionary<(string GamePath, string? Hash), string> animationMappings,
+        CancellationToken cancellationToken)
     {
         Dictionary<ObjectKind, PapRebuildObjectContext> result = [];
 
@@ -454,12 +468,18 @@ internal sealed partial class PairAnimationPolicy
                 continue;
             }
 
-            var incomingSklbFiles = CollectSklbSources(desiredSnapshot, animationMappings, objectKind);
+            var primaryFamilyCode = ResolvePrimaryTargetFamilyCode(desiredSnapshot, objectKind);
+            var faceTargetSkeletonGamePath = await ResolvePrimaryFaceTargetSkeletonGamePathAsync(
+                desiredSnapshot, primaryFamilyCode, objectKind, cancellationToken).ConfigureAwait(false);
+            var incomingSklbFiles = CollectSklbSources(desiredSnapshot, animationMappings, objectKind,
+                primaryFamilyCode, faceTargetSkeletonGamePath);
             var incomingSkeletonSignature = BuildIncomingSkeletonSignature(incomingSklbFiles);
-            var fallbackVanillaSkeletonGamePaths = CollectFallbackVanillaSkeletonGamePaths(desiredSnapshot, objectKind);
+            var fallbackVanillaSkeletonGamePaths = CollectFallbackVanillaSkeletonGamePaths(desiredSnapshot, objectKind,
+                primaryFamilyCode, faceTargetSkeletonGamePath);
             var targetSkeletonSignature = BuildTargetSkeletonSignature(
                 incomingSkeletonSignature,
-                fallbackVanillaSkeletonGamePaths);
+                fallbackVanillaSkeletonGamePaths,
+                faceTargetSkeletonGamePath);
             var rebuildContextSignature = BuildIncomingPapRebuildContextSignature(
                 objectKind,
                 incomingSkeletonSignature,
@@ -470,7 +490,8 @@ internal sealed partial class PairAnimationPolicy
                 incomingSkeletonSignature,
                 targetSkeletonSignature,
                 incomingSklbFiles,
-                fallbackVanillaSkeletonGamePaths);
+                fallbackVanillaSkeletonGamePaths,
+                faceTargetSkeletonGamePath);
         }
 
         return result;
@@ -506,7 +527,7 @@ internal sealed partial class PairAnimationPolicy
             cacheKey, rebuiltPapPath);
     }
 
-    private static async Task<(byte[]? Bytes, PapFileLayout? Layout, string? FailureReason)> ReadPapHavokBytesForRebuildAsync(
+    private static async Task<(PapHavokBuffer? Buffer, PapFileLayout? Layout, string? FailureReason)> ReadPapHavokBytesForRebuildAsync(
         string? papPath,
         CancellationToken cancellationToken)
     {
@@ -517,16 +538,17 @@ internal sealed partial class PairAnimationPolicy
                 return await Task.Run(() =>
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    var success = PapAnimationService.TryReadHavokBytesFromPap(papPath ?? string.Empty, out var bytes, out var layout, out var failureReason);
-                    if (!success || bytes is not { Length: > 64 })
+                    var success = PapFileUtility.TryReadHavokBufferFromPap(papPath ?? string.Empty, out var buffer, out var layout, out var failureReason);
+                    if (!success || buffer is null || buffer.Memory.Length <= 64)
                     {
+                        buffer?.Dispose();
                         return (
-                            Bytes: (byte[]?)null,
+                            Buffer: (PapHavokBuffer?)null,
                             Layout: (PapFileLayout?)null,
                             FailureReason: string.IsNullOrWhiteSpace(failureReason) ? "HKX extract returned empty payload" : failureReason);
                     }
 
-                    return (Bytes: bytes, Layout: layout, FailureReason: (string?)null);
+                    return (Buffer: buffer, Layout: layout, FailureReason: (string?)null);
                 }, cancellationToken).ConfigureAwait(false);
             }
         }
@@ -941,7 +963,7 @@ internal sealed partial class PairAnimationPolicy
             return 0;
         }
 
-        var objectContexts = BuildPapRebuildObjectContexts(desiredSnapshot, animationMappings);
+        var objectContexts = await BuildPapRebuildObjectContextsAsync(desiredSnapshot, animationMappings, token).ConfigureAwait(false);
         var papGroups = CollectPapGroups(desiredSnapshot, animationMappings, objectContexts);
 
         if (papGroups.Count == 0)
@@ -950,14 +972,14 @@ internal sealed partial class PairAnimationPolicy
             return 0;
         }
 
-        // Parse SKLB files before validation so the report includes bone counts
-        // even if validation returns early. The parsed files are reused below.
+        // Resolve skeleton report counts before validation can return early
         Dictionary<string, List<ushort>>? earlyParsedBoneIndices;
         using (OperationTimingProfile.MeasureCurrent("penumbra.sklb_parse"))
         {
             earlyParsedBoneIndices = await TryBuildBoneIndicesFromIncomingSklbAsync(
-                objectContexts, papAnimationService).ConfigureAwait(false);
+                objectContexts, papAnimationService, token).ConfigureAwait(false);
         }
+        token.ThrowIfCancellationRequested();
         if (earlyParsedBoneIndices != null)
         {
             foreach (var (bucket, indices) in earlyParsedBoneIndices)
@@ -1058,10 +1080,10 @@ internal sealed partial class PairAnimationPolicy
                 {
                     using (OperationTimingProfile.MeasureCurrent("penumbra.pap_metadata"))
                     {
-                        return (await papAnimationService
-                                .GetOrParsePapMetadataForRebuildAsync(group.Hash, group.PapPath, cancellationToken)
-                                .ConfigureAwait(false),
-                            null);
+                        PapMetadataLoadOutcome outcome = await papAnimationService
+                            .GetOrParsePapMetadataForRebuildAsync(group.Hash, group.PapPath, cancellationToken)
+                            .ConfigureAwait(false);
+                        return (outcome.Result, outcome.FailureReason);
                     }
                 }
                 catch (OperationCanceledException)
@@ -1109,28 +1131,29 @@ internal sealed partial class PairAnimationPolicy
             Task<PapHavokRebuildResult> GetOrStartSharedPapRebuildAsync(
                 PapGroupInfo group,
                 string cacheKey,
-                byte[] papHavokBytes,
+                PreparedPapHavok payload,
                 PapMetadata papMetadata,
-                int maxHavokBindingIndex,
+                PapTargetFitResult fitResult,
                 CancellationToken cancellationToken)
                 => AnimationInflightUtility.GetOrStartAsync(
                     _papRebuildSharedInflight,
                     cacheKey,
                     async operationToken =>
                     {
+                        using PreparedPapHavok retainedPayload = payload.Retain();
                         if (TryGetCachedSharedPapRebuildResult(cacheKey, out var cachedSharedRebuild))
                             return cachedSharedRebuild;
 
                         var rebuildResult = await papAnimationService
                             .TryRebuildPapHavokForIncomingSkeletonAsync(
-                                papHavokBytes,
+                                retainedPayload,
                                 papMetadata,
+                                fitResult,
                                 group.RebuildContext.IncomingSklbFiles,
                                 group.RebuildContext.FallbackVanillaSkeletonGamePaths,
                                 group.RebuildContext.TargetSkeletonSignature,
                                 group.Hash,
                                 allowInterleavedTrackStrip: true,
-                                maxHavokBindingIndex,
                                 operationToken)
                             .ConfigureAwait(false);
 
@@ -1151,163 +1174,138 @@ internal sealed partial class PairAnimationPolicy
             Task<PapRebuildWorkResult> GetOrStartPapRebuildAsync(
                 PapGroupInfo group,
                 string cacheKey,
-                PapMetadataLoadResult? knownLoadResult,
+                PapMetadataLoadResult papLoadResult,
+                PapTargetFitResult fitResult,
                 CancellationToken cancellationToken)
                 => AnimationInflightUtility.GetOrStartAsync(
                     _papRebuildInflight,
                     cacheKey,
                     async operationToken =>
                     {
-                        if (TryGetCachedPapRebuildPath(cacheKey, out var cachedPapPath))
-                            return PapRebuilt(cachedPapPath, "Reused rebuilt PAP from cache", false);
-
-                        PapHavokRebuildResult rebuildResult;
-                        PapFileLayout? papFileLayout = knownLoadResult?.Layout;
-                        var freshlyRebuilt = false;
-                        if (TryGetCachedSharedPapRebuildResult(cacheKey, out var cachedSharedRebuild))
+                        PreparedPapHavok? payload = papLoadResult.Payload?.Retain();
+                        try
                         {
-                            rebuildResult = cachedSharedRebuild;
-                        }
-                        else
-                        {
-                            if (string.IsNullOrEmpty(group.PapPath))
-                                return RebuildFailed("PAP file missing on disk");
+                            if (TryGetCachedPapRebuildPath(cacheKey, out var cachedPapPath))
+                                return PapRebuilt(cachedPapPath, "Reused rebuilt PAP from cache", false);
 
-                            var papLoadResult = knownLoadResult;
-                            if (papLoadResult is null)
+                            PapHavokRebuildResult rebuildResult;
+                            PapFileLayout? papFileLayout = papLoadResult.Layout;
+                            var freshlyRebuilt = false;
+                            if (TryGetCachedSharedPapRebuildResult(cacheKey, out var cachedSharedRebuild))
                             {
-                                var load = await LoadPapMetadataForRebuildAsync(group, operationToken).ConfigureAwait(false);
-                                if (load.FailureReason is not null)
-                                    return RebuildFailed(load.FailureReason);
-
-                                papLoadResult = load.Result;
+                                rebuildResult = cachedSharedRebuild;
                             }
-
-                            if (papLoadResult is null)
-                                return RebuildFailed("PAP metadata parse failed");
-
-                            papFileLayout ??= papLoadResult.Layout;
-                            var papMetadata = papLoadResult.Metadata;
-
-                            PapTargetFitResult fitResult;
-                            try
+                            else
                             {
-                                using (OperationTimingProfile.MeasureCurrent("penumbra.pap_validate"))
+                                if (string.IsNullOrEmpty(group.PapPath))
+                                    return RebuildFailed("PAP file missing on disk");
+
+                                var papMetadata = papLoadResult.Metadata;
+
+                                if (fitResult.CanKeepOriginal(papMetadata))
+                                    return PapLeftUnchanged(fitResult.Reason);
+
+                                if (payload == null)
                                 {
-                                    fitResult = await papAnimationService
-                                        .CheckPapFitsTargetSkeletonsAsync(
+                                    var havokRead = await ReadPapHavokBytesForRebuildAsync(group.PapPath, operationToken).ConfigureAwait(false);
+                                    using PapHavokBuffer? input = havokRead.Buffer;
+                                    if (havokRead.FailureReason is not null || input is null || input.Memory.Length <= 64)
+                                        return RebuildFailed(havokRead.FailureReason ?? "HKX extract returned empty payload");
+
+                                    papFileLayout = havokRead.Layout;
+                                    if (papFileLayout == null)
+                                        return RebuildFailed("PAP layout was unavailable for binding validation");
+                                    AnimationRejection? rejection;
+                                    (payload, rejection) = await PreparedPapHavok.CreateOwnedAsync(input,
+                                        operationToken, papFileLayout.MaxHavokBindingIndex).ConfigureAwait(false);
+                                    if (payload == null)
+                                        return RebuildFailed(rejection!.Reason);
+                                }
+
+                                if (papFileLayout is null)
+                                {
+                                    var layoutRead = await ReadPapLayoutForRebuildAsync(
+                                            group.PapPath,
+                                            "PAP layout was unavailable for binding truncation",
+                                            operationToken)
+                                        .ConfigureAwait(false);
+                                    if (layoutRead.FailureReason is not null || layoutRead.Layout is null)
+                                        return RebuildFailed(layoutRead.FailureReason ?? "PAP layout was unavailable for binding truncation");
+
+                                    papFileLayout = layoutRead.Layout;
+                                }
+
+                                try
+                                {
+                                    freshlyRebuilt = !_papRebuildSharedInflight.TryGetValue(cacheKey, out _);
+                                    rebuildResult = await GetOrStartSharedPapRebuildAsync(
+                                            group,
+                                            cacheKey,
+                                            payload,
                                             papMetadata,
-                                            group.RebuildContext.IncomingSklbFiles,
-                                            group.RebuildContext.FallbackVanillaSkeletonGamePaths,
-                                            group.RebuildContext.TargetSkeletonSignature,
+                                            fitResult,
                                             operationToken)
                                         .ConfigureAwait(false);
                                 }
-                            }
-                            catch (OperationCanceledException)
-                            {
-                                throw;
-                            }
-                            catch (Exception ex)
-                            {
-                                return RebuildFailed($"PAP target fit check threw: {ex.GetType().Name}");
+                                catch (OperationCanceledException)
+                                {
+                                    throw;
+                                }
+                                catch (Exception ex)
+                                {
+                                    return RebuildFailed($"HKX rebuild threw: {ex.GetType().Name}");
+                                }
                             }
 
-                            if (fitResult.Fits)
-                                return PapLeftUnchanged(fitResult.Reason);
-
-                            var havokBytes = papLoadResult.HavokBytes;
-                            if (havokBytes is not { Length: > 64 })
+                            if (!rebuildResult.Success
+                                || (rebuildResult.Changed && rebuildResult.HavokBytes is not { Length: > 8 }))
                             {
-                                var havokRead = await ReadPapHavokBytesForRebuildAsync(group.PapPath, operationToken).ConfigureAwait(false);
-                                if (havokRead.FailureReason is not null || havokRead.Bytes is not { Length: > 64 })
-                                    return RebuildFailed(havokRead.FailureReason ?? "HKX extract returned empty payload");
-
-                                havokBytes = havokRead.Bytes;
-                                papFileLayout = havokRead.Layout;
+                                return RebuildFailed(rebuildResult.Reason);
                             }
+
+                            if (!rebuildResult.Changed)
+                                return PapLeftUnchanged(rebuildResult.Reason);
+
+                            if (string.IsNullOrEmpty(group.PapPath))
+                                return RebuildFailed("PAP file missing on disk");
 
                             if (papFileLayout is null)
                             {
-                                var layoutRead = await ReadPapLayoutForRebuildAsync(
+                                var papRead = await ReadPapLayoutForRebuildAsync(
                                         group.PapPath,
-                                        "PAP layout was unavailable for binding truncation",
+                                        "PAP source layout was unavailable for rebuild write",
                                         operationToken)
                                     .ConfigureAwait(false);
-                                if (layoutRead.FailureReason is not null || layoutRead.Layout is null)
-                                    return RebuildFailed(layoutRead.FailureReason ?? "PAP layout was unavailable for binding truncation");
+                                if (papRead.FailureReason is not null || papRead.Layout is null)
+                                    return RebuildFailed(papRead.FailureReason ?? "PAP source layout was unavailable for rebuild write");
 
-                                papFileLayout = layoutRead.Layout;
+                                papFileLayout = papRead.Layout;
                             }
 
-                            var maxHavokBindingIndex = papFileLayout.MaxHavokBindingIndex;
+                            operationToken.ThrowIfCancellationRequested();
 
-                            try
+                            var rebuiltPapPath = GetPapRebuildPath(cacheKey);
+                            if (!PapAnimationService.TryRewritePapWithHavokPayload(
+                                    papFileLayout,
+                                    rebuildResult.HavokBytes!,
+                                    rebuiltPapPath,
+                                    out var writeFailureReason))
                             {
-                                freshlyRebuilt = !_papRebuildSharedInflight.TryGetValue(cacheKey, out _);
-                                rebuildResult = await GetOrStartSharedPapRebuildAsync(
-                                        group,
-                                        cacheKey,
-                                        havokBytes,
-                                        papMetadata,
-                                        maxHavokBindingIndex,
-                                        operationToken)
-                                    .ConfigureAwait(false);
+                                return RebuildFailed(writeFailureReason);
                             }
-                            catch (OperationCanceledException)
-                            {
-                                throw;
-                            }
-                            catch (Exception ex)
-                            {
-                                return RebuildFailed($"HKX rebuild threw: {ex.GetType().Name}");
-                            }
-                        }
 
-                        if (!rebuildResult.Success
-                            || (rebuildResult.Changed && rebuildResult.HavokBytes is not { Length: > 8 }))
+                            StorePapRebuildPath(cacheKey, rebuiltPapPath);
+                            return PapRebuilt(rebuiltPapPath, rebuildResult.Reason, freshlyRebuilt);
+                        }
+                        finally
                         {
-                            return RebuildFailed(rebuildResult.Reason);
+                            payload?.Dispose();
                         }
-
-                        if (!rebuildResult.Changed)
-                            return PapLeftUnchanged(rebuildResult.Reason);
-
-                        if (string.IsNullOrEmpty(group.PapPath))
-                            return RebuildFailed("PAP file missing on disk");
-
-                        if (papFileLayout is null)
-                        {
-                            var papRead = await ReadPapLayoutForRebuildAsync(
-                                    group.PapPath,
-                                    "PAP source layout was unavailable for rebuild write",
-                                    operationToken)
-                                .ConfigureAwait(false);
-                            if (papRead.FailureReason is not null || papRead.Layout is null)
-                                return RebuildFailed(papRead.FailureReason ?? "PAP source layout was unavailable for rebuild write");
-
-                            papFileLayout = papRead.Layout;
-                        }
-
-                        operationToken.ThrowIfCancellationRequested();
-
-                        var rebuiltPapPath = GetPapRebuildPath(cacheKey);
-                        if (!PapAnimationService.TryRewritePapWithHavokPayload(
-                                papFileLayout,
-                                rebuildResult.HavokBytes!,
-                                rebuiltPapPath,
-                                out var writeFailureReason))
-                        {
-                            return RebuildFailed(writeFailureReason);
-                        }
-
-                        StorePapRebuildPath(cacheKey, rebuiltPapPath);
-                        return PapRebuilt(rebuiltPapPath, rebuildResult.Reason, freshlyRebuilt);
                     },
                     cancellationToken);
 
             Dictionary<string, List<PapRepairFitCandidate>> fitCandidatesByContext = new(StringComparer.Ordinal);
-            List<PapRepairFitCandidate> rebuildCandidates = [];
+            List<(PapRepairFitCandidate Candidate, PapTargetFitResult Fit)> rebuildCandidates = [];
 
             void AddFitCandidate(PapRepairFitCandidate candidate)
             {
@@ -1321,170 +1319,182 @@ internal sealed partial class PairAnimationPolicy
                 candidates.Add(candidate);
             }
 
-            foreach (var group in papGroups)
+            try
             {
-                token.ThrowIfCancellationRequested();
-
-                var cacheKey = BuildPapRebuildCacheKey(
-                    group.Hash,
-                    group.RebuildContext.RebuildContextSignature,
-                    true);
-
-                if (TryApplyCachedRebuiltPapGroup(group, cacheKey))
-                    continue;
-
-                if (string.IsNullOrEmpty(group.PapPath))
+                foreach (var group in papGroups)
                 {
-                    const string missingReason = "PAP file missing on disk";
-                    BlockPapRepairGroup(group, cacheKey, missingReason);
-                    continue;
-                }
+                    token.ThrowIfCancellationRequested();
 
-                if (TryGetCachedPapUnchangedDecision(cacheKey, out var cachedUnchangedReason))
-                {
-                    MarkPapUnchanged(group, cacheKey, cachedUnchangedReason, logDecision: false);
-                    continue;
-                }
+                    var cacheKey = BuildPapRebuildCacheKey(
+                        group.Hash,
+                        group.RebuildContext.RebuildContextSignature,
+                        true);
 
-                var load = await LoadPapMetadataForRebuildAsync(group, token).ConfigureAwait(false);
-                if (load.FailureReason is not null)
-                {
-                    BlockPapRepairGroup(group, cacheKey, load.FailureReason);
-                    continue;
-                }
+                    if (TryApplyCachedRebuiltPapGroup(group, cacheKey))
+                        continue;
 
-                if (load.Result is null)
-                {
-                    const string reason = "PAP metadata parse failed";
-                    BlockPapRepairGroup(group, cacheKey, reason);
-                    continue;
-                }
-
-                AddFitCandidate(new PapRepairFitCandidate(group, cacheKey, load.Result));
-            }
-
-            foreach (var contextCandidates in fitCandidatesByContext.Values)
-            {
-                token.ThrowIfCancellationRequested();
-
-                var context = contextCandidates[0].Group.RebuildContext;
-                var metadataEntries = new PapMetadata[contextCandidates.Count];
-                for (var i = 0; i < contextCandidates.Count; i++)
-                    metadataEntries[i] = contextCandidates[i].LoadResult.Metadata;
-
-                IReadOnlyList<PapTargetFitResult> fitResults;
-                try
-                {
-                    using (OperationTimingProfile.MeasureCurrent("penumbra.pap_validate"))
+                    if (string.IsNullOrEmpty(group.PapPath))
                     {
-                        fitResults = await papAnimationService
-                            .CheckPapsFitTargetSkeletonsAsync(
-                                metadataEntries,
-                                context.IncomingSklbFiles,
-                                context.FallbackVanillaSkeletonGamePaths,
-                                context.TargetSkeletonSignature,
-                                token)
-                            .ConfigureAwait(false);
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    var failedResults = new PapTargetFitResult[contextCandidates.Count];
-                    Array.Fill(failedResults, new PapTargetFitResult(false, $"PAP target fit batch threw: {ex.GetType().Name}"));
-                    fitResults = failedResults;
-                }
-
-                for (var i = 0; i < contextCandidates.Count; i++)
-                {
-                    var candidate = contextCandidates[i];
-                    var fitResult = i < fitResults.Count
-                        ? fitResults[i]
-                        : new PapTargetFitResult(false, "PAP target fit batch returned incomplete results");
-
-                    if (!fitResult.Fits)
-                    {
-                        rebuildCandidates.Add(candidate);
+                        const string missingReason = "PAP file missing on disk";
+                        BlockPapRepairGroup(group, cacheKey, missingReason);
                         continue;
                     }
 
-                    MarkPapUnchanged(candidate.Group, candidate.CacheKey, fitResult.Reason, logDecision: true);
-                }
-            }
-
-            foreach (var candidate in rebuildCandidates)
-            {
-                token.ThrowIfCancellationRequested();
-
-                var group = candidate.Group;
-                var cacheKey = candidate.CacheKey;
-                if (TryApplyCachedRebuiltPapGroup(group, cacheKey))
-                    continue;
-
-                PapRebuildWorkResult rebuildWork;
-                try
-                {
-                    using (OperationTimingProfile.MeasureCurrent("penumbra.pap_rebuild"))
+                    if (TryGetCachedPapUnchangedDecision(cacheKey, out var cachedUnchangedReason))
                     {
-                        await _papRepairSemaphore.WaitAsync(token).ConfigureAwait(false);
-                        try
+                        MarkPapUnchanged(group, cacheKey, cachedUnchangedReason, logDecision: false);
+                        continue;
+                    }
+
+                    var load = await LoadPapMetadataForRebuildAsync(group, token).ConfigureAwait(false);
+                    if (load.FailureReason is not null)
+                    {
+                        load.Result?.Payload?.Dispose();
+                        BlockPapRepairGroup(group, cacheKey, load.FailureReason);
+                        continue;
+                    }
+
+                    if (load.Result is null)
+                    {
+                        const string reason = "PAP metadata parse failed";
+                        BlockPapRepairGroup(group, cacheKey, reason);
+                        continue;
+                    }
+
+                    AddFitCandidate(new PapRepairFitCandidate(group, cacheKey, load.Result));
+                }
+
+                foreach (var contextCandidates in fitCandidatesByContext.Values)
+                {
+                    token.ThrowIfCancellationRequested();
+
+                    var context = contextCandidates[0].Group.RebuildContext;
+                    var metadataEntries = new PapMetadata[contextCandidates.Count];
+                    for (var i = 0; i < contextCandidates.Count; i++)
+                        metadataEntries[i] = contextCandidates[i].LoadResult.Metadata;
+
+                    IReadOnlyList<PapTargetFitResult> fitResults;
+                    try
+                    {
+                        using (OperationTimingProfile.MeasureCurrent("penumbra.pap_validate"))
                         {
-                            rebuildWork = await GetOrStartPapRebuildAsync(group, cacheKey, candidate.LoadResult, token)
+                            fitResults = await papAnimationService
+                                .CheckPapsFitTargetSkeletonsAsync(
+                                    metadataEntries,
+                                    context.IncomingSklbFiles,
+                                    context.FallbackVanillaSkeletonGamePaths,
+                                    context.TargetSkeletonSignature,
+                                    token)
                                 .ConfigureAwait(false);
                         }
-                        finally
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        var failedResults = new PapTargetFitResult[contextCandidates.Count];
+                        Array.Fill(failedResults, new PapTargetFitResult(false, $"PAP target fit batch threw: {ex.GetType().Name}"));
+                        fitResults = failedResults;
+                    }
+
+                    for (var i = 0; i < contextCandidates.Count; i++)
+                    {
+                        var candidate = contextCandidates[i];
+                        var fitResult = i < fitResults.Count
+                            ? fitResults[i]
+                            : new PapTargetFitResult(false, "PAP target fit batch returned incomplete results");
+
+                        if (!fitResult.CanKeepOriginal(candidate.LoadResult.Metadata))
                         {
-                            _papRepairSemaphore.Release();
+                            rebuildCandidates.Add((candidate, fitResult));
+                            continue;
                         }
+
+                        MarkPapUnchanged(candidate.Group, candidate.CacheKey, fitResult.Reason, logDecision: true);
                     }
                 }
-                catch (OperationCanceledException)
+
+                foreach (var (candidate, fitResult) in rebuildCandidates)
                 {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    rebuildWork = RebuildFailed($"HKX rebuild task threw: {ex.GetType().Name}");
+                    token.ThrowIfCancellationRequested();
+
+                    var group = candidate.Group;
+                    var cacheKey = candidate.CacheKey;
+                    if (TryApplyCachedRebuiltPapGroup(group, cacheKey))
+                        continue;
+
+                    PapRebuildWorkResult rebuildWork;
+                    try
+                    {
+                        using (OperationTimingProfile.MeasureCurrent("penumbra.pap_rebuild"))
+                        {
+                            await _papRepairSemaphore.WaitAsync(token).ConfigureAwait(false);
+                            try
+                            {
+                                rebuildWork = await GetOrStartPapRebuildAsync(group, cacheKey, candidate.LoadResult, fitResult, token)
+                                    .ConfigureAwait(false);
+                            }
+                            finally
+                            {
+                                _papRepairSemaphore.Release();
+                            }
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        rebuildWork = RebuildFailed($"HKX rebuild task threw: {ex.GetType().Name}");
+                    }
+
+                    if (!rebuildWork.Success)
+                    {
+                        BlockPapRepairGroup(group, cacheKey, rebuildWork.Reason);
+                        continue;
+                    }
+
+                    if (string.IsNullOrEmpty(rebuildWork.RebuiltPapPath))
+                    {
+                        MarkPapUnchanged(group, cacheKey, rebuildWork.Reason, logDecision: true);
+                        continue;
+                    }
+
+                    ApplyRebuiltPapGroup(
+                        group,
+                        cacheKey,
+                        rebuildWork.RebuiltPapPath,
+                        rebuildWork.Reason,
+                        rebuildWork.FreshlyRebuilt);
                 }
 
-                if (!rebuildWork.Success)
-                {
-                    BlockPapRepairGroup(group, cacheKey, rebuildWork.Reason);
-                    continue;
-                }
+                StoreIncomingPapRebuildSnapshot(incomingPapFingerprint, rebuildDecisions);
 
-                if (string.IsNullOrEmpty(rebuildWork.RebuiltPapPath))
-                {
-                    MarkPapUnchanged(group, cacheKey, rebuildWork.Reason, logDecision: true);
-                    continue;
-                }
+                logger.Log(
+                    freshlyRebuiltPapCount > 0 ? LogLevel.Information : LogLevel.Debug,
+                    "{handler}: Incoming PAP rebuild evaluation completed for {papCount} group(s) (fresh={fresh}, reused={reused}, unchanged={unchanged}, blocked={blocked}, removed={removed})",
+                    GetLogIdentifierSafe(),
+                    papGroups.Count,
+                    freshlyRebuiltPapCount,
+                    reusedRebuiltPapCount,
+                    unchangedPapCount,
+                    blockedPapCount,
+                    removedCount);
 
-                ApplyRebuiltPapGroup(
-                    group,
-                    cacheKey,
-                    rebuildWork.RebuiltPapPath,
-                    rebuildWork.Reason,
-                    rebuildWork.FreshlyRebuilt);
+                _lastSnapshotBuilder = snapshotBuilder;
+                return removedCount;
             }
-
-            StoreIncomingPapRebuildSnapshot(incomingPapFingerprint, rebuildDecisions);
-
-            logger.Log(
-                freshlyRebuiltPapCount > 0 ? LogLevel.Information : LogLevel.Debug,
-                "{handler}: Incoming PAP rebuild evaluation completed for {papCount} group(s) (fresh={fresh}, reused={reused}, unchanged={unchanged}, blocked={blocked}, removed={removed})",
-                GetLogIdentifierSafe(),
-                papGroups.Count,
-                freshlyRebuiltPapCount,
-                reusedRebuiltPapCount,
-                unchangedPapCount,
-                blockedPapCount,
-                removedCount);
-
-            _lastSnapshotBuilder = snapshotBuilder;
-            return removedCount;
+            finally
+            {
+                foreach (var candidates in fitCandidatesByContext.Values)
+                {
+                    foreach (var candidate in candidates)
+                        candidate.LoadResult.Payload?.Dispose();
+                }
+            }
         }
 
         var removed = 0;
@@ -1530,12 +1540,12 @@ internal sealed partial class PairAnimationPolicy
                 continue;
             }
 
-            PapMetadata? papMetadata;
+            PapMetadataLoadOutcome metadataOutcome;
             try
             {
                 using (OperationTimingProfile.MeasureCurrent("penumbra.pap_metadata"))
                 {
-                    papMetadata = await papAnimationService
+                    metadataOutcome = await papAnimationService
                         .GetOrParsePapMetadataAsync(hash, papPath, token)
                         .ConfigureAwait(false);
                 }
@@ -1553,9 +1563,10 @@ internal sealed partial class PairAnimationPolicy
                 continue;
             }
 
+            PapMetadata? papMetadata = metadataOutcome.Result?.Metadata;
             if (papMetadata == null)
             {
-                const string parseFailedReason = "PAP metadata parse failed";
+                string parseFailedReason = metadataOutcome.FailureReason ?? "PAP metadata parse failed";
                 removed += BlockPapGroupFromApply(logger, group, animationMappings, parseFailedReason, papPath);
                 snapshotBuilder.AddBlockedPap(hash, GetPapGroupGamePaths(group), parseFailedReason);
                 continue;
@@ -1644,11 +1655,13 @@ internal sealed partial class PairAnimationPolicy
         return removed;
     }
 
-    private static async Task<Dictionary<string, List<ushort>>?> TryBuildBoneIndicesFromIncomingSklbAsync(
+    internal static async Task<Dictionary<string, List<ushort>>?> TryBuildBoneIndicesFromIncomingSklbAsync(
         Dictionary<ObjectKind, PapRebuildObjectContext> objectContexts,
-        PapAnimationService papAnimationService)
+        PapAnimationService papAnimationService,
+        CancellationToken cancellationToken)
     {
-        // Collect readable SKLB files from every object kind.
+        cancellationToken.ThrowIfCancellationRequested();
+        // Collect readable SKLB files from every object kind
         var sklbFiles = objectContexts.Values
             .SelectMany(static ctx => ctx.IncomingSklbFiles)
             .Where(static f => !string.IsNullOrWhiteSpace(f.ResolvedPath) && File.Exists(f.ResolvedPath))
@@ -1657,7 +1670,7 @@ internal sealed partial class PairAnimationPolicy
         if (sklbFiles.Count == 0)
             return null;
 
-        // If base-body skeletons exist, parse only those.
+        // prefer base body skeletons across every object kind
         var baseSklbs = sklbFiles
             .Where(static f =>
                 f.GamePath.Contains("/base/b", StringComparison.OrdinalIgnoreCase)
@@ -1667,25 +1680,24 @@ internal sealed partial class PairAnimationPolicy
         var filesToParse = baseSklbs.Count > 0 ? baseSklbs : sklbFiles;
 
         Dictionary<string, HashSet<ushort>> sets = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> completedIdentities = new(StringComparer.OrdinalIgnoreCase);
 
         foreach (var sklb in filesToParse)
         {
-            if (!PapHavokRuntimeService.TryReadHavokBytesFromSklb(sklb.ResolvedPath, out var havokBytes, out _)
-                || havokBytes is not { Length: > 8 })
-                continue;
-
+            cancellationToken.ThrowIfCancellationRequested();
             var skeletonKey = PapValidationUtility.CanonicalizeSkeletonKey(sklb.GamePath);
             if (string.IsNullOrEmpty(skeletonKey))
                 continue;
+            if (!AnimationSkeletonUtility.TryBuildIncomingSkeletonIdentity(sklb, out string identity)
+             || completedIdentities.Contains(identity))
+                continue;
 
-            var definition = await papAnimationService
-                .ParseSkeletonDefinitionFromHavokBytesAsync(
-                    havokBytes, sklb.GamePath, sklb.Hash ?? "unknown",
-                    identity: null, gamePath: sklb.GamePath, resolvedPath: sklb.ResolvedPath,
-                    cancellationToken: default)
+            ushort[]? indices = await papAnimationService
+                .GetIncomingSkeletonReportBoneIndicesAsync(sklb, cancellationToken)
                 .ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
 
-            if (definition == null)
+            if (indices == null)
                 continue;
 
             if (!sets.TryGetValue(skeletonKey, out var set))
@@ -1694,10 +1706,13 @@ internal sealed partial class PairAnimationPolicy
                 sets[skeletonKey] = set;
             }
 
-            foreach (var idx in definition.BoneNameToIndex.Values)
+            foreach (var idx in indices)
                 set.Add(idx);
+            if (indices.Length > 0)
+                completedIdentities.Add(identity);
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         if (sets.Count == 0)
             return null;
 
@@ -1711,6 +1726,7 @@ internal sealed partial class PairAnimationPolicy
             output[key] = list;
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         return output.Count > 0 ? output : null;
     }
 }

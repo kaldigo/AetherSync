@@ -106,6 +106,7 @@ public sealed class OAuth2StateService : DisposableMediatorSubscriberBase
     public OAuth2CapabilityInfo? GetCapability(ServerStorage server) => _capability.Get(server);
 
     public Task SignInAsync(ServerStorage server, OAuth2Provider provider, OAuth2UrlHandling urlHandling = OAuth2UrlHandling.OpenBrowser) => _signIn.Start(server, provider, urlHandling);
+    public string? GetPendingSignInUrl(ServerStorage server) => _signIn.GetPendingUrl(server);
     public void CancelSignIn(ServerStorage server) => _signIn.Cancel(server);
     public OAuth2SignInFailure? GetLastSignInFailure(ServerStorage server) => _signIn.LastFailure(server);
     public OAuth2UrlHandling GetSignInUrlHandling(ServerStorage server) => _signIn.UrlHandling(server);
@@ -156,7 +157,8 @@ public sealed class OAuth2StateService : DisposableMediatorSubscriberBase
 
     private Task OnSignedIn(ServerStorage server, OAuth2Provider provider)
     {
-        _ = _apiController.Value.CreateConnectionsAsync();
+        if (!_serverConfigurationManager.SetupPending)
+            _ = _apiController.Value.CreateConnectionsAsync();
         return Task.CompletedTask;
     }
 

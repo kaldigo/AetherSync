@@ -1,13 +1,10 @@
-using Dalamud.Utility;
 using LightlessSync.API.Dto.CharaData;
 using Lumina.Excel.Sheets;
-using System.Globalization;
 using System.Numerics;
-using System.Text;
 
 namespace LightlessSync.Services.CharaData.Models;
 
-/// <summary> owns received world data and its asynchronously resolved display state </summary>
+/// <summary> owns received world data and its resolved display state </summary>
 internal sealed class GposeUserWorldState
 {
     private readonly Lock _lock = new();
@@ -112,7 +109,7 @@ internal sealed class GposeUserWorldState
         }
     }
 
-    internal async Task ResolveDescriptorAsync(DalamudUtilService dalamud)
+    internal void ResolveDescriptor(DalamudUtilService dalamud)
     {
         WorldData data;
         long revision;
@@ -129,17 +126,8 @@ internal sealed class GposeUserWorldState
             revision = _revision;
         }
 
-        if (!dalamud.MapData.Value.TryGetValue(data.LocationInfo.MapId, out var mapData))
-        {
-            CommitDescriptor(revision, $"Unknown map: {data.LocationInfo.MapId}", default);
-            return;
-        }
-
-        var coordinates = await dalamud.RunOnFrameworkThread(() =>
-            MapUtil.WorldToMap(new Vector2(data.PositionX, data.PositionY), mapData.Map)).ConfigureAwait(false);
-
-        var descriptor = BuildDescriptor(dalamud, data, mapData.MapName, coordinates);
-        CommitDescriptor(revision, descriptor, mapData.Map);
+        var resolved = WorldDataDescription.Resolve(dalamud, data);
+        CommitDescriptor(revision, resolved.Description, resolved.Map);
     }
 
     private void CommitDescriptor(long revision, string descriptor, Map map)
@@ -154,32 +142,4 @@ internal sealed class GposeUserWorldState
             _map = map;
         }
     }
-
-    private static string BuildDescriptor(DalamudUtilService dalamud, WorldData data,
-        string mapName, Vector2 coordinates)
-    {
-        var location = data.LocationInfo;
-        var output = new StringBuilder()
-            .AppendLine("Server: " + GetName(dalamud.WorldData.Value, (ushort)location.ServerId))
-            .AppendLine("Territory: " + GetName(dalamud.TerritoryData.Value, location.TerritoryId))
-            .AppendLine("Map: " + mapName);
-
-        if (location.WardId != 0)
-            output.AppendLine("Ward #: " + location.WardId);
-        if (location.DivisionId != 0)
-            output.AppendLine("Subdivision: " + (location.DivisionId == 1 ? "No" : location.DivisionId == 2 ? "Yes" : "-"));
-        if (location.HouseId != 0)
-            output.AppendLine("House #: " + (location.HouseId == 100 ? "Apartments" : location.HouseId));
-        if (location.RoomId != 0)
-            output.AppendLine("Apartment #: " + location.RoomId);
-
-        return output.Append("Coordinates: X: ")
-            .Append(coordinates.X.ToString("0.0", CultureInfo.InvariantCulture))
-            .Append(", Y: ")
-            .AppendLine(coordinates.Y.ToString("0.0", CultureInfo.InvariantCulture))
-            .ToString();
-    }
-
-    private static string GetName<TKey>(IReadOnlyDictionary<TKey, string> names, TKey key) where TKey : notnull
-        => names.TryGetValue(key, out var name) ? name : key.ToString() ?? "Unknown";
 }

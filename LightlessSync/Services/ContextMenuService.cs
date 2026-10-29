@@ -5,6 +5,7 @@ using Dalamud.Plugin.Services;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Pairs;
+using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI;
@@ -22,6 +23,7 @@ internal class ContextMenuService : IHostedService
     private readonly IDalamudPluginInterface _pluginInterface;
     private readonly ILogger<ContextMenuService> _logger;
     private readonly DalamudUtilService _dalamudUtil;
+    private readonly ActorObjectService _actors;
     private readonly IClientState _clientState;
     private readonly PairUiService _pairUiService;
     private readonly PairRequestService _pairRequestService;
@@ -47,12 +49,14 @@ internal class ContextMenuService : IHostedService
         LightFinderScannerService broadcastScannerService,
         LightFinderService broadcastService,
         LightlessProfileManager lightlessProfileManager,
-        LightlessMediator mediator)
+        LightlessMediator mediator,
+        ActorObjectService actors)
     {
         _contextMenu = contextMenu;
         _pluginInterface = pluginInterface;
         _logger = logger;
         _dalamudUtil = dalamudUtil;
+        _actors = actors;
         _apiController = apiController;
         _configService = configService;
         _pairUiService = pairUiService;
@@ -127,7 +131,8 @@ internal class ContextMenuService : IHostedService
             return;
         }
 
-        var targetHashedCid = DalamudUtilService.GetHashedCIDFromPlayerPointer(targetData.Address);
+        if (!_actors.TryGetHashedCidFromAddressSnapshot(targetData.Address, out var targetHashedCid))
+            return;
         var snapshot = _pairUiService.GetSnapshot();
         var pair = !string.IsNullOrEmpty(targetHashedCid)
             ? snapshot.PairsByUid.Values.FirstOrDefault(p =>
@@ -151,7 +156,7 @@ internal class ContextMenuService : IHostedService
 
         //Check if user is directly paired or is own.
         if ((!string.IsNullOrEmpty(targetHashedCid) && VisibleUserHashes.Contains(targetHashedCid))
-            || NativeGameObjectUtils.IsLocalPlayerAddress(targetData.Address)
+            || _actors.IsLiveLocalPlayer(targetData.Address)
             || !_configService.Current.EnableRightClickMenus)
         {
             _logger.LogTrace("Target player {TargetName}@{World} is already paired or is self, or right-click menus are disabled.", target.TargetName, target.TargetHomeWorld.RowId);
@@ -229,7 +234,8 @@ internal class ContextMenuService : IHostedService
             }
 
             var senderCid = _dalamudUtil.GetCID().ToString().GetHash256();
-            var receiverCid = DalamudUtilService.GetHashedCIDFromPlayerPointer(targetData.Address);
+            if (!_actors.TryGetHashedCidFromAddressSnapshot(targetData.Address, out var receiverCid))
+                return;
 
             _logger.LogInformation("Sending pair request: sender {SenderCid}, receiver {ReceiverCid}", senderCid, receiverCid);
             await _apiController.TryPairWithContentId(receiverCid).ConfigureAwait(false);

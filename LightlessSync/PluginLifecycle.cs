@@ -1,12 +1,13 @@
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using LightlessSync.PlayerData.Integrations;
-using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Services.TextureCompression;
 using LightlessSync.Utils;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using OtterTex;
+using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 
 namespace LightlessSync;
@@ -32,22 +33,39 @@ internal sealed class PluginLifecycle(
     public async Task LoadAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        long startupStarted = Stopwatch.GetTimestamp();
 
         try
         {
             InitializeNativeModules();
+            long nativeInitialized = Stopwatch.GetTimestamp();
             var traceDirectory = EnsureTraceDirectory();
             await CleanupOldTraceFilesAsync(traceDirectory, cancellationToken).ConfigureAwait(false);
+            long traceFilesCleaned = Stopwatch.GetTimestamp();
 
             _host = hostFactory(traceDirectory, _terminalShutdown);
+            long hostBuilt = Stopwatch.GetTimestamp();
 
             // Construct CharacterSyncAlgebra now to validate field registration.
             // Its constructor does not initialize plugins or file transfers.
             _ = _host.Services.GetRequiredService<CharacterSyncAlgebra>();
+            long schemaValidated = Stopwatch.GetTimestamp();
 
             _hostStartRequested = true;
             await _host.StartAsync(cancellationToken).ConfigureAwait(false);
             _hostStarted = true;
+            long hostStarted = Stopwatch.GetTimestamp();
+
+            _host.Services.GetRequiredService<ILogger<PluginLifecycle>>().LogInformation(
+                "Plugin startup completed in {totalMs:0.###} ms: native initialization {nativeMs:0.###} ms, "
+                + "trace cleanup {traceMs:0.###} ms, host build {buildMs:0.###} ms, "
+                + "schema validation {schemaMs:0.###} ms, host start {startMs:0.###} ms",
+                Stopwatch.GetElapsedTime(startupStarted, hostStarted).TotalMilliseconds,
+                Stopwatch.GetElapsedTime(startupStarted, nativeInitialized).TotalMilliseconds,
+                Stopwatch.GetElapsedTime(nativeInitialized, traceFilesCleaned).TotalMilliseconds,
+                Stopwatch.GetElapsedTime(traceFilesCleaned, hostBuilt).TotalMilliseconds,
+                Stopwatch.GetElapsedTime(hostBuilt, schemaValidated).TotalMilliseconds,
+                Stopwatch.GetElapsedTime(schemaValidated, hostStarted).TotalMilliseconds);
         }
         catch
         {
@@ -142,8 +160,7 @@ internal sealed class PluginLifecycle(
 
     private static async Task CleanupOldTraceFilesAsync(string traceDirectory, CancellationToken cancellationToken)
     {
-        foreach (var file in Directory.EnumerateFiles(traceDirectory)
-                     .Select(static filePath => new FileInfo(filePath))
+        foreach (var file in new DirectoryInfo(traceDirectory).EnumerateFiles()
                      .OrderByDescending(static file => file.LastWriteTimeUtc)
                      .Skip(TraceFileRetentionCount))
         {

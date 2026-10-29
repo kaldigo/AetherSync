@@ -41,7 +41,7 @@ internal sealed class IntonerLayoutSharingUi : WindowMediatorSubscriberBase
     private readonly ApiController _apiController;
     private readonly IntonerLayoutSnapshotClient _snapshotClient;
     private readonly UiSharedService _uiSharedService;
-    private readonly DalamudUtilService _dalamudUtil;
+    private readonly IntonerLayoutUiService _layoutUi;
     private readonly IntonerPublicationEditor _editor;
 
     private IntonerApi.SavedObjectLayoutsSnapshot? _savedLayouts;
@@ -66,7 +66,7 @@ internal sealed class IntonerLayoutSharingUi : WindowMediatorSubscriberBase
         ApiController apiController,
         IntonerLayoutSnapshotClient snapshotClient,
         UiSharedService uiSharedService,
-        DalamudUtilService dalamudUtil)
+        IntonerLayoutUiService layoutUi)
         : base(
             logger,
             mediator,
@@ -82,7 +82,7 @@ internal sealed class IntonerLayoutSharingUi : WindowMediatorSubscriberBase
         _apiController = apiController;
         _snapshotClient = snapshotClient;
         _uiSharedService = uiSharedService;
-        _dalamudUtil = dalamudUtil;
+        _layoutUi = layoutUi;
 
         SizeConstraints = new()
         {
@@ -233,12 +233,10 @@ internal sealed class IntonerLayoutSharingUi : WindowMediatorSubscriberBase
         ImGui.TextDisabled(
             $"{summary.ObjectCount:N0} objects · {summary.ResourceCount:N0} mod files · "
             + UiSharedService.ByteToString(summary.TotalResourceBytes));
-        var territories = IntonerLayoutUiText.FormatTerritories(
-            summary,
-            _dalamudUtil.TerritoryData.Value);
-        ImGui.TextDisabled(territories.Length > 0
-            ? territories
-            : $"{summary.LocationCount:N0} locations");
+        if (summary.PreviewLocations is null && summary.TerritoryCount > 0)
+            UiSharedService.TextWrapped(_layoutUi.GetTerritorySummary(summary));
+        else
+            IntonerLayoutLocations.Draw("currentLocations", _layoutUi.GetLocations(summary.PreviewLocations), summary.LocationCount);
         if (!string.IsNullOrWhiteSpace(summary.Description))
             UiSharedService.TextWrapped(summary.Description);
     }
@@ -528,24 +526,11 @@ internal sealed class IntonerLayoutSharingUi : WindowMediatorSubscriberBase
 
         const string cardTitle = "Publication preview";
         var card = BeginCard(cardTitle);
-        InfoCallout.Draw(
-            ["For your review, this layout contains:"],
-            UIColors.Get("LightlessYellow"),
-            card.ContentWidth,
-            InfoCalloutStyle.InsideCard);
         ImGui.TextUnformatted(prepared.Name);
-        ImGui.BulletText($"Objects: {prepared.ObjectCount:N0}");
-        ImGui.BulletText($"Mod files: {prepared.ResourceCount:N0}");
-        ImGui.BulletText($"Total mod-file size: {UiSharedService.ByteToString(prepared.TotalResourceBytes)}");
-        var authoredLocations = IntonerLayoutUiText.FormatAuthoredLocations(
-            prepared.AuthoredLocations,
-            _dalamudUtil.TerritoryData.Value,
-            maximumLocations: 20);
-        ImGui.Bullet();
-        ImGui.SameLine();
-        UiSharedService.TextWrapped(authoredLocations.Length == 0
-            ? "Authored locations: 0"
-            : $"Authored locations: {authoredLocations}");
+        ImGui.TextDisabled($"{prepared.ObjectCount:N0} objects · {prepared.ResourceCount:N0} mod files · "
+            + UiSharedService.ByteToString(prepared.TotalResourceBytes));
+        ImGui.Separator();
+        IntonerLayoutLocations.Draw("previewLocations", _layoutUi.GetLocations(prepared.AuthoredLocations), prepared.LocationCount);
 
         foreach (var diagnostic in prepared.BuildDiagnostics)
         {

@@ -54,7 +54,11 @@ namespace LightlessSync.UI
             IDalamudTextureWrap? portrait = _imageAssets.GetTexture(profile.PortraitImage);
             IDalamudTextureWrap? portraitFrame = _imageAssets.GetTexture(profile.PortraitFrameImage);
             IDalamudTextureWrap? quickProfileFrame = _imageAssets.GetTexture(profile.QuickProfileFrameImage);
-            IDalamudTextureWrap? avatar = _imageAssets.GetTexture(profile.AvatarImage);
+            IDalamudTextureWrap? avatar = null;
+            if (portrait is null)
+                avatar = _imageAssets.GetTexture(profile.AvatarImage);
+            else if (profile.HasCustomAvatar)
+                avatar = _imageAssets.GetVisibleTexture(profile.AvatarImage);
             IDalamudTextureWrap? supporter = _imageAssets.GetTexture(_lightlessProfileManager.GetVanityIcon(user));
             ProfileSide profileSide = profile.Presentation.QuickProfileSide;
             ProfileFrameSpec quickFrameSpec = ProfileFrameSpec.Get(ProfileFrameKind.QuickProfile);
@@ -185,7 +189,7 @@ namespace LightlessSync.UI
             float contentWidth = cardSize.X - padding * 2f;
             float headerY = verticalLayout.HeaderY;
             float avatarEdge = 64f * scale;
-            bool hasHeaderAvatar = portrait is not null && avatar is not null;
+            bool hasHeaderAvatar = profile.HasCustomAvatar && portrait is not null && avatar is not null;
             QuickProfileContentLayout contentLayout = QuickProfileContentLayout.Calculate(
                 profileSide,
                 cardMin.X,
@@ -202,7 +206,7 @@ namespace LightlessSync.UI
                 drawList.AddImageRounded(avatar.Handle, avatarMin, avatarMax, uvMin, uvMax, uint.MaxValue, 6f * scale);
             }
 
-            string displayName = user.AliasOrUID;
+            string displayName = target.DisplayName;
             float nameX;
             using (_uiSharedService.UidFont.Push())
             {

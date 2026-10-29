@@ -1,3 +1,4 @@
+﻿using LightlessSync.UI;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Game.Text.SeStringHandling;
 using Dalamud.Interface;
@@ -239,8 +240,7 @@ public static class SeStringUtils
         string? hoverText = !string.IsNullOrEmpty(linkUrl) ? linkUrl : tooltipText;
         if (!string.IsNullOrEmpty(hoverText))
         {
-            using var tooltip = ImRaii.Tooltip();
-            ImGui.TextUnformatted(hoverText);
+            UiSharedService.DrawLightlessTooltipText(hoverText);
         }
 
         if (!string.IsNullOrEmpty(linkUrl))

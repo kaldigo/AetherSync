@@ -122,10 +122,18 @@ internal sealed class PairIntegrationApplyRunner
         var result = default(IntegrationApplyResult);
         var execution = context.ExecuteOnValidatedTarget(target =>
         {
-            result = ClassifyAvailability(executor, executor.IpcState) ??
-                     operation(new AdmittedPairApplyContext(context.ApplicationId,
-                         field.GetEncoded(context.DesiredSnapshot, target.ObjectKind), target, context.TargetDisplayName,
-                         context.EffectReceipts));
+            if (ClassifyAvailability(executor, executor.IpcState) is { } unavailable)
+            {
+                result = unavailable;
+            }
+            else
+            {
+                var admitted = new AdmittedPairApplyContext(context.ApplicationId,
+                    field.GetEncoded(context.DesiredSnapshot, target.ObjectKind), target, context.TargetDisplayName,
+                    context.EffectReceipts);
+                context.CaptureRedrawBaseline(target, field.Type);
+                result = operation(admitted);
+            }
             if (result.UnavailableState.HasValue || result.RecheckIpcState)
             {
                 result = ClassifyAvailability(executor, result.UnavailableState ?? executor.IpcState) ?? result;

@@ -1,367 +1,217 @@
-﻿using Dalamud.Bindings.ImGui;
-using Dalamud.Interface.Colors;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
-using Dalamud.Utility;
 using LightlessSync.FileCache;
+using LightlessSync.Interop.Ipc;
 using LightlessSync.LightlessConfiguration;
-using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.OAuth;
 using LightlessSync.Services.ServerConfiguration;
-using LightlessSync.UI.Components;
+using LightlessSync.UI.Style;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
-using System.Globalization;
 using System.Numerics;
-using System.Text.RegularExpressions;
 
-namespace LightlessSync.UI;
-
-public partial class IntroUi : WindowMediatorSubscriberBase
+namespace LightlessSync.UI
 {
-    private readonly LightlessConfigService _configService;
-    private readonly CacheMonitor _cacheMonitor;
-    private readonly BtrfsCompressionManager _btrfsCompressionManager;
-    private readonly Dictionary<string, string> _languages = new(StringComparer.Ordinal) { { "English", "en" }, { "Deutsch", "de" }, { "Français", "fr" }, { "中文", "zh"} };
-    private readonly ServerConfigurationManager _serverConfigurationManager;
-    private readonly DalamudUtilService _dalamudUtilService;
-    private readonly UiSharedService _uiShared;
-    private readonly OAuth2StatusPanel _oauthPanel;
-    private int _currentLanguage;
-    private bool _readFirstPage;
-
-    private string _secretKey = string.Empty;
-    private string _timeoutLabel = string.Empty;
-    private Task? _timeoutTask;
-    private bool _useLegacyLogin = false;
-
-    public IntroUi(ILogger<IntroUi> logger, UiSharedService uiShared, LightlessConfigService configService,
-        CacheMonitor fileCacheManager, BtrfsCompressionManager btrfsCompressionManager,
-        ServerConfigurationManager serverConfigurationManager, LightlessMediator lightlessMediator,
-        PerformanceCollectorService performanceCollectorService, DalamudUtilService dalamudUtilService,
-        OAuth2StatusPanel oauthPanel) : base(logger, lightlessMediator, "Lightless Setup", performanceCollectorService)
+    public partial class IntroUi : WindowMediatorSubscriberBase
     {
-        _uiShared = uiShared;
-        _configService = configService;
-        _cacheMonitor = fileCacheManager;
-        _btrfsCompressionManager = btrfsCompressionManager;
-        _serverConfigurationManager = serverConfigurationManager;
-        _dalamudUtilService = dalamudUtilService;
-        _oauthPanel = oauthPanel;
-        IsOpen = false;
-        ShowCloseButton = false;
-        RespectCloseHotkey = false;
+        private enum SetupPage { Welcome, Agreement, Storage, Account, Ready }
+        private static readonly string[] PageNames = ["Welcome", "Agreement", "Storage", "Account", "Ready"];
+        private readonly LightlessConfigService _configService;
+        private readonly PlayerPerformanceConfigService _performanceConfig;
+        private readonly CacheMonitor _cacheMonitor;
+        private readonly BtrfsCompressionManager _btrfsCompressionManager;
+        private readonly ServerConfigurationManager _servers;
+        private readonly DalamudUtilService _dalamudUtil;
+        private readonly UiSharedService _uiShared;
+        private readonly SetupWidgets _widgets;
+        private readonly CacheFolderSelection _cacheFolderSelection;
+        private readonly IpcManager _ipc;
+        private readonly OAuth2StateService _oauth;
+        private SetupPage _page;
+        private bool _agreement;
+        private SetupPage? _drawnPage;
+        private SetupStyle? _setupStyle;
+        private float _bodyHeight = 650;
 
-        WindowBuilder.For(this)
-            .SetSizeConstraints(new Vector2(600, 400), new Vector2(600, 2000))
-            .Apply();
-
-
-        Mediator.Subscribe<SwitchToMainUiMessage>(this, (_) => IsOpen = false);
-        Mediator.Subscribe<SwitchToIntroUiMessage>(this, (_) =>
+        public IntroUi(ILogger<IntroUi> logger, UiSharedService uiShared, LightlessConfigService configService,
+            CacheMonitor cacheMonitor, BtrfsCompressionManager btrfsCompressionManager,
+            ServerConfigurationManager serverConfigurationManager, LightlessMediator mediator,
+            PerformanceCollectorService performanceCollector, DalamudUtilService dalamudUtilService,
+            OAuth2StateService oauth, IpcManager ipc, PlayerPerformanceConfigService performanceConfig, CacheFolderValidator cacheFolderValidator)
+            : base(logger, mediator, "Lightless Setup", performanceCollector)
         {
-            _configService.Current.UseCompactor = !dalamudUtilService.IsWine;
-            // Auto-enable btrfs compression for Linux users
-            if (_btrfsCompressionManager.IsCliAvailable && !_btrfsCompressionManager.IsCompressionEnabled)
-            {
-                _btrfsCompressionManager.SetEnabled(true);
-            }
-            IsOpen = true;
-        });
-    }
+            _uiShared = uiShared;
+            _widgets = new SetupWidgets(uiShared);
+            _configService = configService;
+            _cacheMonitor = cacheMonitor;
+            _btrfsCompressionManager = btrfsCompressionManager;
+            _servers = serverConfigurationManager;
+            _dalamudUtil = dalamudUtilService;
+            _oauth = oauth;
+            _ipc = ipc;
+            _performanceConfig = performanceConfig;
+            _cacheFolderSelection = new CacheFolderSelection(cacheFolderValidator, cacheMonitor);
+            ShowCloseButton = false;
+            RespectCloseHotkey = false;
+            Flags = ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoResize | ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoScrollbar;
+            SubscribeUi<SwitchToMainUiMessage>(_ => IsOpen = false);
+            SubscribeUi<SwitchToIntroUiMessage>(_ => IsOpen = true);
+        }
 
-    private int _prevIdx = -1;
-
-    protected override void DrawInternal()
-    {
-        if (_uiShared.IsInGpose) return;
-
-        if (!_configService.Current.AcceptedAgreement && !_readFirstPage)
+        public override void OnOpen()
         {
-            _uiShared.BigText("Welcome to Lightless Sync");
-            ImGui.Separator();
-            UiSharedService.TextWrapped("Lightless Sync is a plugin that will replicate your full current character state including all Penumbra mods to other paired Lightless Sync users. " +
-                              "Note that you will have to have Penumbra as well as Glamourer installed to use this plugin.");
-            UiSharedService.TextWrapped("We will have to setup a few things first before you can start using this plugin. Click on next to continue.");
-
-            UiSharedService.ColorTextWrapped("Note: Any modifications you have applied through anything but Penumbra cannot be shared and your character state on other clients " +
-                                 "might look broken because of this or others players mods might not apply on your end altogether. " +
-                                 "If you want to use this plugin you will have to move your mods to Penumbra.", UIColors.Get("LightlessYellow"));
-            if (!_uiShared.DrawOtherPluginState()) return;
-            ImGui.Separator();
-            if (ImGui.Button("Next##toAgreement"))
+            _agreement = _configService.Current.AcceptedAgreement;
+            _nextStorageCheck = DateTime.MinValue;
+            RefreshStoragePaths();
+            _page = !_agreement ? SetupPage.Welcome
+                : !_configService.Current.HasValidStorage() ? SetupPage.Storage : SetupPage.Account;
+            if (!_configService.Current.SetupPending)
             {
-                _readFirstPage = true;
-#if !DEBUG
-                _timeoutTask = Task.Run(async () =>
+                if (!_agreement)
                 {
-                    for (int i = 60; i > 0; i--)
-                    {
-                        _timeoutLabel = $"{Resources.Resources.ToSStrings_ButtonWillBeAvailableIn} {i}s";
-                        await Task.Delay(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
-                    }
-                });
-#else
-                _timeoutTask = Task.CompletedTask;
-#endif
+                    _configService.Current.UseCompactor = !_dalamudUtil.IsWine;
+                    if (_btrfsCompressionManager.IsCliAvailable && !_btrfsCompressionManager.IsCompressionEnabled)
+                        _btrfsCompressionManager.SetEnabled(true);
+                }
+                _configService.Current.SetupPending = true;
+                _configService.Save();
             }
         }
-        else if (!_configService.Current.AcceptedAgreement && _readFirstPage)
+
+        public override void OnClose()
         {
-            Vector2 textSize;
-            using (_uiShared.UidFont.Push())
+            _nextStorageCheck = DateTime.MinValue;
+            _scanRequested = false;
+            _folderSelectionId++;
+            _folderDialogOpen = false;
+            _cacheFolderSelection.Reset();
+        }
+
+        public override void PreDraw()
+        {
+            _setupStyle = new SetupStyle(_uiShared);
+            float scale = ImGuiHelpers.GlobalScale;
+            ImGui.SetNextWindowSize(new Vector2(440 * scale, 0));
+        }
+
+        public override void PostDraw()
+        {
+            _setupStyle?.Dispose();
+            _setupStyle = null;
+        }
+
+        protected override void DrawInternal()
+        {
+            if (_uiShared.IsInGpose) return;
+            float scale = ImGuiHelpers.GlobalScale;
+            Vector2 window = ImGui.GetWindowPos();
+            ImGui.GetWindowDrawList().AddRectFilled(window + new Vector2(scale, ImGui.GetFrameHeight()),
+                window + ImGui.GetWindowSize() - new Vector2(scale), ImGui.GetColorU32(SetupStyle.Surface));
+            DrawNavigation();
+            float maxBodyHeight = MathF.Max(120 * scale, ImGui.GetMainViewport().WorkSize.Y - 150 * scale);
+            using (ImRaii.ChildDisposable body = ImRaii.Child("setup-content", new Vector2(0, MathF.Min(_bodyHeight * scale, maxBodyHeight)), false))
             {
-                textSize = ImGui.CalcTextSize(Resources.Resources.ToSStrings_LanguageLabel);
-                ImGui.TextUnformatted(Resources.Resources.ToSStrings_AgreementLabel);
-            }
-
-            ImGui.SameLine();
-            var languageSize = ImGui.CalcTextSize(Resources.Resources.ToSStrings_LanguageLabel);
-            ImGui.SetCursorPosX(ImGui.GetWindowContentRegionMax().X - ImGui.GetWindowContentRegionMin().X - languageSize.X - 80);
-            ImGui.SetCursorPosY(ImGui.GetCursorPosY() + textSize.Y / 2 - languageSize.Y / 2);
-
-            ImGui.TextUnformatted(Resources.Resources.ToSStrings_LanguageLabel);
-            ImGui.SameLine();
-            ImGui.SetCursorPosY(ImGui.GetCursorPosY() + textSize.Y / 2 - (languageSize.Y + ImGui.GetStyle().FramePadding.Y) / 2);
-            ImGui.SetNextItemWidth(80);
-            if (ImGui.Combo("", ref _currentLanguage, _languages.Keys.ToArray(), _languages.Count))
-            {
-                var culture = new CultureInfo(_languages.Values.ToArray()[_currentLanguage]);
-                CultureInfo.DefaultThreadCurrentCulture = culture;
-                CultureInfo.DefaultThreadCurrentUICulture = culture;
-            }
-
-            ImGui.Separator();
-            ImGui.SetWindowFontScale(1.5f);
-            string readThis = Resources.Resources.ToSStrings_ReadLabel;
-            textSize = ImGui.CalcTextSize(readThis);
-            ImGui.SetCursorPosX(ImGui.GetWindowSize().X / 2 - textSize.X / 2);
-            UiSharedService.ColorText(readThis, ImGuiColors.DalamudRed);
-            ImGui.SetWindowFontScale(1.0f);
-            ImGui.Separator();
-
-            UiSharedService.TextWrapped(Resources.Resources.ToSStrings_Paragraph1);
-            UiSharedService.TextWrapped(Resources.Resources.ToSStrings_Paragraph2);
-            UiSharedService.TextWrapped(Resources.Resources.ToSStrings_Paragraph3);
-            UiSharedService.TextWrapped(Resources.Resources.ToSStrings_Paragraph4);
-            UiSharedService.TextWrapped(Resources.Resources.ToSStrings_Paragraph5);
-            UiSharedService.TextWrapped(Resources.Resources.ToSStrings_Paragraph6);
-
-            ImGui.Separator();
-            if (_timeoutTask?.IsCompleted ?? true)
-            {
-                if (ImGui.Button(Resources.Resources.ToSStrings_AgreeLabel + "##toSetup"))
+                if (body)
                 {
-                    _configService.Current.AcceptedAgreement = true;
+                    if (_drawnPage != _page)
+                    {
+                        ImGui.SetScrollY(0);
+                        _drawnPage = _page;
+                    }
+                    switch (_page)
+                    {
+                        case SetupPage.Welcome: DrawWelcome(); break;
+                        case SetupPage.Agreement: DrawAgreement(); break;
+                        case SetupPage.Storage: DrawStorage(); break;
+                        case SetupPage.Account: DrawAccount(); break;
+                        case SetupPage.Ready: DrawReady(); break;
+                    }
+                    _bodyHeight = ImGui.GetCursorPosY() / scale;
+                }
+            }
+            ImGui.Separator();
+            DrawFooter();
+        }
+
+        private void DrawNavigation()
+        {
+            float scale = ImGuiHelpers.GlobalScale;
+            float gap = 2 * scale;
+            float width = (ImGui.GetContentRegionAvail().X - gap * 4) / 5;
+            using IDisposable spacing = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(gap, 6 * scale));
+            using IDisposable border = ImRaii.PushStyle(ImGuiStyleVar.FrameBorderSize, 0);
+            for (int index = 0; index < PageNames.Length; index++)
+            {
+                if (index != 0) ImGui.SameLine();
+                bool current = index == (int)_page;
+                using IDisposable disabled = ImRaii.Disabled(index > (int)_page || SelectingCacheFolder);
+                using IDisposable color = ImRaii.PushColor(ImGuiCol.Button,
+                    current ? PopupSurfaceStyle.Header : Vector4.Zero)
+                    .Push(ImGuiCol.Text, current ? PopupSurfaceStyle.TextColor : PopupSurfaceStyle.Muted);
+                string label = $"{index + 1} {PageNames[index]}";
+                if (ImGui.Button($"{label}###setup-page-{index}", new Vector2(width, 27 * scale)) && index <= (int)_page)
+                    _page = (SetupPage)index;
+                Vector2 min = ImGui.GetItemRectMin(), max = ImGui.GetItemRectMax();
+                Vector4 rule = current ? PopupSurfaceStyle.Accent : index < (int)_page ? new Vector4(98 / 255f, 81 / 255f, 111 / 255f, 1) : PopupSurfaceStyle.Rule;
+                ImGui.GetWindowDrawList().AddLine(new Vector2(min.X, max.Y), max, ImGui.GetColorU32(rule), 2 * scale);
+            }
+        }
+
+        private void DrawFooter()
+        {
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextUnformatted($"Step {(int)_page + 1} of 5");
+            RefreshStoragePaths();
+            string next = _page == SetupPage.Ready ? "Open Lightless" : "Continue";
+            float buttonsWidth = ImGui.CalcTextSize("Back").X + ImGui.CalcTextSize(next).X
+                + ImGui.GetStyle().FramePadding.X * 4 + ImGui.GetStyle().ItemSpacing.X;
+            ImGui.SameLine(MathF.Max(ImGui.GetCursorPosX(), ImGui.GetWindowContentRegionMax().X - buttonsWidth));
+            using (ImRaii.Disabled(_page == SetupPage.Welcome || SelectingCacheFolder))
+            {
+                if (ImGui.Button("Back")) _page--;
+            }
+            ImGui.SameLine();
+            bool canContinue = _page switch
+            {
+                SetupPage.Welcome => _ipc.Initialized,
+                SetupPage.Agreement => _agreement && _ipc.Initialized,
+                SetupPage.Storage => StorageReady && !_cacheMonitor.HasPendingScan,
+                SetupPage.Account => _uiShared.ApiController.IsConnected,
+                SetupPage.Ready => _ipc.Initialized && StorageReady && _uiShared.ApiController.IsConnected,
+                _ => false,
+            };
+            using (ImRaii.Disabled(!canContinue || SelectingCacheFolder))
+            using (ImRaii.PushColor(ImGuiCol.Button, PopupSurfaceStyle.Header))
+            {
+                if (!ImGui.Button(next)) return;
+                if (_page is SetupPage.Storage or SetupPage.Ready && !_configService.Current.HasValidStorage())
+                {
+                    _page = SetupPage.Storage;
+                    _nextStorageCheck = DateTime.MinValue;
+                    return;
+                }
+                if (_page == SetupPage.Ready)
+                {
+                    _servers.ShownCensusPopup = true;
+                    _configService.Current.SetupPending = false;
                     _configService.Save();
-                }
-            }
-            else
-            {
-                UiSharedService.TextWrapped(_timeoutLabel);
-            }
-        }
-        else if (_configService.Current.AcceptedAgreement
-                 && (string.IsNullOrEmpty(_configService.Current.CacheFolder)
-                     || !_configService.Current.InitialScanComplete
-                     || !Directory.Exists(_configService.Current.CacheFolder)))
-        {
-            using (_uiShared.UidFont.Push())
-                ImGui.TextUnformatted("File Storage Setup");
-
-            ImGui.Separator();
-
-            if (!_uiShared.HasValidPenumbraModPath)
-            {
-                UiSharedService.ColorTextWrapped("You do not have a valid Penumbra path set. Open Penumbra and set up a valid path for the mod directory.", ImGuiColors.DalamudRed);
-            }
-            else
-            {
-                UiSharedService.TextWrapped("To not unnecessarily download files already present on your computer, Lightless Sync will have to scan your Penumbra mod directory. " +
-                                     "Additionally, a local storage folder must be set where Lightless Sync will download other character files to. " +
-                                     "Once the storage folder is set and the scan complete, this page will automatically forward to registration at a service.");
-                UiSharedService.TextWrapped("Note: The initial scan, depending on the amount of mods you have, might take a while. Please wait until it is completed.");
-                UiSharedService.ColorTextWrapped("Warning: once past this step you should not manually delete FileCache.db of Lightless Sync in the Dalamud plugin configuration folder. " +
-                                          "Otherwise on the next launch a full re-scan of the file cache database will be initiated.", UIColors.Get("LightlessYellow"));
-                UiSharedService.ColorTextWrapped("Warning: if the scan is hanging and does nothing for a long time, chances are high your Penumbra folder is not set up properly.", UIColors.Get("LightlessYellow"));
-                _uiShared.DrawCacheDirectorySetting();
-            }
-
-            if (!_cacheMonitor.IsScanRunning && !string.IsNullOrEmpty(_configService.Current.CacheFolder) && _uiShared.HasValidPenumbraModPath && Directory.Exists(_configService.Current.CacheFolder))
-            {
-                if (ImGui.Button("Start Scan##startScan"))
-                {
-                    _cacheMonitor.InvokeScan();
-                }
-            }
-            else
-            {
-                _uiShared.DrawFileScanState();
-            }
-            if (_btrfsCompressionManager.IsAvailable)
-            {
-                if (_btrfsCompressionManager.IsCliAvailable)
-                {
-                    bool enableCompression = _btrfsCompressionManager.IsCompressionEnabled;
-                    if (ImGui.Checkbox("Enable btrfs Compression", ref enableCompression))
-                    {
-                        _btrfsCompressionManager.SetEnabled(enableCompression);
-                    }
-                    UiSharedService.ColorTextWrapped("Btrfs compression can save a tremendous amount of space on disk for downloads through Lightless. " +
-                        "For most users, we strongly recommend enabling it. You can change this setting later anytime in the Lightless settings.", UIColors.Get("LightlessYellow"));
+                    Mediator.Publish(new SwitchToMainUiMessage());
+                    IsOpen = false;
                 }
                 else
                 {
-                    UiSharedService.ColorTextWrapped(
-                        "Btrfs filesystem detected, but the btrfs CLI is not available. " +
-                        "See the Storage settings (after installation is finished) for instructions for how to enable compression manually.",
-                        UIColors.Get("LightlessYellow"));
+                    if (_page == SetupPage.Agreement)
+                    {
+                        _configService.Current.AcceptedAgreement = true;
+                        _configService.Save();
+                    }
+                    _page++;
                 }
-            }
-            else if (!_dalamudUtilService.IsWine)
-            {
-                var useFileCompactor = _configService.Current.UseCompactor;
-                if (ImGui.Checkbox("Use File Compactor", ref useFileCompactor))
-                {
-                    _configService.Current.UseCompactor = useFileCompactor;
-                    _configService.Save();
-                }
-                UiSharedService.ColorTextWrapped("The File Compactor can save a tremendeous amount of space on the hard disk for downloads through Lightless. It will incur a minor CPU penalty on download but can speed up " +
-                    "loading of other characters. It is recommended to keep it enabled. You can change this setting later anytime in the Lightless settings.", UIColors.Get("LightlessYellow"));
             }
         }
-        else if (!_uiShared.ApiController.ServerAlive)
-        {
-            using (_uiShared.UidFont.Push())
-                ImGui.TextUnformatted("Service Registration");
-            ImGui.Separator();
-            UiSharedService.TextWrapped("To be able to use Lightless Sync you will have to register an account.");
-            UiSharedService.TextWrapped("For the official Lightless Sync Servers the account creation will be handled on the official Lightless Sync Discord. Due to security risks for the server, there is no way to handle this sensibly otherwise.");
-            UiSharedService.TextWrapped("If you want to register at the main server \"" + WebAPI.ApiController.MainServer + "\" join the Discord and follow the instructions as described in #lightless-service.");
 
-            if (ImGui.Button("Join the Light Public Syncshells Discord"))
-            {
-                Util.OpenLink("https://discord.gg/dsbjcXMnhA");
-            }
-
-            UiSharedService.TextWrapped("For all other non official services you will have to contact the appropriate service provider how to obtain a secret key.");
-
-            UiSharedService.DistanceSeparator();
-
-            UiSharedService.TextWrapped("Once you have registered you can connect to the service using the tools provided below.");
-
-            int serverIdx = 0;
-            var selectedServer = _serverConfigurationManager.GetServerByIndex(serverIdx);
-
-            using (var node = ImRaii.TreeNode("Advanced Options"))
-            {
-                if (node)
-                {
-                    serverIdx = _uiShared.DrawServiceSelection(selectOnChange: true, showConnect: false);
-                    if (serverIdx != _prevIdx)
-                    {
-                        _uiShared.ResetOAuthTasksState();
-                        _prevIdx = serverIdx;
-                    }
-
-                    selectedServer = _serverConfigurationManager.GetServerByIndex(serverIdx);
-                    _useLegacyLogin = !selectedServer.UseOAuth2;
-
-                    if (ImGui.Checkbox("Use Legacy Login with Secret Key", ref _useLegacyLogin))
-                    {
-                        var server = _serverConfigurationManager.GetServerByIndex(serverIdx);
-                        server.UseOAuth2 = !_useLegacyLogin;
-                        server.AuthProvider = _useLegacyLogin
-                            ? AuthProvider.SecretKey
-                            : server.AuthProvider == AuthProvider.SecretKey
-                                ? AuthProvider.Discord
-                                : server.AuthProvider;
-                        _serverConfigurationManager.Save();
-                    }
-                }
-            }
-
-            if (_useLegacyLogin)
-            {
-                var text = "Enter Secret Key";
-                var buttonText = "Save";
-                var buttonWidth = _secretKey.Length != 64 ? 0 : ImGuiHelpers.GetButtonSize(buttonText).X + ImGui.GetStyle().ItemSpacing.X;
-                var textSize = ImGui.CalcTextSize(text);
-
-                ImGuiHelpers.ScaledDummy(5);
-                UiSharedService.DrawGroupedCenteredColorText("Strongly consider to use OAuth2 to authenticate, if the server supports it (the current main server does). " +
-                    "The authentication flow is simpler and you do not require to store or maintain Secret Keys. " +
-                    "You already implicitly register using Discord, so the OAuth2 method will be cleaner and more straight-forward to use.", UIColors.Get("LightlessYellow"), 500);
-                ImGuiHelpers.ScaledDummy(5);
-
-                ImGui.AlignTextToFramePadding();
-                ImGui.TextUnformatted(text);
-                ImGui.SameLine();
-                ImGui.SetNextItemWidth(UiSharedService.GetWindowContentRegionWidth() - ImGui.GetWindowContentRegionMin().X - buttonWidth - textSize.X);
-                ImGui.InputText("", ref _secretKey, 64);
-                if (_secretKey.Length > 0 && _secretKey.Length != 64)
-                {
-                    UiSharedService.ColorTextWrapped("Your secret key must be exactly 64 characters long. Don't enter your Lodestone auth here.", ImGuiColors.DalamudRed);
-                }
-                else if (_secretKey.Length == 64 && !SecretRegex().IsMatch(_secretKey))
-                {
-                    UiSharedService.ColorTextWrapped("Your secret key can only contain ABCDEF and the numbers 0-9.", ImGuiColors.DalamudRed);
-                }
-                else if (_secretKey.Length == 64)
-                {
-                    ImGui.SameLine();
-                    if (ImGui.Button(buttonText))
-                    {
-                        if (_serverConfigurationManager.CurrentServer == null) _serverConfigurationManager.SelectServer(0);
-                        if (!_serverConfigurationManager.CurrentServer!.SecretKeys.Any())
-                        {
-                            _serverConfigurationManager.CurrentServer!.SecretKeys.Add(_serverConfigurationManager.CurrentServer.SecretKeys.Select(k => k.Key).LastOrDefault() + 1, new SecretKey()
-                            {
-                                FriendlyName = $"Secret Key added on Setup ({DateTime.Now:yyyy-MM-dd})",
-                                Key = _secretKey,
-                            });
-                            _serverConfigurationManager.AddCurrentCharacterToServer();
-                        }
-                        else
-                        {
-                            _serverConfigurationManager.CurrentServer!.SecretKeys[0] = new SecretKey()
-                            {
-                                FriendlyName = $"Secret Key added on Setup ({DateTime.Now:yyyy-MM-dd})",
-                                Key = _secretKey,
-                            };
-                        }
-                        _secretKey = string.Empty;
-                        _ = Task.Run(() => _uiShared.ApiController.CreateConnectionsAsync());
-                    }
-                }
-            }
-            else
-            {
-                _oauthPanel.Draw(selectedServer, verbose: true);
-
-                var playerName = _dalamudUtilService.GetPlayerName();
-                var playerWorld = _dalamudUtilService.GetHomeWorldId();
-                var auth = selectedServer.Authentications.Find(a => string.Equals(a.CharacterName, playerName, StringComparison.Ordinal) && a.WorldId == playerWorld);
-
-                using (ImRaii.Disabled(auth == null || string.IsNullOrEmpty(auth.UID)))
-                {
-                    if (_uiShared.IconTextButton(Dalamud.Interface.FontAwesomeIcon.Link, "Connect to Service"))
-                    {
-                        _ = Task.Run(() => _uiShared.ApiController.CreateConnectionsAsync());
-                    }
-                }
-                if (auth == null || string.IsNullOrEmpty(auth?.UID))
-                    UiSharedService.AttachToolTip("Select a UID to be able to connect to the service");
-            }
-        }
-        else
-        {
-            Mediator.Publish(new SwitchToMainUiMessage());
-            IsOpen = false;
-        }
     }
-
-    [GeneratedRegex("^[A-F0-9]{64}$", RegexOptions.Compiled | RegexOptions.CultureInvariant)]
-    private static partial Regex SecretRegex();
 }

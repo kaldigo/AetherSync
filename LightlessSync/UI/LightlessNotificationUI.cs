@@ -37,7 +37,6 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
     private const float _solidBackgroundOpacity = 0.95f;
 
     private readonly List<LightlessNotification> _notifications = [];
-    private readonly Lock _notificationLock = new();
     private readonly LightlessConfigService _configService;
     private readonly LightlessProfileManager _lightlessProfileManager;
     private readonly ImageAssetService _imageAssets;
@@ -73,31 +72,28 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         RespectCloseHotkey = false;
         DisableWindowSounds = true;
 
-        Mediator.Subscribe<LightlessNotificationMessage>(this, HandleNotificationMessage);
-        Mediator.Subscribe<LightlessNotificationDismissMessage>(this, HandleNotificationDismissMessage);
-        Mediator.Subscribe<ClearAllNotificationsMessage>(this, HandleClearAllNotifications);
+        SubscribeUi<LightlessNotificationMessage>(HandleNotificationMessage);
+        SubscribeUi<LightlessNotificationDismissMessage>(HandleNotificationDismissMessage);
+        SubscribeUi<ClearAllNotificationsMessage>(HandleClearAllNotifications);
     }
     private void HandleNotificationMessage(LightlessNotificationMessage message) => AddNotification(message.Notification);
     private void HandleNotificationDismissMessage(LightlessNotificationDismissMessage message) => RemoveNotification(message.NotificationId);
     private void HandleClearAllNotifications(ClearAllNotificationsMessage message) => ClearAllNotifications();
 
-    public void AddNotification(LightlessNotification notification)
+    private void AddNotification(LightlessNotification notification)
     {
-        lock (_notificationLock)
+        var existingNotification = _notifications.FirstOrDefault(n => string.Equals(n.Id, notification.Id, StringComparison.Ordinal));
+        if (existingNotification != null)
         {
-            var existingNotification = _notifications.FirstOrDefault(n => string.Equals(n.Id, notification.Id, StringComparison.Ordinal));
-            if (existingNotification != null)
-            {
-                UpdateExistingNotification(existingNotification, notification);
-            }
-            else
-            {
-                _notifications.Add(notification);
-                _logger.LogTrace("Added new notification: {Title}", notification.Title);
-            }
-
-            if (!IsOpen) IsOpen = true;
+            UpdateExistingNotification(existingNotification, notification);
         }
+        else
+        {
+            _notifications.Add(notification);
+            _logger.LogTrace("Added new notification: {Title}", notification.Title);
+        }
+
+        IsOpen = true;
     }
 
     private void UpdateExistingNotification(LightlessNotification existing, LightlessNotification updated)
@@ -128,26 +124,20 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         _logger.LogTrace("Updated existing notification: {Title}", updated.Title);
     }
 
-    public void RemoveNotification(string id)
+    private void RemoveNotification(string id)
     {
-        lock (_notificationLock)
+        var notification = _notifications.FirstOrDefault(n => string.Equals(n.Id, id, StringComparison.Ordinal));
+        if (notification != null)
         {
-            var notification = _notifications.FirstOrDefault(n => string.Equals(n.Id, id, StringComparison.Ordinal));
-            if (notification != null)
-            {
-                StartOutAnimation(notification);
-            }
+            StartOutAnimation(notification);
         }
     }
 
-    public void ClearAllNotifications()
+    private void ClearAllNotifications()
     {
-        lock (_notificationLock)
+        foreach (var notification in _notifications)
         {
-            foreach (var notification in _notifications)
-            {
-                StartOutAnimation(notification);
-            }
+            StartOutAnimation(notification);
         }
     }
 
@@ -164,25 +154,22 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
     {
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
 
-        lock (_notificationLock)
+        UpdateNotifications();
+
+        if (_notifications.Count == 0)
         {
-            UpdateNotifications();
-
-            if (_notifications.Count == 0)
-            {
-                ImGui.PopStyleVar();
-                IsOpen = false;
-                return;
-            }
-
-            var viewport = ImGui.GetMainViewport();
-
-            // Window auto-resizes based on content (AlwaysAutoResize flag)
-            Position = CalculateWindowPosition(viewport);
-            PositionCondition = ImGuiCond.Always;
-
-            DrawAllNotifications();
+            ImGui.PopStyleVar();
+            IsOpen = false;
+            return;
         }
+
+        var viewport = ImGui.GetMainViewport();
+
+        // Window auto-resizes based on content (AlwaysAutoResize flag)
+        Position = CalculateWindowPosition(viewport);
+        PositionCondition = ImGuiCond.Always;
+
+        DrawAllNotifications();
 
         ImGui.PopStyleVar();
     }
@@ -748,7 +735,7 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
 
             if (action.Icon != FontAwesomeIcon.None)
             {
-                buttonPressed = DrawIconTextButton(action.Icon, action.Label, buttonWidth);
+                buttonPressed = DrawIconTextButton(action.Icon, action.Label ?? string.Empty, action.Id, buttonWidth);
             }
             else
             {
@@ -757,7 +744,7 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
 
             if (!string.IsNullOrEmpty(action.Tooltip) && ImGui.IsItemHovered())
             {
-                ImGui.SetTooltip(action.Tooltip);
+                UiSharedService.DrawLightlessTooltipText(action.Tooltip);
             }
 
             if (buttonPressed)
@@ -776,23 +763,24 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         }
     }
 
-    private static bool DrawIconTextButton(FontAwesomeIcon icon, string text, float width)
+    private static bool DrawIconTextButton(FontAwesomeIcon icon, string text, string id, float width)
     {
+        Span<char> iconText = stackalloc char[1];
+        iconText[0] = icon.ToIconChar();
         var drawList = ImGui.GetWindowDrawList();
-        ImGui.GetCursorScreenPos();
         var frameHeight = ImGui.GetFrameHeight();
 
         Vector2 iconSize;
         using (ImRaii.PushFont(UiBuilder.IconFont))
         {
-            iconSize = ImGui.CalcTextSize(icon.ToIconString());
+            iconSize = ImGui.CalcTextSize(iconText);
         }
 
         var textSize = ImGui.CalcTextSize(text);
         var spacing = 3f * ImGuiHelpers.GlobalScale;
         var totalTextWidth = iconSize.X + spacing + textSize.X;
 
-        var buttonPressed = ImGui.InvisibleButton($"btn_{icon}_{text}", new Vector2(width, frameHeight));
+        var buttonPressed = ImGui.InvisibleButton($"btn_{id}", new Vector2(width, frameHeight));
 
         var buttonMin = ImGui.GetItemRectMin();
         var buttonMax = ImGui.GetItemRectMax();
@@ -815,7 +803,7 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         // Draw icon
         using (ImRaii.PushFont(UiBuilder.IconFont))
         {
-            drawList.AddText(iconPos, textColor, icon.ToIconString());
+            drawList.AddText(iconPos, textColor, iconText);
         }
 
         // Draw text

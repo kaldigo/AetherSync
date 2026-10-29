@@ -33,8 +33,6 @@ namespace LightlessSync.WebAPI.SignalR
             }
         }
 
-        MediatorExecutionLifetime IMediatorExecutionGuard.Lifetime => new(this);
-
         bool IMediatorExecutionGuard.TryRun(Action action)
         {
             if (!IsActive)

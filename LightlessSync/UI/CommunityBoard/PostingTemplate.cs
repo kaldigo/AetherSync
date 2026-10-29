@@ -1,6 +1,7 @@
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto.CommunityBoard;
 using SixLabors.ImageSharp;
+using SixLabors.ImageSharp.Formats;
 using SixLabors.ImageSharp.PixelFormats;
 using System.IO;
 using System.Text.Json;
@@ -33,6 +34,15 @@ internal sealed class PostingTemplate
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
     };
+
+    internal static string SanitizeFileName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return "posting-template";
+        var invalid = Path.GetInvalidFileNameChars();
+        var clean = new string(name.Where(c => !invalid.Contains(c)).ToArray()).Trim();
+        if (clean.Length > 60) clean = clean[..60].TrimEnd();
+        return string.IsNullOrWhiteSpace(clean) ? "posting-template" : clean;
+    }
 
     public static PostingTemplate FromFormState(PostingFormState state)
     {
@@ -122,47 +132,50 @@ internal sealed class PostingTemplate
         if (template is null) return null;
 
         var folder = Path.GetDirectoryName(filePath) ?? string.Empty;
-        byte[]? img = null, banner = null;
-
-        if (!string.IsNullOrEmpty(template.ImageFileName))
-        {
-            var imgPath = Path.Combine(folder, template.ImageFileName);
-            if (File.Exists(imgPath))
-            {
-                try { img = await File.ReadAllBytesAsync(imgPath).ConfigureAwait(false); }
-                catch { img = null; }
-            }
-        }
-
-        if (!string.IsNullOrEmpty(template.BannerFileName))
-        {
-            var bannerPath = Path.Combine(folder, template.BannerFileName);
-            if (File.Exists(bannerPath))
-            {
-                try { banner = await File.ReadAllBytesAsync(bannerPath).ConfigureAwait(false); }
-                catch { banner = null; }
-            }
-        }
-
-        return new PostingTemplateLoadResult(template, img, banner);
+        PostingImageInput image = string.IsNullOrEmpty(template.ImageFileName) ? default
+            : await ReadImageInputAsync(Path.Combine(folder, template.ImageFileName), 512, 512).ConfigureAwait(false);
+        PostingImageInput banner = string.IsNullOrEmpty(template.BannerFileName) ? default
+            : await ReadImageInputAsync(Path.Combine(folder, template.BannerFileName), 840, 260).ConfigureAwait(false);
+        return new PostingTemplateLoadResult(template, image, banner);
     }
 
-    public static async Task<bool> ValidateImageBytesAsync(byte[] bytes, int maxWidth, int maxHeight)
+    internal static async Task<byte[]?> ReadImageAsync(string filePath, int maxWidth, int maxHeight)
+        => (await ReadImageInputAsync(filePath, maxWidth, maxHeight).ConfigureAwait(false)).Bytes;
+
+    private static async Task<PostingImageInput> ReadImageInputAsync(string filePath, int maxWidth, int maxHeight)
+    {
+        try
+        {
+            await using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read,
+                1, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            if (stream.Length is <= 0 or > 2000 * 1024)
+                return new(PostingImageStatus.Invalid, null);
+
+            byte[] bytes = GC.AllocateUninitializedArray<byte>((int)stream.Length);
+            await stream.ReadExactlyAsync(bytes).ConfigureAwait(false);
+            return IsImageValid(bytes, maxWidth, maxHeight)
+                ? new(PostingImageStatus.Ready, bytes) : new(PostingImageStatus.Invalid, null);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return default;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return new(PostingImageStatus.Invalid, null);
+        }
+    }
+
+    private static bool IsImageValid(byte[] bytes, int maxWidth, int maxHeight)
     {
         if (bytes is null || bytes.Length == 0) return false;
         if (bytes.Length > 2000 * 1024) return false;
 
-        var stream = new MemoryStream(bytes);
-        await using (stream.ConfigureAwait(false))
-        {
-            var format = await Image.DetectFormatAsync(stream).ConfigureAwait(false);
-            if (format is null) return false;
-        }
-
         try
         {
-            using var image = Image.Load<Rgba32>(bytes);
-            if (image.Width > maxWidth || image.Height > maxHeight) return false;
+            var info = Image.Identify(bytes);
+            if (info.Width > maxWidth || info.Height > maxHeight) return false;
+            using var image = Image.Load<Rgba32>(new DecoderOptions { MaxFrames = 1 }, bytes);
         }
         catch
         {
@@ -186,7 +199,16 @@ internal sealed class PostingTemplate
     }
 }
 
+internal enum PostingImageStatus
+{
+    Missing,
+    Invalid,
+    Ready,
+}
+
+internal readonly record struct PostingImageInput(PostingImageStatus Status, byte[]? Bytes);
+
 internal sealed record PostingTemplateLoadResult(
     PostingTemplate Template,
-    byte[]? ImageBytes,
-    byte[]? BannerBytes);
+    PostingImageInput Image,
+    PostingImageInput Banner);

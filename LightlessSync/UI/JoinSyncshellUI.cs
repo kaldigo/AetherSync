@@ -14,6 +14,7 @@ using LightlessSync.UI.Services;
 using LightlessSync.UI.Style;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI;
+using LightlessSync.WebAPI.SignalR;
 using Microsoft.Extensions.Logging;
 using System.Numerics;
 
@@ -38,6 +39,7 @@ public class JoinSyncshellUI : WindowMediatorSubscriberBase
     private bool _isFinalizing;
     private bool _joinLookupFailed;
     private bool _subscribeToIntonerLayout;
+    private int _requestVersion;
 
     public JoinSyncshellUI(
         ILogger<JoinSyncshellUI> logger,
@@ -65,7 +67,7 @@ public class JoinSyncshellUI : WindowMediatorSubscriberBase
 
         Flags = ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoResize;
 
-        Mediator.Subscribe<DisconnectedMessage>(this, _ => IsOpen = false);
+        SubscribeUi<DisconnectedMessage>(_ => IsOpen = false);
     }
 
     private void ApplySizeConstraints()
@@ -101,6 +103,7 @@ public class JoinSyncshellUI : WindowMediatorSubscriberBase
 
     private void Reset(SyncshellJoinConfirmationRequest? confirmation)
     {
+        ++_requestVersion;
         _desiredSyncshellToJoin = string.Empty;
         _syncshellPassword = string.Empty;
         _confirmation = confirmation;
@@ -108,6 +111,12 @@ public class JoinSyncshellUI : WindowMediatorSubscriberBase
         _isFinalizing = false;
         _joinLookupFailed = false;
         _subscribeToIntonerLayout = false;
+    }
+
+    public override void OnClose()
+    {
+        ++_requestVersion;
+        base.OnClose();
     }
 
     protected override void DrawInternal()
@@ -186,22 +195,23 @@ public class JoinSyncshellUI : WindowMediatorSubscriberBase
 
     private async Task ExecuteJoinAsync()
     {
+        if (_isJoining) return;
+        int version = _requestVersion;
+        string password = _syncshellPassword;
+        var session = _apiController.ConnectionSession;
+        GroupJoinInfoDto? result = null;
+        DefaultPermissionsDto? permissions = null;
+        _isJoining = true;
         try
         {
-            _isJoining = true;
-            GroupJoinInfoDto result = await _apiController.GroupJoin(new GroupPasswordDto(
+            if (session is null) throw new InvalidOperationException("Not connected");
+            permissions = session.Connection.DefaultPreferredPermissions.DeepClone()!;
+            result = await _apiController.GroupJoin(session, new GroupPasswordDto(
                 new API.Data.GroupData(_desiredSyncshellToJoin),
-                _syncshellPassword));
-            _joinLookupFailed = !result.Success;
-            if (result.Success)
-            {
-                string password = _syncshellPassword;
-                _confirmation = new SyncshellJoinConfirmationRequest(
-                    result,
-                    _apiController.DefaultPermissions.DeepClone()!,
-                    (permissions, subscribe) => FinalizeNormalJoinAsync(result, password, permissions, subscribe));
-            }
-            _syncshellPassword = string.Empty;
+                password)).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (session?.Lifetime.IsCancellationRequested == true)
+        {
         }
         catch (Exception ex)
         {
@@ -209,7 +219,19 @@ public class JoinSyncshellUI : WindowMediatorSubscriberBase
         }
         finally
         {
-            _isJoining = false;
+            QueueUiAction(() =>
+            {
+                if (version != _requestVersion) return;
+                _isJoining = false;
+                if (!ReferenceEquals(session, _apiController.ConnectionSession)) return;
+                _joinLookupFailed = result is not { Success: true };
+                if (result is { Success: true } && session is not null)
+                {
+                    _confirmation = new SyncshellJoinConfirmationRequest(result, permissions!,
+                        (preferred, subscribe) => FinalizeNormalJoinAsync(session, result, password, preferred, subscribe));
+                }
+                _syncshellPassword = string.Empty;
+            });
         }
     }
 
@@ -237,6 +259,7 @@ public class JoinSyncshellUI : WindowMediatorSubscriberBase
     }
 
     private async Task<bool> FinalizeNormalJoinAsync(
+        ApiConnectionSession session,
         GroupJoinInfoDto info,
         string password,
         DefaultPermissionsDto ownPermissions,
@@ -247,11 +270,11 @@ public class JoinSyncshellUI : WindowMediatorSubscriberBase
         permissions.SetDisableAnimations(ownPermissions.DisableGroupAnimations);
         permissions.SetDisableVFX(ownPermissions.DisableGroupVFX);
 
-        bool joined = await _apiController.GroupJoinFinalize(
+        bool joined = await _apiController.GroupJoinFinalize(session,
             new GroupJoinDto(info.Group, password, permissions)
             {
                 SubscribeToIntonerLayout = subscribeToIntonerLayout,
-            });
+            }).ConfigureAwait(false);
         if (joined)
             Mediator.Publish(new UserJoinedSyncshell(info.Group.GID));
         return joined;
@@ -282,31 +305,36 @@ public class JoinSyncshellUI : WindowMediatorSubscriberBase
             return;
 
         _isFinalizing = true;
+        int version = _requestVersion;
+        bool joined = false;
         try
         {
-            bool joined = await confirmation.FinalizeAsync(
+            joined = await confirmation.FinalizeAsync(
                 confirmation.Permissions,
-                _subscribeToIntonerLayout);
-            if (joined)
-            {
-                IsOpen = false;
-                return;
-            }
-
-            _confirmation = null;
-            _subscribeToIntonerLayout = false;
-            _joinLookupFailed = true;
+                _subscribeToIntonerLayout).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to finalize Syncshell join");
-            _confirmation = null;
-            _subscribeToIntonerLayout = false;
-            _joinLookupFailed = true;
         }
         finally
         {
-            _isFinalizing = false;
+            QueueUiAction(() =>
+            {
+                if (version != _requestVersion || !ReferenceEquals(confirmation, _confirmation)) return;
+                _isFinalizing = false;
+                if (joined)
+                    IsOpen = false;
+                else
+                {
+                    _confirmation = null;
+                    _subscribeToIntonerLayout = false;
+                    _joinLookupFailed = true;
+                }
+            });
         }
     }
 

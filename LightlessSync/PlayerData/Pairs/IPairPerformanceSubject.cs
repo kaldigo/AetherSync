@@ -15,8 +15,6 @@ public interface IPairPerformanceSubject
     bool HasStickyPermissions { get; }
     long LastAppliedApproximateVRAMBytes { get; set; }
     long LastAppliedApproximateEffectiveVRAMBytes { get; set; }
-    long LastAppliedDataTris { get; set; }
-    long LastAppliedApproximateEffectiveTris { get; set; }
     /// <summary> returns whether this subject still owns the retained height state </summary>
     /// <param name="inputFingerprint">height input to validate, or null to validate only the subject lifetime</param>
     /// <returns>true when the subject and optional input are current</returns>

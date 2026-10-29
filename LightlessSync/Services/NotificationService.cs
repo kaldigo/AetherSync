@@ -6,6 +6,7 @@ using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.UI;
 using LightlessSync.API.Data;
 using LightlessSync.LightlessConfiguration;
+using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Services.Mediator;
@@ -34,7 +35,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
     private readonly PairUiService _pairUiService;
     private readonly PlayerPerformanceConfigService _playerPerformanceConfigService;
     private readonly NotificationAlertRegistry _alertRegistry = new();
-    private readonly Lock _alertRegistryLock = new();
+    private int _stopped;
 
     public NotificationService(
         ILogger<NotificationService> logger,
@@ -63,18 +64,61 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
-        Mediator.Subscribe<NotificationMessage>(this, HandleNotificationMessage);
-        Mediator.Subscribe<PairRequestReceivedMessage>(this, HandlePairRequestReceived);
-        Mediator.Subscribe<PairRequestsUpdatedMessage>(this, HandlePairRequestsUpdated);
-        Mediator.Subscribe<PairDownloadStatusMessage>(this, HandlePairDownloadStatus);
-        Mediator.Subscribe<PerformanceNotificationMessage>(this, HandlePerformanceNotification);
-        Mediator.Subscribe<NotificationAlertResolvedMessage>(this, HandleAlertResolved);
-        Mediator.Subscribe<DalamudLoginMessage>(this, _ => HandleLoginState(true));
-        Mediator.Subscribe<DalamudLogoutMessage>(this, _ => HandleLoginState(false));
+        Mediator.Subscribe<NotificationMessage>(this, msg => RunOnFramework(() => HandleNotificationMessage(msg)));
+        Mediator.Subscribe<PairRequestReceivedMessage>(this, msg => RunOnFramework(() => HandlePairRequestReceived(msg)));
+        Mediator.Subscribe<PairRequestsUpdatedMessage>(this, _ => RunOnFramework(HandlePairRequestsUpdated));
+        Mediator.Subscribe<PairDownloadStatusMessage>(this, msg => RunOnFramework(() => HandlePairDownloadStatus(msg)));
+        Mediator.Subscribe<PerformanceNotificationMessage>(this, msg => RunOnFramework(() => HandlePerformanceNotification(msg)));
+        Mediator.Subscribe<NotificationAlertResolvedMessage>(this, msg => RunOnFramework(() => HandleAlertResolved(msg)));
+        Mediator.Subscribe<DalamudLoginMessage>(this, _ => RunOnFramework(() => HandleLoginState(true)));
+        Mediator.Subscribe<DalamudLogoutMessage>(this, _ => RunOnFramework(() => HandleLoginState(false)));
         return Task.CompletedTask;
     }
 
-    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    public Task StopAsync(CancellationToken cancellationToken)
+    {
+        Interlocked.Exchange(ref _stopped, 1);
+        UnsubscribeAll();
+        return Task.CompletedTask;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        Interlocked.Exchange(ref _stopped, 1);
+        base.Dispose(disposing);
+    }
+
+    private void RunOnFramework(Action action)
+    {
+        if (Volatile.Read(ref _stopped) != 0)
+            return;
+
+        _ = RunOnFrameworkAsync(action, MediatorExecutionScope.Capture());
+    }
+
+    private async Task RunOnFrameworkAsync(Action action, IMediatorExecutionGuard? guard)
+    {
+        try
+        {
+            await _dalamudUtilService.RunOnFrameworkThread(() =>
+            {
+                if (Volatile.Read(ref _stopped) != 0)
+                    return;
+
+                if (guard is null)
+                    action();
+                else
+                    guard.TryRun(action);
+            }).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to display notification");
+        }
+    }
 
     public void ShowNotification(string title, string message, NotificationType type = NotificationType.Info,
         TimeSpan? duration = null, List<LightlessNotificationAction>? actions = null, uint? soundEffectId = null,
@@ -88,23 +132,21 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         var notification = CreateNotification(title, message, type, duration, actions, soundEffectId, profileUser, id,
             isActiveAlert);
 
-        if (_configService.Current.AutoDismissOnAction && notification.Actions.Count != 0)
+        RunOnFramework(() =>
         {
-            WrapActionsWithAutoDismiss(notification);
-        }
+            if (_configService.Current.AutoDismissOnAction && notification.Actions.Count != 0)
+            {
+                WrapActionsWithAutoDismiss(notification);
+            }
 
-        if (_condition[ConditionFlag.InCombat ] && !_configService.Current.ShowNotificationInCombat)
-        {
-            _logger.LogInformation("In combat - skipping notification: {Title} - {Message}", title, message);
-            return;
-        }
+            if (_condition[ConditionFlag.InCombat] && !_configService.Current.ShowNotificationInCombat)
+            {
+                _logger.LogInformation("In combat - skipping notification: {Title} - {Message}", title, message);
+                return;
+            }
 
-        if (notification.SoundEffectId.HasValue)
-        {
-            PlayNotificationSound(notification.SoundEffectId.Value);
-        }
-
-        Mediator.Publish(new LightlessNotificationMessage(notification));
+            PublishNotification(notification);
+        });
     }
 
     private LightlessNotification CreateNotification(string title, string message, NotificationType type,
@@ -149,49 +191,43 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         notification.IsAnimatingOut = true;
     }
 
-    public void ShowPairRequestNotification(string senderName, string senderId, Action onAccept, Action onDecline)
+    public void ShowPairRequestNotification(string senderName, string senderId, Action onAccept, Action onDecline, Action onBlacklist)
     {
-        var location = GetNotificationLocation(NotificationType.PairRequest);
-
-        if (location == NotificationLocation.Chat || location == NotificationLocation.ChatAndLightlessUi)
+        RunOnFramework(() =>
         {
-            ShowChat(new NotificationMessage("Pair Request Received", $"{senderName} wants to directly pair with you.", NotificationType.PairRequest));
-        }
+            var location = GetNotificationLocation(NotificationType.PairRequest);
 
-        if ((location == NotificationLocation.LightlessUi || location == NotificationLocation.ChatAndLightlessUi)
-            && _configService.Current.UseLightlessNotifications
-            && _configService.Current.ShowPairRequestNotificationActions)
-        {
-            var notification = new LightlessNotification
+            if ((location == NotificationLocation.LightlessUi || location == NotificationLocation.ChatAndLightlessUi)
+                && _configService.Current.UseLightlessNotifications
+                && _configService.Current.ShowPairRequestNotificationActions)
             {
-                Id = $"pair_request_{senderId}",
-                Title = "Pair Request Received",
-                Message = $"{senderName} wants to directly pair with you.",
-                Type = NotificationType.PairRequest,
-                Duration = TimeSpan.FromSeconds(_configService.Current.PairRequestDurationSeconds),
-                SoundEffectId = GetPairRequestSoundId(),
-                Actions = CreatePairRequestActions(senderName, senderId, onAccept, onDecline),
-            };
+                if (location == NotificationLocation.ChatAndLightlessUi)
+                    ShowChat(new NotificationMessage("Pair Request Received", $"{senderName} wants to directly pair with you.", NotificationType.PairRequest));
 
-            if (notification.SoundEffectId.HasValue)
-                PlayNotificationSound(notification.SoundEffectId.Value);
+                var notification = new LightlessNotification
+                {
+                    Id = $"pair_request_{senderId}",
+                    Title = "Pair Request Received",
+                    Message = $"{senderName} wants to directly pair with you.",
+                    Type = NotificationType.PairRequest,
+                    Duration = TimeSpan.FromSeconds(_configService.Current.PairRequestDurationSeconds),
+                    SoundEffectId = GetSoundEffectId(NotificationType.PairRequest, null),
+                    Actions = CreatePairRequestActions(onAccept, onDecline, onBlacklist),
+                };
 
-            Mediator.Publish(new LightlessNotificationMessage(notification));
-        }
-        else if (location != NotificationLocation.Nowhere && location != NotificationLocation.Chat)
-        {
-            HandleNotificationMessage(new NotificationMessage("Pair Request Received", $"{senderName} wants to directly pair with you.", NotificationType.PairRequest));
-        }
+                PublishNotification(notification);
+            }
+            else if (location != NotificationLocation.Nowhere)
+            {
+                HandleNotificationMessage(new NotificationMessage("Pair Request Received", $"{senderName} wants to directly pair with you.", NotificationType.PairRequest));
+            }
+        });
     }
 
-    private uint? GetPairRequestSoundId() =>
-        !_configService.Current.DisablePairRequestSound ? _configService.Current.PairRequestSoundId : null;
-
     private List<LightlessNotificationAction> CreatePairRequestActions(
-        string senderName,
-        string senderId,
         Action onAccept,
-        Action onDecline)
+        Action onDecline,
+        Action onBlacklist)
     {
         return new List<LightlessNotificationAction>
     {
@@ -232,14 +268,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
             IsDestructive = true,
             OnClick = (n) =>
             {
-                _logger.LogInformation("Pair request blacklisted: {SenderName} ({SenderId})", senderName, senderId);
-
-                _ = _blacklistService.TryBlockCIDAsync(senderId);
-
-                onDecline();
-
-                Mediator.Publish(new RefreshUiMessage());
-
+                onBlacklist();
                 DismissNotification(n);
             },
         },
@@ -248,22 +277,20 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
 
     public void ShowDownloadCompleteNotification(string fileName, int fileCount, Action? onOpenFolder = null)
     {
-        var notification = new LightlessNotification
+        RunOnFramework(() =>
         {
-            Title = "Download Complete",
-            Message = FormatDownloadCompleteMessage(fileName, fileCount),
-            Type = NotificationType.Info,
-            Duration = TimeSpan.FromSeconds(8),
-            Actions = CreateDownloadCompleteActions(onOpenFolder),
-            SoundEffectId = NotificationSounds.DownloadComplete
-        };
+            var notification = new LightlessNotification
+            {
+                Title = "Download Complete",
+                Message = FormatDownloadCompleteMessage(fileName, fileCount),
+                Type = NotificationType.Info,
+                Duration = TimeSpan.FromSeconds(8),
+                Actions = CreateDownloadCompleteActions(onOpenFolder),
+                SoundEffectId = GetSoundEffectId(NotificationType.Info, null)
+            };
 
-        if (notification.SoundEffectId.HasValue)
-        {
-            PlayNotificationSound(notification.SoundEffectId.Value);
-        }
-
-        Mediator.Publish(new LightlessNotificationMessage(notification));
+            PublishNotification(notification);
+        });
     }
 
     private static string FormatDownloadCompleteMessage(string fileName, int fileCount)
@@ -299,22 +326,20 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
     public void ShowErrorNotification(string title, string message, Exception? exception = null, Action? onRetry = null,
         Action? onViewLog = null)
     {
-        var notification = new LightlessNotification
+        RunOnFramework(() =>
         {
-            Title = title,
-            Message = FormatErrorMessage(message, exception),
-            Type = NotificationType.Error,
-            Duration = TimeSpan.FromSeconds(15),
-            Actions = CreateErrorActions(onRetry, onViewLog),
-            SoundEffectId = NotificationSounds.Error
-        };
+            var notification = new LightlessNotification
+            {
+                Title = title,
+                Message = FormatErrorMessage(message, exception),
+                Type = NotificationType.Error,
+                Duration = TimeSpan.FromSeconds(15),
+                Actions = CreateErrorActions(onRetry, onViewLog),
+                SoundEffectId = GetSoundEffectId(NotificationType.Error, null)
+            };
 
-        if (notification.SoundEffectId.HasValue)
-        {
-            PlayNotificationSound(notification.SoundEffectId.Value);
-        }
-
-        Mediator.Publish(new LightlessNotificationMessage(notification));
+            PublishNotification(notification);
+        });
     }
 
     private static string FormatErrorMessage(string message, Exception? exception)
@@ -416,30 +441,28 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
     };
 
     private uint? GetSoundEffectId(NotificationType type, uint? overrideSoundId)
+        => ResolveSound(_configService.Current, type, overrideSoundId);
+
+    internal static uint? ResolveSound(LightlessConfig config, NotificationType type, uint? overrideSoundId = null)
     {
-        if (overrideSoundId.HasValue) return overrideSoundId;
-        if (IsSoundDisabledForType(type)) return null;
-        return GetConfiguredSoundForType(type);
+        (bool disabled, uint sound) = type switch
+        {
+            NotificationType.Info => (config.DisableInfoSound, config.CustomInfoSoundId),
+            NotificationType.Warning => (config.DisableWarningSound, config.CustomWarningSoundId),
+            NotificationType.Error => (config.DisableErrorSound, config.CustomErrorSoundId),
+            NotificationType.PairRequest => (config.DisablePairRequestSound, config.PairRequestSoundId),
+            NotificationType.Performance => (config.DisablePerformanceSound, config.PerformanceSoundId),
+            _ => (true, 0u),
+        };
+        return disabled ? null : overrideSoundId ?? sound;
     }
 
-    private bool IsSoundDisabledForType(NotificationType type) => type switch
+    private void PublishNotification(LightlessNotification notification)
     {
-        NotificationType.Info => _configService.Current.DisableInfoSound,
-        NotificationType.Warning => _configService.Current.DisableWarningSound,
-        NotificationType.Error => _configService.Current.DisableErrorSound,
-        NotificationType.Performance => _configService.Current.DisablePerformanceSound,
-        NotificationType.Download => true, // Download sounds always disabled
-        _ => false
-    };
-
-    private uint GetConfiguredSoundForType(NotificationType type) => type switch
-    {
-        NotificationType.Info => _configService.Current.CustomInfoSoundId,
-        NotificationType.Warning => _configService.Current.CustomWarningSoundId,
-        NotificationType.Error => _configService.Current.CustomErrorSoundId,
-        NotificationType.Performance => _configService.Current.PerformanceSoundId,
-        _ => NotificationSounds.GetDefaultSound(type)
-    };
+        if (notification.SoundEffectId.HasValue)
+            PlayNotificationSound(notification.SoundEffectId.Value);
+        Mediator.Publish(new LightlessNotificationMessage(notification));
+    }
 
     private void PlayNotificationSound(uint soundEffectId)
     {
@@ -458,23 +481,20 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
     {
         if (msg.AlertKey is not null)
         {
-            lock (_alertRegistryLock)
+            var change = _alertRegistry.Activate(msg, _dalamudUtilService.IsLoggedIn);
+            if (change == NotificationAlertChange.None)
             {
-                var change = _alertRegistry.Activate(msg, _dalamudUtilService.IsLoggedIn);
-                if (change == NotificationAlertChange.None)
-                {
-                    return;
-                }
+                return;
+            }
 
-                _logger.LogInformation("{msg}", msg.ToString());
-                if (change == NotificationAlertChange.Deliver)
-                {
-                    DispatchNotification(msg);
-                }
-                else
-                {
-                    RefreshActiveAlertVisual(msg);
-                }
+            _logger.LogInformation("{msg}", msg.ToString());
+            if (change == NotificationAlertChange.Deliver)
+            {
+                DispatchNotification(msg);
+            }
+            else
+            {
+                RefreshActiveAlertVisual(msg);
             }
             return;
         }
@@ -506,24 +526,18 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
 
     private void HandleAlertResolved(NotificationAlertResolvedMessage message)
     {
-        lock (_alertRegistryLock)
+        if (_alertRegistry.Resolve(message.AlertKey))
         {
-            if (_alertRegistry.Resolve(message.AlertKey))
-            {
-                Mediator.Publish(new LightlessNotificationDismissMessage(message.AlertKey));
-            }
+            Mediator.Publish(new LightlessNotificationDismissMessage(message.AlertKey));
         }
     }
 
     private void HandleLoginState(bool isLoggedIn)
     {
-        lock (_alertRegistryLock)
+        foreach (var message in _alertRegistry.SetLoggedIn(isLoggedIn))
         {
-            foreach (var message in _alertRegistry.SetLoggedIn(isLoggedIn))
-            {
-                _logger.LogInformation("{msg}", message.ToString());
-                DispatchNotification(message);
-            }
+            _logger.LogInformation("{msg}", message.ToString());
+            DispatchNotification(message);
         }
     }
 
@@ -705,15 +719,17 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
             return;
         }
 
-        var request = _pairRequestService.RegisterIncomingRequest(msg.HashedCid, msg.Message);
+        if (_pairRequestService.RegisterIncomingRequest(msg.HashedCid, msg.Message) is not { } request)
+            return;
         var senderName = string.IsNullOrEmpty(request.DisplayName) ? "Unknown User" : request.DisplayName;
 
         _shownPairRequestNotifications.Add(request.HashedCid);
         ShowPairRequestNotification(
             senderName,
             request.HashedCid,
-            onAccept: () => _pairRequestService.AcceptPairRequest(request.HashedCid, senderName),
-            onDecline: () => _pairRequestService.DeclinePairRequest(request.HashedCid, senderName));
+            onAccept: () => _ = _pairRequestService.AcceptPairRequestAsync(request),
+            onDecline: () => _pairRequestService.DeclinePairRequest(request),
+            onBlacklist: () => _ = _pairRequestService.BlacklistPairRequestAsync(request));
     }
 
     private bool IsBlacklistedPairRequest(string hashedCid)
@@ -733,7 +749,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         return false;
     }
 
-    private void HandlePairRequestsUpdated(PairRequestsUpdatedMessage _)
+    private void HandlePairRequestsUpdated()
     {
         var activeRequests = _pairRequestService.GetActiveRequests();
         var activeRequestIds = activeRequests.Select(r => r.HashedCid).ToHashSet(StringComparer.Ordinal);
@@ -776,17 +792,14 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         using var profile = LightlessProfiler.Measure(ProfileZone.PairPerformanceNotification);
         var location = GetNotificationLocation(NotificationType.Performance);
         
-        // Show in chat if configured
-        if (location == NotificationLocation.Chat || location == NotificationLocation.ChatAndLightlessUi)
-        {
-            ShowChat(new NotificationMessage(msg.Title, msg.Message, NotificationType.Performance));
-        }
-        
         // Show Lightless notification if configured and action buttons are enabled
         if ((location == NotificationLocation.LightlessUi || location == NotificationLocation.ChatAndLightlessUi) 
             && _configService.Current.UseLightlessNotifications 
             && _configService.Current.ShowPerformanceNotificationActions)
         {
+            if (location == NotificationLocation.ChatAndLightlessUi)
+                ShowChat(new NotificationMessage(msg.Title, msg.Message, NotificationType.Performance));
+
             var actions = CreatePerformanceActions(msg.UserData, msg.IsPaused, msg.PlayerName, msg.ThresholdKind);
             var notification = new LightlessNotification
             {
@@ -798,14 +811,9 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
                 SoundEffectId = GetSoundEffectId(NotificationType.Performance, null)
             };
 
-            if (notification.SoundEffectId.HasValue)
-            {
-                PlayNotificationSound(notification.SoundEffectId.Value);
-            }
-
-            Mediator.Publish(new LightlessNotificationMessage(notification));
+            PublishNotification(notification);
         }
-        else if (location != NotificationLocation.Nowhere && location != NotificationLocation.Chat)
+        else if (location != NotificationLocation.Nowhere)
         {
             // Fall back to regular notification without action buttons
             HandleNotificationMessage(new NotificationMessage(msg.Title, msg.Message, NotificationType.Performance));

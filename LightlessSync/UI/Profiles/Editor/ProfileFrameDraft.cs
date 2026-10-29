@@ -20,6 +20,9 @@ internal sealed class ProfileFrameDraft(ProfileFrameKind kind)
             ? Saved is not null
             : Saved is null || !Design.Matches(Saved);
 
+    public ProfileImageOverride GetPreview()
+        => HasChanges ? new ProfileImageOverride(IsSet: true, PreviewAsset) : default;
+
     public ProfileFrameDto? CaptureDto()
     {
         if (Design.IsEmpty)

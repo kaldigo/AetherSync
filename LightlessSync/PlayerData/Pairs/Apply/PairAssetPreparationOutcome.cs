@@ -15,7 +15,7 @@ namespace LightlessSync.PlayerData.Pairs
 
     internal sealed record PairAssetPreparationFailure(PairAssetPreparationFailureKind Kind, string Reason);
 
-    internal abstract record PairAssetPreparationOutcome(PairAssetResolutionResult? Resolution);
+    internal abstract record PairAssetPreparationOutcome(PairAssetResolutionProgress? Resolution);
 
     /// <summary>Texture or model work that may replace file paths after the initial apply.</summary>
     internal sealed record PairPostApplyOptimization(
@@ -43,11 +43,11 @@ namespace LightlessSync.PlayerData.Pairs
         CharacterSyncSnapshot PreparedSnapshot,
         Dictionary<(string GamePath, string? Hash), string> ModdedPaths,
         PairPostApplyOptimization PostApplyOptimization,
-        PairAssetResolutionResult? Resolution = null,
+        PairAssetResolutionProgress? Resolution = null,
         PlayerPerformanceMeasurement? PerformanceMeasurement = null) : PairAssetPreparationOutcome(Resolution);
 
     /// <summary>Why mod asset preparation could not finish.</summary>
     internal sealed record PairAssetsBlocked(
         PairAssetPreparationFailure Failure,
-        PairAssetResolutionResult? Resolution = null) : PairAssetPreparationOutcome(Resolution);
+        PairAssetResolutionProgress? Resolution = null) : PairAssetPreparationOutcome(Resolution);
 }

@@ -112,7 +112,7 @@ internal static class StatusPill
 
         if (hovered && !string.IsNullOrEmpty(tooltip))
         {
-            ImGui.SetTooltip(tooltip);
+            UiSharedService.DrawLightlessTooltipText(tooltip);
         }
 
         return clicked;

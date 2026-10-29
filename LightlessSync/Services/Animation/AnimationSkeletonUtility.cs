@@ -33,7 +33,7 @@ public static class AnimationSkeletonUtility
 
             var resourceHandles = skeleton->SkeletonResourceHandles;
             var partialCount = skeleton->PartialSkeletonCount;
-            if (partialCount <= 0)
+            if (partialCount <= 0 || resourceHandles == null)
                 return null;
 
             for (var i = 0; i < partialCount; i++)
@@ -133,7 +133,8 @@ public static class AnimationSkeletonUtility
         string? gamePath = null,
         string? resolvedPath = null)
     {
-        if (skeleton == null)
+        if (skeleton == null || skeleton->Bones.Data == null || skeleton->Bones.Length <= 0
+            || skeleton->Bones.Length > skeleton->Bones.Capacity)
             return null;
 
         Dictionary<string, ushort> boneNameToIndex = new(StringComparer.OrdinalIgnoreCase);
@@ -203,6 +204,17 @@ public static class AnimationSkeletonUtility
             return definition;
 
         return definition with { ResolvedPath = normalizedResolvedPath };
+    }
+
+    internal static bool HasSameBoneLayout(SkeletonDefinition expected, SkeletonDefinition actual)
+    {
+        if (expected.BoneCount != actual.BoneCount || expected.IndexToBoneName.Count != actual.IndexToBoneName.Count)
+            return false;
+        foreach (var (index, name) in expected.IndexToBoneName)
+            if (!actual.IndexToBoneName.TryGetValue(index, out var actualName)
+             || !string.Equals(name, actualName, StringComparison.OrdinalIgnoreCase))
+                return false;
+        return true;
     }
 
     public static void AddDefinitionToBucket(

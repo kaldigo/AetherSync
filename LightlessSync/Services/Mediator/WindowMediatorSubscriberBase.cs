@@ -2,6 +2,7 @@ using Dalamud.Interface.Windowing;
 using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.UI.Style;
 using Microsoft.Extensions.Logging;
+using System.Collections.Concurrent;
 
 namespace LightlessSync.Services.Mediator;
 
@@ -11,6 +12,8 @@ public abstract class WindowMediatorSubscriberBase : Window, IMediatorSubscriber
     protected readonly PerformanceCollectorService _performanceCollectorService;
     private readonly Action _drawAction;
     private readonly string _drawPerformanceCounterName;
+    private ConcurrentQueue<(Action Action, IMediatorExecutionGuard? Guard)>? _pendingUiActions;
+    private int _disposed;
 
     protected WindowMediatorSubscriberBase(ILogger logger, LightlessMediator mediator, string name,
         PerformanceCollectorService performanceCollectorService, bool subscribeToUiToggle = true) : base(name)
@@ -25,7 +28,7 @@ public abstract class WindowMediatorSubscriberBase : Window, IMediatorSubscriber
 
         if (subscribeToUiToggle)
         {
-            Mediator.Subscribe<UiToggleMessage>(this, (msg) =>
+            SubscribeUi<UiToggleMessage>((msg) =>
             {
                 if (msg.UiType == GetType())
                 {
@@ -37,6 +40,51 @@ public abstract class WindowMediatorSubscriberBase : Window, IMediatorSubscriber
 
     public LightlessMediator Mediator { get; }
     internal bool IsTemporarilyHidden { get; set; }
+
+    /// <summary> Subscribes a visual state handler that runs in the window host's draw pass. </summary>
+    protected void SubscribeUi<T>(Action<T> handler) where T : MessageBase
+    {
+        Mediator.Subscribe<T>(this, message => QueueUiAction(() => handler(message)));
+    }
+
+    /// <summary> Queues visual state changes without accessing the window from a worker. </summary>
+    protected void QueueUiAction(Action action)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            return;
+
+        var queue = LazyInitializer.EnsureInitialized(ref _pendingUiActions);
+        queue.Enqueue((action, MediatorExecutionScope.Capture()));
+        // Disposal may have cleared the queue while this producer was enqueuing.
+        if (Volatile.Read(ref _disposed) != 0)
+            queue.Clear();
+    }
+
+    /// <summary> Called by the host before drawing, including for closed windows. </summary>
+    internal void ProcessUiActions()
+    {
+        var queue = Volatile.Read(ref _pendingUiActions);
+        if (queue is null)
+            return;
+
+        while (queue.TryDequeue(out var pending))
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                return;
+
+            try
+            {
+                if (pending.Guard is null)
+                    pending.Action();
+                else
+                    pending.Guard.TryRun(pending.Action);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to update {WindowType}", GetType().Name);
+            }
+        }
+    }
 
     public override bool DrawConditions()
         => !IsTemporarilyHidden && base.DrawConditions();
@@ -67,6 +115,8 @@ public abstract class WindowMediatorSubscriberBase : Window, IMediatorSubscriber
 
     protected virtual void Dispose(bool disposing)
     {
+        Interlocked.Exchange(ref _disposed, 1);
+        Volatile.Read(ref _pendingUiActions)?.Clear();
         _logger.LogTrace("Disposing {type}", GetType());
 
         Mediator.UnsubscribeAll(this);

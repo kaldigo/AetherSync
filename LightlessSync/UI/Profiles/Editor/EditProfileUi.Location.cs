@@ -11,64 +11,22 @@ namespace LightlessSync.UI;
 
 public partial class EditProfileUi
 {
-    private void DrawProfileWorldControls(float scale)
-    {
-        DrawWorldControlsCore(
-            "profile",
-            ref _profileWorldEnabled,
-            ref _profileWorldDataCenterId,
-            ref _profileWorldId,
-            UpdateUserProfilePreview,
-            scale);
-    }
+    private List<KeyValuePair<uint, string>>? _dataCenterOptions;
+    private string[] _dataCenterLabels = [];
+    private readonly Dictionary<uint, (List<KeyValuePair<ushort, string>> Values, string[] Labels)> _worldOptions = [];
+    private static readonly string[] HousingDistrictLabels = ["Mist", "Empyreum", "Shirogane", "Lavender Beds", "The Goblet"];
 
-    private void DrawProfileTimeControls(float scale)
+    private void DrawWorldControls(ProfileWorldDraft draft, float scale)
     {
-        DrawTimeControlsCore(
-            "profile",
-            ref _profileTimeEnabled,
-            ref _profileTimeOffsetMinutes,
-            ref _profileTimeUse24Hour,
-            ref _profilePlayWindowEnabled,
-            ref _profilePlayWindowStartMinutes,
-            ref _profilePlayWindowEndMinutes,
-            ref _profileTimeDaysEnabled,
-            ref _profileTimeDaysMask,
-            UpdateUserProfilePreview,
-            scale);
-    }
-
-    private void DrawProfileHousingControls(float scale)
-    {
-        DrawHousingControlsCore(
-            "profile",
-            ref _profileHousingEnabled,
-            ref _profileHousingDistrict,
-            ref _profileHousingWard,
-            ref _profileHousingPlot,
-            ref _profileHousingLocked,
-            UpdateUserProfilePreview,
-            scale);
-    }
-
-    private void DrawWorldControlsCore(
-        string contextSuffix,
-        ref bool enabled,
-        ref uint dataCenterId,
-        ref ushort worldId,
-        Action liveUpdateAction,
-        float scale)
-    {
-        bool liveChanged = false;
-        if (DrawCheckboxRow("Show data center & world", enabled, out var newEnabled))
+        const string contextSuffix = "profile";
+        if (DrawCheckboxRow("Show data center & world", draft.Enabled, out var newEnabled))
         {
-            enabled = newEnabled;
-            if (enabled)
-                EnsureWorldDefaults(ref dataCenterId, ref worldId);
-            liveChanged = true;
+            draft.Enabled = newEnabled;
+            if (draft.Enabled)
+                EnsureWorldDefaults(draft);
         }
 
-        ImGui.BeginDisabled(!enabled);
+        using var disabled = ImRaii.Disabled(!draft.Enabled);
 
         var dataCenters = BuildDataCenterOptions();
         if (dataCenters.Count == 0)
@@ -80,7 +38,7 @@ public partial class EditProfileUi
             int dcIndex = -1;
             for (int i = 0; i < dataCenters.Count; i++)
             {
-                if (dataCenters[i].Key == dataCenterId)
+                if (dataCenters[i].Key == draft.DataCenterId)
                 {
                     dcIndex = i;
                     break;
@@ -89,20 +47,17 @@ public partial class EditProfileUi
 
             if (dcIndex < 0)
             {
-                dataCenterId = dataCenters[0].Key;
+                draft.DataCenterId = dataCenters[0].Key;
                 dcIndex = 0;
-                liveChanged = true;
             }
 
-            var dcLabels = dataCenters.ConvertAll(dc => dc.Value);
             ImGui.SetNextItemWidth(220f * scale);
-            if (ImGui.Combo($"Data Center##{contextSuffix}DataCenter", ref dcIndex, dcLabels.ToArray(), dcLabels.Count))
+            if (ImGui.Combo($"Data Center##{contextSuffix}DataCenter", ref dcIndex, _dataCenterLabels, _dataCenterLabels.Length))
             {
-                dataCenterId = dataCenters[dcIndex].Key;
-                liveChanged = true;
+                draft.DataCenterId = dataCenters[dcIndex].Key;
             }
 
-            var worldOptions = BuildWorldOptions(dataCenterId);
+            var worldOptions = BuildWorldOptions(draft.DataCenterId);
             if (worldOptions.Count == 0)
             {
                 ImGui.TextDisabled("No worlds found for selected data center.");
@@ -112,76 +67,56 @@ public partial class EditProfileUi
                 bool worldValid = false;
                 for (int i = 0; i < worldOptions.Count; i++)
                 {
-                    if (worldOptions[i].Key == worldId)
+                    if (worldOptions[i].Key == draft.WorldId)
                     {
                         worldValid = true;
                         break;
                     }
                 }
 
-                if (worldId == 0 || !worldValid)
+                if (draft.WorldId == 0 || !worldValid)
                 {
-                    worldId = worldOptions[0].Key;
-                    liveChanged = true;
+                    draft.WorldId = worldOptions[0].Key;
                 }
 
                 int worldIndex = 0;
                 for (int i = 0; i < worldOptions.Count; i++)
                 {
-                    if (worldOptions[i].Key == worldId)
+                    if (worldOptions[i].Key == draft.WorldId)
                     {
                         worldIndex = i;
                         break;
                     }
                 }
 
-                var worldLabels = worldOptions.ConvertAll(world => world.Value);
+                string[] worldLabels = _worldOptions[draft.DataCenterId].Labels;
                 ImGui.SetNextItemWidth(220f * scale);
-                if (ImGui.Combo($"World/Server##{contextSuffix}World", ref worldIndex, worldLabels.ToArray(), worldLabels.Count))
+                if (ImGui.Combo($"World/Server##{contextSuffix}World", ref worldIndex, worldLabels, worldLabels.Length))
                 {
-                    worldId = worldOptions[worldIndex].Key;
-                    liveChanged = true;
+                    draft.WorldId = worldOptions[worldIndex].Key;
                 }
             }
         }
-
-        ImGui.EndDisabled();
-
-        if (liveChanged)
-            liveUpdateAction();
     }
 
-    private void DrawTimeControlsCore(
-        string contextSuffix,
-        ref bool enabled,
-        ref int utcOffsetMinutes,
-        ref bool use24Hour,
-        ref bool playWindowEnabled,
-        ref int playWindowStartMinutes,
-        ref int playWindowEndMinutes,
-        ref bool daysEnabled,
-        ref byte daysMask,
-        Action liveUpdateAction,
-        float scale)
+    private void DrawTimeControls(ProfileTimeDraft draft, float scale)
     {
-        bool liveChanged = false;
+        const string contextSuffix = "profile";
 
-        if (DrawCheckboxRow("Show time zone", enabled, out var newEnabled))
+        if (DrawCheckboxRow("Show time zone", draft.Enabled, out var newEnabled))
         {
-            enabled = newEnabled;
-            if (enabled)
-                EnsureTimeDefaults(ref utcOffsetMinutes, ref playWindowEnabled, ref playWindowStartMinutes, ref playWindowEndMinutes, ref daysMask);
-            liveChanged = true;
+            draft.Enabled = newEnabled;
+            if (draft.Enabled)
+                draft.EnsureDefaults();
         }
 
-        ImGui.BeginDisabled(!enabled);
+        using var disabled = ImRaii.Disabled(!draft.Enabled);
 
-        int offsetIndex = FindUtcOffsetIndex(utcOffsetMinutes);
+        int offsetIndex = FindUtcOffsetIndex(draft.OffsetMinutes);
         if (offsetIndex < 0 && UtcOffsetOptions.Count > 0)
         {
-            utcOffsetMinutes = UtcOffsetOptions[0].Key;
+            draft.OffsetMinutes = UtcOffsetOptions[0].Key;
             offsetIndex = 0;
-            liveChanged = true;
         }
 
         if (UtcOffsetOptions.Count == 0)
@@ -193,52 +128,39 @@ public partial class EditProfileUi
             ImGui.SetNextItemWidth(180f * scale);
             if (ImGui.Combo($"UTC Offset##{contextSuffix}UtcOffset", ref offsetIndex, UtcOffsetLabels, UtcOffsetLabels.Length))
             {
-                utcOffsetMinutes = UtcOffsetOptions[offsetIndex].Key;
-                liveChanged = true;
+                draft.OffsetMinutes = UtcOffsetOptions[offsetIndex].Key;
             }
         }
         ImGui.Dummy(new Vector2(0f, 2f * scale));
-        int formatIndex = use24Hour ? 0 : 1;
+        int formatIndex = draft.Use24Hour ? 0 : 1;
         ImGui.SetNextItemWidth(120f * scale);
         if (ImGui.Combo($"Time format##{contextSuffix}TimeFormat", ref formatIndex, TimeFormatOptions, TimeFormatOptions.Length))
         {
-            use24Hour = formatIndex == 0;
-            liveChanged = true;
+            draft.Use24Hour = formatIndex == 0;
         }
 
-        if (DrawCheckboxRow("Show play time", playWindowEnabled, out var newPlayWindow))
+        if (DrawCheckboxRow("Show play time", draft.PlayWindowEnabled, out var newPlayWindow))
         {
-            playWindowEnabled = newPlayWindow;
-            if (playWindowEnabled)
-                EnsurePlayWindowDefaults(ref playWindowStartMinutes, ref playWindowEndMinutes);
-            liveChanged = true;
+            draft.PlayWindowEnabled = newPlayWindow;
+            if (draft.PlayWindowEnabled)
+                draft.EnsurePlayWindowDefaults();
         }
 
-        if (playWindowEnabled)
+        if (draft.PlayWindowEnabled)
         {
-            var timeLabels = use24Hour ? TimeOptionLabels24 : TimeOptionLabels12;
-            int startIndex = ClampTimeIndex(playWindowStartMinutes);
-            int endIndex = ClampTimeIndex(playWindowEndMinutes);
+            var timeLabels = draft.Use24Hour ? TimeOptionLabels24 : TimeOptionLabels12;
+            int startIndex = ClampTimeIndex(draft.StartMinutes);
+            int endIndex = ClampTimeIndex(draft.EndMinutes);
 
-            if (playWindowStartMinutes != startIndex * TimeOptionStepMinutes)
-            {
-                playWindowStartMinutes = startIndex * TimeOptionStepMinutes;
-                liveChanged = true;
-            }
-
-            if (playWindowEndMinutes != endIndex * TimeOptionStepMinutes)
-            {
-                playWindowEndMinutes = endIndex * TimeOptionStepMinutes;
-                liveChanged = true;
-            }
+            draft.StartMinutes = startIndex * TimeOptionStepMinutes;
+            draft.EndMinutes = endIndex * TimeOptionStepMinutes;
 
             ImGui.TextUnformatted("Start");
             ImGui.SameLine();
             ImGui.SetNextItemWidth(160f * scale);
             if (ImGui.Combo($"##{contextSuffix}PlayStart", ref startIndex, timeLabels, timeLabels.Length))
             {
-                playWindowStartMinutes = startIndex * TimeOptionStepMinutes;
-                liveChanged = true;
+                draft.StartMinutes = startIndex * TimeOptionStepMinutes;
             }
 
             ImGui.SameLine();
@@ -247,34 +169,26 @@ public partial class EditProfileUi
             ImGui.SetNextItemWidth(160f * scale);
             if (ImGui.Combo($"##{contextSuffix}PlayEnd", ref endIndex, timeLabels, timeLabels.Length))
             {
-                playWindowEndMinutes = endIndex * TimeOptionStepMinutes;
-                liveChanged = true;
+                draft.EndMinutes = endIndex * TimeOptionStepMinutes;
             }
             ImGui.SameLine();
             ImGui.TextUnformatted("End");
         }
 
-        if (DrawCheckboxRow("Specify days", daysEnabled, out var newDaysEnabled))
+        if (DrawCheckboxRow("Specify days", draft.DaysEnabled, out var newDaysEnabled))
         {
-            daysEnabled = newDaysEnabled;
-            daysMask = ProfileTimeInfo.NormalizeDaysMask(daysMask);
-            if (daysEnabled && daysMask == 0)
-                daysMask = ProfileTimeInfo.AllDaysMask;
-            liveChanged = true;
+            draft.DaysEnabled = newDaysEnabled;
+            draft.DaysMask = ProfileTimeInfo.NormalizeDaysMask(draft.DaysMask);
+            if (draft.DaysEnabled && draft.DaysMask == 0)
+                draft.DaysMask = ProfileTimeInfo.AllDaysMask;
         }
 
-        if (daysEnabled)
+        if (draft.DaysEnabled)
         {
-            daysMask = ProfileTimeInfo.NormalizeDaysMask(daysMask);
+            draft.DaysMask = ProfileTimeInfo.NormalizeDaysMask(draft.DaysMask);
             ImGui.Dummy(new Vector2(0f, 2f * scale));
-            if (DrawTimeDayAvailabilityRow($"##{contextSuffix}DayAvailability", ref daysMask, scale))
-                liveChanged = true;
+            DrawTimeDayAvailabilityRow($"##{contextSuffix}DayAvailability", ref draft.DaysMask, scale);
         }
-
-        ImGui.EndDisabled();
-
-        if (liveChanged)
-            liveUpdateAction();
     }
 
     private static int FindUtcOffsetIndex(int utcOffsetMinutes)
@@ -287,88 +201,6 @@ public partial class EditProfileUi
 
         return -1;
     }
-
-    private static void EnsureTimeDefaults(
-        ref int utcOffsetMinutes,
-        ref bool playWindowEnabled,
-        ref int playWindowStartMinutes,
-        ref int playWindowEndMinutes,
-        ref byte daysMask)
-    {
-        if (utcOffsetMinutes < ProfileTimeInfo.MinUtcOffsetMinutes || utcOffsetMinutes > ProfileTimeInfo.MaxUtcOffsetMinutes)
-            utcOffsetMinutes = 0;
-
-        if (playWindowEnabled)
-            EnsurePlayWindowDefaults(ref playWindowStartMinutes, ref playWindowEndMinutes);
-
-        daysMask = ProfileTimeInfo.NormalizeDaysMask(daysMask);
-    }
-
-    private static void EnsurePlayWindowDefaults(ref int playWindowStartMinutes, ref int playWindowEndMinutes)
-    {
-        if (!ProfileTimeInfo.IsValidTime(playWindowStartMinutes))
-            playWindowStartMinutes = DefaultPlayWindowStartMinutes;
-
-        if (!ProfileTimeInfo.IsValidTime(playWindowEndMinutes))
-            playWindowEndMinutes = DefaultPlayWindowEndMinutes;
-    }
-
-    private static void ApplyTimeState(
-        ProfileTimeInfo? info,
-        ref bool enabled,
-        ref int utcOffsetMinutes,
-        ref bool use24Hour,
-        ref bool playWindowEnabled,
-        ref int playWindowStartMinutes,
-        ref int playWindowEndMinutes,
-        ref bool daysEnabled,
-        ref byte daysMask)
-    {
-        if (info.HasValue && info.Value.IsValid)
-        {
-            enabled = true;
-            utcOffsetMinutes = info.Value.UtcOffsetMinutes;
-            use24Hour = info.Value.Use24Hour;
-            playWindowEnabled = info.Value.HasPlayWindow;
-            playWindowStartMinutes = Math.Clamp(info.Value.PlayWindowStartMinutes, 0, ProfileTimeInfo.MaxTimeMinutes);
-            playWindowEndMinutes = Math.Clamp(info.Value.PlayWindowEndMinutes, 0, ProfileTimeInfo.MaxTimeMinutes);
-            daysEnabled = info.Value.HasDayAvailability;
-            daysMask = daysEnabled
-                ? ProfileTimeInfo.NormalizeDaysMask(info.Value.AvailableDaysMask)
-                : ProfileTimeInfo.AllDaysMask;
-        }
-        else
-        {
-            enabled = false;
-            utcOffsetMinutes = 0;
-            use24Hour = true;
-            playWindowEnabled = false;
-            playWindowStartMinutes = DefaultPlayWindowStartMinutes;
-            playWindowEndMinutes = DefaultPlayWindowEndMinutes;
-            daysEnabled = false;
-            daysMask = ProfileTimeInfo.AllDaysMask;
-        }
-    }
-
-    private static ProfileTimeInfo? CreateTimeInfo(
-        bool enabled,
-        int utcOffsetMinutes,
-        bool use24Hour,
-        bool playWindowEnabled,
-        int playWindowStartMinutes,
-        int playWindowEndMinutes,
-        bool daysEnabled,
-        byte daysMask)
-        => enabled
-            ? new ProfileTimeInfo(
-                utcOffsetMinutes,
-                use24Hour,
-                playWindowEnabled,
-                playWindowStartMinutes,
-                playWindowEndMinutes,
-                daysEnabled,
-                ProfileTimeInfo.NormalizeDaysMask(daysMask))
-            : null;
 
     private static int ClampTimeIndex(int minutes)
     {
@@ -432,9 +264,7 @@ public partial class EditProfileUi
                 if (ImGui.IsItemHovered())
                 {
                     var stateLabel = selected ? "Available" : "Unavailable";
-                    ImGui.BeginTooltip();
-                    ImGui.TextUnformatted($"{TimeDayFullLabels[i]} \u00B7 {stateLabel}");
-                    ImGui.EndTooltip();
+                    UiSharedService.DrawLightlessTooltipText($"{TimeDayFullLabels[i]} \u00B7 {stateLabel}");
                 }
             }
         }
@@ -502,50 +332,52 @@ public partial class EditProfileUi
         return $"{hour12}:{minutes:00} {period}";
     }
 
-    private void EnsureWorldDefaults(ref uint dataCenterId, ref ushort worldId)
+    private void EnsureWorldDefaults(ProfileWorldDraft draft)
     {
         var worldDataCenters = _uiSharedService.WorldDataCenters;
-        if (worldId == 0)
+        if (draft.WorldId == 0)
         {
             var homeWorld = (ushort)_uiSharedService.WorldId;
             if (homeWorld != 0 && worldDataCenters.TryGetValue(homeWorld, out var homeDc))
             {
-                worldId = homeWorld;
-                dataCenterId = homeDc;
+                draft.WorldId = homeWorld;
+                draft.DataCenterId = homeDc;
                 return;
             }
         }
 
-        if (dataCenterId == 0 || !_uiSharedService.DataCenterData.ContainsKey(dataCenterId))
+        if (draft.DataCenterId == 0 || !_uiSharedService.DataCenterData.ContainsKey(draft.DataCenterId))
         {
             var ordered = BuildDataCenterOptions();
             if (ordered.Count > 0)
-                dataCenterId = ordered[0].Key;
+                draft.DataCenterId = ordered[0].Key;
         }
 
-        if (dataCenterId != 0)
+        if (draft.DataCenterId != 0)
         {
-            var worlds = BuildWorldOptions(dataCenterId);
+            var worlds = BuildWorldOptions(draft.DataCenterId);
             if (worlds.Count > 0)
             {
                 bool worldValid = false;
                 for (int i = 0; i < worlds.Count; i++)
                 {
-                    if (worlds[i].Key == worldId)
+                    if (worlds[i].Key == draft.WorldId)
                     {
                         worldValid = true;
                         break;
                     }
                 }
 
-                if (worldId == 0 || !worldValid)
-                    worldId = worlds[0].Key;
+                if (draft.WorldId == 0 || !worldValid)
+                    draft.WorldId = worlds[0].Key;
             }
         }
     }
 
     private List<KeyValuePair<uint, string>> BuildDataCenterOptions()
     {
+        if (_dataCenterOptions is not null)
+            return _dataCenterOptions;
         var dataCenters = _uiSharedService.DataCenterData;
         var list = new List<KeyValuePair<uint, string>>(dataCenters.Count);
         foreach (var kvp in dataCenters)
@@ -558,11 +390,15 @@ public partial class EditProfileUi
         }
 
         list.Sort((a, b) => string.Compare(a.Value, b.Value, StringComparison.Ordinal));
+        _dataCenterOptions = list;
+        _dataCenterLabels = list.ConvertAll(entry => entry.Value).ToArray();
         return list;
     }
 
     private List<KeyValuePair<ushort, string>> BuildWorldOptions(uint dataCenterId)
     {
+        if (_worldOptions.TryGetValue(dataCenterId, out var options))
+            return options.Values;
         var worldData = _uiSharedService.WorldData;
         var worldDataCenters = _uiSharedService.WorldDataCenters;
         var list = new List<KeyValuePair<ushort, string>>();
@@ -573,68 +409,55 @@ public partial class EditProfileUi
         }
 
         list.Sort((a, b) => string.Compare(a.Value, b.Value, StringComparison.Ordinal));
+        _worldOptions[dataCenterId] = (list, list.ConvertAll(entry => entry.Value).ToArray());
         return list;
     }
 
-    private void DrawHousingControlsCore(
-        string contextSuffix,
-        ref bool enabled,
-        ref ProfileHousingDistrict district,
-        ref int ward,
-        ref int plot,
-        ref bool isLocked,
-        Action liveUpdateAction,
-        float scale)
+    private void DrawHousingControls(ProfileHousingDraft draft, float scale)
     {
-        bool liveChanged = false;
-        if (DrawCheckboxRow("Show house address", enabled, out var newEnabled))
+        const string contextSuffix = "profile";
+        if (DrawCheckboxRow("Show house address", draft.Enabled, out var newEnabled))
         {
-            enabled = newEnabled;
-            if (enabled && ward <= 0)
-                ward = 1;
-            if (enabled && plot <= 0)
-                plot = 1;
-            liveChanged = true;
+            draft.Enabled = newEnabled;
+            if (draft.Enabled && draft.Ward <= 0)
+                draft.Ward = 1;
+            if (draft.Enabled && draft.Plot <= 0)
+                draft.Plot = 1;
         }
 
-        ImGui.BeginDisabled(!enabled);
+        using var disabled = ImRaii.Disabled(!draft.Enabled);
 
-        if (DrawHousingDistrictSelector($"##{contextSuffix}HousingDistrict", ref district))
-            liveChanged = true;
+        DrawHousingDistrictSelector($"##{contextSuffix}HousingDistrict", ref draft.District);
 
-        var size = ProfileHousingAddress.GetSize(district, plot);
-        DrawHousingSizeIndicator(size, isLocked, scale);
+        var size = ProfileHousingAddress.GetSize(draft.District, draft.Plot);
+        DrawHousingSizeIndicator(size, draft.IsLocked, scale);
 
-        if (DrawCheckboxRow("House is locked", isLocked, out var newLocked, "Toggle the locked/unlocked house icon."))
+        if (DrawCheckboxRow("House is locked", draft.IsLocked, out var newLocked, "Toggle the locked/unlocked house icon."))
         {
-            isLocked = newLocked;
-            liveChanged = true;
+            draft.IsLocked = newLocked;
         }
 
         ImGui.SetNextItemWidth(120f * scale);
-        if (ImGui.DragInt("Ward", ref ward, 1f, 1, 30))
+        if (ImGui.DragInt("Ward", ref draft.Ward, 1f, 1, 30))
         {
-            ward = Math.Clamp(ward, 1, 30);
-            liveChanged = true;
+            draft.Ward = Math.Clamp(draft.Ward, 1, 30);
         }
 
         ImGui.SameLine();
         ImGui.SetNextItemWidth(120f * scale);
-        if (ImGui.DragInt("Plot", ref plot, 1f, 1, 60))
+        if (ImGui.DragInt("Plot", ref draft.Plot, 1f, 1, 60))
         {
-            plot = Math.Clamp(plot, 1, 60);
-            liveChanged = true;
+            draft.Plot = Math.Clamp(draft.Plot, 1, 60);
         }
 
         if (ImGui.Button("Load your personal Estate"))
         {
             var houseId = _dalamudUtilService.GetOwnedHouse(EstateType.PersonalEstate);
             if (houseId.TerritoryTypeId != 0xFFFF
-                && ProfileHousingAddress.TryGetDistrict((TerritoryTypeIdHousing)houseId.TerritoryTypeId, out district))
+                && ProfileHousingAddress.TryGetDistrict((TerritoryTypeIdHousing)houseId.TerritoryTypeId, out draft.District))
             {
-                ward = houseId.WardIndex + 1;
-                plot = houseId.PlotIndex + 1;
-                liveChanged = true;
+                draft.Ward = houseId.WardIndex + 1;
+                draft.Plot = houseId.PlotIndex + 1;
             }
             else
             {
@@ -648,84 +471,17 @@ public partial class EditProfileUi
         {
             var houseId = _dalamudUtilService.GetOwnedHouse(EstateType.FreeCompanyEstate);
             if (houseId.TerritoryTypeId != 0xFFFF
-                && ProfileHousingAddress.TryGetDistrict((TerritoryTypeIdHousing)houseId.TerritoryTypeId, out district))
+                && ProfileHousingAddress.TryGetDistrict((TerritoryTypeIdHousing)houseId.TerritoryTypeId, out draft.District))
             {
-                ward = houseId.WardIndex + 1;
-                plot = houseId.PlotIndex + 1;
-                liveChanged = true;
+                draft.Ward = houseId.WardIndex + 1;
+                draft.Plot = houseId.PlotIndex + 1;
             }
             else
             {
                 _notificationService.ShowErrorNotification("Estate Loading failed.", "Can't load your freecompany estate, please retry on your homeworld.");
             }
         }
-
-        ImGui.EndDisabled();
-
-        if (liveChanged)
-            liveUpdateAction();
     }
-
-    private static void ApplyWorldState(
-        ProfileWorldInfo? info,
-        ref bool enabled,
-        ref uint dataCenterId,
-        ref ushort worldId)
-    {
-        if (info.HasValue && info.Value.IsValid)
-        {
-            enabled = true;
-            dataCenterId = info.Value.DataCenterId;
-            worldId = info.Value.WorldId;
-        }
-        else
-        {
-            enabled = false;
-            dataCenterId = 0;
-            worldId = 0;
-        }
-    }
-
-    private static ProfileWorldInfo? CreateWorldInfo(bool enabled, uint dataCenterId, ushort worldId)
-        => enabled && dataCenterId != 0 && worldId != 0
-            ? new ProfileWorldInfo(dataCenterId, worldId)
-            : null;
-
-    private static void ApplyHousingState(
-        ProfileHousingAddress? address,
-        ref bool enabled,
-        ref ProfileHousingDistrict district,
-        ref int ward,
-        ref int plot,
-        ref bool isLocked)
-    {
-        if (address.HasValue)
-        {
-            enabled = true;
-            district = address.Value.District;
-            ward = Math.Clamp(address.Value.Ward, 1, 30);
-            plot = Math.Clamp(address.Value.Plot, 1, 60);
-            isLocked = address.Value.IsLocked;
-        }
-        else
-        {
-            enabled = false;
-            district = ProfileHousingDistrict.Mist;
-            ward = 1;
-            plot = 1;
-            isLocked = false;
-        }
-    }
-
-    private static ProfileHousingAddress? CreateHousingAddress(
-        bool enabled,
-        ProfileHousingDistrict district,
-        int ward,
-        int plot,
-        bool isLocked)
-        => enabled
-            ? new ProfileHousingAddress(district, ward, plot, ProfileHousingAddress.GetSize(district, plot), isLocked)
-            : null;
 
     private static bool DrawHousingDistrictSelector(string id, ref ProfileHousingDistrict district)
     {
@@ -739,16 +495,7 @@ public partial class EditProfileUi
             _ => 0
         };
 
-        var options = new[]
-        {
-            "Mist",
-            "Empyreum",
-            "Shirogane",
-            "Lavender Beds",
-            "The Goblet"
-        };
-
-        if (ImGui.Combo($"Residential District{id}", ref currentIndex, options, options.Length))
+        if (ImGui.Combo($"Residential District{id}", ref currentIndex, HousingDistrictLabels, HousingDistrictLabels.Length))
         {
             district = currentIndex switch
             {

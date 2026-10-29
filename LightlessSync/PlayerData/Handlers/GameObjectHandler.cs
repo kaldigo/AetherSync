@@ -23,6 +23,12 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         int Generation)
     {
         public bool IsPresent => Address != nint.Zero;
+
+        public bool IsSameActor(ObjectIdentity other)
+        {
+            return Address == other.Address && GameObjectId == other.GameObjectId && EntityId == other.EntityId &&
+                   ObjectIndex == other.ObjectIndex && Generation == other.Generation;
+        }
     }
 
     private const int ActiveFrameworkCheckIntervalMs = 100;
@@ -154,6 +160,27 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         return identity == CaptureIdentity();
     }
 
+    internal ObjectIdentity CaptureSnapshotIdentity()
+    {
+        Refresh();
+        var identity = CaptureIdentity();
+        EnsureSnapshotCurrent(identity, identity, CurrentDrawCondition);
+        return identity;
+    }
+
+    internal void EnsureSnapshotCurrent(ObjectIdentity identity)
+    {
+        Refresh();
+        EnsureSnapshotCurrent(identity, CaptureIdentity(), CurrentDrawCondition);
+    }
+
+    internal static void EnsureSnapshotCurrent(ObjectIdentity expected, ObjectIdentity current, DrawCondition drawCondition)
+    {
+        if (!expected.IsPresent || expected.DrawObjectAddress == nint.Zero || expected != current
+            || drawCondition != DrawCondition.None)
+            throw new InvalidOperationException("The character changed or is still loading. Please try again.");
+    }
+
     public Dalamud.Game.ClientState.Objects.Types.IGameObject? GetGameObject()
     {
         _dalamudUtil.EnsureIsOnFramework();
@@ -188,9 +215,10 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         return $"{scope}/{ObjectKind}:{Name} ({Address:X},{DrawObjectAddress:X})";
     }
 
-    internal void ApplyRuntimeState(ActorObjectService.ObjectRuntimeState runtimeState)
+    private void ApplyRuntimeState(ActorObjectService.ObjectRuntimeState runtimeState)
     {
-        if (runtimeState.Address == nint.Zero)
+        _dalamudUtil.EnsureIsOnFramework();
+        if (runtimeState.Address == nint.Zero || runtimeState.Address != Address)
             return;
 
         ObjectIndex = runtimeState.ObjectIndex != 0 ? runtimeState.ObjectIndex : ObjectIndex;
@@ -242,7 +270,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         DrawObjectAddress = nextDrawObj;
         EntityId = nextEntityId;
         ObjectIndex = nextObjectIndex;
-        GameObjectId = Address != IntPtr.Zero && NativeGameObjectUtils.TryGetGameObjectId(Address, _dalamudUtil.IsWine, out var nextGameObjectId)
+        GameObjectId = Address != IntPtr.Zero && _actorObjectService.TryGetLiveActorId(Address, out var nextGameObjectId)
             ? nextGameObjectId
             : NativeGameObjectUtils.InvalidGameObjectId;
 
@@ -366,7 +394,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
             return;
         }
 
-        if (_actorObjectService.TryResolveDescriptorByAddress(Address, out var descriptor))
+        if (_actorObjectService.TryGetTrackedDescriptor(Address, out var descriptor))
         {
             ObjectIndex = descriptor.ObjectIndex;
             if (!string.IsNullOrWhiteSpace(descriptor.Name))
@@ -382,7 +410,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
                 ? drawObjectAddress
                 : IntPtr.Zero;
             EntityId = goSnap.EntityId;
-            GameObjectId = NativeGameObjectUtils.TryGetGameObjectId(Address, _dalamudUtil.IsWine, out var nextGameObjectId)
+            GameObjectId = _actorObjectService.TryGetLiveActorId(Address, out var nextGameObjectId)
                 ? nextGameObjectId
                 : NativeGameObjectUtils.InvalidGameObjectId;
         }
@@ -406,12 +434,13 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
     }
 
     private unsafe bool TryReadLiveGameObject(nint address, out FFXIVGameObject snapshot)
-        => NativeGameObjectUtils.TryReadLiveGameObject(address, _dalamudUtil.IsWine, out snapshot);
+        => _actorObjectService.TryReadLiveActor(address, out snapshot);
 
     private unsafe bool TryGetLiveCharacterPointer(out Character* character)
     {
         character = null;
-        if (!NativeGameObjectUtils.TryGetLiveGameObjectByAddress(Address, _dalamudUtil.IsWine, out var gameObject))
+        if (!_actorObjectService.TryGetLiveActor(Address, out var gameObject)
+            || !gameObject->IsCharacter())
             return false;
 
         character = (Character*)gameObject;
@@ -615,28 +644,31 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
     {
         if (!_isPlayerRelated) return;
 
-        _zoningCts = new();
+        _zoningCts.CancelDispose();
+        var zoningCancellation = new CancellationTokenSource();
+        var zoningToken = zoningCancellation.Token;
+        _zoningCts = zoningCancellation;
         _delayedZoningTask = Task.Run(async () =>
         {
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(120), _zoningCts.Token).ConfigureAwait(false);
+                await Task.Delay(TimeSpan.FromSeconds(120), zoningToken).ConfigureAwait(false);
             }
-            catch
+            catch (OperationCanceledException) when (zoningToken.IsCancellationRequested)
             {
-                // ignore cancelled
             }
             finally
             {
-                _zoningCts.Dispose();
+                zoningCancellation.Dispose();
             }
-        }, _zoningCts.Token);
+        });
     }
 
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
+            _zoningCts.CancelDispose();
             Mediator.Publish(new GameObjectHandlerDestroyedMessage(this, _isPlayerRelated));
         }
 

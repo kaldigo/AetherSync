@@ -1,4 +1,5 @@
 using LightlessSync.API.Dto.CharaData;
+using LightlessSync.Utils;
 
 namespace LightlessSync.Services.CharaData.Models;
 
@@ -9,6 +10,7 @@ internal readonly record struct GposeSpawnRequest(CharaDataDownloadDto Data, lon
 internal sealed class GposeUserAppearanceState
 {
     private readonly Lock _lock = new();
+    private CancellationTokenSource _actorUpdateCancellation = new();
     private ActorIdentity? _actor;
     private GposeAppearanceLease? _appearance;
     private CharaDataDownloadDto? _data;
@@ -23,6 +25,17 @@ internal sealed class GposeUserAppearanceState
             lock (_lock)
             {
                 return _actor;
+            }
+        }
+    }
+
+    internal CancellationToken ActorUpdateToken
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _actorUpdateCancellation.Token;
             }
         }
     }
@@ -73,6 +86,7 @@ internal sealed class GposeUserAppearanceState
     {
         lock (_lock)
         {
+            RenewActorUpdates();
             var appearance = _appearance;
             _appearance = null;
             _actor = null;
@@ -89,6 +103,7 @@ internal sealed class GposeUserAppearanceState
             if (_actor == actor)
                 return null;
 
+            RenewActorUpdates();
             var appearance = _appearance;
             _appearance = null;
             _actor = actor;
@@ -140,6 +155,7 @@ internal sealed class GposeUserAppearanceState
                 return false;
             }
 
+            RenewActorUpdates();
             replaced = _appearance;
             _appearance = appearance;
             _lastApplied = request.Data.UpdatedDate;
@@ -158,6 +174,7 @@ internal sealed class GposeUserAppearanceState
                 return false;
             }
 
+            RenewActorUpdates();
             replaced = _appearance;
             _appearance = appearance;
             _actor = appearance.Entry.Actor;
@@ -191,4 +208,7 @@ internal sealed class GposeUserAppearanceState
             return _actor == actor && _revision == revision;
         }
     }
+
+    private void RenewActorUpdates()
+        => _actorUpdateCancellation = _actorUpdateCancellation.CancelRecreate();
 }

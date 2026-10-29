@@ -1,6 +1,6 @@
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.Utils;
-using Penumbra.GameData.Files;
+using Penumbra.GameData.Files.Materials;
 using MaterialCandidate = LightlessSync.Services.TextureCompression.TextureMaterialLookupService.MaterialCandidate;
 
 namespace LightlessSync.Services.TextureCompression;

@@ -10,7 +10,7 @@ public interface IAssetMutationLeaseCoordinator
 /// <summary> provides the storage state required by the file compactor </summary>
 public interface ICompactorContext
 {
-    /// <summary> gets the directory containing the plugin and compactor worker </summary>
+    /// <summary> gets the plugin directory containing the CompactorWorker subdirectory </summary>
     string InstallationDirectory { get; }
 
     /// <summary> indicates whether file compaction is enabled </summary>
@@ -30,12 +30,13 @@ public interface ICompactorContext
 public interface ICompactionExecutor
 {
     /// <summary> compacts one file or returns an unavailable result when compaction should be skipped </summary>
-    FileCompactionResult Compact(string filePath, CancellationToken token);
+    ValueTask<FileCompactionResult> CompactAsync(string filePath, CancellationToken token);
 }
 
 /// <summary> disables optional file compaction </summary>
 public sealed class NoopCompactionExecutor : ICompactionExecutor
 {
     /// <inheritdoc/>
-    public FileCompactionResult Compact(string filePath, CancellationToken token) => FileCompactionResult.Unavailable;
+    public ValueTask<FileCompactionResult> CompactAsync(string filePath, CancellationToken token)
+        => ValueTask.FromResult(FileCompactionResult.Unavailable);
 }

@@ -18,6 +18,8 @@ internal sealed class CustomizePlusIntegration(ICustomizePlusCharacterIpc ipc)
 
     public override string DisplayName => "Customize+";
 
+    public override bool IsRequiredForCharacterDataCapture => true;
+
     public override LocalCaptureSlot CaptureSlot => _captureSlot;
 
     public OptionalPluginWarningDescriptor OptionalPluginWarning { get; } =

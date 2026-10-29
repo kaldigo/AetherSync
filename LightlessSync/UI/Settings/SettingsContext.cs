@@ -18,6 +18,7 @@ using LightlessSync.UI.Services;
 using LightlessSync.UI.Style;
 using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.Files;
+using LightlessSync.WebAPI.Routing;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Numerics;
@@ -61,6 +62,7 @@ public sealed class SettingsContext
     public required EstateBroadcastCoordinator EstateBroadcastCoordinator { get; init; }
     public required LightFinderSyncshellService LightFinderSyncshellService { get; init; }
     public required HttpClient HttpClient { get; init; }
+    public required GatewayRouteService GatewayRoutes { get; init; }
     public required NameplateService NameplateService { get; init; }
     public required ActorObjectService ActorObjectService { get; init; }
     public required OptimizationSettingsPanel OptimizationSettingsPanel { get; init; }
@@ -198,7 +200,7 @@ public sealed class SettingsContext
                && rectMin.Y <= clipMax.Y;
     }
 
-    private bool IsSearchHighlightTarget(string targetKey)
+    internal bool IsSearchHighlightTarget(string targetKey)
         => _searchHighlightRemainingSeconds > 0f
            && string.Equals(_searchHighlightTargetKey, targetKey, StringComparison.Ordinal);
 }

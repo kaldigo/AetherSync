@@ -1,5 +1,6 @@
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.UI.Info;
+using LightlessSync.Services.ActorTracking;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using ClientObjectKind = FFXIVClientStructs.FFXIV.Client.Game.Object.ObjectKind;
@@ -18,11 +19,13 @@ public sealed unsafe class BlockedCharacterHandler
     private readonly Dictionary<CharacterIds, BlockStatusCacheEntry> _blockedCharacterCache = new();
 
     private readonly ILogger<BlockedCharacterHandler> _logger;
+    private readonly ActorObjectService _actors;
     private long _nextNativeBlacklistPruneTick;
 
-    public BlockedCharacterHandler(ILogger<BlockedCharacterHandler> logger)
+    public BlockedCharacterHandler(ILogger<BlockedCharacterHandler> logger, ActorObjectService actors)
     {
         _logger = logger;
+        _actors = actors;
     }
 
     private bool TryGetIdsFromPlayerPointer(nint ptr, ushort objectIndex, out CharacterIds data)
@@ -31,7 +34,7 @@ public sealed unsafe class BlockedCharacterHandler
         if (ptr == nint.Zero || objectIndex >= GposeIndexUtils.GposeCameraIndex)
             return false;
 
-        if (!NativeGameObjectUtils.TryGetGameObjectByIndex(objectIndex, ptr, out var gameObject)
+        if (!_actors.TryGetLiveActor(objectIndex, ptr, out var gameObject)
             || gameObject->ObjectKind != ClientObjectKind.Pc)
         {
             return false;

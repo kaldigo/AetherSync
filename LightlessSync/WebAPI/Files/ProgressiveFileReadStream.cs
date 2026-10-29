@@ -5,7 +5,8 @@ namespace LightlessSync.WebAPI.Files;
 
 internal sealed class ProgressiveFileReadStream : Stream
 {
-    private readonly FileStream _stream;
+    private readonly string _path;
+    private FileStream? _stream;
     private readonly Channel<byte> _dataAvailable = Channel.CreateBounded<byte>(
         new BoundedChannelOptions(1)
         {
@@ -13,23 +14,27 @@ internal sealed class ProgressiveFileReadStream : Stream
             FullMode = BoundedChannelFullMode.DropWrite,
         });
     private long _availableLength;
+    private long _position;
     private ExceptionDispatchInfo? _failure;
     private int _completed;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public ProgressiveFileReadStream(string path, long availableLength)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(availableLength);
 
-        _stream = new FileStream(
-            path,
+        _path = path;
+        _availableLength = availableLength;
+    }
+
+    private FileStream OpenStream()
+        => _stream ??= new FileStream(
+            _path,
             FileMode.Open,
             FileAccess.Read,
             FileShare.ReadWrite | FileShare.Delete,
             bufferSize: 1,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
-        _availableLength = availableLength;
-    }
 
     public override bool CanRead => true;
     public override bool CanSeek => false;
@@ -37,14 +42,14 @@ internal sealed class ProgressiveFileReadStream : Stream
     public override long Length => throw new NotSupportedException();
     public override long Position
     {
-        get => _stream.Position;
+        get => _position;
         set => throw new NotSupportedException();
     }
 
     public void AdvanceTo(long availableLength)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        if (availableLength <= Volatile.Read(ref _availableLength))
+
+        if (_disposed || availableLength <= Volatile.Read(ref _availableLength))
             return;
 
         Volatile.Write(ref _availableLength, availableLength);
@@ -60,6 +65,27 @@ internal sealed class ProgressiveFileReadStream : Stream
             SignalReader();
     }
 
+    public async ValueTask WaitForAvailableLengthAsync(long requiredLength, CancellationToken token)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(requiredLength);
+        while (true)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            token.ThrowIfCancellationRequested();
+            _failure?.Throw();
+            if (Volatile.Read(ref _availableLength) >= requiredLength)
+                return;
+            if (Volatile.Read(ref _completed) != 0)
+            {
+                if (Volatile.Read(ref _availableLength) >= requiredLength)
+                    return;
+                _failure?.Throw();
+                throw new EndOfStreamException("Download ended before the requested bytes arrived.");
+            }
+            await _dataAvailable.Reader.ReadAsync(token).ConfigureAwait(false);
+        }
+    }
+
     public override int Read(byte[] buffer, int offset, int count)
     {
         ValidateBuffer(buffer, offset, count);
@@ -71,9 +97,13 @@ internal sealed class ProgressiveFileReadStream : Stream
             var readable = GetReadableCount(count);
             if (readable > 0)
             {
-                var read = _stream.Read(buffer, offset, readable);
+                var read = OpenStream().Read(buffer, offset, readable);
                 if (read > 0)
+                {
+                    _position += read;
                     return read;
+                }
+                throw new EndOfStreamException("Download spool ended before its published length.");
             }
 
             if (TryFinishRead())
@@ -93,9 +123,13 @@ internal sealed class ProgressiveFileReadStream : Stream
             var readable = GetReadableCount(buffer.Length);
             if (readable > 0)
             {
-                var read = await _stream.ReadAsync(buffer[..readable], cancellationToken).ConfigureAwait(false);
+                var read = await OpenStream().ReadAsync(buffer[..readable], cancellationToken).ConfigureAwait(false);
                 if (read > 0)
+                {
+                    _position += read;
                     return read;
+                }
+                throw new EndOfStreamException("Download spool ended before its published length.");
             }
 
             if (TryFinishRead())
@@ -114,7 +148,7 @@ internal sealed class ProgressiveFileReadStream : Stream
     private int GetReadableCount(int requested)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        var remaining = Volatile.Read(ref _availableLength) - _stream.Position;
+        var remaining = Volatile.Read(ref _availableLength) - _position;
         return remaining <= 0 ? 0 : (int)Math.Min(requested, remaining);
     }
 
@@ -124,7 +158,7 @@ internal sealed class ProgressiveFileReadStream : Stream
             return false;
 
         _failure?.Throw();
-        return true;
+        return _position >= Volatile.Read(ref _availableLength);
     }
 
     private void SignalReader()
@@ -144,7 +178,8 @@ internal sealed class ProgressiveFileReadStream : Stream
         if (disposing && !_disposed)
         {
             _disposed = true;
-            _stream.Dispose();
+            SignalReader();
+            _stream?.Dispose();
         }
 
         base.Dispose(disposing);
@@ -156,7 +191,8 @@ internal sealed class ProgressiveFileReadStream : Stream
             return ValueTask.CompletedTask;
 
         _disposed = true;
-        return _stream.DisposeAsync();
+        SignalReader();
+        return _stream?.DisposeAsync() ?? ValueTask.CompletedTask;
     }
 
     public override void Flush()

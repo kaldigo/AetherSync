@@ -1,6 +1,5 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
-using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.LightlessConfiguration;
@@ -10,14 +9,13 @@ using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI.Models;
 using LightlessSync.UI.Optimization;
 using LightlessSync.UI.PairList;
-using LightlessSync.UI.Style;
+using LightlessSync.UI.Tooltips;
 using System.Numerics;
 
 namespace LightlessSync.UI.Handlers;
 
 public class IdDisplayHandler
 {
-    private const string GroupTextTooltip = "Left click to switch between ID display and alias\nRight click to edit notes for this syncshell\nMiddle Mouse Button to open syncshell profile in a separate window";
     private const string GroupTextTooltipId = "group_text_tooltip";
     private const string GroupEditTooltipId = "group_edit_tooltip";
     private const string PairNameTooltipId = "pair_name_tooltip";
@@ -29,6 +27,7 @@ public class IdDisplayHandler
     private readonly LightlessMediator _mediator;
     private readonly ServerConfigurationManager _serverManager;
     private readonly UiSharedService _uiSharedService;
+    private readonly PairUiEntryFactory _pairUiEntryFactory;
     private readonly Dictionary<string, bool> _showIdForEntry = new(StringComparer.Ordinal);
     private readonly UiFormattedTextCache _formattedTextCache = new();
     private readonly UiPerformanceTextCache _compactPerformanceTextCache = new();
@@ -38,21 +37,20 @@ public class IdDisplayHandler
     private string _editEntry = string.Empty;
     private bool _editIsUid = false;
 
-    private Vector4 _currentBg = new(0.15f, 0.15f, 0.15f, 1f);
-    private float _highlightBoost;
-
     public IdDisplayHandler(
         LightlessMediator mediator,
         ServerConfigurationManager serverManager,
         LightlessConfigService lightlessConfigService,
         PlayerPerformanceConfigService playerPerformanceConfigService,
-        UiSharedService uiSharedService)
+        UiSharedService uiSharedService,
+        PairUiEntryFactory pairUiEntryFactory)
     {
         _mediator = mediator;
         _serverManager = serverManager;
         _lightlessConfigService = lightlessConfigService;
         _playerPerformanceConfigService = playerPerformanceConfigService;
         _uiSharedService = uiSharedService;
+        _pairUiEntryFactory = pairUiEntryFactory;
     }
 
     public void BeginQuickProfileHoverFrame()
@@ -94,7 +92,8 @@ public class IdDisplayHandler
 
             var groupHovered = allowInput && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
             ownsInput = groupHovered;
-            _uiSharedService.AttachLightlessTextTooltip(GroupTextTooltipId, groupHovered, GroupTextTooltip, delaySeconds: 0.05f, wrapEms: 42f);
+            if (_uiSharedService.LightlessTooltipReady(GroupTextTooltipId, groupHovered, 0.05f))
+                TooltipRenderer.Draw(BuildGroupNameTooltip(), maximumWidth: 520f);
 
             if (allowInput && ImGui.IsItemClicked(ImGuiMouseButton.Left))
             {
@@ -156,7 +155,7 @@ public class IdDisplayHandler
 
             var saveHover = allowInput && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
             ownsInput = saveHover;
-            _uiSharedService.AttachLightlessTextTooltip(GroupEditTooltipId, saveHover, "Hit ENTER to save\nRight click to cancel", delaySeconds: 0.05f, wrapEms: 42f);
+            _uiSharedService.AttachLightlessTextTooltip(GroupEditTooltipId, saveHover, "Hit ENTER to save\nRight click to cancel", delaySeconds: 0.05f);
         }
 
         return rightClickHandled;
@@ -173,8 +172,8 @@ public class IdDisplayHandler
             config.ShowCharacterNameInsteadOfNotesForVisible,
             config.PreferNotesOverNamesForVisible);
 
-        void ToolTip(string stableId, bool hovered, string text, float wrapEms = 70f, float delay = 0.05f)
-            => _uiSharedService.AttachLightlessTextTooltip(stableId, hovered, text, delaySeconds: delay, wrapEms: wrapEms);
+        void ToolTip(string stableId, bool hovered, string text, float delay = 0.05f)
+            => _uiSharedService.AttachLightlessTextTooltip(stableId, hovered, text, delaySeconds: delay);
 
         if (!string.Equals(_editEntry, pair.UserData.UID, StringComparison.Ordinal))
         {
@@ -199,70 +198,14 @@ public class IdDisplayHandler
                     pair.UserData.TextColorHex,
                     pair.UserData.TextGlowColorHex);
 
-                var drawList = ImGui.GetWindowDrawList();
-                bool useHighlight = false;
-                float highlightPadX = 0f;
-                float highlightPadY = 0f;
-
-                if (formattedText.HasColor && formattedText.HighlightBoost > 0f)
-                {
-                    var style = ImGui.GetStyle();
-                    useHighlight = true;
-                    highlightPadX = MathF.Max(style.FramePadding.X * 0.6f, 2f * ImGuiHelpers.GlobalScale);
-                    highlightPadY = MathF.Max(style.FramePadding.Y * 0.55f, 1.25f * ImGuiHelpers.GlobalScale);
-                    drawList.ChannelsSplit(2);
-                    drawList.ChannelsSetCurrent(1);
-                    _highlightBoost = formattedText.HighlightBoost;
-                }
-                else
-                {
-                    _highlightBoost = 0f;
-                }
-
                 UiText.DrawWithHitbox(formattedText, rowStart, targetFontSize, font, pair.UserData.UID);
                 nameRectMin = ImGui.GetItemRectMin();
                 nameRectMax = ImGui.GetItemRectMax();
-
-                if (useHighlight)
-                {
-                    var style = ImGui.GetStyle();
-                    var frameHeight = ImGui.GetFrameHeight();
-                    var rowTop = rowStart.Y - style.FramePadding.Y;
-                    var rowBottom = rowTop + frameHeight;
-
-                    var highlightMin = new Vector2(nameRectMin.X - highlightPadX, rowTop - highlightPadY);
-                    var highlightMax = new Vector2(nameRectMax.X + highlightPadX, rowBottom + highlightPadY);
-
-                    var windowPos = ImGui.GetWindowPos();
-                    var contentMin = windowPos + ImGui.GetWindowContentRegionMin();
-                    var contentMax = windowPos + ImGui.GetWindowContentRegionMax();
-                    highlightMin.X = MathF.Max(highlightMin.X, contentMin.X);
-                    highlightMax.X = MathF.Min(highlightMax.X, contentMax.X);
-                    highlightMin.Y = MathF.Max(highlightMin.Y, contentMin.Y);
-                    highlightMax.Y = MathF.Min(highlightMax.Y, contentMax.Y);
-
-                    var highlightColor = new Vector4(
-                        0.25f + _highlightBoost,
-                        0.25f + _highlightBoost,
-                        0.25f + _highlightBoost,
-                        1f);
-
-                    highlightColor = Luminance.BackgroundContrast(formattedText.TextColor, formattedText.GlowColor, highlightColor, ref _currentBg);
-
-                    float rounding = style.FrameRounding > 0f ? style.FrameRounding : 5f * ImGuiHelpers.GlobalScale;
-                    drawList.ChannelsSetCurrent(0);
-                    drawList.AddRectFilled(highlightMin, highlightMax, ImGui.GetColorU32(highlightColor), rounding);
-
-                    var borderColor = style.Colors[(int)ImGuiCol.Border];
-                    borderColor.W *= 0.25f;
-                    drawList.AddRect(highlightMin, highlightMax, ImGui.GetColorU32(borderColor), rounding);
-                    drawList.ChannelsMerge();
-                }
             }
 
             frameHeightForStats = ImGui.GetFrameHeight();
 
-            var hoveredName = allowInput && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenOverlapped);
+            var hoveredName = allowInput && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
 
             if (hoveredName)
             {
@@ -276,19 +219,10 @@ public class IdDisplayHandler
                 HideQuickProfile(hoverChange.HideUid);
                 if (hoverChange.Show)
                     _mediator.Publish(new ShowQuickProfileOnHoverMessage(pair));
-
-                if (hoverChange.Waiting || !config.ShowQuickProfilesOnHover)
-                {
-                    var help =
-                        "Left click to switch between UID display and nick"
-                        + Environment.NewLine
-                        + "Right click to change nick for " + pair.UserData.AliasOrUID
-                        + Environment.NewLine
-                        + "Middle mouse button to open their profile in a separate window";
-
-                    ToolTip(PairNameTooltipId, hoveredName, help, wrapEms: 78f, delay: 0.03f);
-                }
             }
+
+            if (_uiSharedService.LightlessTooltipReady(PairNameTooltipId, hoveredName, 0.03f))
+                TooltipRenderer.Draw(BuildPairNameTooltip(pair.UserData.AliasOrUID), maximumWidth: 520f);
 
             if (allowInput && ImGui.IsItemClicked(ImGuiMouseButton.Left))
             {
@@ -345,8 +279,8 @@ public class IdDisplayHandler
 
                     if (wasTruncated)
                     {
-                        var hoveredPerf = allowInput && ImGui.IsMouseHoveringRect(textPos, textPos + textSize);
-                        ToolTip(PairPerformanceTooltipId, hoveredPerf, compactPerformanceText, wrapEms: 52f, delay: 0.05f);
+                        var hoveredPerf = allowInput && ImGui.IsWindowHovered() && ImGui.IsMouseHoveringRect(textPos, textPos + textSize);
+                        ToolTip(PairPerformanceTooltipId, hoveredPerf, compactPerformanceText, delay: 0.05f);
                     }
                 }
 
@@ -371,7 +305,6 @@ public class IdDisplayHandler
             {
                 _serverManager.SetNoteForUid(pair.UserData.UID, _editComment);
                 _serverManager.SaveNotes();
-                _mediator.Publish(new RefreshUiMessage());
                 _editEntry = string.Empty;
             }
 
@@ -384,7 +317,7 @@ public class IdDisplayHandler
             var hoveredEdit = allowInput
                 && (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive());
             var editTip = "Hit ENTER to save" + UiSharedService.TooltipSeparator + "Right click to cancel";
-            ToolTip(PairEditTooltipId, hoveredEdit, editTip, wrapEms: 44f, delay: 0.02f);
+            ToolTip(PairEditTooltipId, hoveredEdit, editTip, delay: 0.02f);
             return rightClickHandled;
         }
     }
@@ -498,11 +431,9 @@ public class IdDisplayHandler
         var lightlessConfig = _lightlessConfigService.Current;
         var useVisibleSortMetrics = entry.IsVisible && lightlessConfig.ShowVisibleUsersSeparately;
         var preferEffectiveVram = !useVisibleSortMetrics || lightlessConfig.VisiblePairSortMode != VisiblePairSortMode.VramUsage;
-        var preferEffectiveTriangles = !useVisibleSortMetrics || lightlessConfig.VisiblePairSortMode != VisiblePairSortMode.TriangleCount;
 
-        metrics = new UiPerformanceTextMetrics(
-            entry.GetVramBytes(preferEffectiveVram),
-            entry.GetTriangleCount(preferEffectiveTriangles));
+        PairDisplayRuntimeState state = _pairUiEntryFactory.GetPerformance(entry).State;
+        metrics = new UiPerformanceTextMetrics(state.GetVramBytes(preferEffectiveVram), state.Triangles?.Active ?? -1);
         return metrics.HasData;
     }
 
@@ -516,6 +447,18 @@ public class IdDisplayHandler
     {
         _mediator.Publish(new ProfileOpenRequestedMessage(entry));
     }
+
+    internal static TooltipContent BuildPairNameTooltip(string aliasOrUid)
+        => new TooltipContent()
+            .Shortcut("Left click", "Switch between UID and nickname")
+            .Shortcut("Right click", "Change nickname for " + aliasOrUid)
+            .Shortcut("Middle click", "Open profile in a separate window");
+
+    internal static TooltipContent BuildGroupNameTooltip()
+        => new TooltipContent()
+            .Shortcut("Left click", "Switch between ID and alias")
+            .Shortcut("Right click", "Edit notes for this syncshell")
+            .Shortcut("Middle click", "Open syncshell profile in a separate window");
 
     private bool ShowGidInsteadOfName(GroupFullInfoDto group)
     {

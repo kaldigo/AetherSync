@@ -10,26 +10,24 @@ public sealed partial class TextureCompressionService
         long MipGenerationTicks,
         long CompressionTicks);
 
-    private bool TryEncodeBc7MipChainWithBc7f(
+    private ScratchImage? TryEncodeBc7MipChainWithBc7f(
         ScratchImage input,
         int mipLevels,
         FilterFlags mipFilter,
-        string outputPath,
         CancellationToken token,
         ref TextureTelemetryData telemetry)
     {
         if (!_bc7fEncoder.IsAvailable)
         {
-            return false;
+            return null;
         }
 
         var result = _bc7fEncoder.TryEncodeMipChain(input, mipLevels, mipFilter, token);
         if (result is null)
         {
-            return false;
+            return null;
         }
 
-        using var compressed = result.Value.Image;
         TextureProcessingTelemetry.AddTicks(
             ref telemetry,
             TextureTelemetryStage.MipGeneration,
@@ -38,42 +36,28 @@ public sealed partial class TextureCompressionService
             ref telemetry,
             TextureTelemetryStage.Compress,
             result.Value.CompressionTicks);
-        SaveBc7fOutput(compressed, outputPath, ref telemetry);
-        return true;
+        return result.Value.Image;
     }
 
-    private bool TryEncodeBc7WithBc7f(
+    private ScratchImage? TryEncodeBc7WithBc7f(
         ScratchImage input,
-        string outputPath,
         CancellationToken token,
         ref TextureTelemetryData telemetry)
     {
         if (!_bc7fEncoder.IsAvailable)
         {
-            return false;
+            return null;
         }
 
         var compressStart = TextureProcessingTelemetry.BeginStage();
-        using var compressed = _bc7fEncoder.TryEncode(input, token);
+        var compressed = _bc7fEncoder.TryEncode(input, token);
         if (compressed is null)
         {
-            return false;
+            return null;
         }
 
         TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.Compress, compressStart);
-        SaveBc7fOutput(compressed, outputPath, ref telemetry);
-        return true;
-    }
-
-    private void SaveBc7fOutput(
-        ScratchImage compressed,
-        string outputPath,
-        ref TextureTelemetryData telemetry)
-    {
-        var saveStart = TextureProcessingTelemetry.BeginStage();
-        TexFileHelper.Save(outputPath, compressed);
-        TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.Save, saveStart);
-        _logger.LogDebug("CPU BC7 compression for {Path} used bc7f.", outputPath);
+        return compressed;
     }
 
     private enum Bc7fSourceLayout

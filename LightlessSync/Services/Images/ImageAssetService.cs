@@ -1,8 +1,10 @@
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Plugin.Services;
+using LightlessSync.API.Routing;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.SignalR;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Services.Images;
@@ -23,6 +25,7 @@ public sealed class ImageAssetService : IDisposable
     private readonly CancellationToken _disposeToken;
     private readonly Dictionary<string, CacheEntry> _entries = new(StringComparer.Ordinal);
     private readonly Lock _lock = new();
+    private readonly HashSet<IDalamudTextureWrap> _pendingTextureDisposals = new(ReferenceEqualityComparer.Instance);
 
     private long _cacheBytes;
     private long _useSequence;
@@ -33,6 +36,7 @@ public sealed class ImageAssetService : IDisposable
         ITextureProvider textureProvider,
         IFramework framework,
         HttpClient httpClient,
+        [FromKeyedServices(GatewayDirectory.HttpClientKey)] HttpClient serviceHttpClient,
         TokenProvider tokenProvider,
         ServerConfigurationManager serverManager,
         ApiController apiController)
@@ -40,7 +44,7 @@ public sealed class ImageAssetService : IDisposable
         _logger = logger;
         _textureProvider = textureProvider;
         _framework = framework;
-        _loader = new ImageAssetLoader(httpClient, tokenProvider, serverManager, apiController);
+        _loader = new ImageAssetLoader(httpClient, serviceHttpClient, tokenProvider, serverManager, apiController);
         _disposeToken = _disposeCts.Token;
     }
 
@@ -116,6 +120,26 @@ public sealed class ImageAssetService : IDisposable
         }
 
         return entry.Source.Fallback.IsEmpty ? null : GetTexture(entry.Source.Fallback);
+    }
+
+    public IDalamudTextureWrap? GetVisibleTexture(ImageAsset asset)
+    {
+        lock (_lock)
+        {
+            CacheEntry? entry = GetEntryLocked(asset);
+            if (entry is null)
+                return null;
+
+            entry.LastUse = ++_useSequence;
+            if (entry.Texture is null)
+            {
+                StartLoadLocked(entry);
+                return null;
+            }
+
+            Task<bool> visibility = entry.VisibilityTask ??= CheckVisibilityAsync(entry);
+            return visibility.IsCompletedSuccessfully && visibility.Result ? entry.Texture : null;
+        }
     }
 
     /// <summary> returns cached encoded bytes and starts loading when needed </summary>
@@ -258,6 +282,20 @@ public sealed class ImageAssetService : IDisposable
         return entry.LoadTask = Task.Run(() => LoadEntryAsync(entry));
     }
 
+    private Task<bool> CheckVisibilityAsync(CacheEntry entry)
+        => Task.Run(() =>
+        {
+            try
+            {
+                return ImageAssetLoader.HasVisiblePixels(entry.Bytes!);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Failed checking image visibility for {AssetKey}", entry.Key);
+                return false;
+            }
+        });
+
     private async Task LoadEntryAsync(CacheEntry entry)
     {
         IDalamudTextureWrap? texture = null;
@@ -346,13 +384,48 @@ public sealed class ImageAssetService : IDisposable
         if (texture is null)
             return;
 
-        if (_disposed || _framework.IsFrameworkUnloading)
+        bool disposeNow;
+        lock (_lock)
+        {
+            disposeNow = _disposed || _framework.IsFrameworkUnloading;
+            if (!disposeNow && !_pendingTextureDisposals.Add(texture))
+                return;
+        }
+
+        if (disposeNow)
         {
             texture.Dispose();
             return;
         }
 
-        _ = _framework.RunOnTick(texture.Dispose, delayTicks: 2);
+        _ = DisposeAfterDrawAsync(texture);
+    }
+
+    private async Task DisposeAfterDrawAsync(IDalamudTextureWrap texture)
+    {
+        try
+        {
+            await _framework.RunOnTick(() => DisposePendingTexture(texture), delayTicks: 2).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            DisposePendingTexture(texture);
+        }
+        catch (Exception ex)
+        {
+            DisposePendingTexture(texture);
+            _logger.LogWarning(ex, "Failed to defer image texture disposal");
+        }
+    }
+
+    private void DisposePendingTexture(IDalamudTextureWrap texture)
+    {
+        lock (_lock)
+        {
+            if (!_pendingTextureDisposals.Remove(texture))
+                return;
+        }
+        texture.Dispose();
     }
 
     public void Dispose()
@@ -364,7 +437,9 @@ public sealed class ImageAssetService : IDisposable
                 return;
 
             _disposed = true;
-            textures = _entries.Values.Select(entry => entry.Texture).OfType<IDalamudTextureWrap>().ToArray();
+            textures = _entries.Values.Select(entry => entry.Texture).OfType<IDalamudTextureWrap>()
+                .Concat(_pendingTextureDisposals).Distinct<IDalamudTextureWrap>(ReferenceEqualityComparer.Instance).ToArray();
+            _pendingTextureDisposals.Clear();
             _entries.Clear();
             _cacheBytes = 0;
         }
@@ -382,6 +457,7 @@ public sealed class ImageAssetService : IDisposable
         public ImageAssetSource Source { get; } = source;
         public byte[]? Bytes;
         public IDalamudTextureWrap? Texture;
+        public Task<bool>? VisibilityTask;
         public Task? LoadTask;
         public DateTime? FailedAt;
         public long LastUse;

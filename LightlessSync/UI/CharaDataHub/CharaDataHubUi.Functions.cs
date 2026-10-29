@@ -2,6 +2,7 @@ using Dalamud.Interface.Utility.Raii;
 using LightlessSync.API.Dto.CharaData;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.CharaData.Models;
+using Microsoft.Extensions.Logging;
 using System.Text;
 
 namespace LightlessSync.UI;
@@ -178,41 +179,84 @@ internal sealed partial class CharaDataHubUi
     /// <summary>
     /// Updates filtered favorites based on the current filter criteria asynchronously.
     /// </summary>
-    private void UpdateFilteredFavoritesAsync()
+    private async Task UpdateFilteredFavoritesAsync()
     {
-        // Run the filtering logic in a background task to avoid blocking the UI thread, especially if downloading meta info is still in progress.
-        _ = Task.Run(async () =>
+        long request = ++_favoriteFilterRequest;
+        CancellationToken token = _closalCts.Token;
+        try
         {
-            if (_charaDataManager.DownloadMetaInfoTask != null)
+            if (_charaDataManager.DownloadMetaInfoTask is { IsCompleted: false } download)
             {
-                await _charaDataManager.DownloadMetaInfoTask.ConfigureAwait(false);
-            }
-            Dictionary<string, (CharaDataFavorite, CharaDataMetaInfoExtendedDto?, bool)> newFiltered = [];
-            foreach (var favorite in _configService.Current.FavoriteCodes)
-            {
-                var uid = favorite.Key.Split(":")[0];
-                var note = _serverConfigurationManager.GetNoteForUid(uid) ?? string.Empty;
-                bool hasMetaInfo = _charaDataManager.TryGetMetaInfo(favorite.Key, out var metaInfo);
-                // Apply filters - code note, description, pose only, world only
-                bool addFavorite =
-                    (string.IsNullOrEmpty(_filterCodeNote)
-                        || (note.Contains(_filterCodeNote, StringComparison.OrdinalIgnoreCase)
-                        || uid.Contains(_filterCodeNote, StringComparison.OrdinalIgnoreCase)))
-                    && (string.IsNullOrEmpty(_filterDescription)
-                        || (favorite.Value.CustomDescription.Contains(_filterDescription, StringComparison.OrdinalIgnoreCase)
-                        || (metaInfo != null && metaInfo!.Description.Contains(_filterDescription, StringComparison.OrdinalIgnoreCase))))
-                    && (!_filterPoseOnly
-                        || (metaInfo != null && metaInfo!.HasPoses))
-                    && (!_filterWorldOnly
-                        || (metaInfo != null && metaInfo!.HasWorldData));
-                if (addFavorite)
+                await download.WaitAsync(token).ConfigureAwait(false);
+                QueueUiAction(() =>
                 {
-                    newFiltered[favorite.Key] = (favorite.Value, metaInfo, hasMetaInfo);
-                }
+                    if (!token.IsCancellationRequested && request == _favoriteFilterRequest)
+                        _ = UpdateFilteredFavoritesAsync();
+                });
+                return;
             }
 
-            _filteredFavorites = newFiltered;
-        }, _closalCts.Token);
+            string codeNote = _filterCodeNote;
+            string description = _filterDescription;
+            bool poseOnly = _filterPoseOnly;
+            bool worldOnly = _filterWorldOnly;
+            var favorites = _configService.Current.FavoriteCodes.Select(favorite =>
+            {
+                string uid = favorite.Key.Split(':')[0];
+                bool hasMetaInfo = _charaDataManager.TryGetMetaInfo(favorite.Key, out var metaInfo);
+                return new
+                {
+                    favorite.Key,
+                    Value = (Favorite: favorite.Value, MetaInfo: metaInfo, DownloadedMetaInfo: hasMetaInfo),
+                    Uid = uid,
+                    Note = _serverConfigurationManager.GetNoteForUid(uid) ?? string.Empty,
+                    Description = favorite.Value.CustomDescription,
+                    MetaDescription = metaInfo?.Description ?? string.Empty,
+                    HasPoses = metaInfo?.HasPoses == true,
+                    HasWorldData = metaInfo?.HasWorldData == true,
+                };
+            }).ToArray();
+
+            var filtered = await Task.Run(() =>
+            {
+                Dictionary<string, (CharaDataFavorite, CharaDataMetaInfoExtendedDto?, bool)> result = [];
+                foreach (var favorite in favorites)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if ((string.IsNullOrEmpty(codeNote)
+                            || favorite.Note.Contains(codeNote, StringComparison.OrdinalIgnoreCase)
+                            || favorite.Uid.Contains(codeNote, StringComparison.OrdinalIgnoreCase))
+                        && (string.IsNullOrEmpty(description)
+                            || favorite.Description.Contains(description, StringComparison.OrdinalIgnoreCase)
+                            || favorite.MetaDescription.Contains(description, StringComparison.OrdinalIgnoreCase))
+                        && (!poseOnly || favorite.HasPoses)
+                        && (!worldOnly || favorite.HasWorldData))
+                        result[favorite.Key] = favorite.Value;
+                }
+                return result;
+            }, token).ConfigureAwait(false);
+
+            QueueUiAction(() =>
+            {
+                var currentFavorites = _configService.Current.FavoriteCodes;
+                if (!token.IsCancellationRequested && request == _favoriteFilterRequest
+                    && string.Equals(codeNote, _filterCodeNote, StringComparison.Ordinal)
+                    && string.Equals(description, _filterDescription, StringComparison.Ordinal)
+                    && poseOnly == _filterPoseOnly && worldOnly == _filterWorldOnly
+                    && currentFavorites.Count == favorites.Length
+                    && favorites.All(favorite => currentFavorites.TryGetValue(favorite.Key, out var current)
+                        && ReferenceEquals(current, favorite.Value.Favorite)
+                        && string.Equals(current.CustomDescription, favorite.Description, StringComparison.Ordinal)))
+                    _filteredFavorites = filtered;
+            });
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not filter character data favorites");
+        }
     }
 
     /// <summary>

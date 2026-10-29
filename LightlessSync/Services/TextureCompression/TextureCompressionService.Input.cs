@@ -20,18 +20,44 @@ public sealed partial class TextureCompressionService
             => _ownedInput?.Dispose();
     }
 
-    private static CompressionInputLease PrepareCompressionInput(
+    private CompressionInputLease PrepareCompressionInput(
         ScratchImage source,
-        ref TextureTelemetryData telemetry)
+        ref TextureTelemetryData telemetry,
+        int? restoredMipLevels,
+        CancellationToken token)
     {
         if (TextureDirectColorHelper.IsDirect32BitFormat(source.Meta.Format))
         {
             return new CompressionInputLease(source, null);
         }
 
-        var convertStart = TextureProcessingTelemetry.BeginStage();
-        var converted = source.GetRGBA(out var rgbaInfo).ThrowIfError(rgbaInfo);
-        TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.Convert, convertStart);
-        return new CompressionInputLease(converted, converted);
+        ScratchImage? restoredChain = null;
+        ScratchImage? converted = null;
+        try
+        {
+            if (restoredMipLevels is > 1)
+            {
+                var mipStart = TextureProcessingTelemetry.BeginStage();
+                restoredChain = CreateCompressionMipChain(source, restoredMipLevels.Value,
+                    forceNonWic: true, token);
+                TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.MipGeneration, mipStart);
+            }
+
+            token.ThrowIfCancellationRequested();
+            var convertStart = TextureProcessingTelemetry.BeginStage();
+            (restoredChain ?? source).GetRGBA(out converted).ThrowIfError();
+            TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.Convert, convertStart);
+            token.ThrowIfCancellationRequested();
+            return new CompressionInputLease(converted, converted);
+        }
+        catch
+        {
+            converted?.Dispose();
+            throw;
+        }
+        finally
+        {
+            restoredChain?.Dispose();
+        }
     }
 }

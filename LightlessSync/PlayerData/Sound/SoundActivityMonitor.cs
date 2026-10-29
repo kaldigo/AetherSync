@@ -108,6 +108,12 @@ internal sealed class SoundActivityMonitor : DisposableMediatorSubscriberBase
         if (now - _lastPollUtc < PollInterval) return;
         _lastPollUtc = now;
 
+        lock (_trackingLock)
+        {
+            if (!_activity.HasRegistrations)
+                return;
+        }
+
         HashSet<string> currentlyPlaying;
         try
         {

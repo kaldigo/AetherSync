@@ -8,16 +8,12 @@ namespace LightlessSync.Services;
 /// </summary>
 internal readonly record struct PlayerPerformanceMeasurement(
     long ApproximateVramBytes,
-    long ApproximateEffectiveVramBytes,
-    long DataTriangles,
-    long ApproximateEffectiveTriangles)
+    long ApproximateEffectiveVramBytes)
 {
     public void CommitTo(IPairPerformanceSubject subject)
     {
         subject.LastAppliedApproximateVRAMBytes = ApproximateVramBytes;
         subject.LastAppliedApproximateEffectiveVRAMBytes = ApproximateEffectiveVramBytes;
-        subject.LastAppliedDataTris = DataTriangles;
-        subject.LastAppliedApproximateEffectiveTris = ApproximateEffectiveTriangles;
     }
 }
 

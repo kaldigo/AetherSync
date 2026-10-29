@@ -16,7 +16,11 @@ public class SelectTagForSyncshellUi
     }
 
     public void Draw()
-        => _popup.Draw(
+    {
+        if (!_popup.IsOpen)
+            return;
+
+        _popup.Draw(
             static group => $"Choose Groups for {group.GroupAliasOrGID}",
             static group => group.GroupAliasOrGID,
             _tagHandler.GetAllSyncshellTagsSorted,
@@ -26,6 +30,7 @@ public class SelectTagForSyncshellUi
             AddSyncshellTag,
             RemoveSyncshellTag,
             _tagHandler.AddSyncshellTag);
+    }
 
     public void Open(GroupFullInfoDto group)
     {

@@ -17,6 +17,8 @@ public record LightlessUserProfileData(
     ProfilePresentation Presentation = default,
     ProfileDataState State = ProfileDataState.Ready)
 {
+    public bool HasCustomAvatar { get; init; }
+
     public ProfileHousingAddress? HousingAddress => Location.Housing;
     public ProfileWorldInfo? WorldInfo => Location.World;
     public ProfileTimeInfo? TimeInfo => Location.Time;

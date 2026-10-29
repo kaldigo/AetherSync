@@ -39,6 +39,7 @@ public class LightlessProfileManager : MediatorSubscriberBase
     private readonly ConcurrentDictionary<UserData, long> _userProfileVersions = new(UserDataComparer.Instance);
     private readonly ConcurrentDictionary<GroupData, long> _groupProfileVersions = new(GroupDataComparer.Instance);
     private readonly ConcurrentDictionary<string, LightfinderProfile> _lightfinderProfiles = new(StringComparer.Ordinal);
+    private readonly Dictionary<UserData, long> _lightfinderUserInvalidations = new(UserDataComparer.Instance);
     private readonly Lock _profileLock = new();
 
     private static readonly int[] _emptyTagSet = Array.Empty<int>();
@@ -52,7 +53,7 @@ public class LightlessProfileManager : MediatorSubscriberBase
     private readonly LightlessGroupProfileData _nsfwProfileGroupData;
     private readonly ImageAsset _vanityIconAsset;
     private long _nextProfileVersion;
-    private long _lightfinderGeneration;
+    private long _lightfinderVersion;
 
     private sealed record LightfinderProfile(UserData User, LightlessUserProfileData Data);
 
@@ -135,13 +136,13 @@ public class LightlessProfileManager : MediatorSubscriberBase
             if (msg.UserData != null)
             {
                 RemoveUserProfile(msg.UserData);
+                RemoveLightfinderProfiles(msg.UserData);
             }
             else
             {
                 ClearUserProfiles();
+                ClearLightfinderProfiles();
             }
-
-            ClearLightfinderProfiles();
         });
 
         Mediator.Subscribe<ClearProfileGroupDataMessage>(this, (msg) =>
@@ -531,7 +532,10 @@ public class LightlessProfileManager : MediatorSubscriberBase
             Tags: profile.Tags ?? _emptyTagSet,
             Colors: ProfileDtoMapper.FromDto(profile.Colors),
             Location: ProfileDtoMapper.FromDto(profile.Housing, profile.World, profile.Time),
-            Presentation: ProfileDtoMapper.FromDto(profile.Presentation, !portrait.IsEmpty));
+            Presentation: ProfileDtoMapper.FromDto(profile.Presentation, !portrait.IsEmpty))
+        {
+            HasCustomAvatar = avatar != _defaultProfileUserData.AvatarImage
+        };
     }
 
     private ImageAsset GetFrameAsset(
@@ -613,7 +617,8 @@ public class LightlessProfileManager : MediatorSubscriberBase
     {
         lock (_profileLock)
         {
-            _lightfinderGeneration++;
+            _lightfinderVersion++;
+            _lightfinderUserInvalidations.Clear();
             foreach (LightfinderProfile profile in _lightfinderProfiles.Values)
                 RemoveUserImages(profile.Data);
 
@@ -621,6 +626,27 @@ public class LightlessProfileManager : MediatorSubscriberBase
             _lightfinderRetryAfter.Clear();
             _lightfinderProfiles.Clear();
         }
+    }
+
+    private void RemoveLightfinderProfiles(UserData user)
+    {
+        lock (_profileLock)
+        {
+            _lightfinderUserInvalidations[user] = ++_lightfinderVersion;
+            foreach (var (hashedCid, profile) in _lightfinderProfiles)
+            {
+                if (UserDataComparer.Instance.Equals(profile.User, user))
+                    RemoveLightfinderProfile(hashedCid);
+            }
+        }
+    }
+
+    private void RemoveLightfinderProfile(string hashedCid)
+    {
+        _lightfinderProfileLoads.TryRemove(hashedCid, out _);
+        _lightfinderRetryAfter.TryRemove(hashedCid, out _);
+        if (_lightfinderProfiles.TryRemove(hashedCid, out LightfinderProfile? profile))
+            RemoveUserImages(profile.Data);
     }
 
     private void RemoveGroupProfile(GroupData data)
@@ -682,10 +708,10 @@ public class LightlessProfileManager : MediatorSubscriberBase
             if (!_apiController.IsConnected)
                 return Task.FromResult<UserData?>(null);
 
-            long generation = _lightfinderGeneration;
+            long version = _lightfinderVersion;
             Lazy<Task<UserData?>>? requestedLoad = null;
             requestedLoad = new Lazy<Task<UserData?>>(
-                () => LoadLightfinderProfileAsync(hashedCid, generation, requestedLoad!),
+                () => LoadLightfinderProfileAsync(hashedCid, version, requestedLoad!),
                 LazyThreadSafetyMode.ExecutionAndPublication);
             load = _lightfinderProfileLoads.GetOrAdd(hashedCid, requestedLoad);
         }
@@ -695,7 +721,7 @@ public class LightlessProfileManager : MediatorSubscriberBase
 
     private async Task<UserData?> LoadLightfinderProfileAsync(
         string hashedCid,
-        long generation,
+        long version,
         Lazy<Task<UserData?>> load)
     {
 
@@ -704,7 +730,7 @@ public class LightlessProfileManager : MediatorSubscriberBase
             UserProfileDto? profile = await _apiController.UserGetLightfinderProfile(hashedCid).ConfigureAwait(false);
             if (profile == null)
             {
-                SetLightfinderUnavailable(hashedCid, generation);
+                SetLightfinderUnavailable(hashedCid, load);
                 return null;
             }
 
@@ -716,8 +742,15 @@ public class LightlessProfileManager : MediatorSubscriberBase
             UserData userData = profile.User ?? new UserData(hashedCid, Alias: "Lightfinder User");
             lock (_profileLock)
             {
-                if (generation != _lightfinderGeneration || !_apiController.IsConnected)
+                if (!IsCurrentLightfinderLoad(hashedCid, load))
                     return null;
+
+                if (_lightfinderUserInvalidations.TryGetValue(userData, out long invalidatedVersion)
+                    && invalidatedVersion > version)
+                {
+                    RemoveLightfinderProfile(hashedCid);
+                    return null;
+                }
 
                 LightlessUserProfileData profileData = CreateUserProfile(
                     userData,
@@ -735,7 +768,7 @@ public class LightlessProfileManager : MediatorSubscriberBase
         catch (Exception ex)
         {
             Logger.LogWarning(ex, "Failed to get Lightfinder profile for CID {HashedCid}", hashedCid);
-            return HandleLightfinderLoadFailure(hashedCid, generation);
+            return HandleLightfinderLoadFailure(hashedCid, load);
         }
         finally
         {
@@ -743,11 +776,16 @@ public class LightlessProfileManager : MediatorSubscriberBase
         }
     }
 
-    private void SetLightfinderUnavailable(string hashedCid, long generation)
+    private bool IsCurrentLightfinderLoad(string hashedCid, Lazy<Task<UserData?>> load)
+        => _apiController.IsConnected
+            && _lightfinderProfileLoads.TryGetValue(hashedCid, out Lazy<Task<UserData?>>? current)
+            && ReferenceEquals(current, load);
+
+    private void SetLightfinderUnavailable(string hashedCid, Lazy<Task<UserData?>> load)
     {
         lock (_profileLock)
         {
-            if (generation != _lightfinderGeneration || !_apiController.IsConnected)
+            if (!IsCurrentLightfinderLoad(hashedCid, load))
                 return;
 
             if (_lightfinderProfiles.TryGetValue(hashedCid, out LightfinderProfile? previous))
@@ -759,11 +797,11 @@ public class LightlessProfileManager : MediatorSubscriberBase
         }
     }
 
-    private UserData? HandleLightfinderLoadFailure(string hashedCid, long generation)
+    private UserData? HandleLightfinderLoadFailure(string hashedCid, Lazy<Task<UserData?>> load)
     {
         lock (_profileLock)
         {
-            if (generation != _lightfinderGeneration || !_apiController.IsConnected)
+            if (!IsCurrentLightfinderLoad(hashedCid, load))
                 return null;
 
             if (_lightfinderProfiles.TryGetValue(hashedCid, out LightfinderProfile? previous)

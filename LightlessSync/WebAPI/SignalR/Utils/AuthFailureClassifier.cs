@@ -1,5 +1,6 @@
-using LightlessSync.WebAPI.SignalR;
 using System.Net;
+
+using LightlessSync.WebAPI.Routing;
 
 namespace LightlessSync.WebAPI.SignalR.Utils;
 
@@ -26,6 +27,7 @@ public enum AuthFailureKind
 
 public sealed record AuthFailure(AuthFailureKind Kind, HttpStatusCode? Status, string? Reason)
 {
+    public TimeSpan? RetryAfter { get; init; }
     public bool ShouldInvalidateOAuthSession => Kind == AuthFailureKind.Invalidate;
     public bool IsTerminal => Kind == AuthFailureKind.Reject;
 }
@@ -37,6 +39,9 @@ public sealed record AuthFailure(AuthFailureKind Kind, HttpStatusCode? Status, s
 /// </summary>
 public static class AuthFailureClassifier
 {
+    private const string LegacyDuplicateSessionResponse =
+        "Already logged in to this Lightless account. Reconnect in 60 seconds. If you keep seeing this issue, restart your game.";
+
     public static AuthFailure FromException(Exception? ex, string? bodyHint = null,
         AuthFailureContext context = AuthFailureContext.AuthenticationEndpoint)
     {
@@ -54,10 +59,15 @@ public static class AuthFailureClassifier
         if (code >= 200 && code < 300)
             return new(AuthFailureKind.None, status, body);
 
+        if (context == AuthFailureContext.AuthenticationEndpoint
+            && status == HttpStatusCode.Unauthorized
+            && string.Equals(body?.Trim(), LegacyDuplicateSessionResponse, StringComparison.Ordinal))
+        {
+            return new(AuthFailureKind.Transient, status, body) { RetryAfter = TimeSpan.FromSeconds(60) };
+        }
+
         return (status, context) switch
         {
-            (HttpStatusCode.Unauthorized, _) when LooksLikeBanResponse(body)
-                => new(AuthFailureKind.Reject, status, body),
             (HttpStatusCode.Unauthorized, AuthFailureContext.SignalRTransport) => new AuthFailure(AuthFailureKind.Transient,
                 status, body),
             (HttpStatusCode.Forbidden, AuthFailureContext.SignalRTransport) => new AuthFailure(AuthFailureKind.Transient,
@@ -76,6 +86,9 @@ public static class AuthFailureClassifier
     {
         while (ex is not null)
         {
+            if (ex is ServiceRateLimitException limited)
+                return new AuthFailure(AuthFailureKind.Transient, HttpStatusCode.TooManyRequests, limited.Message)
+                    { RetryAfter = limited.RetryAfter };
             if (ex is LightlessAuthFailureException auth)
             {
                 return auth.Failure;
@@ -97,11 +110,4 @@ public static class AuthFailureClassifier
         return null;
     }
 
-    // Matches AuthControllerBase.GenericAuthResponse ban responses:
-    //   "Your character is banned from using the service."
-    //   "Your Lightless account is banned from using the service."
-    // Server returns 401 (not 403) for these; this lets us route them as terminal anyway.
-    private static bool LooksLikeBanResponse(string? body)
-        => !string.IsNullOrEmpty(body)
-           && body.Contains("banned from using the service", StringComparison.OrdinalIgnoreCase);
 }

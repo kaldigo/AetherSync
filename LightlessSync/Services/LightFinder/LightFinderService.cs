@@ -123,6 +123,7 @@ public sealed class LightFinderService : IHostedService, IMediatorSubscriber
     private bool _reconcileFailureReported;
     private LightFinderBroadcastTarget? _pendingToggleNotice;
     private bool _pendingAutoEnableNotice;
+    private LightFinderBroadcastTarget? _rejectedTarget;
 
     public LightlessMediator Mediator { get; }
 
@@ -196,24 +197,16 @@ public sealed class LightFinderService : IHostedService, IMediatorSubscriber
 
         var hostCts = _hostCts;
         _hostCts = null;
-        if (hostCts is not null)
-            await hostCts.CancelAsync().ConfigureAwait(false);
-
         var workerTask = _workerTask;
         _workerTask = null;
-        if (workerTask is not null)
+        try
         {
-            try
-            {
-                await workerTask.WaitAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (
-                cancellationToken.IsCancellationRequested || hostCts?.IsCancellationRequested == true)
-            {
-            }
+            await ShutdownSequence.CancelAndDrainAsync(hostCts, workerTask).ConfigureAwait(false);
         }
-
-        hostCts?.Dispose();
+        finally
+        {
+            hostCts?.Dispose();
+        }
     }
 
     /// <summary>Set a new manual layer config.</summary>
@@ -234,8 +227,8 @@ public sealed class LightFinderService : IHostedService, IMediatorSubscriber
     public void ToggleBroadcast()
         => Enqueue(new ToggleCommand());
 
-    internal async Task<IReadOnlyDictionary<string, BroadcastStatusInfoDto?>?> AreUsersBroadcastingAsync(
-        List<string> hashedCids)
+    internal async Task<IReadOnlyDictionary<string, BroadcastStatusInfoDto>?> AreUsersBroadcastingAsync(
+        List<string> hashedCids, CancellationToken cancellationToken)
     {
         var session = _apiController.ConnectionSession;
         if (session is null)
@@ -244,25 +237,15 @@ public sealed class LightFinderService : IHostedService, IMediatorSubscriber
         try
         {
             var batch = await new LightFinderApiClient(session)
-                .AreUsersBroadcastingAsync(hashedCids, session.Lifetime)
+                .AreUsersBroadcastingAsync(hashedCids, cancellationToken)
                 .ConfigureAwait(false);
             if (session.Lifetime.IsCancellationRequested)
                 return null;
 
-            var result = new Dictionary<string, BroadcastStatusInfoDto?>(StringComparer.Ordinal);
-
-            foreach (var (cid, status) in batch?.Results ?? [])
-                result[cid] = status;
-
-            return result;
+            return batch?.Results;
         }
         catch (OperationCanceledException) when (session.Lifetime.IsCancellationRequested)
         {
-            return null;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to batch check broadcast status");
             return null;
         }
     }
@@ -548,6 +531,7 @@ public sealed class LightFinderService : IHostedService, IMediatorSubscriber
 
     private void ResetObservedState()
     {
+        _rejectedTarget = null;
         CommitCurrent(LightFinderBroadcastSnapshot.Unknown);
         _lastError = null;
         ClearWakeup();
@@ -556,6 +540,7 @@ public sealed class LightFinderService : IHostedService, IMediatorSubscriber
 
     private void ReconcileNow()
     {
+        _rejectedTarget = null;
         _lastError = null;
         ScheduleWakeup(DateTimeOffset.UtcNow);
         _reconcileFailureReported = false;
@@ -583,6 +568,8 @@ public sealed class LightFinderService : IHostedService, IMediatorSubscriber
             return;
 
         var policyReady = TryGetDesired(out var desired, out var refreshBeforeExpiry);
+        if (policyReady && Equals(_rejectedTarget, desired))
+            return;
         var previous = _current;
         var expiryDue = policyReady
             && IsSettledExpiryDue(desired, refreshBeforeExpiry, previous, DateTimeOffset.UtcNow);
@@ -631,6 +618,18 @@ public sealed class LightFinderService : IHostedService, IMediatorSubscriber
                 };
 
             var api = new LightFinderApiClient(session);
+            if (desired.Enabled && desired.Gid is not null)
+            {
+                var groups = await session.InvokeAsync<List<GroupFullInfoDto>>(
+                    nameof(ApiController.GroupsGetAll), [], hostCancellationToken).ConfigureAwait(false);
+                var selected = groups.FirstOrDefault(shell => string.Equals(shell.GID, desired.Gid, StringComparison.Ordinal));
+                if (selected is null || !LightFinderSyncshellService.CanBroadcastSyncshell(selected, session.Connection.User.UID))
+                {
+                    RejectBroadcast(desired, "The current account must own or moderate the selected syncshell. Choose another syncshell or disable broadcasting.");
+                    return;
+                }
+            }
+
             await api.SetBroadcastStatusAsync(desired.Enabled, group, hostCancellationToken).ConfigureAwait(false);
             var confirmed = await ObserveBroadcastAsync(session, hashedCid, hostCancellationToken).ConfigureAwait(false);
             CommitCurrent(confirmed);
@@ -638,7 +637,8 @@ public sealed class LightFinderService : IHostedService, IMediatorSubscriber
             if (!TargetMatches(desired, confirmed)
                 || (refreshDue && RefreshDue(desired, refreshBeforeExpiry, confirmed)))
             {
-                throw new InvalidOperationException("The server did not confirm the requested broadcast state.");
+                RejectBroadcast(desired, "The server did not apply the requested broadcast state. Check the server message and change the broadcast selection before trying again.");
+                return;
             }
 
             _logger.LogInformation(
@@ -680,15 +680,18 @@ public sealed class LightFinderService : IHostedService, IMediatorSubscriber
             _lastError = ex.Message;
             ScheduleWakeup(DateTimeOffset.UtcNow + RetryDelay);
             ScheduleRefreshOrExpiryWakeup();
-            if (!_reconcileFailureReported && policyReady)
-            {
-                _reconcileFailureReported = true;
-                Mediator.Publish(new NotificationMessage(
-                    "Broadcast Change Failed",
-                    "Lightfinder could not apply the desired broadcast state and will retry. " + ex.Message,
-                    NotificationType.Error));
-            }
         }
+    }
+
+    private void RejectBroadcast(LightFinderBroadcastTarget target, string reason)
+    {
+        _rejectedTarget = target;
+        _lastError = reason;
+        _pendingToggleNotice = null;
+        _pendingAutoEnableNotice = false;
+        ClearWakeup();
+        _logger.LogWarning("Lightfinder broadcast rejected for {Gid}: {Reason}", target.Gid, reason);
+        Mediator.Publish(new NotificationMessage("Broadcast Unavailable", reason, NotificationType.Error));
     }
 
     private void Reconciled()

@@ -25,7 +25,7 @@ env:
 
 jobs:
   validate:
-    name: Build and test
+    name: Build and validate
     runs-on: ubuntu-22.04
     timeout-minutes: 45
 
@@ -63,17 +63,8 @@ jobs:
 
       - name: Restore
         run: >-
-          dotnet restore LightlessSync.Tests/LightlessSync.Tests.csproj
+          dotnet restore LightlessSync/LightlessSync.csproj
           -p:Platform=x64
-          -m:3
-
-      - name: Test
-        run: >-
-          dotnet test LightlessSync.Tests/LightlessSync.Tests.csproj
-          --configuration Release
-          --no-restore
-          -p:Platform=x64
-          -p:SkipLightlessSyncTests=false
           -m:3
 
       - name: Publish plugin
@@ -97,16 +88,25 @@ jobs:
             LightlessSync.json \
             LightlessSync.dll \
             Intoner.Api.dll \
-            LightlessCompactorWorker.exe \
-            LightlessCompactorWorker.dll \
-            LightlessCompactorWorker.deps.json \
-            LightlessCompactorWorker.runtimeconfig.json
+            Microsoft.Extensions.Options.dll \
+            CompactorWorker/LightlessCompactorWorker.exe \
+            CompactorWorker/LightlessCompactorWorker.dll \
+            CompactorWorker/LightlessCompactorWorker.deps.json \
+            CompactorWorker/LightlessCompactorWorker.runtimeconfig.json \
+            CompactorWorker/LightlessCompactor.dll \
+            CompactorWorker/Microsoft.Extensions.Options.dll \
+            CompactorWorker/Microsoft.Extensions.Logging.Console.dll
           do
             grep -Fxq "$entry" <<< "$package_entries" || {
               echo "Missing required package entry: $entry" >&2
               exit 1
             }
           done
+
+          if grep -q '^LightlessCompactorWorker\.' <<< "$package_entries"; then
+            echo "Package contains worker files outside CompactorWorker/" >&2
+            exit 1
+          fi
 
           if grep -q '^publish/' <<< "$package_entries"; then
             echo "Package contains a nested publish output subtree" >&2

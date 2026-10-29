@@ -53,6 +53,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
     private string _importCode = string.Empty;
     private bool _isHandlingSelf = false;
     private DateTime _lastFavoriteUpdateTime = DateTime.UtcNow;
+    private long _favoriteFilterRequest;
     private PoseEntryExtended? _nearbyHovered;
     private bool _openMcdOnlineOnNextRun = false;
     private bool _readExport;
@@ -162,15 +163,15 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
 
         _animatedHeader.Height = 130f;
 
-        Mediator.Subscribe<GposeStartMessage>(this, (_) => IsOpen |= _configService.Current.OpenLightlessHubOnGposeStart);
-        Mediator.Subscribe<OpenCharaDataHubWithFilterMessage>(this, (msg) =>
+        SubscribeUi<GposeStartMessage>((_) => IsOpen |= _configService.Current.OpenLightlessHubOnGposeStart);
+        SubscribeUi<OpenCharaDataHubWithFilterMessage>((msg) =>
         {
             IsOpen = true;
             _openDataApplicationShared = true;
             _sharedWithYouOwnerFilter = msg.UserData.AliasOrUID;
             UpdateFilteredItems();
         });
-        Mediator.Subscribe<FrameworkUpdateMessage>(this, (_msg) =>
+        Mediator.Subscribe<FrameworkTickMessage>(this, (_msg) =>
         {
             if (!IsOpen) return;
             UpdateGposeTarget();
@@ -230,22 +231,22 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         UpdateGposeTarget();
     }
 
-    /// <summary>
-    /// Updates the current GPose target from the native target state.
-    /// </summary>
+    /// <summary> refreshes the selected actor from the native target state </summary>
     private void UpdateGposeTarget()
     {
+        ActorIdentity? target = null;
         try
         {
-            var target = _gposeActors.GetTarget();
-            _hasValidGposeTarget = target != null;
-            _gposeTarget = target?.Name ?? "Invalid Target";
-            _gposeTargetIdentity = target;
+            target = _gposeActors.GetTarget();
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Error updating GPose target");
         }
+
+        _hasValidGposeTarget = target != null;
+        _gposeTarget = target?.Name ?? "Invalid Target";
+        _gposeTargetIdentity = target;
     }
 
     /// <summary>
@@ -296,10 +297,8 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         if (DateTime.UtcNow.Subtract(_lastFavoriteUpdateTime).TotalSeconds > 2)
         {
             _lastFavoriteUpdateTime = DateTime.UtcNow;
-            UpdateFilteredFavoritesAsync();
+            _ = UpdateFilteredFavoritesAsync();
         }
-
-        // Handled asynchronously via FrameworkUpdateMessage cache
 
         if (!_charaDataManager.BrioAvailable)
         {
@@ -484,7 +483,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         }
         if (ImGui.IsItemClicked(ImGuiMouseButton.Left))
         {
-            if (isFavorite) _configService.Current.FavoriteCodes.Remove(id);
+            if (isFavorite) _configService.Current.FavoriteCodes.TryRemove(id, out _);
             else _configService.Current.FavoriteCodes[id] = new();
             _configService.Save();
         }

@@ -83,6 +83,8 @@ internal sealed partial class PairHandler
             using var applyProfile = host._applyMetricsTracker.BeginProfile(applicationBase);
             var applyStarted = false;
             var redrawScopeStarted = false;
+            CancellationTokenSource? papPrewarmCancellation = null;
+            Task papPrewarmTask = Task.CompletedTask;
             try
             {
                 LastApplyAttemptAt = DateTime.UtcNow;
@@ -132,7 +134,8 @@ internal sealed partial class PairHandler
                 }
 
                 preparationToken.ThrowIfCancellationRequested();
-                QueuePapMetadataPrewarm(preparedState.ModdedPaths, host._disposeCancellationTokenSource.Token);
+                papPrewarmCancellation = CancellationTokenSource.CreateLinkedTokenSource(liveApplyToken);
+                papPrewarmTask = StartPapMetadataPrewarm(preparedState.ModdedPaths, papPrewarmCancellation.Token);
 
                 var candidate = await PreparePlayerApplyCandidateAsync(plan, result, liveApplyToken)
                     .ConfigureAwait(false);
@@ -177,6 +180,13 @@ internal sealed partial class PairHandler
             }
             finally
             {
+                if (papPrewarmCancellation != null)
+                {
+                    papPrewarmCancellation.Cancel();
+                    await papPrewarmTask.ConfigureAwait(false);
+                    papPrewarmCancellation.Dispose();
+                }
+
                 if (redrawScopeStarted && !applyStarted)
                 {
                     host._pairRedrawManager.AbortPlayerScope();
@@ -462,7 +472,7 @@ internal sealed partial class PairHandler
             return false;
         }
 
-        private void QueuePapMetadataPrewarm(IReadOnlyDictionary<(string GamePath, string? Hash), string> moddedPaths,
+        private Task StartPapMetadataPrewarm(IReadOnlyDictionary<(string GamePath, string? Hash), string> moddedPaths,
             CancellationToken token)
         {
             Dictionary<string, string>? papPathsByHash = null;
@@ -482,10 +492,10 @@ internal sealed partial class PairHandler
 
             if (papPathsByHash is null)
             {
-                return;
+                return Task.CompletedTask;
             }
 
-            _ = PrewarmPapMetadataAsync(papPathsByHash, token);
+            return PrewarmPapMetadataAsync(papPathsByHash, token);
         }
 
         private async Task PrewarmPapMetadataAsync(IReadOnlyDictionary<string, string> papPathsByHash,
@@ -524,45 +534,6 @@ internal sealed partial class PairHandler
             return builder.Build();
         }
 
-        private static PairPlayerApplySettlement ClassifyPlayerApplyReport(PlayerRealizationPlan plan,
-            IReadOnlyList<PairIntegrationApplyStepReport> steps, bool redrawSucceeded)
-        {
-            var selectedPlayerTypes = plan.ChangeSet.Get(ObjectKind.Player);
-            var plannedRedrawTypes = plan.RedrawPlan.GetChangesRequiringRedraw(ObjectKind.Player);
-            var appliedTypes = PairChangeType.None;
-            var deferredTypes = PairChangeType.None;
-            var retryTypes = PairChangeType.None;
-
-            foreach (var step in steps)
-            {
-                var playerTypes = step.Types & selectedPlayerTypes;
-                if (playerTypes == PairChangeType.None)
-                {
-                    continue;
-                }
-
-                if (step.Result.Disposition == IntegrationApplyDisposition.DeferredOptional)
-                {
-                    deferredTypes |= playerTypes;
-                    continue;
-                }
-
-                if (step.Result.Disposition == IntegrationApplyDisposition.Applied &&
-                    (!step.RequiresSuccessfulRedraw(plannedRedrawTypes) || redrawSucceeded))
-                {
-                    appliedTypes |= playerTypes;
-                }
-                else
-                {
-                    retryTypes |= playerTypes;
-                }
-            }
-
-            deferredTypes &= ~retryTypes;
-            appliedTypes &= ~(retryTypes | deferredTypes);
-            return new PairPlayerApplySettlement(appliedTypes, deferredTypes, retryTypes);
-        }
-
         private async Task ApplyPreparedPlayerStateAsync(ActivePlayerRealization active, PlayerRealizationPlan plan,
             PreparedPlayerState prepared, GameObjectHandler handlerForApply,
             PairPlayerRealizationResult realizationResult, CancellationToken token)
@@ -588,7 +559,6 @@ internal sealed partial class PairHandler
                 }
 
                 host._pairRedrawManager.QueuePlannedRedraws(plan.RedrawPlan);
-                host._pairRedrawManager.CaptureHardRedrawBaselineBeforePenumbraIfQueued(handlerForApply);
 
                 if (requiresPenumbraState &&
                     !await ApplyPenumbraStageAsync(plan, prepared, targetContext!, selectedPlayerTypes, outcomes)
@@ -599,7 +569,7 @@ internal sealed partial class PairHandler
 
                 var customizationTypes = selectedPlayerTypes & ~PairChangeType.ModdedPaths;
                 if (customizationTypes != PairChangeType.None &&
-                    !await ApplyCustomizationStageAsync(plan, prepared.PulsarPreparation, handlerForApply,
+                    !await ApplyCustomizationStageAsync(plan, prepared.PulsarPreparation,
                             targetContext!, customizationTypes, outcomes)
                         .ConfigureAwait(false))
                 {
@@ -671,7 +641,7 @@ internal sealed partial class PairHandler
             targetContext = new PairApplyTargetContext(plan.ApplicationBase, preparedSnapshot, selectedPlayerTypes,
                 target, token, host, host._effectReceipts,
                 string.IsNullOrWhiteSpace(handlerForApply.Name) ? host.PlayerName : handlerForApply.Name,
-                host._penumbraSession);
+                host._penumbraSession, host._pairRedrawManager.CaptureHardRedrawBaselineBeforeMutationIfQueued);
             return true;
         }
 
@@ -699,6 +669,12 @@ internal sealed partial class PairHandler
 
             if (penumbraResult.AllowsCharacterCommit)
             {
+                var usedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string path in prepared.ModdedPaths.Values)
+                {
+                    if (usedPaths.Add(path))
+                        host._fileCacheManager.TouchManagedCachePath(path);
+                }
                 return true;
             }
 
@@ -714,11 +690,10 @@ internal sealed partial class PairHandler
         }
 
         private async Task<bool> ApplyCustomizationStageAsync(PlayerRealizationPlan plan,
-            PulsarPreparationResult pulsarPreparation, GameObjectHandler handlerForApply,
+            PulsarPreparationResult pulsarPreparation,
             PairApplyTargetContext targetContext, PairChangeType customizationTypes,
             List<PairIntegrationApplyStepReport> outcomes)
         {
-            host._pairRedrawManager.CaptureHardRedrawBaselineBeforeCustomizationIfQueued(handlerForApply);
             PairIntegrationApplyReport? customizationOutcome;
             using (host._applyMetricsTracker.BeginStage(plan.ApplicationBase, PairApplyMetricStage.Customization))
             {
@@ -766,6 +741,10 @@ internal sealed partial class PairHandler
             IntegrationApplyResult result)
         {
             outcomes.Add(new PairIntegrationApplyStepReport(types, result));
+            if (result.InvalidatedTypes != PairChangeType.None)
+            {
+                host._playerReconciler.InvalidateAndWake(result.InvalidatedTypes);
+            }
             if (result.Disposition == IntegrationApplyDisposition.Applied)
             {
                 host._pairRedrawManager.QueueIntegrationRedraw(types, result.RedrawIntent);
@@ -782,13 +761,14 @@ internal sealed partial class PairHandler
             IReadOnlyList<PairIntegrationApplyStepReport> outcomes, bool applyCompletedSuccessfully,
             PairPlayerRealizationResult realizationResult, CancellationToken token)
         {
+            var appliedTypes = PairPlayerApplySettlement.GetAppliedRedrawTypes(plan, outcomes);
             var redrawSucceeded = await CompletePlayerRedrawAsync(
-                    plan, handlerForApply, targetContext, applyCompletedSuccessfully, token)
+                    plan, handlerForApply, targetContext, applyCompletedSuccessfully, appliedTypes, token)
                 .ConfigureAwait(false);
 
             try
             {
-                var settlement = ClassifyPlayerApplyReport(plan, outcomes, redrawSucceeded);
+                var settlement = PairPlayerApplySettlement.Classify(plan, outcomes, redrawSucceeded);
                 realizationResult.Merge(settlement);
                 if (settlement.AppliedTypes != PairChangeType.None)
                 {
@@ -808,8 +788,7 @@ internal sealed partial class PairHandler
                     return;
                 }
 
-                await CommitApplySuccessAsync(plan.ApplicationBase, prepared.Snapshot, prepared.PerformanceMeasurement)
-                    .ConfigureAwait(false);
+                CommitApplySuccess(plan.ApplicationBase, prepared.Snapshot, prepared.PerformanceMeasurement);
                 if (prepared.PostApplyOptimization.HasWork)
                 {
                     realizationResult.PostApplyOptimization = new PairPostApplyOptimizationWork(plan.ApplicationBase,
@@ -825,9 +804,11 @@ internal sealed partial class PairHandler
         }
 
         private async Task<bool> CompletePlayerRedrawAsync(PlayerRealizationPlan plan, GameObjectHandler handlerForApply,
-            PairApplyTargetContext? targetContext, bool applyCompletedSuccessfully, CancellationToken token)
+            PairApplyTargetContext? targetContext, bool applyCompletedSuccessfully, PairChangeType appliedTypes,
+            CancellationToken token)
         {
             var redrawSucceeded = false;
+            PairPenumbraSessionSnapshot? appliedPenumbraState = host._penumbraSession.Current;
             try
             {
                 var redrawProfile = applyCompletedSuccessfully
@@ -837,9 +818,14 @@ internal sealed partial class PairHandler
                 {
                     var redrawDecision = await host._pairRedrawManager.CompletePlayerScopeAsync(handlerForApply,
                             targetContext, host._ownedObjectSyncCoordinator, plan.ApplicationBase,
-                            applyCompletedSuccessfully, applyCompletedSuccessfully ? token : CancellationToken.None)
+                            applyCompletedSuccessfully, appliedTypes,
+                            applyCompletedSuccessfully ? token : CancellationToken.None)
                         .ConfigureAwait(false);
-                    redrawSucceeded = applyCompletedSuccessfully;
+                    if (applyCompletedSuccessfully && redrawDecision == PairRedrawDecision.HardRedraw &&
+                        targetContext is { } appliedContext && appliedPenumbraState is { } penumbraState)
+                    {
+                        host._penumbraSession.TryCompleteApplyRedraw(penumbraState, appliedContext.Target);
+                    }
 
                     if (applyCompletedSuccessfully &&
                         targetContext is not null &&
@@ -847,6 +833,8 @@ internal sealed partial class PairHandler
                     {
                         await TryReapplyRetainedLivePoseAsync(targetContext, token).ConfigureAwait(false);
                     }
+
+                    redrawSucceeded = applyCompletedSuccessfully;
                 }
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -932,8 +920,7 @@ internal sealed partial class PairHandler
                 return false;
             }
 
-            var runtime = await host._actorObjectService.TryGetObjectRuntimeStateAsync(expectedAddress)
-                .WaitAsync(token)
+            var runtime = await host._actorObjectService.TryGetObjectRuntimeStateAsync(expectedAddress, token)
                 .ConfigureAwait(false);
             return runtime is { Success: true, State.IsReady: true } &&
                    runtime.State.Address == expectedAddress &&
@@ -942,7 +929,7 @@ internal sealed partial class PairHandler
                    handlerForApply.ObjectIndex == expectedObjectIndex;
         }
 
-        private async Task CommitApplySuccessAsync(Guid applicationId, CharacterSyncSnapshot desiredSnapshot,
+        private void CommitApplySuccess(Guid applicationId, CharacterSyncSnapshot desiredSnapshot,
             PlayerPerformanceMeasurement? preparedMeasurement)
         {
             using var commitProfile = host._applyMetricsTracker.BeginStage(applicationId, PairApplyMetricStage.Commit);
@@ -957,9 +944,7 @@ internal sealed partial class PairHandler
             }
             else if (shouldRecomputeMetrics)
             {
-                var charaData = host._characterSyncAlgebra.ExportFull(desiredSnapshot);
-                host._playerPerformanceService.ComputeAndAutoPauseOnVRAMUsageThresholds(host, charaData, [], true);
-                await host._playerPerformanceService.CheckTriangleUsageThresholds(host, charaData).ConfigureAwait(false);
+                host._playerPerformanceService.ComputeAndAutoPauseOnVRAMUsageThresholds(host, desiredSnapshot, [], true);
                 Interlocked.Exchange(ref _performanceMetricsDirty, 0);
             }
             else
@@ -975,6 +960,7 @@ internal sealed partial class PairHandler
             }
 
             LastSuccessfulApplyAt = DateTime.UtcNow;
+            host.RequestTriangleRefresh();
             host.ClearFailureState();
             host.Logger.LogDebug("[{applicationId}] Application finished", applicationId);
         }
@@ -989,7 +975,7 @@ internal sealed partial class PairHandler
             Interlocked.Exchange(ref _performanceMetricsDirty, 1);
         }
 
-        private void UpdateMissingModCounts(PairAssetResolutionResult result)
+        private void UpdateMissingModCounts(PairAssetResolutionProgress result)
         {
             MissingCriticalMods = result.MissingCriticalMods;
             MissingNonCriticalMods = result.MissingNonCriticalMods;
@@ -1009,9 +995,7 @@ internal sealed partial class PairHandler
         {
             return Volatile.Read(ref _performanceMetricsDirty) != 0 ||
                    host.LastAppliedApproximateVRAMBytes < 0 ||
-                   host.LastAppliedApproximateEffectiveVRAMBytes < 0 ||
-                   host.LastAppliedDataTris < 0 ||
-                   host.LastAppliedApproximateEffectiveTris < 0;
+                   host.LastAppliedApproximateEffectiveVRAMBytes < 0;
         }
     }
 }

@@ -1,7 +1,4 @@
-﻿using LightlessSync.API.Data;
-using LightlessSync.API.Data.Enum;
-using LightlessSync.FileCache;
-using System.Text;
+﻿using System.Text;
 using System.Text.Json;
 
 namespace LightlessSync.Services.CharaData.Models;
@@ -16,41 +13,24 @@ public record LightlessCharaFileData
     public List<FileSwap> FileSwaps { get; set; } = [];
 
     public LightlessCharaFileData() { }
-    public LightlessCharaFileData(FileCacheManager manager, string description, CharacterData dto)
+    internal LightlessCharaFileData(string description, CharaDataAppearance appearance,
+        IReadOnlyDictionary<string, McdfSourceFile> sourceFiles)
     {
         Description = description;
-
-        if (dto.GlamourerData.TryGetValue(ObjectKind.Player, out var glamourerData))
+        GlamourerData = appearance.GlamourerData;
+        CustomizePlusData = appearance.CustomizeData;
+        ManipulationData = appearance.ManipulationData;
+        foreach (var file in appearance.Files.GroupBy(static entry => entry.HashOrFileSwap, StringComparer.Ordinal))
         {
-            GlamourerData = glamourerData;
+            if (!sourceFiles.TryGetValue(file.Key, out var sourceFile))
+                throw new FileNotFoundException($"Character file {file.Key} was not found in the local cache.");
+            Files.Add(new FileData(file.Select(static entry => entry.GamePath).ToArray(),
+                checked((int)new FileInfo(sourceFile.Path).Length), file.Key));
         }
 
-        dto.CustomizePlusData.TryGetValue(ObjectKind.Player, out var customizePlusData);
-        CustomizePlusData = customizePlusData ?? string.Empty;
-        ManipulationData = dto.ManipulationData;
-
-        if (dto.FileReplacements.TryGetValue(ObjectKind.Player, out var fileReplacements))
+        foreach (var swap in appearance.Swaps.GroupBy(static entry => entry.HashOrFileSwap, StringComparer.Ordinal))
         {
-            var grouped = fileReplacements.GroupBy(f => f.Hash, StringComparer.OrdinalIgnoreCase);
-
-            foreach (var file in grouped)
-            {
-                if (string.IsNullOrEmpty(file.Key))
-                {
-                    foreach (var item in file)
-                    {
-                        FileSwaps.Add(new FileSwap(item.GamePaths, item.FileSwapPath));
-                    }
-                }
-                else
-                {
-                    var filePath = manager.GetFileCacheByHash(file.First().Hash)?.ResolvedFilepath;
-                    if (filePath != null)
-                    {
-                        Files.Add(new FileData(file.SelectMany(f => f.GamePaths), (int)new FileInfo(filePath).Length, file.First().Hash));
-                    }
-                }
-            }
+            FileSwaps.Add(new FileSwap(swap.Select(static entry => entry.GamePath).ToArray(), swap.Key));
         }
     }
 

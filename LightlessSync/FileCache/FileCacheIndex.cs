@@ -69,6 +69,7 @@ internal sealed class FileCacheIndex : IDisposable
     private Stack<int>? _freeIds;
     private readonly ReaderWriterLockSlim _lock = new(LockRecursionPolicy.NoRecursion);
     private int _count;
+    private int _cacheCount;
     private int _nextId;
 
     public int Count
@@ -246,16 +247,22 @@ internal sealed class FileCacheIndex : IDisposable
         _lock.EnterReadLock();
         try
         {
-            List<FileCacheEntity> snapshot = [];
+            if (_cacheCount == 0)
+            {
+                return [];
+            }
+
+            FileCacheEntity[] snapshot = new FileCacheEntity[_cacheCount];
+            int index = 0;
             foreach (var (path, id) in _idByPath)
             {
                 if (path.StartsWith(FileCacheManager.CachePrefix, StringComparison.OrdinalIgnoreCase))
                 {
-                    snapshot.Add(_entries[id]!);
+                    snapshot[index++] = _entries[id]!;
                 }
             }
 
-            return [.. snapshot];
+            return snapshot;
         }
         finally
         {
@@ -380,6 +387,10 @@ internal sealed class FileCacheIndex : IDisposable
             }
 
             _count++;
+            if (path.StartsWith(FileCacheManager.CachePrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                _cacheCount++;
+            }
         }
         finally
         {
@@ -424,6 +435,10 @@ internal sealed class FileCacheIndex : IDisposable
             _entries[id] = null;
             (_freeIds ??= new Stack<int>()).Push(id);
             _count--;
+            if (path.StartsWith(FileCacheManager.CachePrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                _cacheCount--;
+            }
             return true;
         }
         finally
@@ -447,6 +462,14 @@ internal sealed class FileCacheIndex : IDisposable
             }
 
             ShareHash(replacement, existing.Hash);
+            if (oldPath.StartsWith(FileCacheManager.CachePrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                _cacheCount--;
+            }
+            if (replacement.PrefixedFilePath.StartsWith(FileCacheManager.CachePrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                _cacheCount++;
+            }
             _idByPath.Remove(oldPath);
             RemovePenumbraScope(oldPath, id);
             _idByPath.Add(replacement.PrefixedFilePath, id);
@@ -535,6 +558,10 @@ internal sealed class FileCacheIndex : IDisposable
         }
 
         _count++;
+        if (path.StartsWith(FileCacheManager.CachePrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            _cacheCount++;
+        }
         return true;
     }
 
@@ -569,6 +596,7 @@ internal sealed class FileCacheIndex : IDisposable
         _entries = expectedEntries == 0 ? [] : new FileCacheEntity[expectedEntries];
         _freeIds = null;
         _count = 0;
+        _cacheCount = 0;
         _nextId = 0;
     }
 

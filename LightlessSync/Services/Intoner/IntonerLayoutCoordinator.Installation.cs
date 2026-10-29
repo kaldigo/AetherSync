@@ -83,15 +83,28 @@ namespace LightlessSync.Services.Intoner
                     return;
                 }
 
-                _preparation.Cancel();
-                _preparation.Dispose();
+                CancellationTokenSource preparation = _preparation;
                 _preparation = null;
+                try
+                {
+                    preparation.Cancel();
+                }
+                finally
+                {
+                    preparation.Dispose();
+                }
             }
 
             internal void DiscardPreparation()
             {
-                CancelPreparation();
-                DiscardPreparedLayout();
+                try
+                {
+                    CancelPreparation();
+                }
+                finally
+                {
+                    DiscardPreparedLayout();
+                }
             }
 
             private void DiscardPreparedLayout()
@@ -207,8 +220,14 @@ namespace LightlessSync.Services.Intoner
 
             public void Dispose()
             {
-                DiscardPreparation();
-                ReplaceInstalled(null);
+                try
+                {
+                    DiscardPreparation();
+                }
+                finally
+                {
+                    ReplaceInstalled(null);
+                }
             }
         }
     }

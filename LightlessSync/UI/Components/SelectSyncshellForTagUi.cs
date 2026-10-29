@@ -18,7 +18,11 @@ public class SelectSyncshellForTagUi
     }
 
     public void Draw(IReadOnlyCollection<GroupFullInfoDto> groups)
-        => _modal.DrawCheckboxes(
+    {
+        if (!_modal.IsOpen)
+            return;
+
+        _modal.DrawCheckboxes(
             $"Choose Syncshells for Group {_tag}",
             $"Select syncshells for group {_tag}",
             "##syncshellList",
@@ -29,6 +33,7 @@ public class SelectSyncshellForTagUi
             AddSyncshellToTag,
             RemoveSyncshellFromTag,
             static (row, filter) => UiSearch.Matches(row.Id, filter));
+    }
 
     public void Open(string tag)
     {

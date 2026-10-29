@@ -5,14 +5,14 @@ using LightlessSync.API.Dto;
 using LightlessSync.API.Dto.CharaData;
 using LightlessSync.API.Dto.CommunityBoard;
 using LightlessSync.API.Dto.Group;
-using LightlessSync.API.Dto.User;
-using LightlessSync.LightlessConfiguration.Models;
+using LightlessSync.FileCache;
 using LightlessSync.Interop.Ipc.Framework;
+using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.PlayerData.Pairs;
+using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Chat;
 using LightlessSync.Services.Events;
-using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Images;
 using LightlessSync.UI.Models;
 using LightlessSync.UtilsEnum.Enum;
@@ -72,8 +72,9 @@ public record OwnedObjectSlotChangedMessage(
     string? CurrentOwnerIdent,
     ActorLifetimeHandle? PreviousLifetime = null,
     ActorLifetimeHandle? CurrentLifetime = null) : SameThreadMessage;
-public record DrawObjectLinkedMessage(nint GameObject, nint DrawObject) : SameThreadMessage;
+public record DrawObjectLinkedMessage(nint GameObject, nint DrawObject, ushort ObjectIndex) : SameThreadMessage;
 public record DrawObjectUnlinkedMessage(nint GameObject, nint DrawObject) : SameThreadMessage;
+public record FrameworkTickMessage : SameThreadMessage;
 public record PriorityFrameworkUpdateMessage : SameThreadMessage;
 public record FrameworkUpdateMessage : SameThreadMessage;
 public record ClassJobChangedMessage(GameObjectHandler GameObjectHandler) : MessageBase;
@@ -83,7 +84,7 @@ public record ZoneSwitchEndMessage : MessageBase;
 public record WorldChangedMessage(ushort PreviousWorldId, ushort CurrentWorldId) : MessageBase;
 public record CutsceneStartMessage : SameThreadMessage;
 public record GposeStartMessage : SameThreadMessage;
-public record GposeEndMessage : MessageBase;
+public record GposeEndMessage : SameThreadMessage;
 
 public record GposeTrackingReconciledMessage : SameThreadMessage;
 public record CutsceneEndMessage : SameThreadMessage;
@@ -97,6 +98,7 @@ public record PenumbraModMovedMessage(string PreviousModDirectory, string Curren
 public record PenumbraModSettingChangedMessage(ModSettingChange Change) : MessageBase;
 
 internal record PenumbraInitializedMessage(PenumbraRuntimeSession Session) : MessageBase;
+internal record PenumbraCollectionsChangedMessage(PenumbraRuntimeSession Session) : SameThreadMessage;
 
 internal record PenumbraDisposedMessage(PenumbraRuntimeSession Session) : MessageBase;
 
@@ -116,8 +118,24 @@ public record MoodlesMessage(IntPtr Address) : MessageBase;
 public record PetNamesMessage(string PetNicknamesData) : MessageBase;
 
 public record PulsarChangedMessage(PulsarPlayerData? PlayerData) : MessageBase;
-public record TrackedModResourceObservedMessage(ObjectKind ObjectKind, string GamePath, string FilePath, bool IsTransientManaged) : MessageBase;
-public record TrackedModStateChangedMessage(ObjectKind ObjectKind) : MessageBase;
+internal readonly record struct TrackedModResourceObservation(
+    TransientResourceManager.ResourceObservationStamp Stamp, string GamePath, string FilePath, bool IsTransientManaged)
+{
+    public ObjectKind ObjectKind => Stamp.Source.ObjectKind;
+}
+internal sealed record TrackedModResourceObservedMessage(
+    TransientResourceManager.ResourceObservationSource Source, string GamePath, long Ticket) : MessageBase;
+public enum TrackedModStateChangeReason
+{
+    MissingBaseline,
+    MissingHash,
+    MappingChanged,
+}
+internal sealed record TrackedModStateChangedMessage(
+    TransientResourceManager.ResourceObservationStamp Stamp, TrackedModStateChangeReason Reason, string GamePath, string FilePath) : SameThreadMessage
+{
+    public ObjectKind ObjectKind => Stamp.Source.ObjectKind;
+}
 public record TransientResourceChangedMessage(ObjectKind ObjectKind) : MessageBase;
 public record HaltScanMessage(string Source) : SameThreadMessage;
 public enum NotificationDelivery
@@ -169,6 +187,7 @@ public record DownloadStartedMessage(
     GameObjectHandler? Handler,
     string DisplayName,
     IReadOnlyDictionary<string, FileDownloadStatus> DownloadStatus,
+    DownloadProgressTotals Progress,
     string? OwnerKey = null) : MessageBase;
 public record DownloadFinishedMessage(
     string DownloadKey,
@@ -233,7 +252,7 @@ public record ProfileEditorSaveRequestedMessage : SameThreadMessage;
 public record ProfileEditorRevertRequestedMessage : SameThreadMessage;
 public record ProfileEditorToolbarClosedMessage : SameThreadMessage;
 public record RemoveWindowMessage(WindowMediatorSubscriberBase Window) : MessageBase;
-public record RefreshUiMessage : MessageBase;
+public record RefreshUiMessage(string? PairUid = null) : MessageBase;
 public record PairListFolderStyleChangedMessage : MessageBase;
 public record OpenBanUserPopupMessage(Pair PairToBan, GroupFullInfoDto GroupFullInfoDto) : MessageBase;
 public record OpenBanGroupUserPopupMessage(UserData User, GroupFullInfoDto GroupFullInfo) : MessageBase;
@@ -245,7 +264,7 @@ public record PairProcessingLimitChangedMessage : SameThreadMessage;
 public record PairDataChangedMessage : MessageBase;
 public record PairRemovedMessage(UserData UserData) : SameThreadMessage;
 public record HeightThresholdPolicyChangedMessage : MessageBase;
-public record PairPerformanceMetricsChangedMessage : MessageBase;
+public record PairPerformanceMetricsChangedMessage : SameThreadMessage;
 public record SoundActivityChangedMessage : MessageBase;
 public record CensusUpdateMessage(byte Gender, byte RaceId, byte TribeId) : MessageBase;
 public record TargetPairMessage(Pair Pair) : MessageBase;

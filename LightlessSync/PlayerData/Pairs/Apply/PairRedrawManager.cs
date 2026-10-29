@@ -57,16 +57,15 @@ internal sealed class PairRedrawManager(
         }
     }
 
-    public void CaptureHardRedrawBaselineBeforePenumbraIfQueued(GameObjectHandler handler)
-        => CaptureHardRedrawBaselineIfQueued(handler, PairHardRedrawBaselinePhase.BeforePenumbra);
+    public void CaptureHardRedrawBaselineBeforeMutationIfQueued(PairTarget target, PairChangeType cause)
+        => CaptureHardRedrawBaselineIfQueued(target.Address, target.ObjectIndex, cause switch
+        {
+            PairChangeType.ModdedPaths => PairHardRedrawBaselinePhase.BeforePenumbra,
+            PairChangeType.Manipulation => PairHardRedrawBaselinePhase.BeforeManipulation,
+            _ => PairHardRedrawBaselinePhase.BeforeCustomization
+        });
 
-    public void CaptureHardRedrawBaselineBeforeCustomizationIfQueued(GameObjectHandler handler)
-        => CaptureHardRedrawBaselineIfQueued(handler, PairHardRedrawBaselinePhase.BeforeCustomization);
-
-    public void CaptureHardRedrawBaselineBeforeManipulationIfQueued(GameObjectHandler handler)
-        => CaptureHardRedrawBaselineIfQueued(handler, PairHardRedrawBaselinePhase.BeforeManipulation);
-
-    private void CaptureHardRedrawBaselineIfQueued(GameObjectHandler handler, PairHardRedrawBaselinePhase phase)
+    private void CaptureHardRedrawBaselineIfQueued(nint address, int objectIndex, PairHardRedrawBaselinePhase phase)
     {
         lock (_lock)
         {
@@ -76,7 +75,7 @@ internal sealed class PairRedrawManager(
             }
         }
 
-        var baseline = redrawEventTracker.CaptureBaseline(handler);
+        var baseline = redrawEventTracker.CaptureBaseline(address, objectIndex);
         lock (_lock)
         {
             if (_playerState.ShouldCaptureBaseline(phase))
@@ -90,7 +89,7 @@ internal sealed class PairRedrawManager(
     {
         lock (_lock)
         {
-            if (!_playerState.TryPrepareCompletion(false, out _))
+            if (!_playerState.TryPrepareCompletion(false, PairChangeType.None, out _))
             {
                 return;
             }
@@ -142,7 +141,7 @@ internal sealed class PairRedrawManager(
             {
                 if (redraw.ObjectKind == ObjectKind.Player)
                 {
-                    _playerState.QueueModChange(redraw.Decision, redraw.Changes);
+                    _playerState.QueuePlannedRedraw(redraw.Decision, redraw.Causes, redraw.Changes);
                 }
                 else
                 {
@@ -157,9 +156,10 @@ internal sealed class PairRedrawManager(
         PairOwnedObjectSyncCoordinator ownedObjectSyncCoordinator,
         Guid applicationId,
         bool applyCompletedSuccessfully,
+        PairChangeType appliedTypes,
         CancellationToken token)
     {
-        if (!TryPrepareQueuedRedraws(applyCompletedSuccessfully, out var redraws))
+        if (!TryPrepareQueuedRedraws(applyCompletedSuccessfully, appliedTypes, out var redraws))
         {
             return PairRedrawDecision.None;
         }
@@ -179,12 +179,12 @@ internal sealed class PairRedrawManager(
                 ClearHardRedrawBaseline();
             }
 
-            using (OperationTimingProfile.MeasureCurrent("redraw.owned"))
+            token.ThrowIfCancellationRequested();
+            using (OperationTimingProfile.MeasureCurrent("redraw.owned_queue"))
             {
                 foreach (var objectKind in redraws.OwnedObjects)
                 {
-                    await ExecuteOwnedRedrawAsync(ownedObjectSyncCoordinator, objectKind, applicationId, token)
-                        .ConfigureAwait(false);
+                    ownedObjectSyncCoordinator.RequestRedrawIfRendered(objectKind, applicationId);
                 }
             }
 
@@ -207,11 +207,12 @@ internal sealed class PairRedrawManager(
         }
     }
 
-    private bool TryPrepareQueuedRedraws(bool applyCompletedSuccessfully, out QueuedRedraws redraws)
+    private bool TryPrepareQueuedRedraws(bool applyCompletedSuccessfully, PairChangeType appliedTypes,
+        out QueuedRedraws redraws)
     {
         lock (_lock)
         {
-            if (!_playerState.TryPrepareCompletion(applyCompletedSuccessfully, out var playerDecision))
+            if (!_playerState.TryPrepareCompletion(applyCompletedSuccessfully, appliedTypes, out var playerDecision))
             {
                 redraws = default;
                 return false;
@@ -356,7 +357,7 @@ internal sealed class PairRedrawManager(
             {
                 var executed = targetContext.ExecuteOnValidatedTarget(action, token, out var actionSucceeded);
                 return executed && actionSucceeded;
-            })
+            }, token)
             .ConfigureAwait(false);
         if (!succeeded)
         {
@@ -428,16 +429,5 @@ internal sealed class PairRedrawManager(
             ClearHardRedrawBaselineUnsafe();
             return baseline;
         }
-    }
-
-    private async Task ExecuteOwnedRedrawAsync(
-        PairOwnedObjectSyncCoordinator ownedObjectSyncCoordinator,
-        ObjectKind objectKind,
-        Guid applicationId,
-        CancellationToken token)
-    {
-        await ownedObjectSyncCoordinator
-            .RedrawIfRenderedAsync(objectKind, applicationId, token)
-            .ConfigureAwait(false);
     }
 }

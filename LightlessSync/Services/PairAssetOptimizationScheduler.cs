@@ -1,5 +1,8 @@
 using LightlessSync.API.Data;
+using LightlessSync.API.Data.Enum;
 using LightlessSync.FileCache;
+using LightlessSync.PlayerData.Integrations;
+using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.ModelDecimation;
 using LightlessSync.Services.TextureCompression;
 using LightlessSync.Utils;
@@ -16,6 +19,9 @@ public sealed class PairAssetOptimizationScheduler(
 {
     public PairAssetOptimizationTargets CollectTargets(CharacterData data, bool includeTextures, bool includeModels)
         => PairAssetOptimizationTargets.Collect(data, includeTextures, includeModels);
+
+    internal PairAssetOptimizationTargets CollectTargets(CharacterSyncSnapshot snapshot, bool includeTextures, bool includeModels)
+        => PairAssetOptimizationTargets.Collect(snapshot, includeTextures, includeModels);
 
     public PairAssetOptimizationScheduleResult Schedule(
         PairAssetOptimizationTargets targets,
@@ -37,18 +43,23 @@ public sealed class PairAssetOptimizationScheduler(
 
         if (optimizeTextures)
         {
+            var outputSettings = textureDownscaleService.CaptureXubc7OutputSettings();
             foreach (var target in targets.Textures)
             {
                 if (skipTexture?.Invoke(target.Hash) == true)
                     continue;
 
-                if (!TryGetSourcePath(target.Hash, "tex", out var sourcePath))
+                var outputPolicy = textureDownscaleService.ResolveXubc7OutputPolicy(outputSettings, target.GamePaths);
+                var cachePath = fileCacheManager.GetCacheFilePath(target.Hash, "tex");
+                var sourcePath = textureDerivedCacheService.GetPreferredPath(target.Hash, cachePath, outputPolicy);
+                if (!textureDerivedCacheService.IsCompatibleSourcePath(target.Hash, sourcePath, outputPolicy)
+                    || !File.Exists(sourcePath))
                 {
                     missingTextures++;
                     continue;
                 }
 
-                if (!forceRebuild && HasPreferredTexture(target.Hash, sourcePath))
+                if (!forceRebuild && HasPreferredTexture(target.Hash, sourcePath, target.GamePaths))
                     continue;
 
                 if (forceRebuild)
@@ -121,10 +132,9 @@ public sealed class PairAssetOptimizationScheduler(
         return File.Exists(path);
     }
 
-    private bool HasPreferredTexture(string hash, string sourcePath)
+    private bool HasPreferredTexture(string hash, string sourcePath, IReadOnlyList<string> gamePaths)
     {
-        var derivedPath = textureDerivedCacheService.GetPreferredPath(hash, sourcePath);
-        var preferredPath = textureDownscaleService.GetPreferredPath(hash, derivedPath);
+        var preferredPath = textureDownscaleService.GetPreferredPath(hash, sourcePath, gamePaths, allowDownscale: true);
         return !string.Equals(preferredPath, sourcePath, StringComparison.OrdinalIgnoreCase)
             && File.Exists(preferredPath);
     }
@@ -192,17 +202,63 @@ public sealed record PairAssetOptimizationTargets(
                 if (string.IsNullOrWhiteSpace(replacement.Hash))
                     continue;
 
-                foreach (var gamePath in replacement.GamePaths)
-                {
-                    if (includeTextures && AssetPathClassifier.IsTexturePath(gamePath))
-                        AddPath(textures, replacement.Hash, gamePath);
-                    else if (includeModels && AssetPathClassifier.IsModelPath(gamePath))
-                        AddPath(models, replacement.Hash, gamePath);
-                }
+                AddReplacement(textures, models, replacement.Hash,
+                    replacement.GamePaths.AsSpan(0, replacement.GamePaths.Length), includeTextures, includeModels);
             }
         }
 
-        return new PairAssetOptimizationTargets(BuildTargets(textures), BuildTargets(models));
+        return BuildTargets(textures, models);
+    }
+
+    internal static PairAssetOptimizationTargets Collect(CharacterSyncSnapshot snapshot, bool includeTextures, bool includeModels)
+    {
+        Dictionary<string, HashSet<string>> textures = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, HashSet<string>> models = new(StringComparer.OrdinalIgnoreCase);
+        foreach (var objectKind in PairTrackedObjectKinds.All)
+        {
+            foreach (NormalizedFileReplacement replacement in snapshot.GetFiles(PairChangeType.ModdedPaths, objectKind))
+            {
+                if (!string.IsNullOrWhiteSpace(replacement.Hash))
+                    AddReplacement(textures, models, replacement.Hash, replacement.GamePaths.AsSpan(), includeTextures, includeModels);
+            }
+        }
+
+        return BuildTargets(textures, models);
+    }
+
+    private static void AddReplacement(Dictionary<string, HashSet<string>> textures, Dictionary<string, HashSet<string>> models,
+        string hash, ReadOnlySpan<string> gamePaths, bool includeTextures, bool includeModels)
+    {
+        foreach (string gamePath in gamePaths)
+        {
+            if (includeTextures)
+                AddPath(textures, hash, gamePath);
+
+            if (includeModels && AssetPathClassifier.IsModelPath(gamePath))
+                AddPath(models, hash, gamePath);
+        }
+
+        if (includeTextures && gamePaths.Length == 0)
+            AddPath(textures, hash, string.Empty);
+    }
+
+    private static PairAssetOptimizationTargets BuildTargets(Dictionary<string, HashSet<string>> textures,
+        Dictionary<string, HashSet<string>> models)
+    {
+        return new PairAssetOptimizationTargets(
+            BuildTargets(textures.Where(static pair => ContainsTexturePath(pair.Value))),
+            BuildTargets(models));
+    }
+
+    private static bool ContainsTexturePath(HashSet<string> paths)
+    {
+        foreach (string path in paths)
+        {
+            if (AssetPathClassifier.IsTexturePath(path))
+                return true;
+        }
+
+        return false;
     }
 
     private static void AddPath(Dictionary<string, HashSet<string>> targets, string hash, string gamePath)
@@ -213,6 +269,6 @@ public sealed record PairAssetOptimizationTargets(
         paths.Add(gamePath);
     }
 
-    private static IReadOnlyList<PairAssetOptimizationTarget> BuildTargets(Dictionary<string, HashSet<string>> targets)
+    private static IReadOnlyList<PairAssetOptimizationTarget> BuildTargets(IEnumerable<KeyValuePair<string, HashSet<string>>> targets)
         => targets.Select(pair => new PairAssetOptimizationTarget(pair.Key, pair.Value.ToArray())).ToArray();
 }

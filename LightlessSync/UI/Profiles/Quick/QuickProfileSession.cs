@@ -84,8 +84,11 @@ namespace LightlessSync.UI
 
     internal readonly record struct QuickProfileTarget(UserData User, Pair? Pair = null, string? LightfinderCid = null)
     {
+        public string? PlayerName { get; init; }
+        public string DisplayName => string.IsNullOrWhiteSpace(PlayerName) ? User.AliasOrUID : PlayerName;
+
         public static QuickProfileTarget FromPair(Pair pair)
-            => new(pair.UserData, pair);
+            => new(pair.UserData, pair) { PlayerName = pair.PlayerName };
 
         public ProfileOpenRequestedMessage CreateOpenRequest(ProfileOpenIntent intent)
             => new(User, Pair, LightfinderCid, intent);

@@ -127,7 +127,7 @@ public sealed partial class CacheMonitor
         ReconciliationRunResult result = ReconciliationRunResult.Empty;
         if (request.Target.HasFlag(ReconciliationTarget.Penumbra))
         {
-            result = result.Combine(ReconcilePenumbra(cancellationToken));
+            result = result.Combine(ReconcilePenumbra(cancellationToken, request.Reasons == ReconciliationReason.Retry));
         }
 
         if (request.Target.HasFlag(ReconciliationTarget.Cache))
@@ -157,28 +157,29 @@ public sealed partial class CacheMonitor
         return initialScanCompleted;
     }
 
-    private ReconciliationRunResult ReconcilePenumbra(CancellationToken cancellationToken)
+    private ReconciliationRunResult ReconcilePenumbra(CancellationToken cancellationToken, bool isRetry)
     {
         var root = _ipcManager.Penumbra.ModDirectory;
-        if (string.IsNullOrEmpty(root) || !Directory.Exists(root))
-        {
-            Logger.LogWarning("Penumbra directory is not set or does not exist");
-            QueuePenumbraReconciliationRetry();
-            return ReconciliationRunResult.Failed;
-        }
-
+        var version = _penumbraChanges.BeginReconciliation(isRetry);
         string[] diskScopes;
         try
         {
+            if (string.IsNullOrEmpty(root))
+            {
+                throw new DirectoryNotFoundException("Penumbra directory is not set");
+            }
+
             diskScopes = [.. Directory.EnumerateDirectories(root)];
         }
         catch (Exception exception)
         {
-            Logger.LogWarning(exception, "Could not enumerate Penumbra mod directories from {Path}", root);
-            QueuePenumbraReconciliationRetry();
+            var status = _penumbraChanges.CompleteReconciliation(version, exception, _timeProvider.GetUtcNow());
+            LogPenumbraFailures(root ?? "(not configured)", [new(root ?? "(not configured)", exception)], status);
+            SchedulePenumbraWatcherProcessing();
             return ReconciliationRunResult.Failed;
         }
 
+        _penumbraChanges.CompleteReconciliation(version, null, _timeProvider.GetUtcNow());
         var plan = PenumbraScopeReconciliationPlan.Create(diskScopes, _fileCacheManager.GetIndexedPenumbraScopePaths());
         Logger.LogDebug(
             "Reconciling {ScopeCount} Penumbra mod directories: {RemovedCount} removed, {AddedCount} added, {ExistingCount} existing",
@@ -201,7 +202,7 @@ public sealed partial class CacheMonitor
             return ReconciliationRunResult.Empty;
         }
 
-        PenumbraScopeReconciliation[] results = new PenumbraScopeReconciliation[scopes.Count];
+        ReconciliationRunResult[] results = new ReconciliationRunResult[scopes.Count];
         var nextScope = -1;
         var workerCount = Math.Min(PenumbraReconciliationWorkerCount, scopes.Count);
 
@@ -216,9 +217,10 @@ public sealed partial class CacheMonitor
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     WaitForScanResume(cancellationToken);
-                    results[index] = ReconcilePenumbraScope(scopes[index], cancellationToken);
-                    Interlocked.Add(ref _totalFiles, results[index].Result.FileCount);
-                    Interlocked.Add(ref _currentFileProgress, results[index].Result.FileCount);
+                    var work = _penumbraChanges.BeginScope(scopes[index]);
+                    results[index] = ReconcilePenumbraScope(work, cancellationToken);
+                    Interlocked.Add(ref _totalFiles, results[index].FileCount);
+                    Interlocked.Add(ref _currentFileProgress, results[index].FileCount);
                 }
             }
             finally
@@ -240,56 +242,86 @@ public sealed partial class CacheMonitor
         Task.WhenAll(workers).GetAwaiter().GetResult();
 
         ReconciliationRunResult summary = ReconciliationRunResult.Empty;
-        var retry = false;
         for (var index = 0; index < results.Length; index++)
         {
-            summary = summary.Combine(results[index].Result);
-            if (!results[index].Retry)
-            {
-                continue;
-            }
-
-            _penumbraChanges.AddScope(scopes[index]);
-            retry = true;
+            summary = summary.Combine(results[index]);
         }
 
-        if (retry)
-        {
-            ScheduleWatcherProcessing(
-                _penumbraWatcherTimer,
-                PenumbraRetryDelay,
-                ref _penumbraWatcherProcessingScheduled);
-        }
-
+        SchedulePenumbraWatcherProcessing();
         return summary;
     }
 
-    private PenumbraScopeReconciliation ReconcilePenumbraScope(
-        string scope,
+    private ReconciliationRunResult ReconcilePenumbraScope(
+        PenumbraScopeWork work,
         CancellationToken cancellationToken)
     {
-        var policy = FileInventoryPolicy.ForPenumbra(
-            scope,
-            _configService.Current.BlockCharacterLegacyShpk);
-        var inventory = FileInventoryScanner.Scan(policy, cancellationToken);
-        if (!inventory.Completed)
+        if (!_penumbraChanges.IsCurrent(work))
         {
-            Logger.LogWarning(inventory.Error, "Could not enumerate Penumbra mod directory {Path}", scope);
-            return new(ReconciliationRunResult.Failed, true);
+            return ReconciliationRunResult.Empty;
         }
 
-        FileInventoryReconciliationResult result;
-        lock (_monitoringLock)
+        try
         {
-            result = _fileCacheManager.ReconcilePenumbraScope(
-                policy,
-                inventory.Entries,
-                cancellationToken: cancellationToken);
+            var policy = FileInventoryPolicy.ForPenumbra(
+                work.Path,
+                _configService.Current.BlockCharacterLegacyShpk);
+            var inventory = FileInventoryScanner.Scan(policy, cancellationToken);
+            if (!inventory.Completed)
+            {
+                CompletePenumbraScope(work, [new(work.Path, inventory.Error)]);
+                return ReconciliationRunResult.Failed;
+            }
+
+            lock (_monitoringLock)
+            {
+                if (!_penumbraChanges.IsCurrent(work))
+                {
+                    return ReconciliationRunResult.Empty;
+                }
+
+                var result = _fileCacheManager.ReconcilePenumbraScope(
+                    policy, inventory.Entries, work.RefreshPaths, cancellationToken);
+                CompletePenumbraScope(work, result.DeferredFiles);
+                return ReconciliationRunResult.ForScope(inventory.Entries.Count, result);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            CompletePenumbraScope(work, [new(work.Path, exception)]);
+            return ReconciliationRunResult.Failed;
+        }
+    }
+
+    private void CompletePenumbraScope(PenumbraScopeWork work, IReadOnlyList<FileInventoryFailure> failures)
+    {
+        var status = _penumbraChanges.CompleteScope(work, failures, _timeProvider.GetUtcNow());
+        LogPenumbraFailures(work.Path, failures, status);
+    }
+
+    private void LogPenumbraFailures(string scope, IReadOnlyList<FileInventoryFailure> failures, PenumbraRetryStatus status)
+    {
+        if (status is not (PenumbraRetryStatus.Scheduled or PenumbraRetryStatus.Stopped))
+        {
+            return;
         }
 
-        return new(
-            ReconciliationRunResult.Empty.AddScope(inventory.Entries.Count, result),
-            result.HasDeferredFiles);
+        var first = failures[0];
+        if (status == PenumbraRetryStatus.Stopped)
+        {
+            Logger.LogWarning(first.Error,
+                "Stopped retrying Penumbra mod directory {Scope}: {Count} unavailable paths, first path {Path}; waiting for filesystem changes or a manual scan",
+                scope, failures.Count, first.Path);
+        }
+        else
+        {
+            Logger.LogDebug(first.Error,
+                "Deferring Penumbra mod directory {Scope}: {Count} unavailable paths, first path {Path}; retry scheduled",
+                scope, failures.Count, first.Path);
+        }
     }
 
     private ReconciliationRunResult ReconcileCache(CancellationToken cancellationToken)
@@ -307,7 +339,13 @@ public sealed partial class CacheMonitor
             Interlocked.Add(ref _totalFiles, inventory.Entries.Count);
             var result = _fileCacheManager.ReconcileCacheDirectory(policy, inventory.Entries, cancellationToken);
             Interlocked.Add(ref _currentFileProgress, inventory.Entries.Count);
-            return ReconciliationRunResult.Empty.AddScope(inventory.Entries.Count, result);
+            if (result.HasDeferredFiles)
+            {
+                FileInventoryFailure first = result.DeferredFiles[0];
+                Logger.LogWarning(first.Error, "Cache reconciliation could not index {Count} files; first path {Path}",
+                    result.Deferred, first.Path);
+            }
+            return ReconciliationRunResult.ForScope(inventory.Entries.Count, result);
         }
     }
 
@@ -326,10 +364,10 @@ public sealed partial class CacheMonitor
             Stopwatch.GetElapsedTime(started).TotalMilliseconds,
             result.ScopeCount,
             result.FileCount,
-            result.Changes.Added,
-            result.Changes.Refreshed,
-            result.Changes.Removed,
-            result.Changes.Deferred);
+            result.Added,
+            result.Refreshed,
+            result.Removed,
+            result.Deferred);
 
     private void WaitForScanResume(CancellationToken cancellationToken)
     {
@@ -358,6 +396,7 @@ public sealed partial class CacheMonitor
         DirectoryChange = 1 << 2,
         WatcherRecovery = 1 << 3,
         Manual = 1 << 4,
+        Retry = 1 << 5,
     }
 
     internal readonly record struct ReconciliationRequest(
@@ -377,6 +416,18 @@ public sealed partial class CacheMonitor
         private string? _activePenumbraPath;
 
         public bool HasPending => !_pending.IsEmpty;
+
+        public Dictionary<string, object?> GetDiagnosticInfo()
+        {
+            return new()
+            {
+                ["activeTarget"] = _active.Target.ToString(),
+                ["activeReasons"] = _active.Reasons.ToString(),
+                ["activePenumbraPath"] = _activePenumbraPath,
+                ["pendingTarget"] = _pending.Target.ToString(),
+                ["pendingReasons"] = _pending.Reasons.ToString(),
+            };
+        }
 
         public void Add(ReconciliationTarget target, ReconciliationReason reason)
             => _pending = _pending.Merge(target, reason);
@@ -418,32 +469,27 @@ public sealed partial class CacheMonitor
 
     private readonly record struct ReconciliationRunResult(
         bool Completed,
-        int ScopeCount,
-        long FileCount,
-        FileInventoryReconciliationResult Changes)
+        int ScopeCount = 0,
+        long FileCount = 0,
+        int Added = 0,
+        int Refreshed = 0,
+        int Removed = 0,
+        int Deferred = 0)
     {
-        public static ReconciliationRunResult Empty => new(true, 0, 0, default);
-        public static ReconciliationRunResult Failed => new(false, 1, 0, default);
+        public static ReconciliationRunResult Empty => new(true);
+        public static ReconciliationRunResult Failed => new(false, 1);
 
-        public ReconciliationRunResult AddFailure()
-            => new(false, ScopeCount + 1, FileCount, Changes);
-
-        public ReconciliationRunResult AddScope(int fileCount, FileInventoryReconciliationResult changes)
-            => new(
-                Completed && !changes.HasDeferredFiles,
-                ScopeCount + 1,
-                FileCount + fileCount,
-                Changes.Combine(changes));
+        public static ReconciliationRunResult ForScope(int fileCount, FileInventoryReconciliationResult changes)
+            => new(!changes.HasDeferredFiles, 1, fileCount, changes.Added, changes.Refreshed, changes.Removed, changes.Deferred);
 
         public ReconciliationRunResult Combine(ReconciliationRunResult other)
             => new(
                 Completed && other.Completed,
                 ScopeCount + other.ScopeCount,
                 FileCount + other.FileCount,
-                Changes.Combine(other.Changes));
+                Added + other.Added,
+                Refreshed + other.Refreshed,
+                Removed + other.Removed,
+                Deferred + other.Deferred);
     }
-
-    private readonly record struct PenumbraScopeReconciliation(
-        ReconciliationRunResult Result,
-        bool Retry);
 }

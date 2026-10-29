@@ -51,49 +51,10 @@ internal static unsafe class NativeGameObjectUtils
     public static bool TryGetLiveGameObjectByAddress(nint address, bool isWine, out GameObject* gameObject)
     {
         gameObject = null;
-        if (!TryReadLiveGameObject(address, isWine, out var snapshot))
+        if (address == nint.Zero || !PtrGuard.TryRead(address, isWine, out GameObject snapshot))
             return false;
 
         return TryGetGameObjectByIndex(snapshot.ObjectIndex, address, out gameObject);
-    }
-
-    public static bool TryFindGameObjectByAddress(nint address, ushort preferredObjectIndex, out GameObject* gameObject)
-    {
-        gameObject = null;
-        if (address == nint.Zero)
-            return false;
-
-        var manager = GameObjectManager.Instance();
-        if (manager == null)
-            return false;
-
-        var objects = manager->Objects.IndexSorted;
-        if (TryGetGameObjectByIndex(preferredObjectIndex, address, out var preferred))
-        {
-            gameObject = preferred;
-            return true;
-        }
-
-        for (var i = 0; i < objects.Length; i++)
-        {
-            var candidate = objects[i].Value;
-            if (!IsValidObjectTableEntry(candidate, i) || (nint)candidate != address)
-                continue;
-
-            gameObject = candidate;
-            return true;
-        }
-
-        return false;
-    }
-
-    public static bool TryReadLiveGameObject(nint address, bool isWine, out GameObject snapshot)
-    {
-        snapshot = default;
-        if (address == nint.Zero || !PtrGuard.TryRead(address, isWine, out snapshot))
-            return false;
-
-        return TryGetGameObjectByIndex(snapshot.ObjectIndex, address, out _);
     }
 
     public static bool TryGetLocalPlayer(out Character* character)
@@ -106,24 +67,6 @@ internal static unsafe class NativeGameObjectUtils
             return false;
 
         character = (Character*)gameObject;
-        return true;
-    }
-
-    public static bool IsLocalPlayerAddress(nint address)
-        => address != nint.Zero
-            && TryGetLocalPlayer(out var localPlayer)
-            && (nint)localPlayer == address;
-
-    public static bool IsLocalPlayer(GameObject* gameObject)
-        => gameObject != null && IsLocalPlayerAddress((nint)gameObject);
-
-    public static bool TryGetGameObjectId(nint address, bool isWine, out ulong gameObjectId)
-    {
-        gameObjectId = InvalidGameObjectId;
-        if (!TryGetLiveGameObjectByAddress(address, isWine, out var gameObject))
-            return false;
-
-        gameObjectId = gameObject->GetGameObjectId().Id;
         return true;
     }
 
@@ -140,7 +83,7 @@ internal static unsafe class NativeGameObjectUtils
             return NativeObjectDrawCondition.RenderFlags;
 
         if (!PtrGuard.TryRead(drawObjectAddress, isWine, out CharacterBase characterBase))
-            return NativeObjectDrawCondition.None;
+            return NativeObjectDrawCondition.DrawObjectZero;
 
         if (characterBase.HasModelInSlotLoaded != 0)
             return NativeObjectDrawCondition.ModelInSlotLoaded;

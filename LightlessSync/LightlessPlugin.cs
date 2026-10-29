@@ -21,7 +21,6 @@ internal class LightlessPlugin(
     ILogger<LightlessPlugin> logger,
     LightlessConfigService lightlessConfigService,
     ServerConfigurationManager serverConfigurationManager,
-    IClientState clientState,
     DalamudUtilService dalamudUtil,
     FileCacheManager fileCacheManager,
     CharacterAnalyzer characterAnalyzer,
@@ -66,7 +65,7 @@ internal class LightlessPlugin(
         uiBuilder.OpenConfigUi += OnOpenConfigUi;
         uiBuilder.OpenMainUi += OnOpenMainUi;
         uiBuilder.Draw += OnDrawTitleScreen;
-        if (clientState.IsLoggedIn)
+        if (dalamudUtil.IsLoggedIn)
         {
             StartCharacterManager();
         }
@@ -196,6 +195,7 @@ internal class LightlessPlugin(
     private void DalamudUtilOnLogOut()
     {
         Logger.LogDebug("Client logout");
+        pairRuntimeDisposalService.EndGpose();
         _ = ObserveRuntimeShutdownAsync(BeginRuntimeShutdown(false));
     }
 
@@ -211,7 +211,7 @@ internal class LightlessPlugin(
 
     private void OpenUi(UiOpenRequest request)
     {
-        if (!clientState.IsLoggedIn)
+        if (!dalamudUtil.IsLoggedIn)
         {
             lock (_uiRequestLock)
             {
@@ -251,7 +251,7 @@ internal class LightlessPlugin(
 
     private void StartCharacterManager()
     {
-        if (!clientState.IsLoggedIn)
+        if (!dalamudUtil.IsLoggedIn)
         {
             return;
         }
@@ -272,7 +272,7 @@ internal class LightlessPlugin(
                 return;
             }
 
-            while (!await dalamudUtil.GetIsPlayerPresentAsync().ConfigureAwait(false))
+            while (!await dalamudUtil.GetIsPlayerPresentAsync(cancellationToken).ConfigureAwait(false))
             {
                 await Task.Delay(100, cancellationToken).ConfigureAwait(false);
             }
@@ -347,7 +347,7 @@ internal class LightlessPlugin(
 
     private bool CanContinueRuntimeLaunch(RuntimeScopeLaunchContext launchContext)
     {
-        return clientState.IsLoggedIn && !launchContext.CancellationToken.IsCancellationRequested;
+        return dalamudUtil.IsLoggedIn && !launchContext.CancellationToken.IsCancellationRequested;
     }
 
     private void OpenPendingUi(IServiceScope runtimeScope)
@@ -380,6 +380,7 @@ internal class LightlessPlugin(
 
     private Task BeginTerminalShutdown(PluginShutdownMode shutdownMode, CancellationToken cancellationToken)
     {
+        pairRuntimeDisposalService.CloseAppearanceRetention();
         var runtimeActivationShutdown = pairManager.CloseRuntimeActivationAdmissionAsync();
         var runtimeShutdown = BeginRuntimeShutdown(true);
         // Stop services in dependency order, but still run later cleanup if an earlier step fails.

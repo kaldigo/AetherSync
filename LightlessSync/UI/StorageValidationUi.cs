@@ -20,11 +20,10 @@ internal sealed class StorageValidationUi : WindowMediatorSubscriberBase
     private readonly LightlessConfigService _configService;
     private readonly UiSharedService _uiShared;
 
-    private readonly IProgress<(int completed, int total, FileCacheEntity current)> _validationProgress;
+    private readonly ValueProgress<(int completed, int total, FileCacheEntity current)> _validationProgress = new();
     private readonly RuntimeScopeWorkTracker _workTracker = new();
     private CancellationTokenSource? _validationCts;
     private Task<List<FileCacheManager.ValidationFailure>>? _validationTask;
-    private (int completed, int total, FileCacheEntity? current) _currentProgress;
     private bool _hasShownCompletion;
     private bool _needsInitialPosition;
 
@@ -39,7 +38,6 @@ internal sealed class StorageValidationUi : WindowMediatorSubscriberBase
         _fileCacheManager = fileCacheManager;
         _configService = configService;
         _uiShared = uiShared;
-        _validationProgress = new Progress<(int, int, FileCacheEntity)>(v => _currentProgress = v);
 
         RespectCloseHotkey = false;
         ShowCloseButton = false;
@@ -54,7 +52,7 @@ internal sealed class StorageValidationUi : WindowMediatorSubscriberBase
             .SetFixedSize(new Vector2(500, 280))
             .Apply();
 
-        Mediator.Subscribe<StartStorageValidationMessage>(this, _ => StartValidation());
+        SubscribeUi<StartStorageValidationMessage>(_ => StartValidation());
         shutdownParticipants.Register(ShutdownAsync);
     }
 
@@ -64,8 +62,9 @@ internal sealed class StorageValidationUi : WindowMediatorSubscriberBase
 
         if (_validationTask == null || !_validationTask.IsCompleted)
         {
-            var percent = _currentProgress.total > 0
-                ? (int)((float)_currentProgress.completed / _currentProgress.total * 100)
+            var currentProgress = _validationProgress.Value;
+            var percent = currentProgress.total > 0
+                ? (int)((float)currentProgress.completed / currentProgress.total * 100)
                 : 0;
             WindowName = $"Lightless Sync — Storage Validation ({percent}%)###StorageValidationWindow";
         }
@@ -97,7 +96,7 @@ internal sealed class StorageValidationUi : WindowMediatorSubscriberBase
             return;
         }
 
-        _currentProgress = (0, 0, null);
+        _validationProgress.Clear();
         _hasShownCompletion = false;
         _needsInitialPosition = true;
 
@@ -169,14 +168,15 @@ internal sealed class StorageValidationUi : WindowMediatorSubscriberBase
             ImGuiHelpers.ScaledDummy(5);
             UiSharedService.TextWrapped("This window can be moved around, and minimized with the arrow on the top right. The window will expand when validation is completed.");
             ImGuiHelpers.ScaledDummy(5);
-            var progress = _currentProgress.total > 0 ? (float)_currentProgress.completed / _currentProgress.total : 0f;
+            var currentProgress = _validationProgress.Value;
+            var progress = currentProgress.total > 0 ? (float)currentProgress.completed / currentProgress.total : 0f;
             var percent = (int)(progress * 100);
 
-            ImGui.ProgressBar(progress, new Vector2(-1, 24), $"{percent}% ({_currentProgress.completed} / {_currentProgress.total})");
+            ImGui.ProgressBar(progress, new Vector2(-1, 24), $"{percent}% ({currentProgress.completed} / {currentProgress.total})");
 
-            if (_currentProgress.current != null)
+            if (currentProgress.current != null)
             {
-                var filename = Path.GetFileName(_currentProgress.current.ResolvedFilepath ?? "");
+                var filename = Path.GetFileName(currentProgress.current.ResolvedFilepath ?? "");
                 if (filename.Length > 50)
                     filename = filename[..47] + "...";
                 ImGui.TextColored(new Vector4(0.7f, 0.7f, 0.7f, 1f), $"Current: {filename}");

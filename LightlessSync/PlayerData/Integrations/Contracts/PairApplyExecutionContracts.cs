@@ -31,6 +31,8 @@ internal readonly record struct IntegrationApplyResult(
     public bool RequiresRetry => Disposition == IntegrationApplyDisposition.RetryRealization;
     public bool AllowsCharacterCommit => !RequiresRetry;
 
+    public PairChangeType InvalidatedTypes { get; init; }
+
     public static IntegrationApplyResult Applied(IntegrationRedrawIntent redrawIntent = IntegrationRedrawIntent.None)
     {
         return new IntegrationApplyResult(IntegrationApplyDisposition.Applied, redrawIntent, null);
@@ -99,7 +101,8 @@ internal sealed class PairApplyTargetContext(
     IPairTargetEffectAdmission effectAdmission,
     PairIntegrationEffectReceipts effectReceipts,
     string? targetDisplayName = null,
-    PairPenumbraSession? penumbraSession = null)
+    PairPenumbraSession? penumbraSession = null,
+    Action<PairTarget, PairChangeType>? captureRedrawBaseline = null)
 {
     private readonly IPairTargetEffectAdmission _effectAdmission = effectAdmission;
 
@@ -118,6 +121,12 @@ internal sealed class PairApplyTargetContext(
     public PairIntegrationEffectReceipts EffectReceipts { get; } = effectReceipts;
     public PairPenumbraSession? PenumbraSession { get; } = penumbraSession;
     public CancellationToken CancellationToken { get; } = cancellationToken;
+
+    /// <summary> captures redraw ordering inside target validation immediately before sync apply </summary>
+    /// <param name="target"> actor admitted by the current target validation </param>
+    /// <param name="cause"> field about to mutate the actor or its Penumbra state </param>
+    public void CaptureRedrawBaseline(PairTarget target, PairChangeType cause)
+        => captureRedrawBaseline?.Invoke(target, cause);
 
     public bool IsHandlerLifetimeCurrent()
     {

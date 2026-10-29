@@ -191,21 +191,20 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
     private sealed class PeriodicIpcCheck(IIpcService service)
     {
         private long _nextDueTick;
-        private bool _forceFullCheck;
+        private int _forceFullCheck;
 
         public string InternalName => service.Descriptor.InternalName;
         public string Name { get; } = $"{service.Descriptor.DisplayName} API";
 
         public bool IsDue(long now)
         {
-            return now >= _nextDueTick;
+            return Volatile.Read(ref _forceFullCheck) != 0 || now >= _nextDueTick;
         }
 
         public void Check()
         {
-            if (_forceFullCheck)
+            if (Interlocked.Exchange(ref _forceFullCheck, 0) != 0)
             {
-                _forceFullCheck = false;
                 service.CheckAPI();
                 return;
             }
@@ -225,8 +224,7 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
 
         public void ScheduleFullCheckNow()
         {
-            _forceFullCheck = true;
-            _nextDueTick = Environment.TickCount64;
+            Interlocked.Exchange(ref _forceFullCheck, 1);
         }
     }
 }

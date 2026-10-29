@@ -57,7 +57,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
     private readonly IpcManager _ipcManager;
     private readonly LightlessConfigService _lightlessConfigService;
     private readonly FileTransferOrchestrator _orchestrator;
-    private readonly ConcurrentDictionary<string, DateTime> _verifiedUploadedHashes = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<(Guid ConnectionId, string Hash), DateTime> _verifiedUploadedHashes = new();
     private readonly Dictionary<string, DateTime> _notifiedOversizedUploadHashes = new(StringComparer.Ordinal);
     private readonly Lock _currentUploadsLock = new();
     private readonly Lock _oversizedUploadNotificationLock = new();
@@ -158,10 +158,11 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
     {
         FileTransferConnection connection = _orchestrator.GetConnection();
 
-        await _orchestrator
+        using HttpResponseMessage response = await _orchestrator
             .SendRequestAsync(connection, HttpMethod.Post,
-                LightlessFiles.ServerFilesDeleteAllFullPath(connection.FilesCdnUri))
+                LightlessFiles.ServerFilesDeleteAllFullPath(connection.FilesServiceUri))
             .ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
     }
 
     public async Task<List<string>> UploadFiles(List<string> hashesToUpload, IProgress<string> progress,
@@ -197,7 +198,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             .ConfigureAwait(false);
 
         var requestedSet = requestedHashes.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var uploads = new Dictionary<string, UploadFileDto>(StringComparer.OrdinalIgnoreCase);
+        var uploads = new Dictionary<string, (UploadFileDto File, UploadFileTransfer? Transfer)>(StringComparer.OrdinalIgnoreCase);
         foreach (var file in filesToUpload.Where(static file => !string.IsNullOrWhiteSpace(file.Hash))
                      .DistinctBy(static file => file.Hash, StringComparer.OrdinalIgnoreCase))
         {
@@ -208,7 +209,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
             if (file.IsForbidden)
             {
-                if (AddForbiddenUploadTransfer(file))
+                if (AddForbiddenUploadTransfer(file, connection))
                 {
                     await NotifyForbiddenUpload(file).ConfigureAwait(false);
                 }
@@ -217,7 +218,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
                 continue;
             }
 
-            uploads.Add(file.Hash, file);
+            uploads.Add(file.Hash, (file, null));
         }
 
         foreach (var hash in requestedHashes)
@@ -227,11 +228,11 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
                 continue;
             }
 
-            _verifiedUploadedHashes[hash] = DateTime.UtcNow;
+            RecordUploadedHash(connection, hash);
             results[hash] = FileTransferStatus.Ready;
         }
 
-        foreach (var (hash, file) in uploads.ToList())
+        foreach (var (hash, upload) in uploads.ToList())
         {
             var cacheEntry = _fileDbManager.GetFileCacheByHash(hash);
             if (cacheEntry is null || !File.Exists(cacheEntry.ResolvedFilepath))
@@ -243,13 +244,17 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
             if (trackTransfers)
             {
-                var transfer = new UploadFileTransfer(file)
+                var transfer = new UploadFileTransfer(upload.File)
                 {
                     LocalFile = cacheEntry.ResolvedFilepath, Total = new FileInfo(cacheEntry.ResolvedFilepath).Length
                 };
                 lock (_currentUploadsLock)
                 {
-                    _currentUploads.Add(transfer);
+                    if (_uploadCancellationTokenSource?.Token == token && !token.IsCancellationRequested)
+                    {
+                        _currentUploads.Add(transfer);
+                        uploads[hash] = (upload.File, transfer);
+                    }
                 }
             }
         }
@@ -276,7 +281,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
                 progress?.Report($"Uploading file {ordinal}/{uploadCount}. Please wait until the upload is completed.");
                 try
                 {
-                    var result = await UploadFile(connection, hash, trackTransfers, token).ConfigureAwait(false);
+                    var result = await UploadFile(connection, hash, uploads[hash].Transfer, token).ConfigureAwait(false);
                     return (hash, result);
                 }
                 catch (FileNotFoundException exception)
@@ -325,17 +330,16 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             _currentUploads.Clear();
         }
 
-        if (previous is not null)
-        {
-            Logger.LogDebug("Cancelling superseded upload");
-            previous.Cancel();
-            previous.Dispose();
-        }
-
-        Logger.LogDebug("Verifying files for {count} object kinds", replacements.Count);
-
         try
         {
+            if (previous is not null)
+            {
+                Logger.LogDebug("Cancelling superseded upload");
+                CancelUpload(previous);
+            }
+
+            Logger.LogDebug("Verifying files for {count} object kinds", replacements.Count);
+
             var unverifiedUploads = GetUnverifiedFiles(replacements);
             if (unverifiedUploads.Count == 0)
             {
@@ -392,7 +396,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
         FilesSendDto filesSendDto = new() { FileHashes = hashes, UIDs = uids };
         using var response = await _orchestrator.SendJsonRequestAsync(connection, HttpMethod.Post,
-                LightlessFiles.ServerFilesFilesSendFullPath(connection.FilesCdnUri), filesSendDto, ct)
+                LightlessFiles.ServerFilesFilesSendFullPath(connection.FilesServiceUri), filesSendDto, ct)
             .ConfigureAwait(false);
 
         var content = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
@@ -426,6 +430,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         HashSet<string> unverified = new(StringComparer.Ordinal);
         var forbiddenHashes = _orchestrator.GetForbiddenTransferHashes();
         var cutoff = DateTime.UtcNow - TimeSpan.FromMinutes(10);
+        FileTransferConnection? connection = null;
 
         foreach (var replacement in fileReplacements.Values.SelectMany(static replacements => replacements))
         {
@@ -435,7 +440,8 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
                 continue;
             }
 
-            if (!_verifiedUploadedHashes.TryGetValue(hash, out var verified) || verified < cutoff)
+            connection ??= _orchestrator.GetConnection();
+            if (!_verifiedUploadedHashes.TryGetValue((connection.Id, hash), out var verified) || verified < cutoff)
             {
                 unverified.Add(hash);
             }
@@ -443,6 +449,9 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
         return unverified;
     }
+
+    private void RecordUploadedHash(FileTransferConnection connection, string hash)
+        => _verifiedUploadedHashes[(connection.Id, hash)] = DateTime.UtcNow;
 
     private Dictionary<ObjectKind, List<FileReplacementData>> CreateAllowedFileReplacementPayload(
         IReadOnlyDictionary<ObjectKind, List<FileReplacementData>> fileReplacements)
@@ -463,7 +472,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         return maxUploadSize > 0 && uploadSize > maxUploadSize;
     }
 
-    private async Task<FileTransferStatus> BlockOversizedUpload(string fileHash, long uploadSize, long maxUploadSize,
+    private async Task<FileTransferStatus> BlockOversizedUpload(FileTransferConnection connection, string fileHash, long uploadSize, long maxUploadSize,
         string formatName, Exception? exception)
     {
         var reason = maxUploadSize > 0
@@ -477,20 +486,21 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             UiSharedService.ByteToString(uploadSize),
             maxUploadSize > 0 ? UiSharedService.ByteToString(maxUploadSize) : "unknown");
 
-        AddForbiddenUploadTransfer(new UploadFileDto { Hash = fileHash, IsForbidden = true, ForbiddenBy = reason });
+        AddForbiddenUploadTransfer(new UploadFileDto { Hash = fileHash, IsForbidden = true, ForbiddenBy = reason }, connection);
 
         await NotifyOversizedUploadBlocked(fileHash, uploadSize, maxUploadSize).ConfigureAwait(false);
         return FileTransferStatus.Oversized;
     }
 
-    private bool AddForbiddenUploadTransfer(UploadFileDto file)
+    private bool AddForbiddenUploadTransfer(UploadFileDto file, FileTransferConnection connection)
     {
         var newlyForbidden = _orchestrator.AddForbiddenTransfer(new UploadFileTransfer(file)
         {
             LocalFile = _fileDbManager.GetFileCacheByHash(file.Hash)?.ResolvedFilepath ?? string.Empty
-        });
+        }, connection);
 
-        _verifiedUploadedHashes[file.Hash] = DateTime.UtcNow;
+        if (newlyForbidden)
+            RecordUploadedHash(connection, file.Hash);
         return newlyForbidden;
     }
 
@@ -673,16 +683,21 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             _currentUploads.Clear();
         }
 
-        source?.Cancel();
-        source?.Dispose();
+        CancelUpload(source);
 
         _verifiedUploadedHashes.Clear();
+    }
+
+    private static void CancelUpload(CancellationTokenSource? source)
+    {
+        try { source?.Cancel(); }
+        catch (ObjectDisposedException) { }
     }
 
     private async Task<FileTransferStatus> UploadFile(
         FileTransferConnection connection,
         string fileHash,
-        bool postProgress,
+        UploadFileTransfer? trackedUpload,
         CancellationToken uploadToken)
     {
         uploadToken.ThrowIfCancellationRequested();
@@ -694,7 +709,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
                 using var ascfFile = await _fileDbManager
                     .PrepareAscfUploadAsync(fileHash, uploadToken)
                     .ConfigureAwait(false);
-                UpdateTrackedUploadTotal(fileHash, ascfFile.Length);
+                UpdateTrackedUploadTotal(trackedUpload, ascfFile.Length);
                 if (IsOverUploadLimit(connection, ascfFile.Length, out var maxUploadSize))
                 {
                     Logger.LogWarning(
@@ -706,9 +721,9 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
                 {
                     Logger.LogInformation("[{hash}] Uploading {size} as .ascf", fileHash,
                         UiSharedService.ByteToString(ascfFile.Length));
-                    await UploadAscfWithTransportFallback(connection, ascfFile, fileHash, postProgress, uploadToken)
+                    await UploadAscfWithTransportFallback(connection, ascfFile, fileHash, trackedUpload, uploadToken)
                         .ConfigureAwait(false);
-                    _verifiedUploadedHashes[fileHash] = DateTime.UtcNow;
+                    RecordUploadedHash(connection, fileHash);
                     return FileTransferStatus.Ready;
                 }
             }
@@ -726,10 +741,10 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         using var compressedFile = await _fileDbManager
             .PrepareCompressedUploadAsync(fileHash, uploadToken)
             .ConfigureAwait(false);
-        UpdateTrackedUploadTotal(fileHash, compressedFile.Length);
+        UpdateTrackedUploadTotal(trackedUpload, compressedFile.Length);
         if (IsOverUploadLimit(connection, compressedFile.Length, out var compressedMaxUploadSize))
         {
-            return await BlockOversizedUpload(fileHash, compressedFile.Length, compressedMaxUploadSize, "wrapped LZ4", null)
+            return await BlockOversizedUpload(connection, fileHash, compressedFile.Length, compressedMaxUploadSize, "wrapped LZ4", null)
                 .ConfigureAwait(false);
         }
 
@@ -737,13 +752,13 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             UiSharedService.ByteToString(compressedFile.Length));
         try
         {
-            await UploadWrappedFile(connection, compressedFile, fileHash, postProgress, uploadToken).ConfigureAwait(false);
+            await UploadWrappedFile(connection, compressedFile, fileHash, trackedUpload, uploadToken).ConfigureAwait(false);
             return FileTransferStatus.Ready;
         }
         catch (Exception ex) when (IsOversizedUploadRejection(ex))
         {
             var maxUploadSize = connection.Capabilities.MaxUploadSizeBytes;
-            return await BlockOversizedUpload(fileHash, compressedFile.Length, maxUploadSize, "wrapped LZ4", ex)
+            return await BlockOversizedUpload(connection, fileHash, compressedFile.Length, maxUploadSize, "wrapped LZ4", ex)
                 .ConfigureAwait(false);
         }
     }
@@ -752,7 +767,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         FileTransferConnection connection,
         FileCacheManager.PreparedUpload ascfFile,
         string fileHash,
-        bool postProgress,
+        UploadFileTransfer? trackedUpload,
         CancellationToken uploadToken)
     {
         var chunkSize = GetAscfUploadChunkSize(connection);
@@ -772,8 +787,8 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         Task Upload(bool munged)
         {
             return chunked
-                ? UploadAscfFileChunked(connection, ascfFile, fileHash, chunkSize, munged, postProgress, uploadToken)
-                : UploadAscfFileStream(connection, ascfFile, fileHash, munged, postProgress, uploadToken);
+                ? UploadAscfFileChunked(connection, ascfFile, fileHash, chunkSize, munged, trackedUpload, uploadToken)
+                : UploadAscfFileStream(connection, ascfFile, fileHash, munged, trackedUpload, uploadToken);
         }
     }
 
@@ -789,14 +804,14 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         FileCacheManager.PreparedUpload ascfFile,
         string fileHash,
         bool munged,
-        bool postProgress,
+        UploadFileTransfer? trackedUpload,
         CancellationToken uploadToken)
     {
-        using var streamContent = CreateUploadContent(ascfFile.OpenRead(), fileHash, munged, postProgress);
+        using var streamContent = CreateUploadContent(ascfFile.OpenRead(), munged, trackedUpload);
 
         var uploadUri = munged
-            ? LightlessFiles.ServerFilesUploadAscfMunged(connection.FilesCdnUri, ascfFile.Hash)
-            : LightlessFiles.ServerFilesUploadAscfFullPath(connection.FilesCdnUri, ascfFile.Hash);
+            ? LightlessFiles.ServerFilesUploadAscfMunged(connection.FilesServiceUri, ascfFile.Hash)
+            : LightlessFiles.ServerFilesUploadAscfFullPath(connection.FilesServiceUri, ascfFile.Hash);
 
         await SendUploadContentAsync(connection, uploadUri, streamContent, fileHash, "ASCF", uploadToken)
             .ConfigureAwait(false);
@@ -807,7 +822,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         FileCacheManager.PreparedUpload ascfFile,
         string fileHash,
         int chunkSize,
-        bool munged, bool postProgress, CancellationToken uploadToken)
+        bool munged, UploadFileTransfer? trackedUpload, CancellationToken uploadToken)
     {
         for (var sessionAttempt = 1; sessionAttempt <= _maxChunkUploadSessionAttempts; sessionAttempt++)
         {
@@ -825,7 +840,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
                         try
                         {
                             await UploadAscfChunk(connection, ascfFile, fileHash, uploadId, offset, chunkLength, munged,
-                                    postProgress, uploadToken)
+                                    trackedUpload, uploadToken)
                                 .ConfigureAwait(false);
                             break;
                         }
@@ -854,58 +869,53 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         Guid uploadId,
         long offset,
         int chunkLength,
-        bool munged, bool postProgress, CancellationToken uploadToken)
+        bool munged, UploadFileTransfer? trackedUpload, CancellationToken uploadToken)
     {
         using var streamContent = CreateUploadContent(ascfFile.OpenRead(offset),
-            fileHash,
             munged,
-            postProgress, offset, ascfFile.Length, chunkLength);
+            trackedUpload, offset, ascfFile.Length, chunkLength);
 
         var uploadUri = munged
-            ? LightlessFiles.ServerFilesUploadAscfChunkMunged(connection.FilesCdnUri, ascfFile.Hash, uploadId, offset,
+            ? LightlessFiles.ServerFilesUploadAscfChunkMunged(connection.FilesServiceUri, ascfFile.Hash, uploadId, offset,
                 ascfFile.Length)
-            : LightlessFiles.ServerFilesUploadAscfChunkFullPath(connection.FilesCdnUri, ascfFile.Hash, uploadId, offset,
+            : LightlessFiles.ServerFilesUploadAscfChunkFullPath(connection.FilesServiceUri, ascfFile.Hash, uploadId, offset,
                 ascfFile.Length);
 
         await SendUploadContentAsync(connection, uploadUri, streamContent, fileHash, "ASCF chunk", uploadToken)
             .ConfigureAwait(false);
     }
 
-    private void UpdateTrackedUploadTotal(string fileHash, long total)
+    private void UpdateTrackedUploadTotal(UploadFileTransfer? trackedUpload, long total)
     {
+        if (trackedUpload is null)
+            return;
+
         lock (_currentUploadsLock)
-        {
-            var trackedUpload = _currentUploads.Find(upload =>
-                string.Equals(upload.Hash, fileHash, StringComparison.OrdinalIgnoreCase));
-            if (trackedUpload is not null)
-            {
-                trackedUpload.Total = total;
-            }
-        }
+            trackedUpload.Total = total;
     }
 
     private async Task UploadWrappedFile(
         FileTransferConnection connection,
         FileCacheManager.PreparedUpload compressedFile,
         string fileHash,
-        bool postProgress,
+        UploadFileTransfer? trackedUpload,
         CancellationToken uploadToken)
     {
         var munged = _lightlessConfigService.Current.UseAlternativeFileUpload;
         try
         {
-            await UploadWrappedFileStream(connection, compressedFile, fileHash, munged, postProgress, uploadToken)
+            await UploadWrappedFileStream(connection, compressedFile, fileHash, munged, trackedUpload, uploadToken)
                 .ConfigureAwait(false);
         }
         catch (Exception ex) when (!munged && ex is not OperationCanceledException && !IsOversizedUploadRejection(ex))
         {
             Logger.LogWarning("[{hash}] Wrapped LZ4 upload failed with {type}: {message}. Trying alternative file upload",
                 fileHash, ex.GetType().Name, ex.Message);
-            await UploadWrappedFileStream(connection, compressedFile, fileHash, true, postProgress, uploadToken)
+            await UploadWrappedFileStream(connection, compressedFile, fileHash, true, trackedUpload, uploadToken)
                 .ConfigureAwait(false);
         }
 
-        _verifiedUploadedHashes[fileHash] = DateTime.UtcNow;
+        RecordUploadedHash(connection, fileHash);
     }
 
     private async Task UploadWrappedFileStream(
@@ -913,25 +923,25 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         FileCacheManager.PreparedUpload compressedFile,
         string fileHash,
         bool munged,
-        bool postProgress,
+        UploadFileTransfer? trackedUpload,
         CancellationToken uploadToken)
     {
-        using var streamContent = CreateUploadContent(compressedFile.OpenRead(), fileHash, munged, postProgress);
+        using var streamContent = CreateUploadContent(compressedFile.OpenRead(), munged, trackedUpload);
 
         var uploadUri = munged
-            ? LightlessFiles.ServerFilesUploadMunged(connection.FilesCdnUri, fileHash)
-            : LightlessFiles.ServerFilesUploadFullPath(connection.FilesCdnUri, fileHash);
+            ? LightlessFiles.ServerFilesUploadMunged(connection.FilesServiceUri, fileHash)
+            : LightlessFiles.ServerFilesUploadFullPath(connection.FilesServiceUri, fileHash);
 
         await SendUploadContentAsync(connection, uploadUri, streamContent, fileHash, "wrapped LZ4", uploadToken)
             .ConfigureAwait(false);
     }
 
-    private UploadContent CreateUploadContent(Stream uploadStream, string fileHash, bool munged, bool postProgress,
+    private UploadContent CreateUploadContent(Stream uploadStream, bool munged, UploadFileTransfer? trackedUpload,
         long uploadedBase = 0, long? totalOverride = null, long? contentLength = null)
     {
         var throttle = GetOrCreateUploadThrottle(out var maxChunkBytes);
         var streamContent = new UploadContent(uploadStream, contentLength ?? uploadStream.Length - uploadStream.Position,
-            munged, throttle, maxChunkBytes, CreateUploadProgress(fileHash, postProgress, uploadedBase, totalOverride));
+            munged, throttle, maxChunkBytes, CreateUploadProgress(trackedUpload, uploadedBase, totalOverride));
         streamContent.Headers.ContentType = new MediaTypeHeaderValue(_binaryContentType);
         return streamContent;
     }
@@ -996,10 +1006,10 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
                (ex.InnerException is { } inner && IsOversizedUploadRejection(inner));
     }
 
-    private Action<long, long>? CreateUploadProgress(string fileHash, bool postProgress, long uploadedBase = 0,
+    private Action<long, long>? CreateUploadProgress(UploadFileTransfer? trackedUpload, long uploadedBase = 0,
         long? totalOverride = null)
     {
-        if (!postProgress)
+        if (trackedUpload is null)
         {
             return null;
         }
@@ -1008,14 +1018,9 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         {
             lock (_currentUploadsLock)
             {
-                var transfer = _currentUploads.Find(upload =>
-                    string.Equals(upload.Hash, fileHash, StringComparison.OrdinalIgnoreCase));
-                if (transfer is not null)
-                {
-                    var total = totalOverride ?? size;
-                    transfer.Total = total;
-                    transfer.Transferred = Math.Min(total, uploadedBase + uploaded);
-                }
+                var total = totalOverride ?? size;
+                trackedUpload.Total = total;
+                trackedUpload.Transferred = Math.Min(total, uploadedBase + uploaded);
             }
         };
     }
@@ -1063,10 +1068,14 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         {
             lock (_lockObj)
             {
-                _bytesPerSec = Math.Max(0, bytesPerSec);
+                int resolvedRate = Math.Max(0, bytesPerSec);
+                if (_bytesPerSec == resolvedRate)
+                    return;
+
+                RefillLocked();
+                _bytesPerSec = resolvedRate;
                 _capacity = _bytesPerSec;
                 _tokens = Math.Min(_tokens, _capacity);
-                _lastTicks = Stopwatch.GetTimestamp();
             }
         }
 
@@ -1077,8 +1086,10 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
                 return;
             }
 
-            while (true)
+            int remaining = bytes;
+            while (remaining > 0)
             {
+                ct.ThrowIfCancellationRequested();
                 TimeSpan delay;
                 lock (_lockObj)
                 {
@@ -1089,14 +1100,15 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
                     RefillLocked();
 
-                    if (_tokens >= bytes)
+                    int requested = Math.Min(remaining, _bytesPerSec);
+                    if (_tokens >= requested)
                     {
-                        _tokens -= bytes;
-                        return;
+                        _tokens -= requested;
+                        remaining -= requested;
+                        continue;
                     }
 
-                    var deficit = bytes - _tokens;
-                    _tokens = 0;
+                    var deficit = requested - _tokens;
                     delay = TimeSpan.FromSeconds(deficit / (double)_bytesPerSec);
                 }
 

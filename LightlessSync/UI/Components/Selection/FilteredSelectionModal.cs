@@ -9,6 +9,8 @@ internal sealed class FilteredSelectionModal<TItem>
     private readonly UiDerivedListCache<UiSelectionRows.CacheKey, UiSelectionRows.Row<TItem>> _rows = new();
     private string _filter = string.Empty;
 
+    public bool IsOpen => _modal.IsOpen;
+
     public void Open()
     {
         _filter = string.Empty;
@@ -26,27 +28,30 @@ internal sealed class FilteredSelectionModal<TItem>
         Action<UiSelectionRows.Row<TItem>, int> drawRow,
         Func<UiSelectionRows.Row<TItem>, string, bool>? matchesFilter = null)
     {
+        if (!IsOpen)
+            return;
+
         var minSize = CenteredModal.ScaledViewportHeightSize(300f, 400f);
         var maxSize = CenteredModal.ScaledSize(300f, 1000f);
-        if (!_modal.Draw(popupName, minSize, maxSize, DrawContent))
+        using var popup = _modal.Begin(popupName, minSize, maxSize);
+        if (!popup.Success)
         {
-            _filter = string.Empty;
-            _rows.Clear();
+            if (!IsOpen)
+            {
+                _filter = string.Empty;
+                _rows.Clear();
+            }
+            return;
         }
 
-        return;
-
-        void DrawContent()
-        {
-            ImGui.TextUnformatted(headerText);
-            ImGui.InputTextWithHint("##filter", "Filter", ref _filter, 255, ImGuiInputTextFlags.None);
-            var rows = UiSelectionRows.Get(_rows, items, _filter, idSelector, nameSelector, matchesFilter);
-            UiVirtualList.DrawRemainingChild(
-                listId,
-                rows,
-                UiVirtualListOptions.Rows(ImGui.GetFrameHeight(), ImGui.GetStyle().ItemSpacing.Y),
-                drawRow);
-        }
+        ImGui.TextUnformatted(headerText);
+        ImGui.InputTextWithHint("##filter", "Filter", ref _filter, 255, ImGuiInputTextFlags.None);
+        var rows = UiSelectionRows.Get(_rows, items, _filter, idSelector, nameSelector, matchesFilter);
+        UiVirtualList.DrawRemainingChild(
+            listId,
+            rows,
+            UiVirtualListOptions.Rows(ImGui.GetFrameHeight(), ImGui.GetStyle().ItemSpacing.Y),
+            drawRow);
     }
 
     public void DrawCheckboxes(

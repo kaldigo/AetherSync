@@ -1,5 +1,7 @@
 using Dalamud.Plugin;
+using LightlessSync.API.Data.Enum;
 using LightlessSync.Interop.Ipc.Framework;
+using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.Diagnostics.Profiling;
@@ -7,13 +9,25 @@ using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
 using Penumbra.Api.Enums;
 using Penumbra.Api.IpcSubscribers;
+using Penumbra.String.Classes;
+using System.Text;
 
 namespace LightlessSync.Interop.Ipc.Penumbra;
+
+public enum PenumbraCollectionAssignment
+{
+    /// <summary> leaves assignment untouched during structural cleanup </summary>
+    None,
+    /// <summary> checks the effective collection and restores assignment only when needed </summary>
+    Verify,
+    /// <summary> assigns a collection to a newly admitted target </summary>
+    Assign,
+}
 
 public readonly record struct PenumbraTemporaryCollectionState(
     Guid CollectionId,
     int ObjectIndex,
-    bool AssignCollection,
+    PenumbraCollectionAssignment Assignment,
     Dictionary<string, string> ModPaths,
     string ManipulationData,
     bool UpdateState);
@@ -43,8 +57,13 @@ internal sealed class PenumbraTemporaryCollectionHandle(Guid collectionId, Penum
     }
 }
 
-public readonly record struct PenumbraTemporaryCollectionApplyResult(bool StateAcknowledged, bool AssignmentAcknowledged)
+public readonly record struct PenumbraTemporaryCollectionApplyResult(
+    PenumbraApiEc? StateResult, PenumbraApiEc? AssignmentResult)
 {
+    public bool StateAcknowledged => StateResult == PenumbraApiEc.Success;
+    public bool AssignmentAcknowledged => AssignmentResult == PenumbraApiEc.Success;
+    public bool CollectionMissing => StateResult == PenumbraApiEc.CollectionMissing ||
+                                     AssignmentResult == PenumbraApiEc.CollectionMissing;
     public bool Succeeded => StateAcknowledged && AssignmentAcknowledged;
 }
 
@@ -54,6 +73,10 @@ public sealed class PenumbraCollections(
     DalamudUtilService dalamudUtil,
     LightlessMediator mediator) : PenumbraBase(logger, dalamudUtil, mediator)
 {
+    private static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
+    private const int MaxLocalPathCharacters = Utf8GamePath.MaxGamePathLength - 5;
+    internal PenumbraCollectionChanges Changes { get; } = new();
+
     private static readonly TimeSpan TemporaryModApplyWarningThreshold = TimeSpan.FromMilliseconds(16);
 
     private readonly CreateTemporaryCollection _createNamedTemporaryCollection = new(pluginInterface);
@@ -104,23 +127,10 @@ public sealed class PenumbraCollections(
         }
 
         logger.LogTrace("[{ApplicationId}] Removing temp collection for {CollectionId}", applicationId, collectionId);
+        using var expectedChange = Changes.ExpectOwnChange(collectionId, removal: true);
         var result = _removeTemporaryCollection.Invoke(collectionId);
         logger.LogTrace("[{ApplicationId}] RemoveTemporaryCollection: {Result}", applicationId, result);
         return result;
-    }
-
-    public async Task<bool> ApplyTemporaryCollectionStateAsync(
-        ILogger logger, Guid applicationId, PenumbraTemporaryCollectionState state)
-    {
-        if (!IsAvailable || state.CollectionId == Guid.Empty)
-        {
-            return false;
-        }
-
-        return await DalamudUtil
-            .RunOnFrameworkThread(() =>
-                ReconcileTemporaryCollectionStateOnFrameworkThread(logger, applicationId, state).Succeeded)
-            .ConfigureAwait(false);
     }
 
     internal PenumbraTemporaryCollectionApplyResult ReconcileTemporaryCollectionStateOnFrameworkThread(ILogger logger,
@@ -132,33 +142,46 @@ public sealed class PenumbraCollections(
             return default;
         }
 
-        var stateAcknowledged = !state.UpdateState;
-        if (!stateAcknowledged)
+        var stateResult = PenumbraApiEc.Success;
+        if (state.UpdateState)
         {
             using (OperationTimingProfile.MeasureCurrent("penumbra.ipc_state_inner"))
             using (LightlessProfiler.Measure(ProfileZone.PairPenumbraStateUpdate))
             {
-                stateAcknowledged = ApplyTemporaryState(logger, applicationId, state.CollectionId, state.ModPaths,
+                stateResult = ApplyTemporaryState(logger, applicationId, state.CollectionId, state.ModPaths,
                     state.ManipulationData);
             }
         }
 
-        if (!stateAcknowledged || !state.AssignCollection)
+        if (stateResult != PenumbraApiEc.Success)
         {
-            return new PenumbraTemporaryCollectionApplyResult(stateAcknowledged, !state.AssignCollection);
+            return new PenumbraTemporaryCollectionApplyResult(stateResult, null);
+        }
+
+        if (state.Assignment == PenumbraCollectionAssignment.None)
+            return new PenumbraTemporaryCollectionApplyResult(stateResult, PenumbraApiEc.Success);
+
+        if (state.Assignment == PenumbraCollectionAssignment.Verify)
+        {
+            var current = _getCollectionForObject.Invoke(state.ObjectIndex);
+            if (!current.ObjectValid)
+                return new PenumbraTemporaryCollectionApplyResult(stateResult, PenumbraApiEc.InvalidArgument);
+            if (current.EffectiveCollection.Id == state.CollectionId)
+                return new PenumbraTemporaryCollectionApplyResult(stateResult, PenumbraApiEc.Success);
         }
 
         PenumbraApiEc assignResult;
         using (OperationTimingProfile.MeasureCurrent("penumbra.ipc_assign"))
         using (LightlessProfiler.Measure(ProfileZone.PairPenumbraCollectionAssign))
         {
+            using var expectedChange = Changes.ExpectOwnChange(state.CollectionId);
             assignResult = _assignTemporaryCollection.Invoke(state.CollectionId, state.ObjectIndex, true);
         }
 
         logger.Log(assignResult == PenumbraApiEc.Success ? LogLevel.Trace : LogLevel.Warning,
             "[{ApplicationId}] Assign collection {CollectionId} to {ObjectIndex}: {Result}", applicationId,
             state.CollectionId, state.ObjectIndex, assignResult);
-        return new PenumbraTemporaryCollectionApplyResult(true, assignResult == PenumbraApiEc.Success);
+        return new PenumbraTemporaryCollectionApplyResult(stateResult, assignResult);
     }
 
     public async Task<( bool ObjectValid, bool IndividualSet, Guid CollectionId, string CollectionName )?>
@@ -178,11 +201,86 @@ public sealed class PenumbraCollections(
             .ConfigureAwait(false);
     }
 
-    private bool ApplyTemporaryState(
+    internal bool? IsAssignedOnFrameworkThread(Guid collection, int objectIndex)
+    {
+        if (!IsAvailable)
+            return null;
+        var current = _getCollectionForObject.Invoke(objectIndex);
+        return current.ObjectValid ? current.EffectiveCollection.Id == collection : null;
+    }
+
+    internal bool TemporaryModAffectsLocalCaptureOnFrameworkThread(Guid collectionId, Func<int, Guid?> getObjectCollection)
+    {
+        DalamudUtil.EnsureIsOnFramework();
+        return TemporaryModAffectsLocalCaptureOnFrameworkThread(collectionId, GetLocalObjectOnFrameworkThread, getObjectCollection);
+    }
+
+    internal bool TemporaryModAffectsLocalCaptureOnFrameworkThread(Guid collectionId,
+        Func<ObjectKind, (bool Known, int? ObjectIndex)> getLocalObject, Func<int, Guid?>? getObjectCollection = null)
+    {
+        if (!IsAvailable || collectionId == Guid.Empty)
+            return true;
+
+        foreach (var objectKind in PairTrackedObjectKinds.All)
+        {
+            var (known, objectIndex) = getLocalObject(objectKind);
+            if (!known || objectKind == ObjectKind.Player && objectIndex is null)
+                return true;
+            if (objectIndex is not { } index)
+                continue;
+
+            var current = _getCollectionForObject.Invoke(index);
+            if (!current.ObjectValid)
+                return true;
+
+            var effectiveCollection = current.IndividualSet
+                ? getObjectCollection?.Invoke(index)
+                : current.EffectiveCollection.Id;
+            if (effectiveCollection is null || effectiveCollection == collectionId)
+                return true;
+        }
+
+        return false;
+    }
+
+    private (bool Known, int? ObjectIndex) GetLocalObjectOnFrameworkThread(ObjectKind objectKind)
+    {
+        var player = DalamudUtil.GetPlayerPtr();
+        if (player == nint.Zero)
+            return (false, null);
+
+        var address = objectKind switch
+        {
+            ObjectKind.Player => player,
+            ObjectKind.MinionOrMount => DalamudUtil.GetMinionOrMountPtr(player),
+            ObjectKind.Pet => DalamudUtil.GetPetPtr(player),
+            ObjectKind.Companion => DalamudUtil.GetCompanionPtr(player),
+            ObjectKind.FashionAccessory => DalamudUtil.GetFashionAccessoryPtr(player),
+            _ => nint.Zero,
+        };
+        if (address == nint.Zero)
+            return (true, null);
+
+        var actor = DalamudUtil.CreateGameObject(address);
+        return actor is not null ? (true, actor.ObjectIndex) : (false, null);
+    }
+
+    private PenumbraApiEc ApplyTemporaryState(
         ILogger logger,
         Guid applicationId,
         Guid collectionId, Dictionary<string, string> modPaths, string manipulationData)
     {
+        foreach (KeyValuePair<string, string> mapping in modPaths)
+        {
+            ReadOnlySpan<char> path = mapping.Value.AsSpan().Trim();
+            if (!Path.IsPathRooted(path) || IsSupportedLocalResourcePath(path))
+                continue;
+
+            logger.LogWarning("[{ApplicationId}] Rejected unsupported local resource path ({PathLength} characters).",
+                applicationId, path.Length);
+            return PenumbraApiEc.InvalidGamePath;
+        }
+
         var stopwatch = OperationTimingProfile.StartStopwatch();
         var result = _addTemporaryMod.Invoke("LightlessChara", collectionId, modPaths, manipulationData, 0);
 
@@ -195,7 +293,22 @@ public sealed class PenumbraCollections(
             applicationId,
             collectionId,
             stopwatch.Elapsed.TotalMilliseconds, modPaths.Count, result);
-        return result == PenumbraApiEc.Success;
+        return result;
+    }
+
+    internal static bool IsSupportedLocalResourcePath(ReadOnlySpan<char> path)
+    {
+        if (path.IsEmpty || path.Length > MaxLocalPathCharacters || path.Contains('\0'))
+            return false;
+
+        try
+        {
+            return StrictUtf8.GetByteCount(path) <= Utf8GamePath.MaxGamePathLength;
+        }
+        catch (EncoderFallbackException)
+        {
+            return false;
+        }
     }
 
 }

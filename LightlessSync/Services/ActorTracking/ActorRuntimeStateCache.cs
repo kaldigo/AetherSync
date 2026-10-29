@@ -1,89 +1,61 @@
-using System.Collections.Concurrent;
-using LightlessSync.Utils;
+using LightlessSync.PlayerData.Handlers;
 
 namespace LightlessSync.Services.ActorTracking;
 
-internal sealed class ActorRuntimeStateCache
+internal sealed class ActorRuntimeStateCache(
+    Func<nint, ActorObjectService.ObjectRuntimeState?> readState)
 {
-    private const int MaxEntries = 256;
+    private readonly Dictionary<nint, CachedState> _samples = [];
+    private DateTime _frame;
 
-    private readonly Func<nint, Task<(bool Success, ActorObjectService.ObjectRuntimeState State)>> _queryRuntimeState;
-    private readonly TaskRegistry<(nint Address, long Generation)> _queries = new();
-    private readonly ConcurrentDictionary<nint, CachedRuntimeState> _cache = new();
-    private readonly ConcurrentDictionary<nint, long> _generations = new();
-    private long _frame;
-    private long _nextGeneration;
-
-    public ActorRuntimeStateCache(ActorObjectService actorObjectService)
-        : this(actorObjectService.TryGetObjectRuntimeStateAsync)
+    /// <summary> called on the framework thread before polling or from the update event </summary>
+    public void BeginFrame(DateTime frame)
     {
-    }
-
-    internal ActorRuntimeStateCache(
-        Func<nint, Task<(bool Success, ActorObjectService.ObjectRuntimeState State)>> queryRuntimeState)
-        => _queryRuntimeState = queryRuntimeState;
-
-    public long AdvanceFrame()
-        => Interlocked.Increment(ref _frame);
-
-    public async Task<ActorRuntimeStateQuery> GetAsync(nint address)
-    {
-        var frame = Volatile.Read(ref _frame);
-        var generation = _generations.GetOrAdd(address, _ => Interlocked.Increment(ref _nextGeneration));
-        if (_cache.TryGetValue(address, out var cached)
-            && cached.Generation == generation
-            && cached.Frame == frame)
-        {
-            return cached.Query;
-        }
-
-        return await _queries
-            .GetOrStart((address, generation), () => QueryAsync(address, generation))
-            .ConfigureAwait(false);
-    }
-
-    public void Invalidate(nint address)
-    {
-        if (address != nint.Zero)
-        {
-            _generations[address] = Interlocked.Increment(ref _nextGeneration);
-            _cache.TryRemove(address, out _);
-        }
-    }
-
-    public void Clear()
-    {
-        _generations.Clear();
-        _cache.Clear();
-    }
-
-    public void Prune(long frame)
-    {
-        if ((frame & 0x3F) != 0 || _cache.Count <= MaxEntries)
+        if (_frame == frame)
             return;
 
-        foreach (var (address, cached) in _cache)
+        _samples.Clear();
+        _frame = frame;
+    }
+
+    /// <summary> reads a polling sample for the exact actor and draw object on the framework thread </summary>
+    public ActorObjectService.ObjectRuntimeState? ReadForPolling(GameObjectHandler.ObjectIdentity identity,
+        DateTime frame)
+    {
+        BeginFrame(frame);
+        if (_samples.TryGetValue(identity.Address, out var cached) && cached.Identity == identity)
+            return cached.State;
+
+        _samples.Remove(identity.Address);
+        var state = ReadState(identity);
+        if (state is { } sample && sample.Address == identity.Address && sample.ObjectIndex == identity.ObjectIndex)
+            _samples[identity.Address] = new CachedState(identity, sample);
+
+        return state;
+    }
+
+    public TResult WithFreshState<TResult>(GameObjectHandler.ObjectIdentity identity,
+        Func<ActorObjectService.ObjectRuntimeState?, TResult> action)
+    {
+        _samples.Remove(identity.Address);
+        try
         {
-            if (cached.Frame < frame - 2)
-                _cache.TryRemove(new KeyValuePair<nint, CachedRuntimeState>(address, cached));
+            return action(ReadState(identity));
+        }
+        finally
+        {
+            _samples.Remove(identity.Address);
         }
     }
 
-    private async Task<ActorRuntimeStateQuery> QueryAsync(nint address, long generation)
+    private ActorObjectService.ObjectRuntimeState? ReadState(GameObjectHandler.ObjectIdentity identity)
     {
-        var result = await _queryRuntimeState(address).ConfigureAwait(false);
-        var query = new ActorRuntimeStateQuery(result.Success, result.State);
-        var completedFrame = Volatile.Read(ref _frame);
-        var candidate = new CachedRuntimeState(generation, completedFrame, query);
-        _cache.AddOrUpdate(address, candidate, (_, current) =>
-            current.Generation > generation
-                || (current.Generation == generation && current.Frame > completedFrame)
-                    ? current
-                    : candidate);
-        return query;
+        if (!identity.IsPresent)
+            return null;
+
+        return readState(identity.Address);
     }
 
-    private readonly record struct CachedRuntimeState(long Generation, long Frame, ActorRuntimeStateQuery Query);
+    private readonly record struct CachedState(
+        GameObjectHandler.ObjectIdentity Identity, ActorObjectService.ObjectRuntimeState State);
 }
-
-internal readonly record struct ActorRuntimeStateQuery(bool Success, ActorObjectService.ObjectRuntimeState State);

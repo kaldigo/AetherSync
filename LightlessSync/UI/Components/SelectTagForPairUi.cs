@@ -18,7 +18,11 @@ public class SelectTagForPairUi
     }
 
     public void Draw()
-        => _popup.Draw(
+    {
+        if (!_popup.IsOpen)
+            return;
+
+        _popup.Draw(
             pair => $"Choose Groups for {PairName(pair)}",
             PairName,
             _tagHandler.GetAllPairTagsSorted,
@@ -29,6 +33,7 @@ public class SelectTagForPairUi
             RemovePairTag,
             _tagHandler.AddPairTag,
             IsValidPairTag);
+    }
 
     public void Open(Pair pair)
     {

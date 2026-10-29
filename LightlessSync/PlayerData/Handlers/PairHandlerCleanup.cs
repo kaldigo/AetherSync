@@ -2,6 +2,7 @@ using LightlessSync.PlayerData.Integrations;
 using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using Penumbra.Api.Enums;
 
@@ -26,6 +27,7 @@ internal sealed partial class PairHandler
 
         try
         {
+            await _visibleReplacement.StopAsync().ConfigureAwait(false);
             await WaitForTerminalMutationDrainAsync(quiescence, pauseTransition).ConfigureAwait(false);
         }
         catch
@@ -61,11 +63,13 @@ internal sealed partial class PairHandler
 
         try
         {
+            await _retirementAppearanceRelease.WaitAsync(cancellationToken).ConfigureAwait(false);
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             cts.CancelAfter(TerminalCleanupTimeout);
-            await _ownedObjectSyncCoordinator.RetireAsync(reason, true, cts.Token).ConfigureAwait(false);
-            await RunOrderedCleanupAsync(applicationId, reason, PairCleanupMode.RevertAndReleaseStructuralSources,
-                    cleanupTarget, cts.Token)
+            await ShutdownSequence.RunAsync(
+                    () => _ownedObjectSyncCoordinator.RetireAsync(reason, true, cts.Token),
+                    () => RunOrderedCleanupAsync(applicationId, reason, PairCleanupMode.RevertAndReleaseStructuralSources,
+                        cleanupTarget, cts.Token))
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -103,7 +107,9 @@ internal sealed partial class PairHandler
             var context = new PairCleanupContext(applicationId, reason, mode, cleanupTarget, this, _effectReceipts,
                 PairCleanupScope.Handler, _penumbraSession);
             var run = _integrationCleanupRunner.CreateRun(context);
-            var report = await _integrationCleanupRunner.RunWithRetriesAsync(run, cancellationToken).ConfigureAwait(false);
+            var report = context.ReleasesStructuralSources
+                ? await _integrationCleanupRunner.RunUntilCompleteAsync(run, cancellationToken).ConfigureAwait(false)
+                : await _integrationCleanupRunner.RunWithRetriesAsync(run, cancellationToken).ConfigureAwait(false);
             if (report.RequiresRetry)
             {
                 Logger.LogWarning(

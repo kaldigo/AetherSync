@@ -2,6 +2,7 @@ using LightlessSync.API.Data;
 using LightlessSync.API.Dto.CharaData;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.Services.CharaData.Models;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Numerics;
 
@@ -12,7 +13,6 @@ internal sealed class GposeLobbyPublisher
 {
     private readonly IpcCallerBrio _brio;
     private readonly CharaDataFileHandler _charaDataFileHandler;
-    private readonly CharaDataManager _charaDataManager;
     private readonly DalamudUtilService _dalamud;
     private readonly GposeActorService _gposeActors;
     private readonly ILogger<GposeLobbyPublisher> _logger;
@@ -20,14 +20,13 @@ internal sealed class GposeLobbyPublisher
     private readonly GposeLobbyTransport _transport;
 
     public GposeLobbyPublisher(ILogger<GposeLobbyPublisher> logger, IpcCallerBrio brio,
-        CharaDataFileHandler charaDataFileHandler, CharaDataManager charaDataManager,
+        CharaDataFileHandler charaDataFileHandler,
         DalamudUtilService dalamud, GposeActorService gposeActors,
         GposeLobbyMarkerService markers, GposeLobbyTransport transport)
     {
         _logger = logger;
         _brio = brio;
         _charaDataFileHandler = charaDataFileHandler;
-        _charaDataManager = charaDataManager;
         _dalamud = dalamud;
         _gposeActors = gposeActors;
         _markers = markers;
@@ -57,8 +56,8 @@ internal sealed class GposeLobbyPublisher
 
         try
         {
-            var playerData = await _charaDataFileHandler.CreatePlayerData().ConfigureAwait(false);
-            if (playerData == null || !session.IsActive)
+            var playerData = await _charaDataFileHandler.CreatePlayerData(session.Token).ConfigureAwait(false);
+            if (!session.IsActive)
                 return;
 
             var created = session.Outbound.CharacterData;
@@ -82,28 +81,24 @@ internal sealed class GposeLobbyPublisher
         }
     }
 
-    private async Task<CharaDataDownloadDto> CreateCharacterDataAsync(GposeLobbySession session,
-        CharacterData playerData)
+    internal async Task<CharaDataDownloadDto> CreateCharacterDataAsync(GposeLobbySession session, CharacterData playerData)
     {
-        var replacements = playerData.FileReplacements[API.Data.Enum.ObjectKind.Player];
-        var files = CharaDataFileHandler.NormalizeFileGamePathEntries(replacements
-            .Where(static file => string.IsNullOrEmpty(file.FileSwapPath))
-            .SelectMany(static file => file.GamePaths,
-                static (file, path) => new GamePathEntry(file.Hash, path)));
-        var swaps = CharaDataFileHandler.NormalizeFileSwapEntries(replacements
-            .Where(static file => !string.IsNullOrEmpty(file.FileSwapPath))
-            .SelectMany(static file => file.GamePaths,
-                static (file, path) => new GamePathEntry(file.FileSwapPath, path)));
-        await _charaDataManager.UploadFiles(files).ConfigureAwait(false);
+        session.Token.ThrowIfCancellationRequested();
+        var appearance = CharaDataAppearance.FromCharacterData(playerData);
+        var missingFiles = await _charaDataFileHandler.UploadFiles(appearance.Files, new ValueProgress<string>(),
+            session.Token).ConfigureAwait(false);
+        session.Token.ThrowIfCancellationRequested();
+        if (missingFiles.Count != 0)
+            throw new IOException($"Could not upload {missingFiles.Count} required character files.");
 
         return new CharaDataDownloadDto($"GPOSELOBBY:{session.LobbyId}", new(_transport.UID))
         {
             UpdatedDate = DateTime.UtcNow,
-            ManipulationData = playerData.ManipulationData,
-            CustomizeData = playerData.CustomizePlusData[API.Data.Enum.ObjectKind.Player],
-            FileGamePaths = files,
-            FileSwaps = swaps,
-            GlamourerData = playerData.GlamourerData[API.Data.Enum.ObjectKind.Player],
+            ManipulationData = appearance.ManipulationData,
+            CustomizeData = appearance.CustomizeData,
+            FileGamePaths = appearance.Files,
+            FileSwaps = appearance.Swaps,
+            GlamourerData = appearance.GlamourerData,
         };
     }
 
@@ -117,15 +112,11 @@ internal sealed class GposeLobbyPublisher
 
             try
             {
-                var player = await _dalamud.GetPlayerCharacterAsync().ConfigureAwait(false);
-                if (player == null)
+                var localActor = await _gposeActors.GetLocalActorAsync().ConfigureAwait(false);
+                if (localActor is not { } actor)
                     continue;
 
-                var address = await ResolveMirrorAddressAsync(player.Name.TextValue).ConfigureAwait(false);
-                if (address == nint.Zero)
-                    continue;
-
-                var poseJson = await _brio.GetPoseAsync(address).ConfigureAwait(false);
+                var poseJson = await _brio.GetPoseAsync(actor).ConfigureAwait(false);
                 if (string.IsNullOrEmpty(poseJson))
                     continue;
 
@@ -180,27 +171,37 @@ internal sealed class GposeLobbyPublisher
 
     private async Task<WorldData?> CaptureWorldAsync(bool isInGpose)
     {
-        var player = await _dalamud.GetPlayerCharacterAsync().ConfigureAwait(false);
-        if (player == null)
-            return null;
-
-        WorldData world;
         if (isInGpose)
         {
-            var address = await ResolveMirrorAddressAsync(player.Name.TextValue).ConfigureAwait(false);
-            if (address == nint.Zero)
+            var localActor = await _gposeActors.GetLocalActorAsync().ConfigureAwait(false);
+            if (localActor is not { } actor)
                 return null;
 
-            world = await _brio.GetTransformAsync(address).ConfigureAwait(false);
+            var world = await _brio.GetTransformAsync(actor).ConfigureAwait(false);
+            if (world == default)
+                return null;
+
+            world.LocationInfo = await _dalamud.RunOnFrameworkThread(_dalamud.GetMapData).ConfigureAwait(false);
+            return world.LocationInfo.ServerId == 0 ? null : world;
         }
-        else
+
+        return await _dalamud.RunOnFrameworkThread<WorldData?>(() =>
         {
+            var location = _dalamud.GetMapData();
+            if (location.ServerId == 0)
+                return null;
+
+            var player = _dalamud.GetPlayerCharacter();
+            if (player == null || _dalamud.IsInGpose)
+                return null;
+
+            var position = player.Position;
             var rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY, player.Rotation);
-            world = new WorldData
+            return new WorldData
             {
-                PositionX = player.Position.X,
-                PositionY = player.Position.Y,
-                PositionZ = player.Position.Z,
+                PositionX = position.X,
+                PositionY = position.Y,
+                PositionZ = position.Z,
                 RotationX = rotation.X,
                 RotationY = rotation.Y,
                 RotationZ = rotation.Z,
@@ -208,19 +209,9 @@ internal sealed class GposeLobbyPublisher
                 ScaleX = 1,
                 ScaleY = 1,
                 ScaleZ = 1,
+                LocationInfo = location,
             };
-        }
-
-        world.LocationInfo = _dalamud.GetMapData();
-        return world;
-    }
-
-    private async Task<nint> ResolveMirrorAddressAsync(string playerName)
-    {
-        var actor = await _gposeActors.FindGposeMirrorAsync(playerName).ConfigureAwait(false);
-        return actor == null
-            ? nint.Zero
-            : await _gposeActors.ResolveAddressAsync(actor.Value).ConfigureAwait(false);
+        }).ConfigureAwait(false);
     }
 
     private async Task RunAsync(GposeLobbySession session, Func<Task> operation, string name)

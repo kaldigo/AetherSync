@@ -1,4 +1,5 @@
 using LightlessSync.PlayerData.Integrations;
+using LightlessSync.Services.Mediator;
 using System.Threading.Channels;
 
 namespace LightlessSync.PlayerData.Services;
@@ -13,9 +14,50 @@ internal enum LocalCaptureActorAttemptKind
 internal readonly record struct LocalCaptureActorAttempt(
     LocalCaptureActorAttemptKind Kind,
     ObjectKindSet FullCaptureKinds = default,
-    bool CoversPendingBaselineChanges = false)
+    bool CoversPendingBaselineChanges = false,
+    LocalModRefreshRequests ModRefreshRequests = default)
 {
     public bool Started => Kind != LocalCaptureActorAttemptKind.None;
+}
+
+internal readonly record struct LocalModRefreshRequests(
+    ObjectKindSet MissingBaselineKinds,
+    long MissingBaselineCount,
+    ObjectKindSet MissingHashKinds,
+    long MissingHashCount,
+    ObjectKindSet MappingChangedKinds,
+    long MappingChangedCount)
+{
+    public bool IsEmpty => MissingBaselineCount == 0 && MissingHashCount == 0 && MappingChangedCount == 0;
+
+    public LocalModRefreshRequests Record(ObjectKindSet kinds, TrackedModStateChangeReason reason, out bool firstRequest)
+    {
+        var previousKinds = reason switch
+        {
+            TrackedModStateChangeReason.MissingBaseline => MissingBaselineKinds,
+            TrackedModStateChangeReason.MissingHash => MissingHashKinds,
+            TrackedModStateChangeReason.MappingChanged => MappingChangedKinds,
+            _ => throw new ArgumentOutOfRangeException(nameof(reason)),
+        };
+        firstRequest = !previousKinds.Intersect(kinds).SetEquals(kinds);
+        var updatedKinds = previousKinds.Union(kinds);
+        return reason switch
+        {
+            TrackedModStateChangeReason.MissingBaseline => this with
+            {
+                MissingBaselineKinds = updatedKinds, MissingBaselineCount = MissingBaselineCount + 1,
+            },
+            TrackedModStateChangeReason.MissingHash => this with
+            {
+                MissingHashKinds = updatedKinds, MissingHashCount = MissingHashCount + 1,
+            },
+            TrackedModStateChangeReason.MappingChanged => this with
+            {
+                MappingChangedKinds = updatedKinds, MappingChangedCount = MappingChangedCount + 1,
+            },
+            _ => throw new ArgumentOutOfRangeException(nameof(reason)),
+        };
+    }
 }
 
 /// <summary>
@@ -97,6 +139,7 @@ internal sealed class LocalCaptureActorState(
     private readonly int[] _fullRetryAttempts = new int[32];
     private ObjectKindSet _activeFullCaptureKinds;
     private ObjectKindSet _pendingFullCaptureKinds;
+    private LocalModRefreshRequests _pendingModRefreshRequests;
     private DateTimeOffset? _fullCaptureDueAt;
     private bool _active;
 
@@ -151,11 +194,12 @@ internal sealed class LocalCaptureActorState(
         }
     }
 
-    public void InvalidateFull(ObjectKindSet objectKinds, DateTimeOffset dueAt)
+    public bool InvalidateFull(ObjectKindSet objectKinds, DateTimeOffset dueAt,
+        TrackedModStateChangeReason? modRefreshReason = null)
     {
         if (objectKinds.IsEmpty)
         {
-            return;
+            return false;
         }
 
         lock (_gate)
@@ -167,7 +211,29 @@ internal sealed class LocalCaptureActorState(
 
             _pendingFullCaptureKinds = _pendingFullCaptureKinds.Union(objectKinds);
             MoveFullDueEarlier(dueAt);
+            if (modRefreshReason is { } reason)
+            {
+                _pendingModRefreshRequests = _pendingModRefreshRequests.Record(objectKinds, reason, out var firstRequest);
+                return firstRequest;
+            }
+
+            return false;
         }
+    }
+
+    public LocalModRefreshRequests TakeModRefreshRequests()
+    {
+        lock (_gate)
+        {
+            return TakeModRefreshRequestsUnderLock();
+        }
+    }
+
+    private LocalModRefreshRequests TakeModRefreshRequestsUnderLock()
+    {
+        var requests = _pendingModRefreshRequests;
+        _pendingModRefreshRequests = default;
+        return requests;
     }
 
     public LocalCaptureActorAttempt TryBegin(DateTimeOffset now, bool hasBaseline, bool canCaptureIncrementally,
@@ -297,7 +363,7 @@ internal sealed class LocalCaptureActorState(
         }
 
         return new LocalCaptureActorAttempt(LocalCaptureActorAttemptKind.Full, _activeFullCaptureKinds,
-            coversPendingBaselineChanges);
+            coversPendingBaselineChanges, TakeModRefreshRequestsUnderLock());
     }
 
     private void MoveFullDueEarlier(DateTimeOffset candidate)

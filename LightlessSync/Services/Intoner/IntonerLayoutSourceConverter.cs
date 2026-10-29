@@ -1,6 +1,5 @@
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto.Intoner.Snapshot;
-using MessagePack;
 using System.Collections.Immutable;
 using IntonerApi = Intoner.Objects.Api;
 
@@ -12,19 +11,27 @@ namespace LightlessSync.Services.Intoner
     /// </summary>
     internal static class IntonerLayoutSourceConverter
     {
-        private static readonly MessagePackSerializerOptions MessagePackOptions =
-            MessagePackSerializerOptions.Standard.WithSecurity(MessagePackSecurity.UntrustedData);
-
-        internal static (ImmutableArray<IntonerApi.WorldObject> Objects,
-            ImmutableArray<IntonerApi.TemporaryObjectCollection> Collections) Convert(IntonerLayoutSnapshotDto snapshot,
-            IReadOnlyDictionary<string, string> pathsByHash)
+        internal static ImmutableArray<IntonerApi.WorldObject> ReadObjects(IntonerLayoutSnapshotDto snapshot)
         {
-            var objects =
-                MessagePackSerializer.Deserialize<IntonerApi.WorldObject[]>(snapshot.ObjectData, MessagePackOptions);
-
-            return (objects.ToImmutableArray(),
-                snapshot.Collections.Select(collection => ConvertCollection(collection, pathsByHash)).ToImmutableArray());
+            try
+            {
+                return IntonerApi.WorldObjectSerializer.Deserialize(snapshot.ObjectData,
+                    new(snapshot.IntonerApiBreakingVersion, snapshot.IntonerApiFeatureVersion)).ToImmutableArray();
+            }
+            catch (NotSupportedException ex)
+            {
+                throw new InvalidIntonerLayoutSnapshotException(
+                    "This layout requires a different Intoner API version. Update Intoner and Lightless before loading it.", ex);
+            }
+            catch (InvalidDataException ex)
+            {
+                throw new InvalidIntonerLayoutSnapshotException("The Intoner layout contains invalid object data.", ex);
+            }
         }
+
+        internal static ImmutableArray<IntonerApi.TemporaryObjectCollection> ConvertCollections(
+            IReadOnlyList<IntonerLayoutCollectionDto> collections, IReadOnlyDictionary<string, string> pathsByHash)
+            => collections.Select(collection => ConvertCollection(collection, pathsByHash)).ToImmutableArray();
 
         private static IntonerApi.TemporaryObjectCollection ConvertCollection(IntonerLayoutCollectionDto collection,
             IReadOnlyDictionary<string, string> pathsByHash)

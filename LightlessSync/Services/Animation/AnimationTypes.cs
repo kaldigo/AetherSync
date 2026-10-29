@@ -19,12 +19,23 @@ public sealed record PapMetadata(
     int MaxTransformBoneIndex,
     bool HasCompressedBindings,
     bool HasAnnotationTracks,
-    bool HasPartitionIndices);
+    bool HasPartitionIndices)
+{
+    public bool RequiresPayloadRepair { get; init; }
+}
 
-public sealed record PapMetadataLoadResult(
+internal sealed record PapMetadataLoadResult(
     PapMetadata Metadata,
-    byte[]? HavokBytes,
+    PreparedPapHavok? Payload,
     PapFileLayout? Layout);
+
+internal sealed record PapMetadataLoadOutcome(
+    PapMetadataLoadResult? Result,
+    AnimationRejection? Rejection = null,
+    string? Error = null)
+{
+    public string? FailureReason => Rejection?.Reason ?? Error;
+}
 
 public sealed record PapHavokParseResult(
     bool Success,
@@ -55,4 +66,7 @@ public sealed record PapHavokRebuildResult(bool Success, bool Changed, byte[]? H
 
 public sealed record PapValidationResult(bool Success, string Reason);
 
-public sealed record PapTargetFitResult(bool Fits, string Reason);
+public sealed record PapTargetFitResult(bool Fits, string Reason)
+{
+    public bool CanKeepOriginal(PapMetadata metadata) => Fits && !metadata.RequiresPayloadRepair;
+}

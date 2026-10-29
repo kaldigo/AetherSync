@@ -21,6 +21,7 @@ internal sealed partial class PairHandler
         }
 
         MarkActorRendered();
+        InvalidateTriangles();
         if (!HandleActorTracked(descriptor, trustedHashedCid: descriptor.HashedContentId))
         {
             return;
@@ -44,7 +45,7 @@ internal sealed partial class PairHandler
             return;
         }
 
-        if (!_actorObjectService.TryResolveDescriptorByAddress(msg.Address, out var descriptor))
+        if (!_actorObjectService.TryGetTrackedDescriptor(msg.Address, out var descriptor))
         {
             return;
         }
@@ -72,7 +73,8 @@ internal sealed partial class PairHandler
     {
         if (msg.Address == nint.Zero ||
             msg.ObjectKind != DalamudObjectKind.Pc ||
-            (_currentTrackedAddress != msg.Address && _lastKnownAddress != msg.Address))
+            (_currentTrackedAddress != msg.Address && _lastKnownAddress != msg.Address &&
+             !_visibleReplacement.MatchesPending(msg.Address)))
         {
             return;
         }
@@ -87,11 +89,13 @@ internal sealed partial class PairHandler
 
     internal void RouteActorAddressReplaced(ActorAddressReplacedMessage msg)
     {
-        if (msg.OldAddress == nint.Zero ||
+        if (IsHandlerDisposing() ||
+            msg.OldAddress == nint.Zero ||
             msg.NewAddress == nint.Zero ||
             msg.OldAddress == msg.NewAddress ||
             msg.ObjectKind != DalamudObjectKind.Pc ||
-            (_currentTrackedAddress != msg.OldAddress && _lastKnownAddress != msg.OldAddress))
+            (_currentTrackedAddress != msg.OldAddress && _lastKnownAddress != msg.OldAddress &&
+             !_visibleReplacement.MatchesPending(msg.OldAddress)))
         {
             return;
         }
@@ -125,90 +129,55 @@ internal sealed partial class PairHandler
             return;
         }
 
-        if (!IsVisible)
+        if (_visibleReplacement.IsRunning || IsVisible)
         {
-            _ = BindTrackedPlayerReplacement(replacement, trustedHash);
+            _visibleReplacement.RequestReplacement(replacement.Address);
             return;
         }
 
-        var replacementReason = $"tracked actor address replaced ({msg.Name} idx={msg.ObjectIndex})";
-        Interlocked.Increment(ref _visibleReplacementInProgress);
-        RefreshOwnedObjectParentState();
-        CancelLivePlayerApply();
-        var sequence = Interlocked.Increment(ref _visibleReplacementSequence);
-        _ = ReplaceVisibleTargetAsync(replacement, trustedHash, replacementReason, sequence);
+        _ = BindTrackedPlayerReplacement(replacement, trustedHash);
     }
 
-    private async Task ReplaceVisibleTargetAsync(ActorObjectService.ActorDescriptor replacement, string trustedHash,
-        string replacementReason, long sequence)
+    private async Task<bool> CleanupVisibleReplacementAsync(CancellationToken token)
     {
-        var token = _disposeCancellationTokenSource.Token;
-        var replacementBound = false;
-        try
-        {
-            await _visibleReplacementGate.WaitAsync(token).ConfigureAwait(false);
-            try
-            {
-                if (sequence != Volatile.Read(ref _visibleReplacementSequence))
-                {
-                    return;
-                }
+        RefreshOwnedObjectParentState();
+        CancelLivePlayerApply();
+        PairTarget? oldTarget = TryCapturePlayerCleanupTarget(out var captured) ? captured : null;
+        if (oldTarget is { } old)
+            _effectReceipts.AbandonAddressScopedTarget(old.Lease);
 
-                PairTarget? oldTarget = TryCapturePlayerCleanupTarget(out var captured) ? captured : null;
-                if (oldTarget is { } old)
-                {
-                    _effectReceipts.AbandonAddressScopedTarget(old.Lease);
-                }
+        var report = await RevertToRestoredAsync(Guid.NewGuid(), "tracked actor address replaced", token, oldTarget)
+            .ConfigureAwait(false);
+        if (report is not { RequiresRetry: false })
+            return false;
 
-                var cleanupReport = await RevertToRestoredAsync(Guid.NewGuid(), replacementReason, token, oldTarget)
-                    .ConfigureAwait(false);
-                if (cleanupReport is not { RequiresRetry: false })
-                {
-                    return;
-                }
+        if (oldTarget is { } retired)
+            RetirePlayerRealizationTarget(retired.Lease);
 
-                if (oldTarget is { } retired)
-                {
-                    RetirePlayerRealizationTarget(retired.Lease);
-                }
+        return true;
+    }
 
-                var bound = await _dalamudUtil.RunOnFrameworkAsync(() =>
-                        sequence == Volatile.Read(ref _visibleReplacementSequence) &&
-                        BindTrackedPlayerReplacement(replacement, trustedHash))
-                    .ConfigureAwait(false);
-                if (!bound)
-                {
-                    RetirePlayerRealizationTarget();
-                }
-                else
-                {
-                    replacementBound = true;
-                }
-            }
-            finally
-            {
-                _visibleReplacementGate.Release();
-            }
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-        catch (Exception exception)
-        {
-            Logger.LogWarning(exception, "Visible replacement failed for {handler}", GetLogIdentifier());
-        }
-        finally
-        {
-            if (Interlocked.Decrement(ref _visibleReplacementInProgress) == 0)
-            {
-                if (replacementBound)
-                {
-                    RequestCurrentVisibleTargetReplay();
-                }
-                else
-                {
-                    HandleVisibilityLoss("visible replacement did not bind");
-                }
-            }
-        }
+    private Task DispatchVisibleReplacementAsync(Action action, CancellationToken token)
+    {
+        return _dalamudUtil.RunOnFrameworkThread(action, token);
+    }
+
+    private bool BindLatestPlayerReplacement()
+    {
+        return !IsHandlerDisposing() &&
+               TryResolveActorDescriptorByHash(out var latest) &&
+               BindTrackedPlayerReplacement(latest, Ident);
+    }
+
+    private void CompleteVisibleReplacement(bool bound)
+    {
+        if (IsHandlerDisposing())
+            return;
+
+        if (!bound)
+            HandleVisibilityLoss("visible replacement did not bind");
+        else if (IsVisible && !IsPauseBlockingRuntimeWork())
+            RequestCurrentVisibleTargetReplay();
     }
 
     private bool BindTrackedPlayerReplacement(ActorObjectService.ActorDescriptor replacement, string trustedHash)
@@ -230,11 +199,9 @@ internal sealed partial class PairHandler
         if (_lastKnownAddress == nint.Zero)
             return;
 
-        if (!_actorObjectService.TryResolveDescriptorByAddress(_lastKnownAddress, out var descriptor))
+        if (!_actorObjectService.TryGetTrackedDescriptor(_lastKnownAddress, out var descriptor))
             return;
 
-        // adopt descriptor first so downstream visibility handling can use normal tracked lookup
-        _actorObjectService.AdoptDescriptor(descriptor);
         if (TryResolveDescriptorHashFromAddressLive(descriptor, out var hashedCid) && IsIdentHash(hashedCid))
         {
             _ = HandleActorTracked(descriptor);
@@ -251,8 +218,15 @@ internal sealed partial class PairHandler
             return false;
         }
 
-        if (!IsIdentHash(hashedCid) || descriptor.Address == nint.Zero)
+        if (IsHandlerDisposing() || !IsIdentHash(hashedCid) || descriptor.Address == nint.Zero)
         {
+            return false;
+        }
+
+        if (!allowVisibleRebind && _visibleReplacement.IsRunning)
+        {
+            if (!IsVisible || descriptor.Address != _currentTrackedAddress)
+                _visibleReplacement.RequestReplacement(descriptor.Address);
             return false;
         }
 
@@ -361,8 +335,7 @@ internal sealed partial class PairHandler
         if (IsPauseBlockingRuntimeWork() || string.IsNullOrEmpty(Ident))
             return false;
 
-        if (!_actorObjectService.TryGetVisibleActorByHash(Ident, out var descriptor) &&
-            !_actorObjectService.TryGetTrackedActorByHashSnapshot(Ident, out descriptor))
+        if (!_actorObjectService.TryGetTrackedActorByHash(Ident, out var descriptor))
         {
             return false;
         }
@@ -463,12 +436,7 @@ internal sealed partial class PairHandler
             return false;
         }
 
-        return (_actorObjectService.TryGetVisibleActorByHash(Ident, out descriptor) && descriptor.Address != nint.Zero) ||
-               (_actorObjectService.TryGetTrackedActorByHashSnapshot(Ident, out descriptor) &&
-                descriptor.Address != nint.Zero) ||
-               (_framework.IsInFrameworkUpdateThread &&
-                _actorObjectService.TryGetTrackedActorByHash(Ident, out descriptor) &&
-                descriptor.Address != nint.Zero);
+        return _actorObjectService.TryGetTrackedActorByHash(Ident, out descriptor);
     }
 
     private bool TryResolveActorDescriptorByKnownAddress(out ActorObjectService.ActorDescriptor descriptor)
@@ -504,8 +472,7 @@ internal sealed partial class PairHandler
             return false;
         }
 
-        var hasTrackedDescriptor = _actorObjectService.TryGetTrackedDescriptor(address, out descriptor);
-        if (!hasTrackedDescriptor && !_actorObjectService.TryResolveDescriptorByAddress(address, out descriptor))
+        if (!_actorObjectService.TryGetTrackedDescriptor(address, out descriptor))
         {
             return false;
         }
@@ -518,11 +485,6 @@ internal sealed partial class PairHandler
         if (!TryResolveDescriptorHashFromAddressLive(descriptor, out var resolvedHash) || !IsIdentHash(resolvedHash))
         {
             return false;
-        }
-
-        if (!hasTrackedDescriptor)
-        {
-            _actorObjectService.AdoptDescriptor(descriptor);
         }
 
         return true;
@@ -636,14 +598,6 @@ internal sealed partial class PairHandler
             return true;
         }
 
-        if (_framework.IsInFrameworkUpdateThread &&
-            _actorObjectService.TryGetHashedCidFromAddressOnFrameworkThread(descriptor.Address, out resolved) &&
-            !string.IsNullOrEmpty(resolved))
-        {
-            hashedCid = resolved;
-            return true;
-        }
-
         hashedCid = descriptor.HashedContentId ?? string.Empty;
         return !string.IsNullOrEmpty(hashedCid);
     }
@@ -686,6 +640,7 @@ internal sealed partial class PairHandler
         }
 
         PlayerName = name;
+        Mediator.Publish(new RefreshUiMessage(_pair.UserData.UID));
     }
 
     private void UpdateLastKnownActor(nint address, string? name)

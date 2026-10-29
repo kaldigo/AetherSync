@@ -8,7 +8,13 @@ internal readonly record struct ProfileEditorColors(
     bool BackgroundEnabled,
     Vector4 BackgroundColor,
     bool AccentEnabled,
-    Vector4 AccentColor);
+    Vector4 AccentColor)
+{
+    public bool HasSameValues(ProfileEditorColors other)
+        => BackgroundEnabled == other.BackgroundEnabled && AccentEnabled == other.AccentEnabled
+            && (!BackgroundEnabled || BackgroundColor == other.BackgroundColor)
+            && (!AccentEnabled || AccentColor == other.AccentColor);
+}
 
 internal readonly record struct ProfileEditorSettings(
     string Description,
@@ -23,7 +29,7 @@ internal readonly record struct ProfileEditorSettings(
     public bool HasSameValues(in ProfileEditorSettings other)
         => string.Equals(Description, other.Description, StringComparison.Ordinal)
             && TagsEqual(Tags, other.Tags)
-            && Colors == other.Colors
+            && Colors.HasSameValues(other.Colors)
             && Location == other.Location
             && IsNsfw == other.IsNsfw;
 
@@ -45,7 +51,7 @@ internal readonly record struct ProfileEditorSettings(
     private int[] GetTagArray()
         => Tags as int[] ?? [.. Tags];
 
-    private static bool TagsEqual(IReadOnlyList<int> left, IReadOnlyList<int> right)
+    internal static bool TagsEqual(IReadOnlyList<int> left, IReadOnlyList<int> right)
     {
         if (left.Count != right.Count)
             return false;

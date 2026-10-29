@@ -133,7 +133,7 @@ public sealed class OAuth2UidDirectory : IDisposable
     {
         var charaName = _dalamudUtil.GetPlayerName();
         var worldId = _dalamudUtil.GetHomeWorldId();
-        return server.Authentications.Find(a =>
+        return server.Authentications.Snapshot.Find(a =>
             string.Equals(a.CharacterName, charaName, StringComparison.Ordinal)
             && a.WorldId == worldId);
     }
@@ -296,8 +296,11 @@ public sealed class OAuth2UidDirectory : IDisposable
             SecretKeyIdx = -1,
             LastSeenCID = _dalamudUtil.GetCID(),
         };
-        server.Authentications.Add(auth);
-        return auth;
+        server.Authentications.Update(authentications => authentications.Exists(current =>
+            string.Equals(current.CharacterName, characterName, StringComparison.Ordinal) && current.WorldId == worldId)
+                ? authentications : authentications.Add(auth));
+        return server.Authentications.Snapshot.Find(current =>
+            string.Equals(current.CharacterName, characterName, StringComparison.Ordinal) && current.WorldId == worldId);
     }
 
     private sealed record RefreshOperation(string OAuthToken, Task Operation);

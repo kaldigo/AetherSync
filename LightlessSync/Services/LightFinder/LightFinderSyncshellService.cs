@@ -20,6 +20,8 @@ namespace LightlessSync.Services.LightFinder;
 
 public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBase
 {
+    private readonly record struct RefreshRequest(ApiConnectionSession? Session, int Version);
+
     private readonly ApiController _apiController;
     private readonly IFramework _framework;
     private readonly DalamudUtilService _dalamudUtilService;
@@ -31,6 +33,7 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
     private readonly ServerConfigurationManager _serverManager;
 
     private readonly ConcurrentDictionary<string, byte> _recentlyJoined = new(StringComparer.Ordinal);
+    private readonly RuntimeScopeWorkTracker _refreshWork = new();
     private readonly Lock _snapshotLock = new();
     private IReadOnlyList<GroupJoinDto> _nearbySyncshells = [];
     private IReadOnlyList<LightFinderSyncshellOption> _options = [new("None", null, true)];
@@ -38,8 +41,8 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
     private string _loadedUid = string.Empty;
     private int _snapshotVersion;
     private int _builtSnapshotVersion = -1;
-    private int _nearbyRefreshRequested;
-    private int _nearbyRefreshRunning;
+    private bool _nearbyRefreshRequested;
+    private bool _nearbyRefreshRunning;
     private int _nearbyRefreshVersion;
     private int _optionsRefreshVersion;
 
@@ -84,13 +87,17 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
 
     public void Open()
     {
-        var uid = _apiController.UID;
-        if (!string.Equals(Volatile.Read(ref _loadedUid), uid, StringComparison.Ordinal))
+        lock (_snapshotLock)
         {
-            Interlocked.Increment(ref _optionsRefreshVersion);
-            Volatile.Write(ref _loadedUid, uid);
-            _recentlyJoined.Clear();
-            Volatile.Write(ref _options, [new LightFinderSyncshellOption("None", Gid: null, Available: true)]);
+            if (_refreshWork.IsClosed)
+                return;
+
+            var uid = _apiController.UID;
+            if (!string.Equals(Volatile.Read(ref _loadedUid), uid, StringComparison.Ordinal))
+            {
+                ClearServiceScopedOptions();
+                Volatile.Write(ref _loadedUid, uid);
+            }
         }
 
         Refresh();
@@ -98,7 +105,14 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
 
     public void Refresh()
     {
-        _ = RefreshOptionsAsync();
+        lock (_snapshotLock)
+        {
+            if (_refreshWork.IsClosed)
+                return;
+
+            var request = new RefreshRequest(_apiController.ConnectionSession, Interlocked.Increment(ref _optionsRefreshVersion));
+            _refreshWork.TryRun(token => RefreshOptionsAsync(request, token), out _);
+        }
         RequestNearbyRefresh();
     }
 
@@ -119,6 +133,9 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
 
     public IReadOnlyList<LightFinderNearbySyncshell> GetNearbySyncshells()
     {
+        if (_refreshWork.IsClosed)
+            return [];
+
         int version = Volatile.Read(ref _snapshotVersion);
         if (_builtSnapshotVersion == version)
         {
@@ -147,7 +164,7 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
     internal async Task<LightFinderPendingSyncshellJoin?> PrepareJoinAsync(GroupJoinDto syncshell)
     {
         ApiConnectionSession? session = _apiController.ConnectionSession;
-        if (session is null)
+        if (session is null || !IsCurrentSession(session))
             return null;
 
         try
@@ -158,7 +175,7 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
                     syncshell.Password,
                     syncshell.GroupUserPreferredPermissions),
                 CancellationToken.None).ConfigureAwait(false);
-            return info.Success && !session.Lifetime.IsCancellationRequested
+            return info.Success && IsCurrentSession(session)
                 ? new LightFinderPendingSyncshellJoin(
                     syncshell,
                     info,
@@ -182,6 +199,9 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
         DefaultPermissionsDto ownPermissions,
         bool subscribeToIntonerLayout)
     {
+        if (!IsCurrentSession(pending.Session))
+            return false;
+
         var permissions = GroupUserPreferredPermissions.NoneSet;
         permissions.SetDisableSounds(ownPermissions.DisableGroupSounds);
         permissions.SetDisableAnimations(ownPermissions.DisableGroupAnimations);
@@ -195,16 +215,17 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
                     SubscribeToIntonerLayout = subscribeToIntonerLayout,
                 },
                 CancellationToken.None).ConfigureAwait(false);
-            if (!joined || pending.Session.Lifetime.IsCancellationRequested)
+            lock (_snapshotLock)
             {
-                return false;
-            }
+                if (!joined || !IsCurrentSession(pending.Session))
+                    return false;
 
-            string gid = pending.Dto.Group.GID;
-            _recentlyJoined[gid] = 0;
-            Mediator.Publish(new UserJoinedSyncshell(gid));
-            InvalidateSnapshot();
-            return true;
+                string gid = pending.Dto.Group.GID;
+                _recentlyJoined[gid] = 0;
+                Mediator.Publish(new UserJoinedSyncshell(gid));
+                InvalidateSnapshot();
+                return true;
+            }
         }
         catch (OperationCanceledException) when (pending.Session.Lifetime.IsCancellationRequested)
         {
@@ -250,7 +271,7 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
             string broadcaster = "You";
             if (!own)
             {
-                if (!_actorObjectService.TryGetValidatedActorByHash(broadcast.HashedCID, out ActorObjectService.ActorDescriptor actor))
+                if (!_actorObjectService.TryGetTrackedActorByHash(broadcast.HashedCID, out ActorObjectService.ActorDescriptor actor))
                 {
                     continue;
                 }
@@ -269,37 +290,32 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
         return result;
     }
 
-    private async Task RefreshOptionsAsync()
+    private async Task RefreshOptionsAsync(RefreshRequest request, CancellationToken cancellationToken)
     {
-        var version = Interlocked.Increment(ref _optionsRefreshVersion);
-        var expectedServiceUri = EstateBroadcastRegistration.NormalizeServiceUri(_serverManager.CurrentApiUrl);
-        var connectedServiceUri = EstateBroadcastRegistration.NormalizeServiceUri(_apiController.ConnectedServiceUri);
-        var expectedUid = _apiController.UID;
-        if (!_apiController.IsConnected
-            || !EstateBroadcastRegistration.ServiceUrisEqual(expectedServiceUri, connectedServiceUri)
-            || string.IsNullOrEmpty(expectedUid))
+        if (request.Session is not { } session || !IsCurrentSession(session) || string.IsNullOrEmpty(session.Connection.User.UID))
         {
-            if (version == Volatile.Read(ref _optionsRefreshVersion))
-                Volatile.Write(ref _options, [new LightFinderSyncshellOption("None", Gid: null, Available: true)]);
+            lock (_snapshotLock)
+            {
+                if (!_refreshWork.IsClosed && request.Version == _optionsRefreshVersion)
+                    Volatile.Write(ref _options, [new LightFinderSyncshellOption("None", Gid: null, Available: true)]);
+            }
             return;
         }
 
+        var expectedUid = session.Connection.User.UID;
         IReadOnlyList<GroupFullInfoDto> syncshells = [];
         try
         {
-            syncshells = await _apiController.GroupsGetAll().ConfigureAwait(false);
+            syncshells = await session.InvokeAsync<List<GroupFullInfoDto>>(
+                nameof(ApiController.GroupsGetAll), [], cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested || session.Lifetime.IsCancellationRequested)
+        {
+            return;
         }
         catch (Exception ex)
         {
             Logger.LogError(ex, "Failed to refresh owned Syncshells");
-        }
-
-        if (version != Volatile.Read(ref _optionsRefreshVersion)
-            || !EstateBroadcastRegistration.ServiceUrisEqual(expectedServiceUri, _serverManager.CurrentApiUrl)
-            || !EstateBroadcastRegistration.ServiceUrisEqual(expectedServiceUri, _apiController.ConnectedServiceUri)
-            || !string.Equals(expectedUid, _apiController.UID, StringComparison.Ordinal))
-        {
-            return;
         }
 
         string? selectedGid = _configService.Current.SelectedFinderSyncshell;
@@ -327,7 +343,11 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
                 : new LightFinderSyncshellOption(selected.GroupAliasOrGID ?? selected.GID, selected.GID, true));
         }
 
-        Volatile.Write(ref _options, options);
+        lock (_snapshotLock)
+        {
+            if (IsCurrentRefresh(request, _optionsRefreshVersion))
+                Volatile.Write(ref _options, options);
+        }
     }
 
     private void ClearServiceScopedOptions()
@@ -340,96 +360,121 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
 
     private void ClearServiceScopedState()
     {
-        ClearServiceScopedOptions();
-        ClearNearbySyncshells();
+        lock (_snapshotLock)
+        {
+            ClearServiceScopedOptions();
+            ClearNearbySyncshells();
+        }
     }
 
     private void ClearNearbySyncshells()
     {
-        Interlocked.Increment(ref _nearbyRefreshVersion);
-        Volatile.Write(ref _nearbySyncshells, []);
-        InvalidateSnapshot();
+        lock (_snapshotLock)
+        {
+            Interlocked.Increment(ref _nearbyRefreshVersion);
+            _nearbyRefreshRequested = false;
+            Volatile.Write(ref _nearbySyncshells, []);
+            Volatile.Write(ref _snapshot, []);
+            InvalidateSnapshot();
+        }
     }
 
-    private static bool CanBroadcastSyncshell(GroupFullInfoDto syncshell, string uid)
+    internal static bool CanBroadcastSyncshell(GroupFullInfoDto syncshell, string uid)
         => string.Equals(syncshell.OwnerUID, uid, StringComparison.Ordinal)
             || syncshell.GroupUserInfo.IsModerator();
 
     private void RequestNearbyRefresh(string? changedGid = null)
     {
-        if (!string.IsNullOrEmpty(changedGid))
+        lock (_snapshotLock)
         {
-            _recentlyJoined.TryRemove(changedGid, out _);
-        }
+            if (_refreshWork.IsClosed)
+                return;
 
-        Interlocked.Exchange(ref _nearbyRefreshRequested, 1);
-        if (Interlocked.CompareExchange(ref _nearbyRefreshRunning, 1, 0) == 0)
-        {
-            _ = Task.Run(RefreshNearbyLoopAsync);
+            if (!string.IsNullOrEmpty(changedGid))
+                _recentlyJoined.TryRemove(changedGid, out _);
+
+            _nearbyRefreshRequested = true;
+            if (_nearbyRefreshRunning)
+                return;
+
+            _nearbyRefreshRunning = true;
+            _refreshWork.TryRun(RefreshNearbyLoopAsync, out _);
         }
     }
 
-    private async Task RefreshNearbyLoopAsync()
+    private async Task RefreshNearbyLoopAsync(CancellationToken cancellationToken)
     {
         try
         {
-            while (Interlocked.Exchange(ref _nearbyRefreshRequested, 0) != 0)
+            while (true)
             {
-                await RefreshNearbyAsync().ConfigureAwait(false);
+                RefreshRequest request;
+                lock (_snapshotLock)
+                {
+                    if (!_nearbyRefreshRequested || _refreshWork.IsClosed)
+                        return;
+                    _nearbyRefreshRequested = false;
+                    request = new RefreshRequest(_apiController.ConnectionSession, _nearbyRefreshVersion);
+                }
+                await RefreshNearbyAsync(request, cancellationToken).ConfigureAwait(false);
             }
         }
         finally
         {
-            Interlocked.Exchange(ref _nearbyRefreshRunning, 0);
-            if (Volatile.Read(ref _nearbyRefreshRequested) != 0
-                && Interlocked.CompareExchange(ref _nearbyRefreshRunning, 1, 0) == 0)
+            lock (_snapshotLock)
             {
-                _ = Task.Run(RefreshNearbyLoopAsync);
+                _nearbyRefreshRunning = false;
+                if (_nearbyRefreshRequested)
+                    RequestNearbyRefresh();
             }
         }
     }
 
-    private async Task RefreshNearbyAsync()
+    private async Task RefreshNearbyAsync(RefreshRequest request, CancellationToken cancellationToken)
     {
-        var version = Volatile.Read(ref _nearbyRefreshVersion);
-        ApiConnectionSession? session = _apiController.ConnectionSession;
-        if (session is null)
+        if (request.Session is not { } session || !IsCurrentSession(session))
             return;
 
         List<BroadcastStatusInfoDto> broadcasts = _scannerService.GetActiveSyncshellBroadcasts();
         if (broadcasts.Count == 0)
         {
-            if (!IsCurrentRefresh(session, version))
-                return;
+            lock (_snapshotLock)
+            {
+                if (!IsCurrentRefresh(request, _nearbyRefreshVersion))
+                    return;
 
-            Volatile.Write(ref _nearbySyncshells, []);
-            InvalidateSnapshot();
+                Volatile.Write(ref _nearbySyncshells, []);
+                Volatile.Write(ref _snapshot, []);
+                InvalidateSnapshot();
+            }
             return;
         }
 
         try
         {
             List<GroupJoinDto>? groups = await new LightFinderApiClient(session)
-                .GetBroadcastedGroupsAsync(broadcasts, CancellationToken.None)
+                .GetBroadcastedGroupsAsync(broadcasts, cancellationToken)
                 .ConfigureAwait(false);
-            if (!IsCurrentRefresh(session, version))
-                return;
 
             IReadOnlyList<GroupJoinDto> distinct = groups?.DistinctBy(group => group.Group.GID).ToList() ?? [];
-            Volatile.Write(ref _nearbySyncshells, distinct);
-
-            IReadOnlyDictionary<string, GroupFullInfoDto> memberships = _pairManager.GetCollectionView().GroupsByGid;
-            foreach (string gid in _recentlyJoined.Keys)
+            lock (_snapshotLock)
             {
-                if (memberships.ContainsKey(gid))
-                {
-                    _recentlyJoined.TryRemove(gid, out _);
-                }
-            }
+                if (!IsCurrentRefresh(request, _nearbyRefreshVersion))
+                    return;
 
-            InvalidateSnapshot();
+                Volatile.Write(ref _nearbySyncshells, distinct);
+
+                IReadOnlyDictionary<string, GroupFullInfoDto> memberships = _pairManager.GetCollectionView().GroupsByGid;
+                foreach (string gid in _recentlyJoined.Keys)
+                {
+                    if (memberships.ContainsKey(gid))
+                        _recentlyJoined.TryRemove(gid, out _);
+                }
+
+                InvalidateSnapshot();
+            }
         }
-        catch (OperationCanceledException) when (session.Lifetime.IsCancellationRequested)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested || session.Lifetime.IsCancellationRequested)
         {
         }
         catch (Exception ex)
@@ -438,9 +483,27 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
         }
     }
 
-    private bool IsCurrentRefresh(ApiConnectionSession session, int version)
-        => version == Volatile.Read(ref _nearbyRefreshVersion)
-            && ReferenceEquals(session, _apiController.ConnectionSession);
+    private bool IsCurrentRefresh(RefreshRequest request, int version)
+        => request.Version == version && request.Session is { } session && IsCurrentSession(session);
+
+    private bool IsCurrentSession(ApiConnectionSession session)
+        => !_refreshWork.IsClosed && !session.Lifetime.IsCancellationRequested
+            && ReferenceEquals(session, _apiController.ConnectionSession)
+            && EstateBroadcastRegistration.ServiceUrisEqual(session.ServiceUri, _serverManager.CurrentApiUrl);
+
+    protected override void Dispose(bool disposing)
+    {
+        base.Dispose(disposing);
+        if (!disposing)
+            return;
+
+        lock (_snapshotLock)
+        {
+            _ = _refreshWork.ShutdownAsync();
+            ClearServiceScopedState();
+        }
+        _refreshWork.Dispose();
+    }
 
     private void RequestBroadcastRefresh()
     {

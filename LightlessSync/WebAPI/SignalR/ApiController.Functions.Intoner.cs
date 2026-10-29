@@ -1,24 +1,24 @@
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto.Intoner;
-using LightlessSync.Services.Intoner;
 using LightlessSync.WebAPI.SignalR;
 
 namespace LightlessSync.WebAPI;
 
 public partial class ApiController
 {
-    public async Task<IntonerLayoutCatalogDto> IntonerLayoutsGetCatalogEntries(List<IntonerLayoutActivationKeyDto> keys)
+    public async Task<IntonerLayoutCatalogDto> IntonerLayoutsGetCatalogEntries(List<IntonerLayoutActivationKeyDto> keys,
+        CancellationToken cancellationToken = default)
     {
         var session = RequireCurrentIntonerSession();
         return await ExecuteIntonerSessionCommandAsync<IntonerLayoutCatalogDto>(
-            session, nameof(IntonerLayoutsGetCatalogEntries), [keys]).ConfigureAwait(false);
+            session, nameof(IntonerLayoutsGetCatalogEntries), [keys], cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<IntonerLayoutCatalogDto> IntonerLayoutsGetCatalog()
+    public async Task<IntonerLayoutCatalogDto> IntonerLayoutsGetCatalog(CancellationToken cancellationToken = default)
     {
         var session = RequireCurrentIntonerSession();
         return await ExecuteIntonerSessionCommandAsync<IntonerLayoutCatalogDto>(
-                session, nameof(IntonerLayoutsGetCatalog), [])
+                session, nameof(IntonerLayoutsGetCatalog), [], cancellationToken)
             .ConfigureAwait(false);
     }
 

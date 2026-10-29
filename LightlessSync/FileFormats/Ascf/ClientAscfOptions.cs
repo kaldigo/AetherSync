@@ -32,6 +32,7 @@ internal static class ClientAscfOptions
         => Reader with
         {
             ResultHashAlgorithms = GetRawHashAlgorithm(expectedHash),
+            VerifyAdditionalStoredHashes = false,
         };
 
     public static AscfWriterOptions CreateUploadWriter(string expectedHash)

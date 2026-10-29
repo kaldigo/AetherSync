@@ -448,7 +448,6 @@ public sealed class LightFinderPanel
 
         UiSharedService.DrawLightlessTooltip(
             DrawInformationTooltipContent,
-            UIColors.Get("LightlessPurple"),
             unscaledFixedWidth: 455f);
     }
 
@@ -649,12 +648,12 @@ public sealed class LightFinderPanel
 
         _playerRowRenderer.Draw(player, RowInputHoverFlags, ref suppressRowClick);
 
-        if (_nearbyRowClickState.End(frame, suppressRowClick))
+        if (_nearbyRowClickState.End(frame, suppressRowClick) || UiFlatRow.IsMiddleClicked(frame, suppressRowClick))
         {
             _ = _playerService.OpenProfileAsync(player);
         }
 
-        UiFlatRow.AttachTooltip(_uiSharedService, "nearby_player_profile", frame, suppressRowClick, "Click to open the player's profile.", 32f);
+        UiFlatRow.AttachTooltip(_uiSharedService, "nearby_player_profile", frame, suppressRowClick, "Click or middle click to open the player's profile.");
     }
 
     private void DrawNearbySyncshells(IReadOnlyList<LightFinderNearbySyncshell> syncshells)
@@ -684,7 +683,7 @@ public sealed class LightFinderPanel
         bool suppressRowClick = false;
 
         _syncshellRowRenderer.DrawCard(entry, frame, RowInputHoverFlags, ref suppressRowClick);
-        if (_nearbyRowClickState.End(frame, suppressRowClick))
+        if (_nearbyRowClickState.End(frame, suppressRowClick) || UiFlatRow.IsMiddleClicked(frame, suppressRowClick))
         {
             _syncshellRowRenderer.OpenProfile(entry);
         }
@@ -694,8 +693,7 @@ public sealed class LightFinderPanel
             "nearby_syncshell_profile",
             frame,
             suppressRowClick,
-            _syncshellRowRenderer.GetProfileTooltip(entry),
-            36f);
+            _syncshellRowRenderer.GetProfileTooltip(entry));
     }
 
     private static UiFlatRowFrame BeginNearbySyncshellCard(string id)
@@ -733,12 +731,12 @@ public sealed class LightFinderPanel
         bool suppressRowClick = false;
 
         _pairRowRenderer.Draw(entry, RowInputHoverFlags, ref suppressRowClick);
-        if (_nearbyRowClickState.End(frame, suppressRowClick))
+        if (_nearbyRowClickState.End(frame, suppressRowClick) || UiFlatRow.IsMiddleClicked(frame, suppressRowClick))
         {
             _pairRowRenderer.OpenProfile(entry);
         }
 
-        UiFlatRow.AttachTooltip(_uiSharedService, "temporary_pair_profile", frame, suppressRowClick, "Click to open the player's profile.", 32f);
+        UiFlatRow.AttachTooltip(_uiSharedService, "temporary_pair_profile", frame, suppressRowClick, "Click or middle click to open the player's profile.");
     }
 
     private IReadOnlyList<PairUiEntry> GetTemporaryPairs()
@@ -752,7 +750,7 @@ public sealed class LightFinderPanel
         _temporaryPairs = _pairUiEntryFactory
             .GetEntries(
                 _pairUiService.GetSnapshot(),
-                new PairUiEntryBuildOptions(false, false, false, IncludePairContext: false),
+                new PairUiEntryBuildOptions(false, IncludePairContext: false),
                 static pair => pair.IsTemporaryOnly)
             .OrderBy(
                 static entry => string.IsNullOrWhiteSpace(entry.DisplayName) ? entry.AliasOrUid : entry.DisplayName,

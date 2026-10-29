@@ -73,7 +73,7 @@ public class Pair : IPairRuntimeOwner
     public bool IsPaused => UserPair.OwnPermissions.IsPaused();
     internal bool IsEffectivelyPaused => IsEffectivelyPausedWithOwnPaused(UserPair.OwnPermissions.IsPaused());
     public bool IsVisible => _runtime.GetCachedPlayerValue(static handler => handler.IsVisible, false);
-    public CharacterData? LastReceivedCharacterData => GetOrCreateLastReceivedCharacterData();
+    public CharacterData? LastReceivedCharacterData => ExportLastReceivedCharacterData();
 
     public string? PlayerName =>
         _runtime.GetCachedPlayerValue(static handler => handler.PlayerName ?? string.Empty, string.Empty);
@@ -82,11 +82,8 @@ public class Pair : IPairRuntimeOwner
     public long LastAppliedDataBytes =>
         _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedDataBytes, -1L);
 
-    public long LastAppliedDataTris =>
-        _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedDataTris, -1L);
-
-    public long LastAppliedApproximateEffectiveTris =>
-        _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedApproximateEffectiveTris, -1L);
+    public PairTriangleMetrics? Triangles =>
+        _runtime.GetCachedPlayerValue(static handler => handler.Triangles, null);
 
     public long LastAppliedApproximateVRAMBytes =>
         _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedApproximateVRAMBytes, -1L);
@@ -224,6 +221,11 @@ public class Pair : IPairRuntimeOwner
 
         lock (_receivedStateLock)
         {
+            if (IsEffectivelyPaused)
+            {
+                return;
+            }
+
             var transition = update.IsFull
                 ? _inboundDesiredStateReducer.Replace(_inboundDesiredState, update.Baseline!)
                 : _inboundDesiredStateReducer.Patch(_inboundDesiredState, update.Patch);
@@ -254,6 +256,11 @@ public class Pair : IPairRuntimeOwner
 
     private void ApplyCurrentState()
     {
+        if (!IsPaired)
+        {
+            return;
+        }
+
         if (!_runtime.TryInvokeCachedPlayer(static handler => handler.ApplyLastReceivedData()))
         {
             _logger.LogTrace("Received desired state for {uid} without active pair runtime", _pairUid);
@@ -262,7 +269,10 @@ public class Pair : IPairRuntimeOwner
 
     public void ApplyLastReceivedData(bool forced = false)
     {
-        _runtime.TryInvokeCachedPlayer(handler => handler.ApplyLastReceivedData(forced));
+        if (IsPaired)
+        {
+            _runtime.TryInvokeCachedPlayer(handler => handler.ApplyLastReceivedData(forced));
+        }
     }
 
     internal void ApplyLastReceivedDataAfterRuntimeTransition(Task transitionTask)
@@ -325,17 +335,22 @@ public class Pair : IPairRuntimeOwner
     /// </summary>
     internal Task EnterConfirmedPause()
     {
+        InvalidateRemoteBaseline();
+        return SetRuntimePaused(true);
+    }
+
+    internal void InvalidateRemoteBaseline()
+    {
         lock (_receivedStateLock)
         {
             if (_inboundDesiredState.HasState)
             {
                 _logger.LogDebug("Invalidating received baseline for {uid} because the pair is now paused", UserData.UID);
-                _inboundDesiredState = _inboundDesiredStateReducer.Clear();
             }
+            _inboundDesiredState = _inboundDesiredStateReducer.Clear();
         }
 
         _runtime.TryInvokeCachedPlayer(static handler => handler.InvalidateRemoteBaseline());
-        return SetRuntimePaused(true);
     }
 
     internal bool TryCaptureReceivedState(out InboundDesiredState state)
@@ -347,7 +362,12 @@ public class Pair : IPairRuntimeOwner
         }
     }
 
-    private CharacterData? GetOrCreateLastReceivedCharacterData()
+    internal bool ReferencesReceivedFile(string hash, string extension)
+    {
+        return TryCaptureReceivedState(out InboundDesiredState state) && state.Authority.ReferencesFile(hash, extension);
+    }
+
+    private CharacterData? ExportLastReceivedCharacterData()
     {
         lock (_receivedStateLock)
         {
@@ -413,10 +433,9 @@ public class Pair : IPairRuntimeOwner
                 handler.IsVisible,
                 handler.PlayerName ?? string.Empty,
                 includePerformanceMetrics ? handler.LastAppliedDataBytes : -1L,
-                includePerformanceMetrics ? handler.LastAppliedDataTris : -1L,
-                includePerformanceMetrics ? handler.LastAppliedApproximateEffectiveTris : -1L,
                 includePerformanceMetrics ? handler.LastAppliedApproximateVRAMBytes : -1L,
-                includePerformanceMetrics ? handler.LastAppliedApproximateEffectiveVRAMBytes : -1L, soundActivity);
+                includePerformanceMetrics ? handler.LastAppliedApproximateEffectiveVRAMBytes : -1L, soundActivity,
+                includePerformanceMetrics ? handler.Triangles : null);
         }
     }
 
@@ -589,11 +608,15 @@ internal readonly record struct PairDisplayRuntimeState(
     bool IsVisible,
     string PlayerName,
     long LastAppliedDataBytes,
-    long LastAppliedDataTris,
-    long LastAppliedApproximateEffectiveTris,
     long LastAppliedApproximateVramBytes,
     long LastAppliedApproximateEffectiveVramBytes,
-    PairSoundActivityInfo? RecentSoundActivity)
+    PairSoundActivityInfo? RecentSoundActivity,
+    PairTriangleMetrics? Triangles)
 {
-    public static PairDisplayRuntimeState Empty { get; } = new(false, string.Empty, -1L, -1L, -1L, -1L, -1L, null);
+    public static PairDisplayRuntimeState Empty { get; } = new(false, string.Empty, -1L, -1L, -1L, null, null);
+
+    public long GetVramBytes(bool preferEffective)
+        => preferEffective && LastAppliedApproximateEffectiveVramBytes >= 0
+            ? LastAppliedApproximateEffectiveVramBytes
+            : LastAppliedApproximateVramBytes;
 }

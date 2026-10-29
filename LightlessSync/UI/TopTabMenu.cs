@@ -16,6 +16,7 @@ using LightlessSync.UI.CommunityBoard;
 using LightlessSync.UI.Components;
 using LightlessSync.UI.FreyjaUI;
 using LightlessSync.UI.Style;
+using LightlessSync.UI.Tooltips;
 using LightlessSync.WebAPI;
 using System.Numerics;
 
@@ -26,7 +27,6 @@ public sealed class TopTabMenu : IDisposable
     private readonly ApiController                  _apiController;
     private readonly LightlessMediator              _lightlessMediator;
     private readonly PairRequestService             _pairRequestService;
-    private readonly BlacklistService               _blacklistService;
     private readonly LightFinderService             _lightFinderService;
     private readonly LightFinderScannerService      _lightFinderScannerService;
     private readonly ITextureProvider               _textureProvider;
@@ -43,11 +43,9 @@ public sealed class TopTabMenu : IDisposable
     private readonly Func<bool>                     _isIntonerInstalled;
     private readonly Func<CompactUiSidebarPosition> _getCompactSidebarPosition;
 
-    private readonly HashSet<string> _pendingPairRequestActions = new(StringComparer.Ordinal);
     private readonly HashSet<string> _nearbySyncshellBuffer = new(StringComparer.Ordinal);
     private readonly DotBackdropRenderer _filterInputDotRenderer = new();
     private readonly DotBackdropRenderer _filterButtonDotRenderer = new();
-    private string _filter = string.Empty;
     private int _globalControlCountdown = 0;
     private float _pairRequestsHeight = 150f;
     private string _pairToAdd = string.Empty;
@@ -67,7 +65,6 @@ public sealed class TopTabMenu : IDisposable
         PairRequestService pairRequestService,
         LightFinderService lightFinderService,
         LightFinderScannerService lightFinderScannerService,
-        BlacklistService blacklistService,
         ChatConfigService chatConfigService,
         LightlessConfigService configService,
         ITextureProvider textureProvider,
@@ -86,7 +83,6 @@ public sealed class TopTabMenu : IDisposable
         _uiSharedService            = uiSharedService;
         _lightFinderService         = lightFinderService;
         _lightFinderScannerService  = lightFinderScannerService;
-        _blacklistService           = blacklistService;
         _chatConfigService          = chatConfigService;
         _configService              = configService;
         _globalModFilterUi          = new GlobalModFilterUi(uiSharedService, configService, lightlessMediator);
@@ -115,26 +111,13 @@ public sealed class TopTabMenu : IDisposable
         None,
         Individual,
         Syncshell,
-        GlobalModFilter,
         UserConfig,
         Settings
     }
 
     private readonly record struct SyncshellMenuCounts(int Owned, int Total);
 
-    public string Filter
-    {
-        get => _filter;
-        private set
-        {
-            if (!string.Equals(_filter, value, StringComparison.OrdinalIgnoreCase))
-            {
-                _lightlessMediator.Publish(new RefreshUiMessage());
-            }
-
-            _filter = value;
-        }
-    }
+    public string Filter { get; private set; } = string.Empty;
     private SelectedTab TabSelection
     {
         get => _selectedTab; set
@@ -294,10 +277,7 @@ public sealed class TopTabMenu : IDisposable
                 var textPos = new Vector2(badgeCenter.X - textSize.X * 0.45f, badgeCenter.Y - textSize.Y * 0.55f);
                 drawList.AddText(textPos, ImGui.GetColorU32(new Vector4(1, 1, 1, 1)), badgeText);
             }
-            var tooltipText = nearbyCount > 0 ? $"Lightfinder ({nearbyCount} nearby)" : "Open Lightfinder";
-            _uiSharedService.AttachLightlessToolTip(
-                tooltipText + UiSharedService.TooltipSeparator + GetLightfinderPopoutHint(),
-                "lightfinder_menu_item");
+            DrawLightfinderButtonTooltip("lightfinder_menu_item", nearbyCount, _isCompactLightfinderOpen());
 
             ImGui.SameLine();
             float boardAttention = _communityBoardPromotion.GetAttentionIntensity();
@@ -400,10 +380,16 @@ public sealed class TopTabMenu : IDisposable
         }
     }
 
-    private string GetLightfinderPopoutHint()
-        => _isLightfinderPoppedOut()
-            ? "Shift-Click to dock it back into the main window."
-            : "Shift-Click to pop it out into its own window.";
+    private void DrawLightfinderButtonTooltip(string id, int nearbyCount, bool open)
+    {
+        if (!_uiSharedService.LightlessTooltipReady(id, ImGui.IsItemHovered(), 0f))
+            return;
+
+        TooltipRenderer.Draw(new TooltipContent("Lightfinder", FontAwesomeIcon.Compass)
+            .Row("Nearby syncshells", nearbyCount.ToString())
+            .Shortcut("Left click", open ? "Close Lightfinder" : "Open Lightfinder")
+            .Shortcut("Shift + click", _isLightfinderPoppedOut() ? "Dock in main window" : "Open in separate window"));
+    }
 
     private void DrawSidebarInternal()
     {
@@ -427,29 +413,20 @@ public sealed class TopTabMenu : IDisposable
             "Syncshell Menu");
         DrawSidebarSeparator();
 
-        DrawSidebarPopupButton(
-            "global_mod_filter",
-            SelectedTab.GlobalModFilter,
-            FontAwesomeIcon.Filter,
-            "Global Mod Filter",
-            persistentlyActive: _globalModFilterUi.IsActive);
-        DrawSidebarSeparator();
-
         bool lightfinderOpen = _isCompactLightfinderOpen();
-        var lightfinderTooltip = lightfinderOpen
-            ? "Close Lightfinder"
-            : nearbyCount > 0 ? $"Lightfinder ({nearbyCount} nearby)" : "Open Lightfinder";
         if (DrawSidebarButton(
             "lightfinder",
             FontAwesomeIcon.Compass,
-            lightfinderTooltip + UiSharedService.TooltipSeparator + GetLightfinderPopoutHint(),
+            string.Empty,
             lightfinderOpen && TabSelection == SelectedTab.None,
-            nearbyCount))
+            nearbyCount,
+            attachTooltip: false))
         {
             _toggleCompactLightfinder();
         }
         _lightfinderSidebarButtonMin = ImGui.GetItemRectMin();
         _lightfinderSidebarButtonMax = ImGui.GetItemRectMax();
+        DrawLightfinderButtonTooltip("lightfinder_sidebar", nearbyCount, lightfinderOpen);
         DrawSidebarSeparator();
 
         var showCommunityBoardBadge = _configService.Current.ShowCommunityBoardBadge;
@@ -532,116 +509,59 @@ public sealed class TopTabMenu : IDisposable
             new Vector2(popupWidth, 0f),
             new Vector2(popupWidth, 900f * scale));
 
-        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(10f * scale, 10f * scale)))
-        using (ImRaii.PushStyle(ImGuiStyleVar.WindowRounding, 10f * scale))
-        using (ImRaii.PushStyle(ImGuiStyleVar.PopupRounding, 10f * scale))
-        using (ImRaii.PushColor(ImGuiCol.Border, UIColors.Get("LightlessPurple").WithAlpha(0.45f)))
+        if (TabSelection == SelectedTab.Individual)
         {
-            if (!ImGui.BeginPopup(CompactSidebarPopupId))
-            {
+            if (!PopupRenderer.Draw(CompactSidebarPopupId, FontAwesomeIcon.User, "Individual pairs", DrawIndividualPopup))
                 TabSelection = SelectedTab.None;
-                return;
-            }
-
-            var availableWidth = UiSharedService.GetWindowContentRegionWidth();
-            var spacingX = ImGui.GetStyle().ItemSpacing.X;
-
-            switch (TabSelection)
-            {
-                case SelectedTab.Individual:
-                    DrawSidebarPopupHeader(FontAwesomeIcon.User, "Individual Pair Menu");
-                    DrawAddPair(availableWidth, spacingX);
-                    ImGuiHelpers.ScaledDummy(0.2f);
-                    DrawGlobalIndividualButtons(availableWidth, spacingX);
-                    break;
-
-                case SelectedTab.Syncshell:
-                    DrawSidebarPopupHeader(FontAwesomeIcon.Users, "Syncshell Menu");
-                    DrawSyncshellMenu(availableWidth, spacingX);
-                    ImGuiHelpers.ScaledDummy(0.2f);
-                    DrawGlobalSyncshellButtons(availableWidth, spacingX);
-                    break;
-
-                case SelectedTab.UserConfig:
-                    DrawSidebarPopupHeader(FontAwesomeIcon.UserCog, "Your User Menu");
-                    DrawUserConfig(availableWidth, spacingX);
-                    break;
-
-                case SelectedTab.GlobalModFilter:
-                    _globalModFilterUi.Draw();
-                    break;
-            }
-
-            ImGui.EndPopup();
+            return;
         }
+
+        if (TabSelection == SelectedTab.Syncshell)
+        {
+            if (!PopupRenderer.Draw(CompactSidebarPopupId, FontAwesomeIcon.Users, "Syncshells", DrawSyncshellPopup))
+                TabSelection = SelectedTab.None;
+            return;
+        }
+
+        if (!PopupRenderer.Draw(CompactSidebarPopupId, FontAwesomeIcon.UserCog, "Your User Menu", DrawUserPopup))
+            TabSelection = SelectedTab.None;
     }
 
     private float GetSidebarPopupWindowWidth(SelectedTab tab)
     {
         var scale = ImGuiHelpers.GlobalScale;
-        var popupPaddingX = 10f * scale;
-        if (tab == SelectedTab.GlobalModFilter)
-            return _globalModFilterUi.GetPopupWindowWidth(popupPaddingX);
+        if (tab is SelectedTab.Syncshell or SelectedTab.Individual)
+            return MathF.Max(350f * scale, ImGui.CalcTextSize("Animations").X * 4f + 66f * scale);
 
-        var minWindowWidth = 270f * scale;
-        var maxWindowWidth = 520f * scale;
-        var contentWidth = MathF.Max(
-            minWindowWidth - (popupPaddingX * 2f),
-            GetSidebarPopupContentWidth(tab));
-
-        return Math.Clamp(contentWidth + (popupPaddingX * 2f), minWindowWidth, maxWindowWidth);
+        return MathF.Max(270f * scale, ImGui.CalcTextSize("Edit Lightless Profile").X
+            + ImGui.GetTextLineHeight() + 40f * scale);
     }
 
-    private float GetSidebarPopupContentWidth(SelectedTab tab)
+    private void DrawUserPopup()
     {
-        var scale = ImGuiHelpers.GlobalScale;
-        var spacingX = ImGui.GetStyle().ItemSpacing.X;
-
-        return tab switch
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.UserCircle, "Edit Lightless Profile"))
         {
-            SelectedTab.Syncshell => GetTwoColumnPopupRowWidth(
-                spacingX,
-                (FontAwesomeIcon.Plus, "Create new Syncshell"),
-                (FontAwesomeIcon.Users, "Join existing Syncshell")),
-            SelectedTab.UserConfig => MathF.Max(
-                GetTwoColumnPopupRowWidth(
-                    spacingX,
-                    (FontAwesomeIcon.UserCircle, "Edit Lightless Profile"),
-                    (FontAwesomeIcon.PersonCircleQuestion, "Chara Data Analysis")),
-                GetPopupButtonWidth(FontAwesomeIcon.Running, "Character Data Hub")),
-            SelectedTab.Individual => MathF.Max(
-                330f * scale,
-                GetPopupButtonWidth(FontAwesomeIcon.UserPlus, "Add") + spacingX + (190f * scale)),
-            _ => 270f * scale
-        };
-    }
-
-    private float GetTwoColumnPopupRowWidth(
-        float spacingX,
-        (FontAwesomeIcon Icon, string Label) left,
-        (FontAwesomeIcon Icon, string Label) right)
-    {
-        var columnWidth = MathF.Max(
-            GetPopupButtonWidth(left.Icon, left.Label),
-            GetPopupButtonWidth(right.Icon, right.Label));
-        return (columnWidth * 2f) + spacingX;
-    }
-
-    private float GetPopupButtonWidth(FontAwesomeIcon icon, string label)
-        => _uiSharedService.GetIconTextButtonSize(icon, label) + (6f * ImGuiHelpers.GlobalScale);
-
-    private void DrawSidebarPopupHeader(FontAwesomeIcon icon, string title)
-    {
-        using (ImRaii.PushFont(UiBuilder.IconFont))
-        using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessPurpleActive")))
-        {
-            ImGui.TextUnformatted(icon.ToIconString());
+            _lightlessMediator.Publish(new UiToggleMessage(typeof(EditProfileUi)));
+            ImGui.CloseCurrentPopup();
         }
+        _uiSharedService.AttachLightlessTextTooltip("tt_usercfg_profile", ImGui.IsItemHovered(),
+            "Edit your Lightless Profile", delaySeconds: 0.10f);
 
-        ImGui.SameLine(0f, 8f * ImGuiHelpers.GlobalScale);
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted(title);
-        ImGui.Separator();
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.PersonCircleQuestion, "Chara Data Analysis"))
+        {
+            _lightlessMediator.Publish(new UiToggleMessage(typeof(DataAnalysisUi)));
+            ImGui.CloseCurrentPopup();
+        }
+        _uiSharedService.AttachLightlessTextTooltip("tt_usercfg_analysis", ImGui.IsItemHovered(),
+            "View and analyze your generated character data", delaySeconds: 0.10f);
+
+        if (PopupRenderer.ActionRow(FontAwesomeIcon.Running, "Character Data Hub"))
+        {
+            _lightlessMediator.Publish(new UiToggleMessage(typeof(CharaDataHubUi)));
+            ImGui.CloseCurrentPopup();
+        }
+        _uiSharedService.AttachLightlessTextTooltip("tt_usercfg_hub", ImGui.IsItemHovered(),
+            "Open the Character Data Hub", delaySeconds: 0.10f);
     }
 
     private void DrawSidebarPopupButton(
@@ -649,11 +569,11 @@ public sealed class TopTabMenu : IDisposable
         SelectedTab tab,
         FontAwesomeIcon icon,
         string tooltip,
-        int badgeCount = 0,
-        bool persistentlyActive = false)
+        int badgeCount = 0)
     {
-        var isActive = persistentlyActive || TabSelection == tab && ImGui.IsPopupOpen(CompactSidebarPopupId);
-        if (!DrawSidebarButton(id, icon, tooltip, isActive, badgeCount))
+        var isActive = TabSelection == tab && ImGui.IsPopupOpen(CompactSidebarPopupId);
+        var clicked = DrawSidebarButton(id, icon, tooltip, isActive, badgeCount);
+        if (!clicked)
         {
             return;
         }
@@ -808,16 +728,17 @@ public sealed class TopTabMenu : IDisposable
         return new Vector2(buttonSide, buttonSide);
     }
 
-    private void DrawAddPair(float availableXWidth, float spacingX)
+    private void DrawAddPair(float availableXWidth, float spacingX, bool compact = false)
     {
-        var buttonSize = _uiSharedService.GetIconTextButtonSize(FontAwesomeIcon.UserPlus, "Add");
+        var buttonSize = compact ? (availableXWidth - spacingX * 3f) / 4f : _uiSharedService.GetIconTextButtonSize(FontAwesomeIcon.UserPlus, "Add");
         ImGui.SetNextItemWidth(availableXWidth - buttonSize - spacingX);
         ImGui.InputTextWithHint("##otheruid", "Other players UID/Alias", ref _pairToAdd, 20);
         ImGui.SameLine();
         var alreadyExisting = Snapshot.DirectPairs.Any(p => string.Equals(p.UserData.UID, _pairToAdd, StringComparison.Ordinal) || string.Equals(p.UserData.Alias, _pairToAdd, StringComparison.Ordinal));
         using (ImRaii.Disabled(alreadyExisting || string.IsNullOrEmpty(_pairToAdd)))
         {
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.UserPlus, "Add"))
+            if (compact ? PopupRenderer.ActionButton(FontAwesomeIcon.UserPlus, "Add", buttonSize, true)
+                : _uiSharedService.IconTextButton(FontAwesomeIcon.UserPlus, "Add"))
             {
                 _ = _apiController.UserAddPair(new(new(_pairToAdd)));
                 _pairToAdd = string.Empty;
@@ -918,9 +839,7 @@ public sealed class TopTabMenu : IDisposable
             ImGui.TextUnformatted(label.Truncate(26));
             if (ImGui.IsItemHovered())
             {
-                ImGui.BeginTooltip();
-                ImGui.TextUnformatted(label);
-                ImGui.EndTooltip();
+                UiSharedService.DrawLightlessTooltipText(label);
             }
 
             ImGui.SameLine(playerColWidth);
@@ -938,13 +857,12 @@ public sealed class TopTabMenu : IDisposable
     {
         using var id = ImRaii.PushId(request.HashedCid);
 
-        var label = string.IsNullOrEmpty(request.DisplayName) ? request.HashedCid : request.DisplayName;
-        var inFlight = _pendingPairRequestActions.Contains(request.HashedCid);
+        var inFlight = _pairRequestService.IsHandlingRequest(request);
 
         using (ImRaii.Disabled(inFlight))
         {
             if (_uiSharedService.IconButton(FontAwesomeIcon.Check))
-                _ = AcceptPairRequestAsync(request);
+                _ = _pairRequestService.AcceptPairRequestAsync(request);
 
             var acceptHovered = ImGui.IsItemHovered();
             _uiSharedService.AttachLightlessTextTooltip("tt_accept", acceptHovered, "Accept request", delaySeconds: 0.05f);
@@ -952,7 +870,7 @@ public sealed class TopTabMenu : IDisposable
             ImGui.SameLine();
 
             if (_uiSharedService.IconButton(FontAwesomeIcon.Times))
-                RejectPairRequest(request.HashedCid, label);
+                _pairRequestService.DeclinePairRequest(request);
 
             var declineHovered = ImGui.IsItemHovered();
             _uiSharedService.AttachLightlessTextTooltip("tt_decline", declineHovered, "Decline request", delaySeconds: 0.05f);
@@ -960,17 +878,7 @@ public sealed class TopTabMenu : IDisposable
             ImGui.SameLine();
 
             if (_uiSharedService.IconButton(FontAwesomeIcon.Ban))
-            {
-                _ = _blacklistService.TryBlockCIDAsync(request.HashedCid);
-
-                _pairRequestService.RemoveRequest(request.HashedCid);
-
-                _lightlessMediator.Publish(new NotificationMessage(
-                    "User blacklisted",
-                    $"Blacklisted {label}. Future pair requests will be ignored.",
-                    NotificationType.Info,
-                    TimeSpan.FromSeconds(3)));
-            }
+                _ = _pairRequestService.BlacklistPairRequestAsync(request);
 
             var blHovered = ImGui.IsItemHovered();
             _uiSharedService.AttachLightlessTextTooltip("tt_blacklist", blHovered, "Blacklist + decline", delaySeconds: 0.05f);
@@ -993,53 +901,9 @@ public sealed class TopTabMenu : IDisposable
         return $"{delta.Seconds}s ago";
     }
 
-    private async Task AcceptPairRequestAsync(PairRequestService.PairRequestDisplay request)
-    {
-        if (!_pendingPairRequestActions.Add(request.HashedCid))
-        {
-            return;
-        }
-
-        try
-        {
-            await _apiController.TryPairWithContentId(request.HashedCid).ConfigureAwait(false);
-            _pairRequestService.RemoveRequest(request.HashedCid);
-
-            var display = string.IsNullOrEmpty(request.DisplayName) ? request.HashedCid : request.DisplayName;
-            _lightlessMediator.Publish(new NotificationMessage(
-                "Pair request accepted",
-                $"Sent a pair request back to {display}.",
-                NotificationType.Info,
-                TimeSpan.FromSeconds(3)));
-        }
-        catch (Exception ex)
-        {
-            _lightlessMediator.Publish(new NotificationMessage(
-                "Failed to accept pair request",
-                ex.Message,
-                NotificationType.Error,
-                TimeSpan.FromSeconds(5)));
-        }
-        finally
-        {
-            _pendingPairRequestActions.Remove(request.HashedCid);
-        }
-    }
-
-    private void RejectPairRequest(string hashedCid, string playerName)
-    {
-        if (!_pairRequestService.RemoveRequest(hashedCid))
-        {
-            return;
-        }
-
-        _lightlessMediator.Publish(new NotificationMessage("Pair request declined", "Declined " + playerName + "'s pending pair request.",
-            NotificationType.Info,
-            TimeSpan.FromSeconds(3)));
-    }
-
     private void DrawFilter(float availableWidth, float spacingX)
     {
+        _globalModFilterUi.DrawStatusRow(availableWidth);
         var style = ImGui.GetStyle();
         var paddingX = MathF.Max(style.FramePadding.X, ImGui.GetFontSize() * 0.55f);
         using var framePadding = ImRaii.PushStyle(ImGuiStyleVar.FramePadding, new Vector2(paddingX, style.FramePadding.Y + (2f * ImGuiHelpers.GlobalScale)));
@@ -1137,198 +1001,161 @@ public sealed class TopTabMenu : IDisposable
             highlightAlphaOverride: active ? 0.78f : 0.46f);
     }
 
-    private void DrawGlobalIndividualButtons(float availableXWidth, float spacingX)
+    private void DrawGlobalIndividualButtons(float availableXWidth, float spacingX, bool toolbar = false)
     {
         var buttonX = (availableXWidth - (spacingX * 3)) / 4f;
-        var buttonY = _uiSharedService.GetIconButtonSize(FontAwesomeIcon.Pause).Y;
+        var buttonY = toolbar ? ImGui.GetTextLineHeight() * 2f + 14f * ImGuiHelpers.GlobalScale
+            : _uiSharedService.GetIconButtonSize(FontAwesomeIcon.Pause).Y;
         var buttonSize = new Vector2(buttonX, buttonY);
 
-        using (ImRaii.PushFont(UiBuilder.IconFont))
+        using (ImRaii.Disabled(_globalControlCountdown > 0))
         {
-            using var disabled = ImRaii.Disabled(_globalControlCountdown > 0);
 
-            if (ImGui.Button(FontAwesomeIcon.Pause.ToIconString(), buttonSize))
+            if (DrawGlobalControl(FontAwesomeIcon.Pause, "Pause all", buttonSize, toolbar))
                 ImGui.OpenPopup("Individual Pause");
         }
 
-        var pauseHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
-        var pauseTip =
-            "Globally resume or pause all individual pairs." + UiSharedService.TooltipSeparator +
-            (_globalControlCountdown > 0
-                ? UiSharedService.TooltipSeparator + "Available again in " + _globalControlCountdown + " seconds."
-                : string.Empty);
-
-        _uiSharedService.AttachLightlessTextTooltip("tt_ind_pause", pauseHovered, pauseTip, delaySeconds: 0.10f, wrapEms: 40f);
+        DrawGlobalControlTooltip("tt_ind_pause", "Pair syncing", FontAwesomeIcon.Pause, "Choose pause or resume", false);
 
         ImGui.SameLine();
 
-        using (ImRaii.PushFont(UiBuilder.IconFont))
+        using (ImRaii.Disabled(_globalControlCountdown > 0))
         {
-            using var disabled = ImRaii.Disabled(_globalControlCountdown > 0);
 
-            if (ImGui.Button(FontAwesomeIcon.VolumeUp.ToIconString(), buttonSize))
+            if (DrawGlobalControl(FontAwesomeIcon.VolumeUp, "Sounds", buttonSize, toolbar))
                 ImGui.OpenPopup("Individual Sounds");
         }
 
-        var soundsHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
-        var soundsTip =
-            "Globally enable or disable sound sync with all individual pairs." +
-            (_globalControlCountdown > 0
-                ? UiSharedService.TooltipSeparator + "Available again in " + _globalControlCountdown + " seconds."
-                : string.Empty);
-
-        _uiSharedService.AttachLightlessTextTooltip("tt_ind_sounds", soundsHovered, soundsTip, delaySeconds: 0.10f, wrapEms: 40f);
+        DrawGlobalControlTooltip("tt_ind_sounds", "Pair sounds", FontAwesomeIcon.VolumeUp, "Choose enable or disable", false);
 
         ImGui.SameLine();
 
-        using (ImRaii.PushFont(UiBuilder.IconFont))
+        using (ImRaii.Disabled(_globalControlCountdown > 0))
         {
-            using var disabled = ImRaii.Disabled(_globalControlCountdown > 0);
 
-            if (ImGui.Button(FontAwesomeIcon.Running.ToIconString(), buttonSize))
+            if (DrawGlobalControl(FontAwesomeIcon.Running, "Animations", buttonSize, toolbar))
                 ImGui.OpenPopup("Individual Animations");
         }
 
-        var animHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
-        var animTip =
-            "Globally enable or disable animation sync with all individual pairs." + UiSharedService.TooltipSeparator +
-            (_globalControlCountdown > 0
-                ? UiSharedService.TooltipSeparator + "Available again in " + _globalControlCountdown + " seconds."
-                : string.Empty);
-
-        _uiSharedService.AttachLightlessTextTooltip("tt_ind_anims", animHovered, animTip, delaySeconds: 0.10f, wrapEms: 40f);
+        DrawGlobalControlTooltip("tt_ind_anims", "Pair animations", FontAwesomeIcon.Running, "Choose enable or disable", false);
 
         ImGui.SameLine();
 
-        using (ImRaii.PushFont(UiBuilder.IconFont))
+        using (ImRaii.Disabled(_globalControlCountdown > 0))
         {
-            using var disabled = ImRaii.Disabled(_globalControlCountdown > 0);
 
-            if (ImGui.Button(FontAwesomeIcon.Sun.ToIconString(), buttonSize))
+            if (DrawGlobalControl(FontAwesomeIcon.Sun, "VFX", buttonSize, toolbar))
                 ImGui.OpenPopup("Individual VFX");
         }
 
-        var vfxHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
-        var vfxTip =
-            "Globally enable or disable VFX sync with all individual pairs." + UiSharedService.TooltipSeparator +
-            (_globalControlCountdown > 0
-                ? UiSharedService.TooltipSeparator + "Available again in " + _globalControlCountdown + " seconds."
-                : string.Empty);
+        DrawGlobalControlTooltip("tt_ind_vfx", "Pair VFX", FontAwesomeIcon.Sun, "Choose enable or disable", false);
 
-        _uiSharedService.AttachLightlessTextTooltip("tt_ind_vfx", vfxHovered, vfxTip, delaySeconds: 0.10f, wrapEms: 40f);
-
-        PopupIndividualSetting("Individual Pause", "Unpause all individuals", "Pause all individuals",
+        PopupIndividualSetting("Individual Pause", "Syncing", "Resume all", "Pause all",
             FontAwesomeIcon.Play, FontAwesomeIcon.Pause,
             (perm) => { perm.SetPaused(false); return perm; },
             (perm) => { perm.SetPaused(true); return perm; });
 
-        PopupIndividualSetting("Individual Sounds", "Enable sounds for all individuals", "Disable sounds for all individuals",
+        PopupIndividualSetting("Individual Sounds", "Sounds", "Enable sounds", "Disable sounds",
             FontAwesomeIcon.VolumeUp, FontAwesomeIcon.VolumeMute,
             (perm) => { perm.SetDisableSounds(false); return perm; },
             (perm) => { perm.SetDisableSounds(true); return perm; });
 
-        PopupIndividualSetting("Individual Animations", "Enable animations for all individuals", "Disable animations for all individuals",
+        PopupIndividualSetting("Individual Animations", "Animations", "Enable animations", "Disable animations",
             FontAwesomeIcon.Running, FontAwesomeIcon.Stop,
             (perm) => { perm.SetDisableAnimations(false); return perm; },
             (perm) => { perm.SetDisableAnimations(true); return perm; });
 
-        PopupIndividualSetting("Individual VFX", "Enable VFX for all individuals", "Disable VFX for all individuals",
+        PopupIndividualSetting("Individual VFX", "VFX", "Enable VFX", "Disable VFX",
             FontAwesomeIcon.Sun, FontAwesomeIcon.Circle,
             (perm) => { perm.SetDisableVFX(false); return perm; },
             (perm) => { perm.SetDisableVFX(true); return perm; });
     }
 
-    private void DrawGlobalSyncshellButtons(float availableXWidth, float spacingX)
+    private void DrawIndividualPopup()
     {
-        var buttonX = (availableXWidth - (spacingX * 4)) / 5f;
-        var buttonY = _uiSharedService.GetIconButtonSize(FontAwesomeIcon.Pause).Y;
+        float width = ImGui.GetContentRegionAvail().X;
+        float spacing = ImGui.GetStyle().ItemSpacing.X;
+        DrawAddPair(width, spacing, true);
+        PopupRenderer.Section("All individual pairs");
+        DrawGlobalIndividualButtons(width, spacing, true);
+    }
+
+    private void DrawSyncshellPopup()
+    {
+        float width = ImGui.GetContentRegionAvail().X;
+        float spacing = ImGui.GetStyle().ItemSpacing.X;
+        DrawSyncshellMenu(width, spacing, true);
+        PopupRenderer.Section("All syncshells");
+        DrawGlobalSyncshellButtons(width, spacing, true);
+    }
+
+    private static bool DrawGlobalControl(FontAwesomeIcon icon, string label, Vector2 size, bool toolbar)
+    {
+        if (toolbar)
+            return PopupRenderer.ToolbarButton(icon, label, size);
+        using var font = ImRaii.PushFont(UiBuilder.IconFont);
+        return ImGui.Button(icon.ToIconString(), size);
+    }
+
+    private void DrawGlobalSyncshellButtons(float availableXWidth, float spacingX, bool toolbar = false)
+    {
+        var columns = toolbar ? 4 : 5;
+        var buttonX = (availableXWidth - spacingX * (columns - 1)) / columns;
+        var buttonY = toolbar ? ImGui.GetTextLineHeight() * 2f + 14f * ImGuiHelpers.GlobalScale
+            : _uiSharedService.GetIconButtonSize(FontAwesomeIcon.Pause).Y;
         var buttonSize = new Vector2(buttonX, buttonY);
 
-        using (ImRaii.PushFont(UiBuilder.IconFont))
+        using (ImRaii.Disabled(_globalControlCountdown > 0))
         {
-            using var disabled = ImRaii.Disabled(_globalControlCountdown > 0);
-
-            if (ImGui.Button(FontAwesomeIcon.Pause.ToIconString(), buttonSize))
+            if (DrawGlobalControl(FontAwesomeIcon.Pause, "Pause all", buttonSize, toolbar))
                 ImGui.OpenPopup("Syncshell Pause");
         }
 
-        var pauseHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
-        var pauseTip =
-            "Globally resume or pause all syncshells." + UiSharedService.TooltipSeparator +
-            "Note: This will not affect users with preferred permissions in syncshells." +
-            (_globalControlCountdown > 0
-                ? UiSharedService.TooltipSeparator + "Available again in " + _globalControlCountdown + " seconds."
-                : string.Empty);
-
-        _uiSharedService.AttachLightlessTextTooltip("tt_shell_pause", pauseHovered, pauseTip, delaySeconds: 0.10f, wrapEms: 42f);
+        DrawGlobalControlTooltip("tt_shell_pause", "Syncshell syncing", FontAwesomeIcon.Pause, "Choose pause or resume");
 
         ImGui.SameLine();
 
-        using (ImRaii.PushFont(UiBuilder.IconFont))
+        using (ImRaii.Disabled(_globalControlCountdown > 0))
         {
-            using var disabled = ImRaii.Disabled(_globalControlCountdown > 0);
-
-            if (ImGui.Button(FontAwesomeIcon.VolumeUp.ToIconString(), buttonSize))
+            if (DrawGlobalControl(FontAwesomeIcon.VolumeUp, "Sounds", buttonSize, toolbar))
                 ImGui.OpenPopup("Syncshell Sounds");
         }
 
-        var soundsHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
-        var soundsTip =
-            "Globally enable or disable sound sync with all syncshells." + UiSharedService.TooltipSeparator +
-            "Note: This will not affect users with preferred permissions in syncshells." +
-            (_globalControlCountdown > 0
-                ? UiSharedService.TooltipSeparator + "Available again in " + _globalControlCountdown + " seconds."
-                : string.Empty);
-
-        _uiSharedService.AttachLightlessTextTooltip("tt_shell_sounds", soundsHovered, soundsTip, delaySeconds: 0.10f, wrapEms: 42f);
+        DrawGlobalControlTooltip("tt_shell_sounds", "Syncshell sounds", FontAwesomeIcon.VolumeUp, "Choose enable or disable");
 
         ImGui.SameLine();
 
-        using (ImRaii.PushFont(UiBuilder.IconFont))
+        using (ImRaii.Disabled(_globalControlCountdown > 0))
         {
-            using var disabled = ImRaii.Disabled(_globalControlCountdown > 0);
-
-            if (ImGui.Button(FontAwesomeIcon.Running.ToIconString(), buttonSize))
+            if (DrawGlobalControl(FontAwesomeIcon.Running, "Animations", buttonSize, toolbar))
                 ImGui.OpenPopup("Syncshell Animations");
         }
 
-        var animHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
-        var animTip =
-            "Globally enable or disable animation sync with all syncshells." + UiSharedService.TooltipSeparator +
-            "Note: This will not affect users with preferred permissions in syncshells." +
-            (_globalControlCountdown > 0
-                ? UiSharedService.TooltipSeparator + "Available again in " + _globalControlCountdown + " seconds."
-                : string.Empty);
-
-        _uiSharedService.AttachLightlessTextTooltip("tt_shell_anims", animHovered, animTip, delaySeconds: 0.10f, wrapEms: 42f);
+        DrawGlobalControlTooltip("tt_shell_anims", "Syncshell animations", FontAwesomeIcon.Running, "Choose enable or disable");
 
         ImGui.SameLine();
 
-        using (ImRaii.PushFont(UiBuilder.IconFont))
+        using (ImRaii.Disabled(_globalControlCountdown > 0))
         {
-            using var disabled = ImRaii.Disabled(_globalControlCountdown > 0);
-
-            if (ImGui.Button(FontAwesomeIcon.Sun.ToIconString(), buttonSize))
+            if (DrawGlobalControl(FontAwesomeIcon.Sun, "VFX", buttonSize, toolbar))
                 ImGui.OpenPopup("Syncshell VFX");
         }
 
-        var vfxHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
-        var vfxTip =
-            "Globally enable or disable VFX sync with all syncshells." + UiSharedService.TooltipSeparator +
-            "Note: This will not affect users with preferred permissions in syncshells." +
-            (_globalControlCountdown > 0
-                ? UiSharedService.TooltipSeparator + "Available again in " + _globalControlCountdown + " seconds."
-                : string.Empty);
+        DrawGlobalControlTooltip("tt_shell_vfx", "Syncshell VFX", FontAwesomeIcon.Sun, "Choose enable or disable");
 
-        _uiSharedService.AttachLightlessTextTooltip("tt_shell_vfx", vfxHovered, vfxTip, delaySeconds: 0.10f, wrapEms: 42f);
+        if (toolbar)
+            PopupRenderer.Footer("Suggested permissions", 128f * ImGuiHelpers.GlobalScale);
+        else
+            ImGui.SameLine();
 
-        ImGui.SameLine();
-
-        using (ImRaii.PushFont(UiBuilder.IconFont))
         {
             using var disabled = ImRaii.Disabled(_globalControlCountdown > 0 || !UiSharedService.CtrlPressed());
 
-            if (ImGui.Button(FontAwesomeIcon.Check.ToIconString(), buttonSize))
+            bool alignClicked = toolbar
+                ? PopupRenderer.ActionButton(FontAwesomeIcon.Check, "Align all", 128f * ImGuiHelpers.GlobalScale,
+                    modifiers: PopupActionModifiers.Ctrl)
+                : DrawGlobalControl(FontAwesomeIcon.Check, "Align all", buttonSize, false);
+            if (alignClicked)
             {
                 _ = GlobalControlCountdown(10);
 
@@ -1347,48 +1174,74 @@ public sealed class TopTabMenu : IDisposable
             }
         }
 
-        var alignHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
-        var alignTip =
-            "Globally align syncshell permissions to suggested syncshell permissions." + UiSharedService.TooltipSeparator +
-            "Note: This will not affect users with preferred permissions in syncshells." + Environment.NewLine +
-            "Note: If multiple users share one syncshell the permissions to that user will be set to " + Environment.NewLine +
-            "the ones of the last applied syncshell in alphabetical order." + UiSharedService.TooltipSeparator +
-            "Hold CTRL to enable this button" +
-            (_globalControlCountdown > 0
-                ? UiSharedService.TooltipSeparator + "Available again in " + _globalControlCountdown + " seconds."
-                : string.Empty);
+        var alignHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenDisabled)
+            || ImGui.IsItemActive();
+        if (_uiSharedService.LightlessTooltipReady("tt_shell_align", alignHovered, 0.10f))
+            TooltipRenderer.Draw(BuildAlignPermissionsTooltip(_globalControlCountdown));
 
-        _uiSharedService.AttachLightlessTextTooltip("tt_shell_align", alignHovered, alignTip, delaySeconds: 0.10f, wrapEms: 46f);
-
-        PopupSyncshellSetting("Syncshell Pause", "Unpause all syncshells", "Pause all syncshells",
+        PopupSyncshellSetting("Syncshell Pause", "Syncing", "Resume all", "Pause all",
             FontAwesomeIcon.Play, FontAwesomeIcon.Pause,
             (perm) => { perm.SetPaused(false); return perm; },
             (perm) => { perm.SetPaused(true); return perm; });
 
-        PopupSyncshellSetting("Syncshell Sounds", "Enable sounds for all syncshells", "Disable sounds for all syncshells",
+        PopupSyncshellSetting("Syncshell Sounds", "Sounds", "Enable sounds", "Disable sounds",
             FontAwesomeIcon.VolumeUp, FontAwesomeIcon.VolumeMute,
             (perm) => { perm.SetDisableSounds(false); return perm; },
             (perm) => { perm.SetDisableSounds(true); return perm; });
 
-        PopupSyncshellSetting("Syncshell Animations", "Enable animations for all syncshells", "Disable animations for all syncshells",
+        PopupSyncshellSetting("Syncshell Animations", "Animations", "Enable animations", "Disable animations",
             FontAwesomeIcon.Running, FontAwesomeIcon.Stop,
             (perm) => { perm.SetDisableAnimations(false); return perm; },
             (perm) => { perm.SetDisableAnimations(true); return perm; });
 
-        PopupSyncshellSetting("Syncshell VFX", "Enable VFX for all syncshells", "Disable VFX for all syncshells",
+        PopupSyncshellSetting("Syncshell VFX", "VFX", "Enable VFX", "Disable VFX",
             FontAwesomeIcon.Sun, FontAwesomeIcon.Circle,
             (perm) => { perm.SetDisableVFX(false); return perm; },
             (perm) => { perm.SetDisableVFX(true); return perm; });
     }
 
-    private void DrawSyncshellMenu(float availableWidth, float spacingX)
+    internal static TooltipContent BuildAlignPermissionsTooltip(int cooldownSeconds)
+    {
+        TooltipContent content = new TooltipContent("Align suggested permissions", FontAwesomeIcon.Check)
+            .Text("Apply each syncshell's suggested sound, animation, and VFX settings.")
+            .Row("Applies to", "All syncshells")
+            .Section("Permission rules")
+            .Text("Users with preferred permissions are unchanged.", TooltipTone.Muted)
+            .Text("For users in multiple syncshells, the last syncshell applied in alphabetical order takes precedence.", TooltipTone.Muted)
+            .Shortcut("Ctrl + left click", "Align all");
+        if (cooldownSeconds > 0)
+            content.Row("Available in", cooldownSeconds + " seconds", tone: TooltipTone.Warning);
+        return content;
+    }
+
+    private void DrawGlobalControlTooltip(string id, string title, FontAwesomeIcon icon, string action, bool syncshell = true)
+    {
+        bool hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenDisabled)
+            || ImGui.IsItemActive();
+        if (!_uiSharedService.LightlessTooltipReady(id, hovered, 0.10f))
+            return;
+
+        TooltipContent content = new TooltipContent(title, icon)
+            .Row("Applies to", syncshell ? "All syncshells" : "All individual pairs");
+        if (syncshell)
+            content.Text("Users with preferred permissions are unchanged.", TooltipTone.Muted);
+        content.Shortcut("Left click", action);
+        if (_globalControlCountdown > 0)
+            content.Row("Available in", _globalControlCountdown + " seconds", tone: TooltipTone.Warning);
+        TooltipRenderer.Draw(content);
+    }
+
+    private void DrawSyncshellMenu(float availableWidth, float spacingX, bool compact = false)
     {
         var buttonX = (availableWidth - (spacingX)) / 2f;
         var counts = GetSyncshellMenuCounts();
 
         using (ImRaii.Disabled(counts.Owned >= _apiController.ServerInfo.MaxGroupsCreatedByUser))
         {
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Plus, "Create new Syncshell", buttonX))
+            bool create = compact
+                ? PopupRenderer.ActionButton(FontAwesomeIcon.Plus, "Create syncshell", buttonX, true)
+                : _uiSharedService.IconTextButton(FontAwesomeIcon.Plus, "Create new Syncshell", buttonX);
+            if (create)
             {
                 _lightlessMediator.Publish(new UiToggleMessage(typeof(CreateSyncshellUI)));
             }
@@ -1397,7 +1250,10 @@ public sealed class TopTabMenu : IDisposable
 
         using (ImRaii.Disabled(counts.Total >= _apiController.ServerInfo.MaxGroupsJoinedByUser))
         {
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Users, "Join existing Syncshell", buttonX))
+            bool join = compact
+                ? PopupRenderer.ActionButton(FontAwesomeIcon.Users, "Join syncshell", buttonX)
+                : _uiSharedService.IconTextButton(FontAwesomeIcon.Users, "Join existing Syncshell", buttonX);
+            if (join)
             {
                 _lightlessMediator.Publish(new UiToggleMessage(typeof(JoinSyncshellUI)));
             }
@@ -1445,7 +1301,7 @@ public sealed class TopTabMenu : IDisposable
             _lightlessMediator.Publish(new UiToggleMessage(typeof(DataAnalysisUi)));
 
         var analysisHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
-        _uiSharedService.AttachLightlessTextTooltip("tt_usercfg_analysis", analysisHovered, "View and analyze your generated character data", delaySeconds: 0.10f, wrapEms: 40f);
+        _uiSharedService.AttachLightlessTextTooltip("tt_usercfg_analysis", analysisHovered, "View and analyze your generated character data", delaySeconds: 0.10f);
 
         if (_uiSharedService.IconTextButton(FontAwesomeIcon.Running, "Character Data Hub", availableWidth))
             _lightlessMediator.Publish(new UiToggleMessage(typeof(CharaDataHubUi)));
@@ -1469,82 +1325,39 @@ public sealed class TopTabMenu : IDisposable
 #endif
     }
 
-    private void PopupIndividualSetting(string popupTitle, string enableText, string disableText,
-                    FontAwesomeIcon enableIcon, FontAwesomeIcon disableIcon,
+    private void PopupIndividualSetting(string popupTitle, string title, string enableText, string disableText,
+        FontAwesomeIcon enableIcon, FontAwesomeIcon disableIcon,
         Func<UserPermissions, UserPermissions> actEnable, Func<UserPermissions, UserPermissions> actDisable)
     {
-        if (ImGui.BeginPopup(popupTitle))
-        {
-            if (_uiSharedService.IconTextButton(enableIcon, enableText, null, true))
-            {
-                _ = GlobalControlCountdown(10);
-                var bulkIndividualPairs = Snapshot.PairsWithGroups.Keys
-                    .Where(IsIndividualPermissionTarget)
-                    .ToDictionary(g => g.UserPair.User.UID, g =>
-                    {
-                        return actEnable(g.UserPair.OwnPermissions);
-                    }, StringComparer.Ordinal);
+        int selected = PopupRenderer.ActionMenu(popupTitle, enableIcon, title, "All individual pairs", [new(enableIcon, enableText), new(disableIcon, disableText)]);
+        if (selected < 0)
+            return;
 
-                _ = _apiController.SetBulkPermissions(new(bulkIndividualPairs, new(StringComparer.Ordinal))).ConfigureAwait(false);
-                ImGui.CloseCurrentPopup();
-            }
-
-            if (_uiSharedService.IconTextButton(disableIcon, disableText, null, true))
-            {
-                _ = GlobalControlCountdown(10);
-                var bulkIndividualPairs = Snapshot.PairsWithGroups.Keys
-                    .Where(IsIndividualPermissionTarget)
-                    .ToDictionary(g => g.UserPair.User.UID, g =>
-                    {
-                        return actDisable(g.UserPair.OwnPermissions);
-                    }, StringComparer.Ordinal);
-
-                _ = _apiController.SetBulkPermissions(new(bulkIndividualPairs, new(StringComparer.Ordinal))).ConfigureAwait(false);
-                ImGui.CloseCurrentPopup();
-            }
-            ImGui.EndPopup();
-        }
+        var action = selected == 0 ? actEnable : actDisable;
+        _ = GlobalControlCountdown(10);
+        var bulkIndividualPairs = Snapshot.PairsWithGroups.Keys
+            .Where(IsIndividualPermissionTarget)
+            .ToDictionary(g => g.UserPair.User.UID, g => action(g.UserPair.OwnPermissions), StringComparer.Ordinal);
+        _ = _apiController.SetBulkPermissions(new(bulkIndividualPairs, new(StringComparer.Ordinal))).ConfigureAwait(false);
     }
 
     private static bool IsIndividualPermissionTarget(Pair pair)
         => pair.IndividualPairStatus == IndividualPairStatus.Bidirectional || pair.IsTemporaryOnly;
 
-    private void PopupSyncshellSetting(string popupTitle, string enableText, string disableText,
+    private void PopupSyncshellSetting(string popupTitle, string title, string enableText, string disableText,
         FontAwesomeIcon enableIcon, FontAwesomeIcon disableIcon,
         Func<GroupUserPreferredPermissions, GroupUserPreferredPermissions> actEnable,
         Func<GroupUserPreferredPermissions, GroupUserPreferredPermissions> actDisable)
     {
-        if (ImGui.BeginPopup(popupTitle))
-        {
+        int selected = PopupRenderer.ActionMenu(popupTitle, enableIcon, title, "All syncshells", [new(enableIcon, enableText), new(disableIcon, disableText)]);
+        if (selected < 0)
+            return;
 
-            if (_uiSharedService.IconTextButton(enableIcon, enableText, null, true))
-            {
-                _ = GlobalControlCountdown(10);
-                var bulkSyncshells = Snapshot.GroupPairs.Keys
-                    .OrderBy(u => u.GroupAliasOrGID, StringComparer.OrdinalIgnoreCase)
-                    .ToDictionary(g => g.Group.GID, g =>
-                    {
-                        return actEnable(g.GroupUserPermissions);
-                    }, StringComparer.Ordinal);
-
-                _ = _apiController.SetBulkPermissions(new(new(StringComparer.Ordinal), bulkSyncshells)).ConfigureAwait(false);
-                ImGui.CloseCurrentPopup();
-            }
-
-            if (_uiSharedService.IconTextButton(disableIcon, disableText, null, true))
-            {
-                _ = GlobalControlCountdown(10);
-                var bulkSyncshells = Snapshot.GroupPairs.Keys
-                    .OrderBy(u => u.GroupAliasOrGID, StringComparer.OrdinalIgnoreCase)
-                    .ToDictionary(g => g.Group.GID, g =>
-                    {
-                        return actDisable(g.GroupUserPermissions);
-                    }, StringComparer.Ordinal);
-
-                _ = _apiController.SetBulkPermissions(new(new(StringComparer.Ordinal), bulkSyncshells)).ConfigureAwait(false);
-                ImGui.CloseCurrentPopup();
-            }
-            ImGui.EndPopup();
-        }
+        var action = selected == 0 ? actEnable : actDisable;
+        _ = GlobalControlCountdown(10);
+        var bulkSyncshells = Snapshot.GroupPairs.Keys
+            .OrderBy(u => u.GroupAliasOrGID, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Group.GID, g => action(g.GroupUserPermissions), StringComparer.Ordinal);
+        _ = _apiController.SetBulkPermissions(new(new(StringComparer.Ordinal), bulkSyncshells)).ConfigureAwait(false);
     }
 }

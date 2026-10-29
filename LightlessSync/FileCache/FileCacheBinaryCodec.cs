@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Text;
 
 namespace LightlessSync.FileCache;
@@ -25,25 +26,48 @@ internal static class FileCacheBinaryCodec
             throw new InvalidDataException($"Unsupported file cache entry version {version}.");
         }
 
-        WriteHash(writer, entry.Hash);
-        var contentHash = entry.ContentHash;
-        if (string.Equals(contentHash, entry.Hash, StringComparison.OrdinalIgnoreCase))
+        Span<byte> prefix = stackalloc byte[(2 * (1 + 32)) + (sizeof(long) * 3) + sizeof(int)];
+        int prefixLength = EncodeHash(prefix, entry.Hash);
+        if (string.Equals(entry.ContentHash, entry.Hash, StringComparison.OrdinalIgnoreCase))
         {
-            writer.Write((byte)0);
+            prefix[prefixLength++] = 0;
         }
         else
         {
-            WriteHash(writer, contentHash);
+            prefixLength += EncodeHash(prefix[prefixLength..], entry.ContentHash);
         }
 
-        writer.Write(entry.LastModifiedTicks);
-        writer.Write(entry.Size);
-        writer.Write(entry.CompressedSize);
-        WriteUtf8(writer, entry.PrefixedFilePath);
-        if (version >= 2)
+        BinaryPrimitives.WriteInt64LittleEndian(prefix[prefixLength..], entry.LastModifiedTicks);
+        prefixLength += sizeof(long);
+        BinaryPrimitives.WriteInt64LittleEndian(prefix[prefixLength..], entry.Size);
+        prefixLength += sizeof(long);
+        BinaryPrimitives.WriteInt64LittleEndian(prefix[prefixLength..], entry.CompressedSize);
+        prefixLength += sizeof(long);
+        int pathBytes = Utf8.GetByteCount(entry.PrefixedFilePath);
+        if (pathBytes > MaxPathBytes)
         {
-            WriteGeneration(writer, entry.Generation);
+            throw new InvalidDataException($"File cache path exceeds {MaxPathBytes} UTF-8 bytes.");
         }
+
+        BinaryPrimitives.WriteInt32LittleEndian(prefix[prefixLength..], pathBytes);
+        prefixLength += sizeof(int);
+        Span<byte> suffix = stackalloc byte[1 + (sizeof(ulong) * 3) + sizeof(long)];
+        int suffixLength = version >= 2 ? EncodeGeneration(suffix, entry.Generation) : 0;
+        int recordBytes = prefixLength + pathBytes + suffixLength;
+
+        if (recordBytes <= StackBufferSize)
+        {
+            Span<byte> record = stackalloc byte[recordBytes];
+            prefix[..prefixLength].CopyTo(record);
+            Utf8.GetBytes(entry.PrefixedFilePath, record.Slice(prefixLength, pathBytes));
+            suffix[..suffixLength].CopyTo(record[(prefixLength + pathBytes)..]);
+            writer.Write(record);
+            return;
+        }
+
+        writer.Write(prefix[..prefixLength]);
+        WriteUtf8Payload(writer, entry.PrefixedFilePath, pathBytes);
+        writer.Write(suffix[..suffixLength]);
     }
 
     public static FileCacheEntity ReadEntry(BinaryReader reader, long endPosition, int version = CurrentEntryVersion)
@@ -73,28 +97,33 @@ internal static class FileCacheBinaryCodec
 
     public static void WriteHash(BinaryWriter writer, string hash)
     {
-        var byteLength = hash.Length switch
+        Span<byte> bytes = stackalloc byte[1 + 32];
+        writer.Write(bytes[..EncodeHash(bytes, hash)]);
+    }
+
+    private static int EncodeHash(Span<byte> destination, string hash)
+    {
+        int byteLength = hash.Length switch
         {
             40 => 20,
             64 => 32,
             _ => throw new InvalidDataException($"Unsupported file cache hash length: {hash.Length}"),
         };
 
-        Span<byte> bytes = stackalloc byte[32];
-        for (var index = 0; index < byteLength; index++)
+        destination[0] = (byte)byteLength;
+        for (int index = 0; index < byteLength; index++)
         {
-            var high = ParseHexCharacter(hash[index * 2]);
-            var low = ParseHexCharacter(hash[(index * 2) + 1]);
+            int high = ParseHexCharacter(hash[index * 2]);
+            int low = ParseHexCharacter(hash[(index * 2) + 1]);
             if (high < 0 || low < 0)
             {
                 throw new InvalidDataException("File cache hash contains invalid hexadecimal data.");
             }
 
-            bytes[index] = (byte)((high << 4) | low);
+            destination[index + 1] = (byte)((high << 4) | low);
         }
 
-        writer.Write((byte)byteLength);
-        writer.Write(bytes[..byteLength]);
+        return byteLength + 1;
     }
 
     public static string ReadHash(BinaryReader reader, long endPosition)
@@ -103,7 +132,7 @@ internal static class FileCacheBinaryCodec
         return ReadHash(reader, endPosition, reader.ReadByte());
     }
 
-    public static void WriteUtf8(BinaryWriter writer, string value)
+    public static void WriteUtf8(BinaryWriter writer, ReadOnlySpan<char> value)
     {
         var byteCount = Utf8.GetByteCount(value);
         if (byteCount > MaxPathBytes)
@@ -112,6 +141,11 @@ internal static class FileCacheBinaryCodec
         }
 
         writer.Write(byteCount);
+        WriteUtf8Payload(writer, value, byteCount);
+    }
+
+    private static void WriteUtf8Payload(BinaryWriter writer, ReadOnlySpan<char> value, int byteCount)
+    {
         if (byteCount <= StackBufferSize)
         {
             Span<byte> buffer = stackalloc byte[byteCount];
@@ -178,19 +212,20 @@ internal static class FileCacheBinaryCodec
         return value == long.MinValue ? null : value;
     }
 
-    private static void WriteGeneration(BinaryWriter writer, FileGenerationIdentity? generation)
+    private static int EncodeGeneration(Span<byte> destination, FileGenerationIdentity? generation)
     {
         if (generation is not { IsValid: true } value)
         {
-            writer.Write((byte)0);
-            return;
+            destination[0] = 0;
+            return 1;
         }
 
-        writer.Write((byte)1);
-        writer.Write(value.VolumeSerialNumber);
-        writer.Write(value.FileIdLow);
-        writer.Write(value.FileIdHigh);
-        writer.Write(value.ChangeTime);
+        destination[0] = 1;
+        BinaryPrimitives.WriteUInt64LittleEndian(destination[1..], value.VolumeSerialNumber);
+        BinaryPrimitives.WriteUInt64LittleEndian(destination[(1 + sizeof(ulong))..], value.FileIdLow);
+        BinaryPrimitives.WriteUInt64LittleEndian(destination[(1 + (sizeof(ulong) * 2))..], value.FileIdHigh);
+        BinaryPrimitives.WriteInt64LittleEndian(destination[(1 + (sizeof(ulong) * 3))..], value.ChangeTime);
+        return 1 + (sizeof(ulong) * 3) + sizeof(long);
     }
 
     private static FileGenerationIdentity? ReadGeneration(BinaryReader reader, long endPosition)

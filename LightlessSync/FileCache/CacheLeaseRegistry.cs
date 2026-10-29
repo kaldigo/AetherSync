@@ -136,17 +136,17 @@ public sealed class CacheLeaseRegistry
             Task[] blockers;
             lock (_sync)
             {
-                HashSet<Task> pendingEvictions = [];
+                HashSet<Task>? pendingEvictions = null;
                 foreach (var hash in normalizedHashes)
                 {
                     if (_states.TryGetValue(hash, out var state)
                         && state.EvictionCompletion is { } completion)
                     {
-                        pendingEvictions.Add(completion.Task);
+                        (pendingEvictions ??= []).Add(completion.Task);
                     }
                 }
 
-                blockers = [.. pendingEvictions];
+                blockers = pendingEvictions is null ? [] : [.. pendingEvictions];
 
                 if (blockers.Length == 0)
                 {
@@ -257,10 +257,12 @@ public sealed class CacheLeaseRegistry
             normalized.Add(normalizedHash);
         }
 
-        return [.. normalized.Order(StringComparer.Ordinal)];
+        string[] hashesArray = [.. normalized];
+        Array.Sort(hashesArray, StringComparer.Ordinal);
+        return hashesArray;
     }
 
-    private void Release(IEnumerable<string> hashes)
+    private void Release(string[] hashes)
     {
         lock (_sync)
         {

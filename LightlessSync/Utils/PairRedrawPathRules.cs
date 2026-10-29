@@ -1,5 +1,3 @@
-using LightlessSync.PlayerData.Integrations;
-
 namespace LightlessSync.Utils;
 
 /// <summary> shared path checks for pair redraw initiation </summary>
@@ -9,11 +7,19 @@ internal static class PairRedrawPathRules
     private static readonly string[] FullRedrawExtensions = [".mdl", ".scd"];
     private static readonly string[] TextureOrMaterialExtensions = [".tex", ".mtrl"];
 
-    public static bool HasFullRedrawPath(IEnumerable<NormalizedFileReplacement> replacements)
+    public static bool IsFullRedrawPath(string path)
     {
-        foreach (var replacement in replacements)
+        foreach (string extension in FullRedrawExtensions)
         {
-            if (replacement.GamePaths.Any(static path => IsFullRedrawPath(path)))
+            if (path.EndsWith(extension, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        foreach (string marker in FullRedrawPathMarkers)
+        {
+            if (path.Contains(marker, StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
@@ -22,37 +28,16 @@ internal static class PairRedrawPathRules
         return false;
     }
 
-    public static bool HasTextureOrMaterialOnlyPath(IEnumerable<NormalizedFileReplacement> replacements)
+    public static bool IsTextureOrMaterialPath(string path)
     {
-        var hasTextureOrMaterialPath = false;
-        foreach (var replacement in replacements)
+        foreach (string extension in TextureOrMaterialExtensions)
         {
-            foreach (var path in replacement.GamePaths)
+            if (path.EndsWith(extension, StringComparison.OrdinalIgnoreCase))
             {
-                if (IsFullRedrawPath(path))
-                {
-                    return false;
-                }
-
-                if (!IsTextureOrMaterialPath(path))
-                {
-                    return false;
-                }
-
-                hasTextureOrMaterialPath = true;
+                return true;
             }
         }
 
-        return hasTextureOrMaterialPath;
+        return false;
     }
-
-    public static bool IsFullRedrawPath(string path)
-        => FullRedrawExtensions.Any(extension =>
-               path.EndsWith(extension, StringComparison.OrdinalIgnoreCase))
-           || FullRedrawPathMarkers.Any(marker =>
-               path.Contains(marker, StringComparison.OrdinalIgnoreCase));
-
-    public static bool IsTextureOrMaterialPath(string path)
-        => TextureOrMaterialExtensions.Any(extension =>
-            path.EndsWith(extension, StringComparison.OrdinalIgnoreCase));
 }

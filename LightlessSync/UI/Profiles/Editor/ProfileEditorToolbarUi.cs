@@ -53,7 +53,7 @@ internal sealed class ProfileEditorToolbarUi : WindowMediatorSubscriberBase
             _state = message;
             IsOpen = true;
         });
-        Mediator.Subscribe<ProfileEditorToolbarClosedMessage>(this, _ => CloseToolbar());
+        SubscribeUi<ProfileEditorToolbarClosedMessage>(_ => CloseToolbar());
     }
 
     public override void PreDraw()

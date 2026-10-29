@@ -20,7 +20,11 @@ public class SelectPairForTagUi
     }
 
     public void Draw(IReadOnlyList<Pair> pairs)
-        => _modal.DrawCheckboxes(
+    {
+        if (!_modal.IsOpen)
+            return;
+
+        _modal.DrawCheckboxes(
             $"Choose Users for Group {_tag}",
             $"Select users for group {_tag}",
             "##pairList",
@@ -31,6 +35,7 @@ public class SelectPairForTagUi
             AddPairToTag,
             RemovePairFromTag,
             static (row, filter) => UiSearch.Matches(row.Name, filter));
+    }
 
     public void Open(string tag)
     {

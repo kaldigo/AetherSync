@@ -3,11 +3,11 @@ using LightlessSync.API.Dto;
 using LightlessSync.API.Dto.Intoner;
 using LightlessSync.API.Dto.Intoner.Snapshot;
 using LightlessSync.API.Routes;
-using LightlessSync.Services.ServerConfiguration;
+using LightlessSync.API.Routing;
 using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.SignalR;
 using MessagePack;
-using System.IO.Compression;
+using Microsoft.Extensions.DependencyInjection;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
@@ -45,12 +45,11 @@ namespace LightlessSync.Services.Intoner
     /// Uploads/downloads snapshots and updates server publications.
     /// </summary>
     internal sealed class IntonerLayoutSnapshotClient(
-        HttpClient httpClient,
+        [FromKeyedServices(GatewayDirectory.HttpClientKey)] HttpClient httpClient,
         TokenProvider tokenProvider,
         ApiController apiController)
     {
         private const int MaxMutationResponseBytes = 64 * 1024;
-        private const int PublicationFramingAllowanceBytes = 64 * 1024;
         private const string ServiceChangedMessage = "The active Lightless service changed. Please try again.";
 
         private static readonly MessagePackSerializerOptions MessagePackOptions =
@@ -76,15 +75,17 @@ namespace LightlessSync.Services.Intoner
             CancellationToken cancellationToken)
         {
             var context = CreateContext(session, baseUri => PublicationUri(baseUri, target));
-            var capabilities = RequireCapabilities(context.Session);
+            var capabilities = RequirePublishingCapabilities(context.Session);
 
             var payload = MessagePackSerializer.Serialize(request, MessagePackOptions);
-            var compressed = Compress(payload);
+            if (payload.Length > (long)capabilities.MaxDecompressedSnapshotBytes + LightlessIntonerLayouts.PublicationFramingAllowanceBytes)
+                throw new InvalidIntonerLayoutSnapshotException("The Intoner publication request exceeds the server limit.");
+            var compressed = IntonerLayoutPayload.Compress(payload);
             var maximumRequestBytes =
-                (long)capabilities.MaxCompressedSnapshotBytes + PublicationFramingAllowanceBytes;
+                (long)capabilities.MaxCompressedSnapshotBytes + LightlessIntonerLayouts.PublicationFramingAllowanceBytes;
             if (compressed.Length > maximumRequestBytes)
             {
-                throw new IntonerLayoutException("The compressed Intoner publication request exceeds the server limit.");
+                throw new InvalidIntonerLayoutSnapshotException("The compressed Intoner publication request exceeds the server limit.");
             }
 
             using var requestCts = CreateRequestCancellation(context, cancellationToken);
@@ -138,7 +139,7 @@ namespace LightlessSync.Services.Intoner
                 snapshotBytes = await ReadSnapshotBytesAsync(response.Content, capabilities, requestCts.Token)
                     .ConfigureAwait(false);
             }
-            catch (InvalidDataException ex)
+            catch (Exception ex) when (ex is IntonerLayoutSnapshotContractException or InvalidDataException)
             {
                 throw new InvalidIntonerLayoutSnapshotException(
                     "The server returned an invalid or oversized Intoner snapshot.", ex);
@@ -156,8 +157,10 @@ namespace LightlessSync.Services.Intoner
                     "The downloaded Intoner snapshot failed its SHA-256 integrity check.");
             }
 
-            var snapshot = IntonerLayoutSnapshotCodec.DecodeAndValidate(snapshotBytes, capabilities);
-            return snapshot;
+            var document = IntonerLayoutSnapshotCodec.DecodeAndValidate(snapshotBytes, capabilities);
+            if (document.FormatVersion != layoutRef.SnapshotFormatVersion)
+                throw new InvalidIntonerLayoutSnapshotException("The Intoner snapshot format does not match its publication.");
+            return document.Snapshot;
         }
 
         internal static async Task<byte[]> ReadSnapshotBytesAsync(HttpContent content,
@@ -176,16 +179,14 @@ namespace LightlessSync.Services.Intoner
             await using var stream = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
             if (!isBrotli)
             {
-                return await ReadBoundedAsync(stream, capabilities.MaxDecompressedSnapshotBytes, cancellationToken)
+                return await IntonerLayoutPayload.ReadBoundedAsync(stream, capabilities.MaxDecompressedSnapshotBytes, cancellationToken)
                     .ConfigureAwait(false);
             }
 
-            var compressed = await ReadBoundedAsync(
+            var compressed = await IntonerLayoutPayload.ReadBoundedAsync(
                     stream, capabilities.MaxCompressedSnapshotBytes, cancellationToken)
                 .ConfigureAwait(false);
-            return await DecompressBoundedAsync(compressed, capabilities.MaxDecompressedSnapshotBytes,
-                    cancellationToken)
-                .ConfigureAwait(false);
+            return IntonerLayoutPayload.Decompress(compressed, capabilities.MaxDecompressedSnapshotBytes, cancellationToken);
         }
 
         private static string? GetUnavailableReason(bool connected, IntonerLayoutCapabilitiesDto? capabilities)
@@ -215,10 +216,18 @@ namespace LightlessSync.Services.Intoner
             return reason is null ? capabilities : throw new IntonerLayoutException(reason);
         }
 
+        internal IntonerLayoutCapabilitiesDto RequirePublishingCapabilities(ApiConnectionSession session)
+        {
+            var capabilities = RequireCapabilities(session);
+            if (!capabilities.SupportedSnapshotFormatVersions.Contains(IntonerLayoutSnapshotDto.CurrentFormatVersion))
+                throw new IntonerLayoutException("This server must be updated before publishing layouts with DC and world rules.");
+            return capabilities;
+        }
+
         private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, RequestContext context,
             CancellationToken cancellationToken)
         {
-            var token = await tokenProvider.GetOrUpdateToken(context.Session.Identifier, cancellationToken)
+            var token = await tokenProvider.GetOrUpdateToken(context.Session.Identifier, cancellationToken, context.Session.Route)
                 .ConfigureAwait(false);
 
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
@@ -243,7 +252,16 @@ namespace LightlessSync.Services.Intoner
             RequestContext context, CancellationToken cancellationToken)
         {
             await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-            var payload = await ReadBoundedAsync(stream, MaxMutationResponseBytes, cancellationToken).ConfigureAwait(false);
+            byte[] payload;
+            try
+            {
+                payload = await IntonerLayoutPayload.ReadBoundedAsync(stream, MaxMutationResponseBytes, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (IntonerLayoutSnapshotContractException exception)
+            {
+                throw new IntonerLayoutException("The server returned an oversized Intoner publication response.", exception);
+            }
             if (!apiController.IsCurrentConnectionSession(context.Session))
             {
                 throw new IntonerLayoutException(ServiceChangedMessage);
@@ -292,10 +310,10 @@ namespace LightlessSync.Services.Intoner
             try
             {
                 await using var stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
-                var payload = await ReadBoundedAsync(stream, MaxMutationResponseBytes, token).ConfigureAwait(false);
+                var payload = await IntonerLayoutPayload.ReadBoundedAsync(stream, MaxMutationResponseBytes, token).ConfigureAwait(false);
                 return TryReadError(payload);
             }
-            catch (Exception ex) when (ex is JsonException or InvalidDataException)
+            catch (Exception ex) when (ex is IntonerLayoutSnapshotContractException or InvalidDataException)
             {
             }
 
@@ -307,6 +325,8 @@ namespace LightlessSync.Services.Intoner
             try
             {
                 using var document = JsonDocument.Parse(payload);
+                if (document.RootElement.ValueKind != JsonValueKind.Object)
+                    return null;
                 foreach (var property in document.RootElement.EnumerateObject())
                 {
                     if ((string.Equals(property.Name, "error", StringComparison.OrdinalIgnoreCase) ||
@@ -338,17 +358,12 @@ namespace LightlessSync.Services.Intoner
 
         private RequestContext CreateContext(ApiConnectionSession session, Func<Uri, Uri> createUri)
         {
-            if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(session.Identifier.ApiUrl, out var baseUri))
-            {
-                throw new IntonerLayoutException("The current Lightless server address is invalid.");
-            }
-
             if (!apiController.IsCurrentConnectionSession(session))
             {
                 throw new IntonerLayoutException(ServiceChangedMessage);
             }
 
-            return new RequestContext(createUri(baseUri), session);
+            return new RequestContext(createUri(session.Route.BaseUri), session);
         }
 
         private static Uri PublicationUri(Uri baseUri, IntonerLayoutPublicationTargetDto target)
@@ -361,46 +376,6 @@ namespace LightlessSync.Services.Intoner
                     LightlessIntonerLayouts.SyncshellPublication(baseUri, target.GroupGID),
                 _ => throw new ArgumentException("The Intoner publication target is invalid.", nameof(target)),
             };
-        }
-
-        private static byte[] Compress(byte[] payload)
-        {
-            using var output = new MemoryStream();
-            using (var brotli = new BrotliStream(output, CompressionLevel.SmallestSize, true))
-            {
-                brotli.Write(payload);
-            }
-
-            return output.ToArray();
-        }
-
-        private static async Task<byte[]> DecompressBoundedAsync(byte[] compressed, int maximumBytes,
-            CancellationToken token)
-        {
-            await using var input = new MemoryStream(compressed, false);
-            await using var brotli = new BrotliStream(input, CompressionMode.Decompress, false);
-            return await ReadBoundedAsync(brotli, maximumBytes, token).ConfigureAwait(false);
-        }
-
-        private static async Task<byte[]> ReadBoundedAsync(Stream stream, int maximumBytes, CancellationToken token)
-        {
-            using var output = new MemoryStream(Math.Min(maximumBytes, 64 * 1024));
-            var buffer = new byte[64 * 1024];
-            while (true)
-            {
-                var read = await stream.ReadAsync(buffer, token).ConfigureAwait(false);
-                if (read == 0)
-                {
-                    return output.ToArray();
-                }
-
-                if (output.Length + read > maximumBytes)
-                {
-                    throw new InvalidDataException("The Intoner response exceeds its declared size limit.");
-                }
-
-                await output.WriteAsync(buffer.AsMemory(0, read), token).ConfigureAwait(false);
-            }
         }
 
         private static string StatusError(HttpStatusCode statusCode)

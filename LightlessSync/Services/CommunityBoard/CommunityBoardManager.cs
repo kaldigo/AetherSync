@@ -16,7 +16,6 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
     private readonly ApiController _apiController;
     private readonly ImageAssetService _imageAssets;
     private readonly ConcurrentDictionary<PostingAssetKey, ImageAsset> _assets = new();
-    private readonly SemaphoreSlim _refreshLock = new(1, 1);
     private readonly Lock _stateLock = new();
     private readonly ImageAsset _defaultImage;
     private readonly ImageAsset _defaultBanner;
@@ -28,6 +27,8 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
     private long _connectionGeneration;
     private int _version;
     private int _refreshPending;
+    private bool _refreshing;
+    private bool _disposed;
 
     public CommunityBoardManager(
         ILogger<CommunityBoardManager> logger,
@@ -82,7 +83,7 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
     {
         lock (_stateLock)
         {
-            if (_lastWorld == world && TimeUntilNextRefreshLocked() > TimeSpan.Zero)
+            if (_disposed || (_lastWorld == world && TimeUntilNextRefreshLocked() > TimeSpan.Zero))
                 return;
         }
 
@@ -123,12 +124,12 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
     {
         lock (_stateLock)
         {
-            if (!force && _lastWorld == callerWorld && TimeUntilNextRefreshLocked() > TimeSpan.Zero)
+            if (_disposed || _refreshing
+                || (!force && _lastWorld == callerWorld && TimeUntilNextRefreshLocked() > TimeSpan.Zero))
                 return;
-        }
 
-        if (!await _refreshLock.WaitAsync(0).ConfigureAwait(false))
-            return;
+            _refreshing = true;
+        }
 
         ApiConnectionSession? session = null;
         try
@@ -140,7 +141,7 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
             long generation;
             lock (_stateLock)
             {
-                if (!force && _lastWorld == callerWorld && TimeUntilNextRefreshLocked() > TimeSpan.Zero)
+                if (_disposed)
                     return;
 
                 generation = _connectionGeneration;
@@ -152,7 +153,7 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
             IReadOnlyList<PostingDto> postings = list ?? [];
             lock (_stateLock)
             {
-                if (generation != _connectionGeneration
+                if (_disposed || generation != _connectionGeneration
                     || !ReferenceEquals(session, _apiController.ConnectionSession))
                 {
                     return;
@@ -162,10 +163,10 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
                 _visibleWorlds = FfxivTravelMap.GetVisibleWorlds(callerWorld).ToHashSet();
                 _lastRefreshUtc = DateTime.UtcNow;
                 _postings = postings;
+                PruneAssets(postings);
+                Interlocked.Increment(ref _version);
             }
 
-            PruneAssets(postings);
-            Interlocked.Increment(ref _version);
             Mediator.Publish(new CommunityBoardUpdatedMessage());
         }
         catch (OperationCanceledException) when (session?.Lifetime.IsCancellationRequested == true)
@@ -177,7 +178,8 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
         }
         finally
         {
-            _refreshLock.Release();
+            lock (_stateLock)
+                _refreshing = false;
         }
     }
 
@@ -218,16 +220,24 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
     {
         lock (_stateLock)
         {
-            _connectionGeneration++;
-            _postings = [];
-            _visibleWorlds = new HashSet<World>();
-            _lastWorld = null;
-            _lastRefreshUtc = DateTime.MinValue;
+            if (_disposed)
+                return;
+
+            ClearConnectionStateLocked();
         }
 
+        Mediator.Publish(new CommunityBoardUpdatedMessage());
+    }
+
+    private void ClearConnectionStateLocked()
+    {
+        _connectionGeneration++;
+        _postings = [];
+        _visibleWorlds = new HashSet<World>();
+        _lastWorld = null;
+        _lastRefreshUtc = DateTime.MinValue;
         ClearAssets();
         Interlocked.Increment(ref _version);
-        Mediator.Publish(new CommunityBoardUpdatedMessage());
     }
 
     private void ClearAssets()
@@ -271,9 +281,15 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
         if (CreateAssetKey(posting, slot, url, revision) is not { } key)
             return fallback;
 
-        return _assets.GetOrAdd(
-            key,
-            _ => _imageAssets.GetRemote($"community:{posting.Guid:N}:{slot}", url, key.Revision, fallback, limits));
+        lock (_stateLock)
+        {
+            if (_disposed)
+                return fallback;
+
+            return _assets.GetOrAdd(
+                key,
+                _ => _imageAssets.GetRemote($"community:{posting.Guid:N}:{slot}", url, key.Revision, fallback, limits));
+        }
     }
 
     private static PostingAssetKey? CreateAssetKey(PostingDto posting, string slot, string? url, string? revision)
@@ -300,8 +316,14 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
         if (!disposing)
             return;
 
-        ClearAssets();
-        _refreshLock.Dispose();
+        lock (_stateLock)
+        {
+            if (_disposed)
+                return;
+
+            _disposed = true;
+            ClearConnectionStateLocked();
+        }
     }
 
     private readonly record struct PostingAssetKey(Guid Posting, string Slot, string Url, string Revision);

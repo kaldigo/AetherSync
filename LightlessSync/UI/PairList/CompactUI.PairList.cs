@@ -1,3 +1,4 @@
+﻿using LightlessSync.UI.Tooltips;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility;
@@ -7,8 +8,8 @@ using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.API.Dto.User;
 using LightlessSync.PlayerData.Pairs;
-using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Intoner;
+using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Components;
 using LightlessSync.UI.Handlers;
@@ -19,7 +20,6 @@ using LightlessSync.UI.Style;
 using LightlessSync.Utils;
 using System.Globalization;
 using System.Numerics;
-using System.Text;
 
 namespace LightlessSync.UI;
 
@@ -138,7 +138,7 @@ public partial class CompactUi
         bool AllowRowToggle,
         CompactSortButtonKind SortButton,
         string? CountText,
-        string? CountTooltip,
+        TooltipContent? CountTooltip,
         string? IconTooltip,
         FontAwesomeIcon RoleIcon,
         string? RoleTooltip,
@@ -361,7 +361,7 @@ public partial class CompactUi
         string label,
         FontAwesomeIcon icon,
         int count,
-        string countTooltip,
+        TooltipContent countTooltip,
         bool isOpen,
         CompactLightfinderFolderContent content)
     {
@@ -393,8 +393,8 @@ public partial class CompactUi
         }
     }
 
-    private static string FormatLightfinderCountTooltip(int count, string label)
-        => $"{count} nearby {label}{(count == 1 ? string.Empty : "s")}";
+    private static TooltipContent FormatLightfinderCountTooltip(int count, string label)
+        => new TooltipContent().Text($"{count} nearby {label}{(count == 1 ? string.Empty : "s")}");
 
     private static void AddLightfinderRows(
         List<CompactPairListRow> rows,
@@ -596,7 +596,7 @@ public partial class CompactUi
 
             case CompactLightfinderRow lightfinder:
                 DrawCompactLightfinderRow(lightfinder, frame, ref suppressRowClick);
-                if (EndCompactPairListRow(frame, suppressRowClick))
+                if (EndCompactPairListRow(frame, suppressRowClick) || UiFlatRow.IsMiddleClicked(frame, suppressRowClick))
                 {
                     _ = _lightFinderPlayerService.OpenProfileAsync(lightfinder.Entry);
                 }
@@ -604,7 +604,7 @@ public partial class CompactUi
 
             case CompactLightfinderSyncshellRow syncshell:
                 DrawCompactLightfinderSyncshellRow(syncshell, frame, ref suppressRowClick);
-                if (EndCompactPairListRow(frame, suppressRowClick))
+                if (EndCompactPairListRow(frame, suppressRowClick) || UiFlatRow.IsMiddleClicked(frame, suppressRowClick))
                 {
                     _lightFinderSyncshellRowRenderer.OpenProfile(syncshell.Entry);
                 }
@@ -704,13 +704,14 @@ public partial class CompactUi
 
     private void DrawCompactFolderCountTooltip(CompactFolderRow row)
     {
-        if (string.IsNullOrEmpty(row.CountTooltip))
+        if (row.CountTooltip is null)
         {
             return;
         }
 
         var hovered = IsCompactPairListItemHovered(CompactRowInputHoverFlags);
-        _uiSharedService.AttachLightlessTextTooltip(CompactFolderCountTooltipId, hovered, row.CountTooltip, delaySeconds: 0.15f, wrapEms: 40f);
+        if (_uiSharedService.LightlessTooltipReady(CompactFolderCountTooltipId, hovered, 0.15f))
+            TooltipRenderer.Draw(row.CountTooltip);
     }
 
     private bool DrawCompactFolderIcons(CompactFolderRow row, ref bool suppressRowClick)
@@ -750,7 +751,7 @@ public partial class CompactUi
         }
 
         var hovered = IsCompactPairListItemHovered(CompactRowInputHoverFlags);
-        _uiSharedService.AttachLightlessTextTooltip(CompactFolderIconTooltipId, hovered, row.IconTooltip, delaySeconds: 0.15f, wrapEms: 60f);
+        _uiSharedService.AttachLightlessTextTooltip(CompactFolderIconTooltipId, hovered, row.IconTooltip, delaySeconds: 0.15f);
     }
 
     private void DrawCompactFolderRoleIcon(CompactFolderRow row)
@@ -765,7 +766,13 @@ public partial class CompactUi
         _uiSharedService.IconText(row.RoleIcon);
 
         var hovered = IsCompactPairListItemHovered(CompactRowInputHoverFlags);
-        _uiSharedService.AttachLightlessTextTooltip(CompactFolderRoleTooltipId, hovered, row.RoleTooltip, delaySeconds: 0.15f, wrapEms: 60f);
+        if (row.RoleIcon is FontAwesomeIcon.Thumbtack or FontAwesomeIcon.Crown)
+        {
+            if (_uiSharedService.LightlessTooltipReady(CompactFolderRoleTooltipId, hovered, 0.15f))
+                TooltipRenderer.Draw(new TooltipContent().Text(row.RoleTooltip, TooltipTone.Accent, row.RoleIcon));
+        }
+        else
+            _uiSharedService.AttachLightlessTextTooltip(CompactFolderRoleTooltipId, hovered, row.RoleTooltip, delaySeconds: 0.15f);
     }
 
     private float DrawCompactFolderRight(CompactFolderRow row, ref bool suppressRowClick)
@@ -776,6 +783,7 @@ public partial class CompactUi
         if (row.CanMenu)
         {
             currentRightSide = DrawCompactMenuButton(currentRightSide, ref suppressRowClick);
+            using var menuStyle = ImGui.IsPopupOpen(CompactFlyoutPopupId) ? new PopupStyle() : null;
             using var popup = ImRaii.Popup(CompactFlyoutPopupId);
             if (popup)
             {
@@ -878,18 +886,20 @@ public partial class CompactUi
 
         _uiSharedService.AttachLightlessTextTooltip(CompactFolderSortTooltipId, buttonOwnsInput, label);
 
-        if (ImGui.BeginPopup("sort"))
+        using (var menuStyle = ImGui.IsPopupOpen("sort") ? new PopupStyle() : null)
+        using (var popup = ImRaii.Popup("sort"))
         {
-            if (IsCompactPairListInputEnabled)
+            if (popup)
             {
-                DrawCompactSortPopup(row.SortButton);
+                if (IsCompactPairListInputEnabled)
+                {
+                    DrawCompactSortPopup(row.SortButton);
+                }
+                else
+                {
+                    ImGui.CloseCurrentPopup();
+                }
             }
-            else
-            {
-                ImGui.CloseCurrentPopup();
-            }
-
-            ImGui.EndPopup();
         }
 
         return buttonX;
@@ -906,7 +916,8 @@ public partial class CompactUi
                     _configService.Current.VisiblePairSortMode,
                     mode => PairSortUi.CanSelect(mode, showRecentSoundActivity),
                     mode => _configService.Current.VisiblePairSortMode = mode,
-                    mode => PairSortUi.Label(mode));
+                    mode => PairSortUi.Label(mode),
+                    mode => PairSortUi.Icon(mode));
                 break;
             case CompactSortButtonKind.Online:
                 DrawCompactSortPopup(
@@ -914,7 +925,8 @@ public partial class CompactUi
                     _configService.Current.OnlinePairSortMode,
                     mode => PairSortUi.CanSelect(mode, showRecentSoundActivity),
                     mode => _configService.Current.OnlinePairSortMode = mode,
-                    mode => PairSortUi.Label(mode));
+                    mode => PairSortUi.Label(mode),
+                    mode => PairSortUi.Icon(mode));
                 break;
             case CompactSortButtonKind.Offline:
                 DrawCompactSortPopup(
@@ -922,7 +934,8 @@ public partial class CompactUi
                     _configService.Current.OfflinePairSortMode,
                     _ => true,
                     mode => _configService.Current.OfflinePairSortMode = mode,
-                    mode => PairSortUi.Label(mode));
+                    mode => PairSortUi.Label(mode),
+                    mode => PairSortUi.Icon(mode));
                 break;
         }
     }
@@ -932,11 +945,11 @@ public partial class CompactUi
         TMode currentMode,
         Func<TMode, bool> canSelect,
         Action<TMode> applySelection,
-        Func<TMode, string> label)
+        Func<TMode, string> label,
+        Func<TMode, FontAwesomeIcon> icon)
         where TMode : struct, Enum
     {
-        ImGui.TextUnformatted(title);
-        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+        PopupRenderer.DrawHeader(FontAwesomeIcon.Filter, title);
         foreach (var mode in Enum.GetValues<TMode>())
         {
             if (!canSelect(mode))
@@ -945,11 +958,14 @@ public partial class CompactUi
             }
 
             var selected = EqualityComparer<TMode>.Default.Equals(currentMode, mode);
-            if (ImGui.MenuItem(label(mode), string.Empty, selected) && !selected)
+            if (PopupRenderer.ActionRow(icon(mode), label(mode), selected: selected))
             {
-                applySelection(mode);
-                _configService.Save();
-                Mediator.Publish(new RefreshUiMessage());
+                if (!selected)
+                {
+                    applySelection(mode);
+                    _configService.Save();
+                    Mediator.Publish(new RefreshUiMessage());
+                }
                 ImGui.CloseCurrentPopup();
             }
         }
@@ -981,33 +997,20 @@ public partial class CompactUi
         var hovered = IsCompactPairListItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
         if (_uiSharedService.LightlessTooltipReady(CompactFolderGroupPermissionTooltipId, hovered))
         {
-            UiSharedService.DrawLightlessTooltip(() =>
-            {
-                ImGui.TextUnformatted("Syncshell Permissions");
-                ImGuiHelpers.ScaledDummy(2f);
-                DrawCompactPermissionTooltipLine(!soundsDisabled, "Sound Sync");
-                DrawCompactPermissionTooltipLine(!animDisabled, "Animation Sync");
-                DrawCompactPermissionTooltipLine(!vfxDisabled, "VFX Sync");
-                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
-                ImGuiHelpers.ScaledDummy(2f);
-                ImGui.TextUnformatted("Suggested Permissions");
-                ImGuiHelpers.ScaledDummy(2f);
-                DrawCompactPermissionTooltipLine(!suggested.IsPreferDisableSounds(), "Sound Sync");
-                DrawCompactPermissionTooltipLine(!suggested.IsPreferDisableAnimations(), "Animation Sync");
-                DrawCompactPermissionTooltipLine(!suggested.IsPreferDisableVFX(), "VFX Sync");
-            });
+            TooltipContent content = new("Syncshell permissions", mismatched ? FontAwesomeIcon.NotEqual : FontAwesomeIcon.CheckDouble);
+            content.Table(new TooltipTable("", "Yours", "Suggested")
+                .Row(new("Sound sync"), TooltipCell.State(!soundsDisabled), TooltipCell.State(!suggested.IsPreferDisableSounds()))
+                .Row(new("Animation sync"), TooltipCell.State(!animDisabled), TooltipCell.State(!suggested.IsPreferDisableAnimations()))
+                .Row(new("VFX sync"), TooltipCell.State(!vfxDisabled), TooltipCell.State(!suggested.IsPreferDisableVFX())));
+            TooltipRenderer.Draw(content);
         }
 
         return iconX - spacingX;
     }
 
-    private void DrawCompactPermissionTooltipLine(bool enabled, string label)
-    {
-        _uiSharedService.BooleanToColoredIcon(enabled, inline: false);
-        ImGui.SameLine(40 * ImGuiHelpers.GlobalScale);
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted(label);
-    }
+
+    internal static TooltipContent BuildPairPermissionHeader(bool restricted, bool preferred)
+        => new("Pair permissions", restricted ? FontAwesomeIcon.MinusCircle : preferred ? FontAwesomeIcon.Thumbtack : FontAwesomeIcon.CheckCircle);
 
     private float DrawCompactPauseButton(CompactFolderRow row, float currentRightSide, ref bool suppressRowClick)
     {
@@ -1020,7 +1023,8 @@ public partial class CompactUi
             ToggleFolderPause(row, allPaused);
         }
 
-        _uiSharedService.AttachLightlessTextTooltip(CompactFolderPauseTooltipId, buttonOwnsInput, allPaused ? "Resume" : "Pause", delaySeconds: 0.08f, wrapEms: 28f);
+        if (_uiSharedService.LightlessTooltipReady(CompactFolderPauseTooltipId, buttonOwnsInput, 0.08f))
+            TooltipRenderer.Draw(new TooltipContent().Shortcut("Left click", allPaused ? "Resume syncing" : "Pause syncing"));
         return buttonX;
     }
 
@@ -1160,8 +1164,7 @@ public partial class CompactUi
             "compact_lightfinder_profile",
             frame,
             suppressRowClick,
-            "Click to open the player's profile.",
-            32f);
+            "Click or middle click to open the player's profile.");
     }
 
     private void DrawCompactLightfinderSyncshellRow(
@@ -1176,8 +1179,7 @@ public partial class CompactUi
             "compact_lightfinder_syncshell_profile",
             frame,
             suppressRowClick,
-            _lightFinderSyncshellRowRenderer.GetProfileTooltip(row.Entry),
-            36f);
+            _lightFinderSyncshellRowRenderer.GetProfileTooltip(row.Entry));
     }
 
     private void DrawCompactPairLeft(PairUiEntry entry, Pair pair, ref bool suppressRowClick)
@@ -1201,7 +1203,7 @@ public partial class CompactUi
         else if (entry.IsVisible)
         {
             _uiSharedService.IconText(FontAwesomeIcon.Eye, _compactPairListDrawState.Visible);
-            if (IsCompactPairListItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenOverlapped | ImGuiHoveredFlags.AllowWhenDisabled))
+            if (IsCompactPairListItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenDisabled))
             {
                 Mediator.Publish(new PairFocusCharacterMessage(pair));
             }
@@ -1219,7 +1221,7 @@ public partial class CompactUi
         var stateHovered = IsCompactPairListItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
         if (_uiSharedService.LightlessTooltipReady(CompactPairStateTooltipId, stateHovered, 0.10f))
         {
-            _uiSharedService.DrawLightlessTextTooltip(BuildCompactPairTooltip(entry), wrapEms: 58f);
+            TooltipRenderer.Draw(BuildCompactPairTooltip(entry));
         }
 
         DrawCompactPairWarningIcon(entry);
@@ -1300,14 +1302,14 @@ public partial class CompactUi
                 delaySeconds: 0.10f))
         {
             var action = IntonerLayoutReceiveIntentUi.FormatToggleAction(state, inputEnabled);
-            UiSharedService.DrawLightlessTooltip(
-                () => IntonerLayoutUiText.DrawTooltip(_uiSharedService, state, action));
+            TooltipRenderer.Draw(IntonerLayoutUiText.BuildTooltip(state, action));
         }
     }
 
     private void DrawCompactPairWarningIcon(PairUiEntry entry)
     {
-        if (entry.ThresholdWarning is not { } warning)
+        if (!_playerPerformanceConfig.Current.ShowPerformanceIndicator
+            || _pairUiEntryFactory.GetPerformance(entry).Warning is not { } warning)
         {
             return;
         }
@@ -1317,7 +1319,7 @@ public partial class CompactUi
         var hovered = IsCompactPairListItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
         if (_uiSharedService.LightlessTooltipReady(warning.TooltipId, hovered, 0.10f))
         {
-            _uiSharedService.DrawLightlessTextTooltip(warning.Text, wrapEms: 64f);
+            TooltipRenderer.Draw(warning.Content, maximumWidth: 560f);
         }
     }
 
@@ -1336,13 +1338,8 @@ public partial class CompactUi
         var hovered = IsCompactPairListItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
         if (_uiSharedService.LightlessTooltipReady(CompactPairStaffTooltipId, hovered, 0.05f))
         {
-            UiSharedService.DrawLightlessTooltip(() =>
-            {
-                using (ImRaii.PushColor(ImGuiCol.Text, roleColor))
-                {
-                    ImGui.TextUnformatted(pair.UserData.IsAdmin ? "Official Lightless Developer" : "Official Lightless Moderator");
-                }
-            });
+            TooltipRenderer.Draw(new TooltipContent().Text(
+                pair.UserData.IsAdmin ? "Official Lightless Developer" : "Official Lightless Moderator", color: roleColor));
         }
     }
 
@@ -1353,6 +1350,7 @@ public partial class CompactUi
         var currentRightSide = _compactPairListDrawState.RightSide;
 
         currentRightSide = DrawCompactMenuButton(currentRightSide, ref suppressRowClick);
+        using (var menuStyle = ImGui.IsPopupOpen(CompactFlyoutPopupId) ? new PopupStyle() : null)
         using (var popup = ImRaii.Popup(CompactFlyoutPopupId))
         {
             if (popup)
@@ -1385,7 +1383,8 @@ public partial class CompactUi
 
         if (_uiSharedService.LightlessTooltipReady(CompactPairPauseTooltipId, buttonOwnsInput, 0.08f))
         {
-            _uiSharedService.DrawLightlessTextTooltip(GetCompactPairPauseTooltip(pair), wrapEms: 64f);
+            TooltipRenderer.Draw(BuildPairPauseTooltip(pair.UserData.AliasOrUID,
+                pair.UserPair.OwnPermissions.IsPaused(), pair.UserPair.OwnPermissions.IsSticky()), maximumWidth: 440f);
         }
 
         currentRightSide -= spacingX;
@@ -1436,7 +1435,7 @@ public partial class CompactUi
         ImGui.SameLine(currentRightSide);
         _uiSharedService.IconText(icon);
         var hovered = IsCompactPairListItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
-        _uiSharedService.AttachLightlessTextTooltip(CompactPairGroupRoleTooltipId, hovered, text, delaySeconds: 0.06f, wrapEms: 52f);
+        _uiSharedService.AttachLightlessTextTooltip(CompactPairGroupRoleTooltipId, hovered, text, delaySeconds: 0.06f);
         return currentRightSide - spacingX;
     }
 
@@ -1463,22 +1462,17 @@ public partial class CompactUi
         var hovered = IsCompactPairListItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
         if (_uiSharedService.LightlessTooltipReady(CompactPairPermissionTooltipId, hovered, 0.08f))
         {
-            UiSharedService.DrawLightlessTooltip(() =>
-            {
-                ImGui.TextUnformatted("Individual User permissions");
-                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
-                if (sticky)
-                {
-                    _uiSharedService.IconText(icon);
-                    ImGui.SameLine(40 * ImGuiHelpers.GlobalScale);
-                    ImGui.AlignTextToFramePadding();
-                    ImGui.TextUnformatted("Preferred permissions enabled");
-                }
-
-                if (soundsDisabled) DrawCompactPermissionTooltipLine(!permissions.IsDisableSounds(), "Sound sync");
-                if (animDisabled) DrawCompactPermissionTooltipLine(!permissions.IsDisableAnimations(), "Animation sync");
-                if (vfxDisabled) DrawCompactPermissionTooltipLine(!permissions.IsDisableVFX(), "VFX sync");
-            });
+            bool restricted = soundsDisabled || animDisabled || vfxDisabled;
+            TooltipContent content = BuildPairPermissionHeader(restricted, sticky);
+            TooltipTable states = new("", "");
+            if (soundsDisabled) states.Row(new("Sound sync"), TooltipCell.State(!permissions.IsDisableSounds(), fullText: true));
+            if (animDisabled) states.Row(new("Animation sync"), TooltipCell.State(!permissions.IsDisableAnimations(), fullText: true));
+            if (vfxDisabled) states.Row(new("VFX sync"), TooltipCell.State(!permissions.IsDisableVFX(), fullText: true));
+            if (!restricted) states.Row(new("All sync"), TooltipCell.State(true, fullText: true));
+            content.Table(states);
+            if (sticky)
+                content.Separator().Text("Preferred permissions", TooltipTone.Accent, FontAwesomeIcon.Thumbtack);
+            TooltipRenderer.Draw(content);
         }
 
         return currentRightSide - spacingX;
@@ -1500,7 +1494,7 @@ public partial class CompactUi
         var hovered = IsCompactPairListItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
         if (_uiSharedService.LightlessTooltipReady(recentSoundActivity.TooltipId, hovered, 0.08f))
         {
-            UiSharedService.DrawLightlessTooltip(() => DrawRecentSoundTooltip(recentSoundActivity));
+            TooltipRenderer.Draw(BuildRecentSoundTooltip(recentSoundActivity));
         }
 
         if (IsCompactPairListInputEnabled && ImGui.IsItemClicked(ImGuiMouseButton.Left) && UiSharedService.CtrlPressed())
@@ -1511,30 +1505,10 @@ public partial class CompactUi
         return currentRightSide - spacingX;
     }
 
-    private static void DrawRecentSoundTooltip(PairUiSoundActivity activity)
-    {
-        if (activity.IsCurrentlyPlaying)
-        {
-            ImGui.TextUnformatted("Currently playing");
-        }
-        else
-        {
-            ImGui.TextUnformatted($"Played {FormatRecentSoundAge(activity.LastObservedAtUtc)}");
-        }
-
-        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
-
-        if (activity.SoundLine.Length > 0)
-        {
-            ImGui.TextUnformatted(activity.SoundLine);
-        }
-
-        ImGui.TextUnformatted(activity.SourceLine);
-        ImGui.TextUnformatted(activity.PlayCountLine);
-
-        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
-        ImGui.TextUnformatted(activity.DisableHintLine);
-    }
+    private static TooltipContent BuildRecentSoundTooltip(PairUiSoundActivity activity)
+        => new TooltipContent(activity.IsCurrentlyPlaying ? "Currently playing" : $"Played {FormatRecentSoundAge(activity.LastObservedAtUtc)}",
+            FontAwesomeIcon.VolumeUp).Text(activity.SoundLine).Text(activity.SourceLine).Text(activity.PlayCountLine)
+            .Separator().Text(activity.DisableHintLine);
 
     private void DisableSoundSyncForPair(Pair pair)
     {
@@ -1566,143 +1540,94 @@ public partial class CompactUi
         return $"{Math.Max(delta.Seconds, 1).ToString(CultureInfo.InvariantCulture)}s ago";
     }
 
-    private static string GetCompactPairPauseTooltip(Pair pair)
+    internal static TooltipContent BuildPairPauseTooltip(string aliasOrUid, bool paused, bool preferred)
     {
-        var permissions = pair.UserPair.OwnPermissions;
-        if (permissions.IsPaused())
-        {
-            return "Resume pairing with " + pair.UserData.AliasOrUID;
-        }
-
-        if (permissions.IsSticky())
-        {
-            return "Pause pairing with " + pair.UserData.AliasOrUID;
-        }
-
-        return "Pause pairing with " + pair.UserData.AliasOrUID
-            + UiSharedService.TooltipSeparator
-            + "Hold CTRL to enable preferred permissions while pausing."
-            + Environment.NewLine
-            + "This will leave this pair paused even if unpausing syncshells including this pair.";
+        TooltipContent content = new();
+        content.Shortcut("Left click", (paused ? "Resume pairing with " : "Pause pairing with ") + aliasOrUid);
+        if (!paused && !preferred)
+            content.Shortcut("Ctrl + left click", "Pause with preferred permissions")
+                .Text("Keeps this pair paused when you unpause syncshells that include them.", TooltipTone.Muted);
+        return content;
     }
 
-    private string BuildCompactPairTooltip(PairUiEntry entry)
+    private TooltipContent BuildCompactPairTooltip(PairUiEntry entry)
     {
-        var builder = new StringBuilder(256);
         var pair = entry.DisplayEntry.Pair;
-        var ownPaused = pair.UserPair.OwnPermissions.IsPaused();
-        var otherPaused = pair.UserPair.OtherPermissions.IsPaused();
-        var maskAsOffline = otherPaused && !ownPaused;
-        var displayOnline = pair.IsOnline && !maskAsOffline;
-        var displayVisible = pair.IsVisible && !maskAsOffline;
-        var aliasOrUid = pair.UserData.AliasOrUID;
+        bool ownPaused = pair.UserPair.OwnPermissions.IsPaused();
+        bool maskAsOffline = pair.UserPair.OtherPermissions.IsPaused() && !ownPaused;
+        bool online = pair.IsOnline && !maskAsOffline;
+        bool visible = pair.IsVisible && !maskAsOffline;
+        TooltipContent content = new(pair.UserData.AliasOrUID, FontAwesomeIcon.User)
+        {
+            Status = ownPaused ? "Paused" : !online ? "Offline" : visible ? "Visible" : "Online",
+            StatusTone = ownPaused ? TooltipTone.Warning : online ? TooltipTone.Positive : TooltipTone.Muted,
+        };
+        if (visible && !ownPaused)
+            content.Text(pair.PlayerName);
+        AppendPairRelationshipInfo(content, pair.IndividualPairStatus, pair.TemporarySources);
 
-        if (ownPaused)
+        AppendCompactPairModInfo(content, pair.IsPaired,
+            pair.GetDisplayRuntimeState(includePerformanceMetrics: true, includeSoundActivity: false));
+        if (entry.Groups.Count > 0)
         {
-            builder.Append(aliasOrUid);
-            builder.Append(" is paused");
+            content.Section("Paired through");
+            foreach (var group in entry.Groups)
+            {
+                string? note = _serverManager.GetNoteForGid(group.GID);
+                content.Text(string.IsNullOrEmpty(note) ? group.GroupAliasOrGID : $"{note} ({group.GroupAliasOrGID})", TooltipTone.Muted);
+            }
         }
-        else if (!displayOnline)
-        {
-            builder.Append(aliasOrUid);
-            builder.Append(" is offline");
-        }
-        else if (displayVisible)
-        {
-            builder.Append(aliasOrUid);
-            builder.Append(" is visible: ");
-            builder.Append(pair.PlayerName ?? string.Empty);
-            builder.Append(Environment.NewLine);
-            builder.Append("Click to target this player");
-        }
-        else
-        {
-            builder.Append(aliasOrUid);
-            builder.Append(" is online");
-        }
-
-        if (pair.IndividualPairStatus == IndividualPairStatus.OneSided)
-        {
-            builder.Append(UiSharedService.TooltipSeparator);
-            builder.Append("User has not added you back");
-        }
-        else if (pair.IndividualPairStatus == IndividualPairStatus.Bidirectional)
-        {
-            builder.Append(UiSharedService.TooltipSeparator);
-            builder.Append("You are directly Paired");
-        }
-
-        AppendCompactPairModInfo(builder, pair);
-
-        var wroteGroupLine = false;
-        foreach (var group in entry.Groups)
-        {
-            var groupNote = _serverManager.GetNoteForGid(group.GID);
-            builder.Append(wroteGroupLine ? Environment.NewLine : UiSharedService.TooltipSeparator);
-            builder.Append("Paired through ");
-            builder.Append(string.IsNullOrEmpty(groupNote) ? group.GroupAliasOrGID : $"{groupNote} ({group.GroupAliasOrGID})");
-            wroteGroupLine = true;
-        }
-
-        return builder.ToString();
+        if (visible && !ownPaused)
+            content.Shortcut("Left click", "Target this player");
+        return content;
     }
 
-    private static void AppendCompactPairModInfo(StringBuilder builder, Pair pair)
+    internal static void AppendPairRelationshipInfo(TooltipContent content, IndividualPairStatus status, TemporarySyncSource temporarySources)
     {
-        if (pair.LastAppliedDataBytes < 0)
-        {
+        if (status == IndividualPairStatus.OneSided)
+            content.Text("User has not added you back");
+        else if (status == IndividualPairStatus.Bidirectional)
+            content.Text("You are directly Paired");
+        if (temporarySources != TemporarySyncSource.None)
+            content.Text(temporarySources switch
+            {
+                TemporarySyncSource.Party => "You are temporarily paired (Party Sync)",
+                _ => "You are temporarily paired",
+            });
+    }
+
+    internal static void AppendCompactPairModInfo(TooltipContent content, bool isPaired, PairDisplayRuntimeState metrics)
+    {
+        if (metrics.LastAppliedDataBytes < 0
+            && metrics.LastAppliedApproximateVramBytes < 0 && metrics.LastAppliedApproximateEffectiveVramBytes < 0
+            && metrics.Triangles is null)
             return;
-        }
 
-        builder.Append(UiSharedService.TooltipSeparator);
-        if (!pair.IsPaired)
+        content.Section(isPaired ? "Mods Info" : "(Last) Mods Info");
+        if (metrics.LastAppliedDataBytes >= 0)
+            content.Row("Files Size", UiSharedService.ByteToString(metrics.LastAppliedDataBytes, true));
+        if (metrics.LastAppliedApproximateVramBytes >= 0 || metrics.LastAppliedApproximateEffectiveVramBytes >= 0)
         {
-            builder.Append("(Last) ");
+            content.Row("Approx. VRAM Usage", metrics.LastAppliedApproximateVramBytes >= 0
+                ? UiSharedService.ByteToString(metrics.LastAppliedApproximateVramBytes, true) : "n/a");
+            if (metrics.LastAppliedApproximateEffectiveVramBytes >= 0)
+                content.Row("Effective VRAM", UiSharedService.ByteToString(metrics.LastAppliedApproximateEffectiveVramBytes, true), secondary: true);
         }
-
-        builder.Append("Mods Info");
-        AppendCompactPairTooltipMetric(builder, "Files Size", UiSharedService.ByteToString(pair.LastAppliedDataBytes, true));
-
-        if (pair.LastAppliedApproximateVRAMBytes >= 0)
+        PairTriangleMetrics? triangles = metrics.Triangles;
+        content.Row("Active triangles", triangles is null ? "n/a" : FormatCompactPairTooltipTriangles(triangles.Active));
+        if (triangles?.Saved is { } saved)
         {
-            AppendCompactPairTooltipMetric(
-                builder,
-                "Approx. VRAM Usage",
-                UiSharedService.ByteToString(pair.LastAppliedApproximateVRAMBytes, true),
-                pair.LastAppliedApproximateEffectiveVRAMBytes >= 0 ? UiSharedService.ByteToString(pair.LastAppliedApproximateEffectiveVRAMBytes, true) : null);
+            double percent = triangles.BeforeDecimation is > 0 ? saved * 100d / triangles.BeforeDecimation.Value : 0;
+            content.Row("Triangles saved", FormattableString.Invariant($"{FormatCompactPairTooltipTriangles(saved)} ({percent:0.#}%)"), secondary: true);
         }
-
-        if (pair.LastAppliedDataTris >= 0)
-        {
-            AppendCompactPairTooltipMetric(
-                builder,
-                "Approx. Triangle Count (excl. Vanilla)",
-                FormatCompactPairTooltipTriangles(pair.LastAppliedDataTris),
-                pair.LastAppliedApproximateEffectiveTris >= 0 ? FormatCompactPairTooltipTriangles(pair.LastAppliedApproximateEffectiveTris) : null);
-        }
+        else if (triangles != null)
+            content.Row("Triangles saved", "n/a, original unavailable", secondary: true);
     }
 
     private static string FormatCompactPairTooltipTriangles(long count)
         => count > 1000
             ? FormattableString.Invariant($"{count / 1000d:0.0}k")
             : FormattableString.Invariant($"{count}");
-
-    private static void AppendCompactPairTooltipMetric(StringBuilder builder, string label, string value, string? effectiveValue = null)
-    {
-        builder.Append(Environment.NewLine);
-        builder.Append(label);
-        builder.Append(": ");
-        builder.Append(value);
-
-        if (effectiveValue is null)
-        {
-            return;
-        }
-
-        builder.Append(" (Effective: ");
-        builder.Append(effectiveValue);
-        builder.Append(')');
-    }
 
     private void SuppressCompactRowClickForLastItem(ref bool suppressRowClick)
         => UiFlatRow.SuppressLastItemInput(ref suppressRowClick, CompactPairListInputHoverFlags);
@@ -1868,21 +1793,19 @@ public partial class CompactUi
     private static string FormatFolderCount(int count)
         => "[" + count.ToString() + "]";
 
-    private static string FormatFolderCountTooltip(int onlineCount, int totalCount)
-        => onlineCount.ToString() + " online"
-            + UiSharedService.TooltipSeparator
-            + totalCount.ToString() + " total";
+    internal static TooltipContent FormatFolderCountTooltip(int onlineCount, int totalCount)
+        => new TooltipContent().Text($"{onlineCount:N0} online / {totalCount:N0} total");
 
-    private static string FormatSyncshellBundleCountTooltip(int onlineCount, int totalCount)
-        => onlineCount.ToString() + " online in all of your joined syncshells"
-            + UiSharedService.TooltipSeparator
-            + totalCount.ToString() + " pairs combined in all of your joined syncshells";
+    internal static TooltipContent FormatSyncshellBundleCountTooltip(int onlineCount, int totalCount)
+        => new TooltipContent().Text("Across your joined syncshells", TooltipTone.Muted)
+            .Row("Online", onlineCount.ToString("N0"))
+            .Row("Total pairs", totalCount.ToString("N0"));
 
     private (FontAwesomeIcon Icon, string? Tooltip) GetSyncshellRoleIndicator(GroupFullInfoDto group)
     {
         if (string.Equals(group.OwnerUID, _apiController.UID, StringComparison.Ordinal))
         {
-            return (FontAwesomeIcon.Crown, "You are the owner of " + group.GroupAliasOrGID);
+            return (FontAwesomeIcon.Crown, "You own " + group.GroupAliasOrGID);
         }
 
         if (group.GroupUserInfo.IsModerator())

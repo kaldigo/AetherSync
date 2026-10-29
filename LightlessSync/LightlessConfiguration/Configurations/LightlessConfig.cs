@@ -1,11 +1,12 @@
 using Dalamud.Game.Text;
 using LightlessSync.API.Data.Enum;
-using LightlessSync.UtilsEnum.Enum;
 using LightlessSync.LightlessConfiguration.Models;
+using LightlessSync.PlayerData.Factories;
 using LightlessSync.UI;
 using LightlessSync.UI.Models;
+using LightlessSync.UtilsEnum.Enum;
 using Microsoft.Extensions.Logging;
-using LightlessSync.PlayerData.Factories;
+using System.Collections.Concurrent;
 
 namespace LightlessSync.LightlessConfiguration.Configurations;
 
@@ -13,14 +14,17 @@ namespace LightlessSync.LightlessConfiguration.Configurations;
 public class LightlessConfig : ILightlessConfiguration
 {
     public bool AcceptedAgreement { get; set; } = false;
+    public bool SetupPending { get; set; }
     public string CacheFolder { get; set; } = string.Empty;
     public bool DisableOptionalPluginWarnings { get; set; } = false;
     public bool EnableDtrEntry { get; set; } = false;
     public bool ShowUidInDtrTooltip { get; set; } = true;
     public bool PreferNoteInDtrTooltip { get; set; } = false;
     public bool IsNameplateColorsEnabled { get; set; } = false;
+    public bool OverrideNameplateTextColor { get; set; } = true;
+    public bool OverrideNameplateOutlineColor { get; set; } = true;
     public DtrEntry.Colors NameplateColors { get; set; } = new(Foreground: 0xE69138u, Glow: 0xFFBA47u);
-    public Dictionary<string, string> CustomUIColors { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public ConcurrentDictionary<string, string> CustomUIColors { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public bool UseColorsInDtr { get; set; } = true;
     public DtrEntry.Colors DtrColorsDefault { get; set; } = default;
     public DtrEntry.Colors DtrColorsNotConnected { get; set; } = new(Glow: 0x0428FFu);
@@ -66,6 +70,7 @@ public class LightlessConfig : ILightlessConfiguration
     public bool QuickProfileOnRight { get; set; } = false;
     public bool ProfilesAllowNsfw { get; set; } = false;
     public bool ShowQuickProfilesOnHover { get; set; } = true;
+    public bool SingleProfileWindow { get; set; } = true;
     public bool ShowSyncshellUsersInVisible { get; set; } = true;
     public bool ShowCharacterNameInsteadOfNotesForVisible { get; set; } = false;
     public bool ShowOfflineUsersSeparately { get; set; } = true;
@@ -171,8 +176,13 @@ public class LightlessConfig : ILightlessConfiguration
     public bool EnableAutomaticEstateBroadcasting { get; set; } = false;
     public bool NotifyOnAutomaticEstateBroadcastStart { get; set; } = true;
     public bool NotifyOnAutomaticEstateBroadcastStop { get; set; } = true;
-    public List<EstateBroadcastRegistration> EstateBroadcastRegistrations { get; set; } = [];
-    public LightfinderLabelRenderer LightfinderLabelRenderer { get; set; } = LightfinderLabelRenderer.ImGuiOverlay;
+    private List<EstateBroadcastRegistration> _estateBroadcastRegistrations = [];
+    public List<EstateBroadcastRegistration> EstateBroadcastRegistrations
+    {
+        get => Volatile.Read(ref _estateBroadcastRegistrations);
+        set => Volatile.Write(ref _estateBroadcastRegistrations, value);
+    }
+    public LightfinderLabelRenderer LightfinderLabelRenderer { get; set; } = LightfinderLabelRenderer.SignatureHook;
     public short LightfinderLabelOffsetX { get; set; } = 0;
     public short LightfinderLabelOffsetY { get; set; } = 0;
     public bool LightfinderLabelUseIcon { get; set; } = false;

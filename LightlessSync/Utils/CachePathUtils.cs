@@ -1,11 +1,54 @@
+using LightlessSync.Platform;
 using Microsoft.Win32.SafeHandles;
+using System.Buffers;
 using System.Runtime.InteropServices;
-using System.Text;
 
 namespace LightlessSync.Utils;
 
-public static class CachePathUtils
+public static partial class CachePathUtils
 {
+    internal static string ResolveDirectory(string path, IPlatformPaths paths, IUnixCommandRunner commands)
+    {
+        if (!paths.SupportsUnix)
+        {
+            if (!TryResolvePath(path, out string canonical))
+                throw new IOException("Could not resolve directory path");
+            return canonical;
+        }
+
+        UnixCommandResult result = commands.Run("/bin/sh",
+            ["-c", "cd -P \"$1\" || exit\nprintf '%s\\000' \"$PWD\"", "lightless-realpath", paths.ToUnixPath(path)],
+            timeout: TimeSpan.FromSeconds(5));
+        result.EnsureSuccess();
+        string resolved = result.StandardOutput;
+        if (resolved.Length < 2 || resolved[0] != '/' || resolved[^1] != '\0'
+            || resolved.AsSpan(0, resolved.Length - 1).Contains('\0'))
+            throw new IOException("Invalid canonical directory path");
+        return resolved[..^1];
+    }
+
+    internal static bool AreCanonicalPathsOverlapping(string first, string second, bool unix)
+    {
+        StringComparison comparison = unix ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        char separator = unix ? '/' : Path.DirectorySeparatorChar;
+        return IsPathUnderCore(first, second, comparison, separator)
+            || IsPathUnderCore(second, first, comparison, separator);
+    }
+
+    internal static bool IsDirectoryWritable(string path)
+    {
+        try
+        {
+            using FileStream probe = new(Path.Combine(path, Path.GetRandomFileName()),
+                FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
+            return true;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
     public static bool IsCacheManagedPath(string? path, string? cacheFolder)
         => IsPathUnder(path, cacheFolder);
 
@@ -14,7 +57,7 @@ public static class CachePathUtils
         string? cacheFolder,
         string? disallowedRoot)
     {
-        if (!TryResolveMutationPath(path, cacheFolder, out var resolvedPath, out var resolvedCacheFolder))
+        if (!TryResolveMutationPath(path, cacheFolder, out _, out var resolvedCacheFolder))
         {
             // not inside lightless cache directory
             return false;
@@ -26,21 +69,11 @@ public static class CachePathUtils
             return true;
         }
 
-        var disallowedForCheck = TryResolvePath(disallowedRoot, out var resolvedDisallowedRoot)
-            ? resolvedDisallowedRoot
-            : disallowedRoot;
+        if (!TryResolvePath(disallowedRoot, out string resolvedDisallowedRoot))
+            return false;
 
-        if (IsPathUnder(resolvedPath, disallowedForCheck))
-        {
-            // path is inside penumbra dir...
-            // so it's only okay if it's *also* inside our cache dir
-            // (this means the cache dir is inside the penumbra dir)
-            return IsPathUnder(resolvedPath, resolvedCacheFolder);
-        }
-
-        // path is in the lightless cache dir (first check)
-        // and not in the penumbra dir, so it's okay
-        return true;
+        return !IsPathUnder(resolvedCacheFolder, resolvedDisallowedRoot)
+            && !IsPathUnder(resolvedDisallowedRoot, resolvedCacheFolder);
     }
 
     public static bool TryResolveMutationPath(
@@ -57,29 +90,39 @@ public static class CachePathUtils
             return false;
         }
 
-        var normalizedPath = NormalizePath(path);
-        var normalizedCacheFolder = NormalizePath(cacheFolder);
-        if (!IsPathUnderCore(normalizedPath, normalizedCacheFolder))
+        try
+        {
+            var normalizedPath = NormalizePath(path);
+            var normalizedCacheFolder = NormalizePath(cacheFolder);
+            if (!IsPathUnderCore(normalizedPath, normalizedCacheFolder))
+            {
+                return false;
+            }
+
+            if (HasReparsePointUnderRoot(normalizedPath, normalizedCacheFolder))
+            {
+                return false;
+            }
+
+            if (!TryGetResolvedPath(normalizedPath, out string candidatePath))
+            {
+                return false;
+            }
+
+            if (!TryGetResolvedPath(normalizedCacheFolder, out string candidateRoot))
+            {
+                return false;
+            }
+
+            if (!IsPathUnderCore(candidatePath, candidateRoot)) return false;
+            resolvedPath = candidatePath;
+            resolvedCacheFolder = candidateRoot;
+            return true;
+        }
+        catch (Exception exception) when (exception is ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException)
         {
             return false;
         }
-
-        if (HasReparsePointUnderRoot(normalizedPath, normalizedCacheFolder))
-        {
-            return false;
-        }
-
-        if (!TryGetResolvedPath(normalizedPath, out resolvedPath))
-        {
-            return false;
-        }
-
-        if (!TryGetResolvedPath(normalizedCacheFolder, out resolvedCacheFolder))
-        {
-            return false;
-        }
-
-        return IsPathUnderCore(resolvedPath, resolvedCacheFolder);
     }
 
     public static bool TryResolvePath(string? path, out string resolvedPath)
@@ -90,7 +133,14 @@ public static class CachePathUtils
             return false;
         }
 
-        return TryGetResolvedPath(NormalizePath(path), out resolvedPath);
+        try
+        {
+            return TryGetResolvedPath(NormalizePath(path), out resolvedPath);
+        }
+        catch (Exception exception) when (exception is ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return false;
+        }
     }
 
     public static bool IsPathUnder(string? path, string? directory)
@@ -102,10 +152,8 @@ public static class CachePathUtils
 
         try
         {
-            var fullPath = NormalizePath(path)
-                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            var fullDirectory = NormalizePath(directory)
-                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string fullPath = Path.TrimEndingDirectorySeparator(NormalizePath(path));
+            string fullDirectory = Path.TrimEndingDirectorySeparator(NormalizePath(directory));
             return IsPathUnderCore(fullPath, fullDirectory);
         }
         catch
@@ -119,13 +167,14 @@ public static class CachePathUtils
             .Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
 
     private static bool IsPathUnderCore(string fullPath, string fullDirectory)
-    {
-        if (string.Equals(fullPath, fullDirectory, StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
+        => IsPathUnderCore(fullPath, fullDirectory, StringComparison.OrdinalIgnoreCase, Path.DirectorySeparatorChar);
 
-        return fullPath.StartsWith(fullDirectory + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    private static bool IsPathUnderCore(string fullPath, string fullDirectory, StringComparison comparison, char separator)
+    {
+        ReadOnlySpan<char> path = fullPath.AsSpan().TrimEnd(separator);
+        ReadOnlySpan<char> directory = fullDirectory.AsSpan().TrimEnd(separator);
+        return path.Equals(directory, comparison)
+            || (path.Length > directory.Length && path[directory.Length] == separator && path.StartsWith(directory, comparison));
     }
 
     private static bool HasReparsePointUnderRoot(string fullPath, string fullRoot)
@@ -153,30 +202,23 @@ public static class CachePathUtils
         foreach (var segment in segments)
         {
             current = Path.Combine(current, segment);
-            if (!File.Exists(current) && !Directory.Exists(current))
+            uint attributes = GetFileAttributesW(WindowsFilePath.EnsureExtendedPrefix(current));
+            if (attributes == uint.MaxValue)
             {
-                break;
+                if (Marshal.GetLastPInvokeError() is 2 or 3)
+                {
+                    break;
+                }
+                return true;
             }
 
-            if (IsReparsePoint(current))
+            if ((attributes & (uint)FileAttributes.ReparsePoint) != 0)
             {
                 return true;
             }
         }
 
         return false;
-    }
-
-    private static bool IsReparsePoint(string path)
-    {
-        try
-        {
-            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
-        }
-        catch
-        {
-            return true;
-        }
     }
 
     private static bool TryGetResolvedPath(string fullPath, out string resolvedPath)
@@ -193,7 +235,7 @@ public static class CachePathUtils
     private static bool TryResolveFromNearestExistingAncestor(string fullPath, out string resolvedPath)
     {
         resolvedPath = string.Empty;
-        var current = fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string current = Path.TrimEndingDirectorySeparator(fullPath);
         if (string.IsNullOrWhiteSpace(current))
         {
             return false;
@@ -232,7 +274,7 @@ public static class CachePathUtils
         return false;
     }
 
-    private static bool TryGetFinalPath(string fullPath, out string finalPath)
+    private static unsafe bool TryGetFinalPath(string fullPath, out string finalPath)
     {
         finalPath = string.Empty;
         using var handle = CreateFileW(
@@ -248,35 +290,39 @@ public static class CachePathUtils
             return false;
         }
 
-        var builder = new StringBuilder(512);
-        var result = GetFinalPathNameByHandleW(handle, builder, (uint)builder.Capacity, 0);
-        if (result == 0)
+        Span<char> buffer = stackalloc char[512];
+        char[]? rented = null;
+        try
         {
-            return false;
-        }
-
-        if (result >= builder.Capacity)
-        {
-            builder.EnsureCapacity((int)result + 1);
-            result = GetFinalPathNameByHandleW(handle, builder, (uint)builder.Capacity, 0);
-            if (result == 0)
+            uint length;
+            while (true)
             {
-                return false;
+                fixed (char* destination = buffer)
+                    length = GetFinalPathNameByHandleW(handle, destination, (uint)buffer.Length, 0);
+                if (length == 0)
+                    return false;
+                if (length < buffer.Length)
+                    break;
+
+                char[] replacement = ArrayPool<char>.Shared.Rent(checked((int)length));
+                if (rented is not null)
+                    ArrayPool<char>.Shared.Return(rented);
+                rented = replacement;
+                buffer = rented;
             }
-        }
 
-        var rawFinalPath = builder.ToString();
-        if (rawFinalPath.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
-        {
-            rawFinalPath = @"\\" + rawFinalPath[8..];
+            ReadOnlySpan<char> path = buffer[..(int)length];
+            if (path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+                finalPath = NormalizePath(string.Concat(@"\\", path[8..]));
+            else
+                finalPath = NormalizePath(new string(path.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase) ? path[4..] : path));
+            return true;
         }
-        else if (rawFinalPath.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase))
+        finally
         {
-            rawFinalPath = rawFinalPath[4..];
+            if (rented is not null)
+                ArrayPool<char>.Shared.Return(rented);
         }
-
-        finalPath = NormalizePath(rawFinalPath);
-        return true;
     }
 
     private const uint FileReadAttributes = 0x0080;
@@ -285,6 +331,9 @@ public static class CachePathUtils
     private const uint FileShareDelete = 0x00000004;
     private const uint OpenExisting = 3;
     private const uint FileFlagBackupSemantics = 0x02000000;
+
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial uint GetFileAttributesW(string path);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafeFileHandle CreateFileW(
@@ -297,9 +346,9 @@ public static class CachePathUtils
         nint templateFile);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern uint GetFinalPathNameByHandleW(
+    private static extern unsafe uint GetFinalPathNameByHandleW(
         SafeFileHandle fileHandle,
-        StringBuilder filePath,
+        char* filePath,
         uint filePathSize,
         uint flags);
 }

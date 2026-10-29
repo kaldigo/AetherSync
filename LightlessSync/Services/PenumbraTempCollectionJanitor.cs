@@ -4,6 +4,7 @@ using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.PlayerData.Integrations;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Penumbra.Api.Enums;
@@ -137,7 +138,7 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
     {
         if (_inactiveCollections.Remove(id, out var collection))
         {
-            collection.ModState.Dispose();
+            collection.DisposeSources();
         }
     }
 
@@ -169,17 +170,22 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
         var id = collection.CollectionId;
         if (id == Guid.Empty)
         {
-            collection.ModState.Dispose();
+            collection.DisposeSources();
             return;
         }
 
         lock (_stateLock)
         {
-            _activeCollections.Remove(id);
-            if (_inactiveCollections.TryGetValue(id, out var previous)
-                && !ReferenceEquals(previous.ModState, collection.ModState))
+            if (Volatile.Read(ref _cleanupResourcesDisposed) != 0)
             {
-                previous.ModState.Dispose();
+                collection.DisposeSources();
+                return;
+            }
+
+            _activeCollections.Remove(id);
+            if (_inactiveCollections.TryGetValue(id, out var previous))
+            {
+                previous.DisposeSources(collection);
             }
             _inactiveCollections[id] = collection;
         }
@@ -469,7 +475,7 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
         }
     }
 
-    private bool RemovePreviousHostEntries(List<OrphanableTempCollectionEntry> entries)
+    private bool RemovePreviousHostEntries(SnapshotList<OrphanableTempCollectionEntry> entries)
     {
         var previousHostEntries = entries
             .Where(IsPreviousHostEntry)
@@ -562,11 +568,20 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
             return;
         }
 
+        lock (_stateLock)
+        {
+            foreach (PairPenumbraSessionSnapshot collection in _inactiveCollections.Values)
+            {
+                collection.DisposeSources();
+            }
+            _inactiveCollections.Clear();
+        }
+
         _cleanupLock.Dispose();
         _cleanupCts.Dispose();
     }
 
-    private static int RemoveEntry(List<OrphanableTempCollectionEntry> entries, Guid id)
+    private static int RemoveEntry(SnapshotList<OrphanableTempCollectionEntry> entries, Guid id)
     {
         var removed = 0;
         for (var i = entries.Count - 1; i >= 0; i--)
@@ -649,7 +664,7 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
         return changed;
     }
 
-    private static bool EnsureEntryTimes(List<OrphanableTempCollectionEntry> entries, DateTime now)
+    private static bool EnsureEntryTimes(SnapshotList<OrphanableTempCollectionEntry> entries, DateTime now)
     {
         var changed = false;
         for (var i = entries.Count - 1; i >= 0; i--)
@@ -685,7 +700,7 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
         return changed;
     }
 
-    private static List<OrphanableTempCollectionEntry> EnsureEntriesList(TempCollectionConfig config, ref bool changed)
+    private static SnapshotList<OrphanableTempCollectionEntry> EnsureEntriesList(TempCollectionConfig config, ref bool changed)
     {
         var entries = config.OrphanableTempCollectionEntries;
         if (entries is null)

@@ -1,4 +1,5 @@
 using LightlessSync.API.Data.Enum;
+using LightlessSync.PlayerData.Pairs;
 using System.Collections.Frozen;
 using System.Collections.Immutable;
 
@@ -66,12 +67,41 @@ internal readonly record struct CharacterFieldValue(string? Text, ImmutableArray
 /// Partial state is therefore always a patch; a snapshot is always total state.
 /// </summary>
 internal sealed class CharacterSyncSnapshot(IEnumerable<KeyValuePair<CharacterFieldKey, CharacterFieldValue>> values)
+    : IPlayerPerformanceDataView
 {
     private readonly FrozenDictionary<CharacterFieldKey, CharacterFieldValue> _values =
         values.Where(static pair => !pair.Value.IsEmpty).ToFrozenDictionary();
+    private IReadOnlyList<string>? _playerTextureHashes;
 
     public static CharacterSyncSnapshot Empty { get; } = new([]);
     internal IEnumerable<KeyValuePair<CharacterFieldKey, CharacterFieldValue>> Values => _values;
+
+    IReadOnlyList<string> IPlayerPerformanceDataView.PlayerTextureHashes
+    {
+        get
+        {
+            IReadOnlyList<string>? cached = Volatile.Read(ref _playerTextureHashes);
+            if (cached is not null)
+            {
+                return cached;
+            }
+
+            ImmutableArray<string>.Builder hashes = ImmutableArray.CreateBuilder<string>();
+            HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+            foreach (NormalizedFileReplacement replacement in GetFiles(PairChangeType.ModdedPaths, ObjectKind.Player))
+            {
+                if (replacement.FileSwapPath.Length == 0 && !string.IsNullOrWhiteSpace(replacement.Hash)
+                    && replacement.GamePaths.Any(static path => path.EndsWith(".tex", StringComparison.OrdinalIgnoreCase))
+                    && seen.Add(replacement.Hash))
+                {
+                    hashes.Add(replacement.Hash);
+                }
+            }
+
+            IReadOnlyList<string> computed = hashes.ToImmutable();
+            return Interlocked.CompareExchange(ref _playerTextureHashes, computed, null) ?? computed;
+        }
+    }
 
     public bool SemanticallyEquals(CharacterSyncSnapshot other)
     {

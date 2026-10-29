@@ -1,4 +1,4 @@
-using LightlessSync.Utils;
+using LightlessSync.Platform;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 
@@ -14,6 +14,7 @@ public sealed partial class CacheMonitor
             LightlessWatcher?.Dispose();
             LightlessWatcher = null;
             _lightlessWatcherPath = null;
+            UpdateFileWatchPaths();
             ResetWatcherProcessing(_lightlessWatcherTimer, _lightlessChanges, ref _lightlessWatcherProcessingScheduled);
             Logger.LogWarning("Lightless file path is not set, cannot start its file watcher");
             return;
@@ -23,17 +24,19 @@ public sealed partial class CacheMonitor
             && string.Equals(_lightlessWatcherPath, normalizedPath, StringComparison.OrdinalIgnoreCase))
         {
             LightlessWatcher.EnableRaisingEvents = true;
+            UpdateFileWatchPaths();
             return;
         }
 
         LightlessWatcher?.Dispose();
         LightlessWatcher = null;
         _lightlessWatcherPath = null;
+        UpdateFileWatchPaths();
         ResetWatcherProcessing(_lightlessWatcherTimer, _lightlessChanges, ref _lightlessWatcherProcessingScheduled);
 
-        var fileSystem = FileSystemHelper.GetFilesystemType(normalizedPath, _dalamudUtil.IsWine);
-        StorageIsNTFS = fileSystem == FileSystemHelper.FilesystemType.NTFS && !_dalamudUtil.IsWine;
-        StorageIsBtrfs = fileSystem == FileSystemHelper.FilesystemType.Btrfs;
+        var fileSystem = _fileSystem.GetFilesystemType(normalizedPath);
+        StorageIsNTFS = fileSystem == FilesystemType.NTFS && !_dalamudUtil.IsWine;
+        StorageIsBtrfs = fileSystem == FilesystemType.Btrfs;
         if (StorageIsNTFS)
         {
             Logger.LogInformation("Lightless storage is on an NTFS drive");
@@ -46,7 +49,8 @@ public sealed partial class CacheMonitor
         }
 
         Logger.LogDebug("Initializing Lightless file watcher on {Path}", normalizedPath);
-        LightlessWatcher = CreateWatcher(normalizedPath, includeSubdirectories: false);
+        LightlessWatcher = CreateWatcher(normalizedPath, includeSubdirectories: true);
+        LightlessWatcher.NotifyFilter |= NotifyFilters.Security;
         LightlessWatcher.Deleted += LightlessWatcherChanged;
         LightlessWatcher.Created += LightlessWatcherChanged;
         LightlessWatcher.Changed += LightlessWatcherChanged;
@@ -55,6 +59,7 @@ public sealed partial class CacheMonitor
         _lightlessWatcherPath = normalizedPath;
         Volatile.Write(ref _monitoringState, 1);
         LightlessWatcher.EnableRaisingEvents = true;
+        UpdateFileWatchPaths();
     }
 
     private void StartPenumbraWatcherCore(string? penumbraPath)
@@ -65,11 +70,12 @@ public sealed partial class CacheMonitor
             PenumbraWatcher?.Dispose();
             PenumbraWatcher = null;
             _penumbraWatcherPath = null;
+            UpdateFileWatchPaths();
             lock (_scanLock)
             {
                 _startupAuditPath = null;
             }
-            ResetWatcherProcessing(_penumbraWatcherTimer, _penumbraChanges, ref _penumbraWatcherProcessingScheduled);
+            ResetPenumbraWatcherProcessing();
             Logger.LogWarning("Penumbra is not connected or its path is not set, cannot start its file watcher");
             return;
         }
@@ -78,15 +84,18 @@ public sealed partial class CacheMonitor
             && string.Equals(_penumbraWatcherPath, normalizedPath, StringComparison.OrdinalIgnoreCase))
         {
             PenumbraWatcher.EnableRaisingEvents = true;
+            UpdateFileWatchPaths();
             return;
         }
 
         PenumbraWatcher?.Dispose();
         PenumbraWatcher = null;
         _penumbraWatcherPath = null;
-        ResetWatcherProcessing(_penumbraWatcherTimer, _penumbraChanges, ref _penumbraWatcherProcessingScheduled);
+        UpdateFileWatchPaths();
+        ResetPenumbraWatcherProcessing();
         Logger.LogDebug("Initializing Penumbra file watcher on {Path}", normalizedPath);
         PenumbraWatcher = CreateWatcher(normalizedPath, includeSubdirectories: true);
+        PenumbraWatcher.NotifyFilter |= NotifyFilters.Security;
         PenumbraWatcher.Deleted += PenumbraWatcherChanged;
         PenumbraWatcher.Created += PenumbraWatcherChanged;
         PenumbraWatcher.Changed += PenumbraWatcherChanged;
@@ -95,20 +104,27 @@ public sealed partial class CacheMonitor
         _penumbraWatcherPath = normalizedPath;
         Volatile.Write(ref _monitoringState, 1);
         PenumbraWatcher.EnableRaisingEvents = true;
+        UpdateFileWatchPaths();
     }
+
+    private void UpdateFileWatchPaths()
+        => _fileCacheManager.SetFileWatchPaths(_lightlessWatcherPath, _penumbraWatcherPath);
 
     private void LightlessWatcherChanged(object sender, FileSystemEventArgs eventArgs)
     {
         lock (_watcherLock)
         {
-            if (!ReferenceEquals(sender, LightlessWatcher)
-                || !IsCacheFilePath(eventArgs.FullPath)
-                || _fileCacheManager.ShouldSuppressManagedCacheWatcherChange(eventArgs.FullPath, eventArgs.ChangeType))
+            if (!ReferenceEquals(sender, LightlessWatcher))
             {
                 return;
             }
 
-            _fileCacheManager.InvalidateFileCachePath(eventArgs.FullPath);
+            bool invalidateEntry = IsCacheFilePath(eventArgs.FullPath)
+                && !_fileCacheManager.ShouldSuppressManagedCacheWatcherChange(eventArgs.FullPath, eventArgs.ChangeType);
+            _fileCacheManager.InvalidateFileCachePath(eventArgs.FullPath, invalidateEntry);
+            if (!invalidateEntry)
+                return;
+
             _lightlessChanges.Set(eventArgs.FullPath, new(eventArgs.ChangeType));
             ScheduleWatcherProcessing(_lightlessWatcherTimer, LightlessWatcherDelay, ref _lightlessWatcherProcessingScheduled);
         }
@@ -118,9 +134,15 @@ public sealed partial class CacheMonitor
     {
         lock (_watcherLock)
         {
-            if (!ReferenceEquals(sender, LightlessWatcher)
-                || _fileCacheManager.ShouldSuppressManagedCacheWatcherRename(eventArgs.FullPath))
+            if (!ReferenceEquals(sender, LightlessWatcher))
             {
+                return;
+            }
+
+            if (_fileCacheManager.ShouldSuppressManagedCacheWatcherRename(eventArgs.FullPath))
+            {
+                _fileCacheManager.InvalidateFileCachePath(eventArgs.OldFullPath, invalidateEntry: false);
+                _fileCacheManager.InvalidateFileCachePath(eventArgs.FullPath, invalidateEntry: false);
                 return;
             }
 
@@ -147,10 +169,7 @@ public sealed partial class CacheMonitor
                 return;
             }
 
-            if (isAllowedFile)
-            {
-                _fileCacheManager.InvalidateFileCachePath(eventArgs.FullPath);
-            }
+            _fileCacheManager.InvalidateFileCachePath(eventArgs.FullPath);
 
             QueuePenumbraScope(
                 eventArgs.FullPath,
@@ -167,15 +186,8 @@ public sealed partial class CacheMonitor
                 return;
             }
 
-            if (IsAllowedPenumbraFilePath(eventArgs.OldFullPath))
-            {
-                _fileCacheManager.InvalidateFileCachePath(eventArgs.OldFullPath);
-            }
-
-            if (IsAllowedPenumbraFilePath(eventArgs.FullPath))
-            {
-                _fileCacheManager.InvalidateFileCachePath(eventArgs.FullPath);
-            }
+            _fileCacheManager.InvalidateFileCachePath(eventArgs.OldFullPath);
+            _fileCacheManager.InvalidateFileCachePath(eventArgs.FullPath);
 
             if (Directory.Exists(eventArgs.FullPath))
             {
@@ -199,7 +211,11 @@ public sealed partial class CacheMonitor
     }
 
     private bool IsCacheFilePath(string path)
-        => FileInventoryPolicy.ForCache(_lightlessWatcherPath ?? _configService.Current.CacheFolder).IncludesPath(path);
+    {
+        string root = _lightlessWatcherPath ?? _configService.Current.CacheFolder;
+        return string.Equals(Path.GetDirectoryName(path), Path.TrimEndingDirectorySeparator(root), StringComparison.OrdinalIgnoreCase)
+            && FileInventoryPolicy.ForCache(root).IncludesPath(path);
+    }
 
     private void QueuePenumbraMove(string previousPath, string currentPath)
     {
@@ -214,12 +230,16 @@ public sealed partial class CacheMonitor
             && PenumbraScopePath.IsRoot(root!, previousScope, previousPath)
             && PenumbraScopePath.IsRoot(root!, currentScope, currentPath))
         {
-            _penumbraChanges.EnqueueMove(previousScope, currentScope);
+            _penumbraChanges.EnqueueMove(previousScope, currentScope, _timeProvider.GetUtcNow());
+        }
+        else
+        {
+            var now = _timeProvider.GetUtcNow();
+            _penumbraChanges.AddScope(previousScope, null, now);
+            _penumbraChanges.AddScope(currentScope, null, now);
         }
 
-        _penumbraChanges.AddScope(previousScope);
-        _penumbraChanges.AddScope(currentScope);
-        ScheduleWatcherProcessing(_penumbraWatcherTimer, PenumbraWatcherDelay, ref _penumbraWatcherProcessingScheduled);
+        SchedulePenumbraWatcherProcessing();
     }
 
     private void QueuePenumbraScope(string path, bool forceRefresh = false)
@@ -230,37 +250,25 @@ public sealed partial class CacheMonitor
             return;
         }
 
-        _penumbraChanges.AddScope(scope);
-        if (forceRefresh)
-        {
-            _penumbraChanges.AddRefreshPath(path);
-        }
-
-        ScheduleWatcherProcessing(_penumbraWatcherTimer, PenumbraWatcherDelay, ref _penumbraWatcherProcessingScheduled);
-    }
-
-    private void QueuePenumbraReconciliationRetry()
-    {
-        _penumbraChanges.RequestReconciliation();
-        ScheduleWatcherProcessing(
-            _penumbraWatcherTimer,
-            PenumbraReconciliationRetryDelay,
-            ref _penumbraWatcherProcessingScheduled);
+        _penumbraChanges.AddScope(scope, forceRefresh ? path : null, _timeProvider.GetUtcNow());
+        SchedulePenumbraWatcherProcessing();
     }
 
     private bool QueueCacheRename(string oldPath, string newPath)
     {
         var queued = false;
-        if (IsCacheFilePath(oldPath))
+        bool oldIsCacheFile = IsCacheFilePath(oldPath);
+        bool newIsCacheFile = IsCacheFilePath(newPath);
+        _fileCacheManager.InvalidateFileCachePath(oldPath, oldIsCacheFile);
+        _fileCacheManager.InvalidateFileCachePath(newPath, newIsCacheFile);
+        if (oldIsCacheFile)
         {
-            _fileCacheManager.InvalidateFileCachePath(oldPath);
             _lightlessChanges.Set(oldPath, new(WatcherChangeTypes.Deleted));
             queued = true;
         }
 
-        if (IsCacheFilePath(newPath))
+        if (newIsCacheFile)
         {
-            _fileCacheManager.InvalidateFileCachePath(newPath);
             _lightlessChanges.Set(newPath, new(WatcherChangeTypes.Changed));
             queued = true;
         }
@@ -281,6 +289,8 @@ public sealed partial class CacheMonitor
         {
             return;
         }
+
+        _fileCacheManager.ReportCacheInventoryDirty();
 
         var watcherName = isPenumbra ? "Penumbra" : "Lightless";
         var requestReconciliation = false;
@@ -305,7 +315,7 @@ public sealed partial class CacheMonitor
                         PenumbraWatcher.Dispose();
                         PenumbraWatcher = null;
                         _penumbraWatcherPath = null;
-                        ResetWatcherProcessing(_penumbraWatcherTimer, _penumbraChanges, ref _penumbraWatcherProcessingScheduled);
+                        ResetPenumbraWatcherProcessing();
                         StartPenumbraWatcherCore(path);
                         requestReconciliation = true;
                     }
@@ -353,6 +363,7 @@ public sealed partial class CacheMonitor
                 return;
             }
 
+            Interlocked.Increment(ref _watcherProcessing);
             try
             {
                 var started = Stopwatch.GetTimestamp();
@@ -385,36 +396,41 @@ public sealed partial class CacheMonitor
                 Logger.LogWarning(exception, "Failed processing Lightless filesystem changes; requesting cache reconciliation");
                 RequestReconciliation(ReconciliationTarget.Cache, ReconciliationReason.WatcherRecovery);
             }
+            finally
+            {
+                Interlocked.Decrement(ref _watcherProcessing);
+            }
         }
     }
 
     private void ProcessPenumbraWatcherChanges(object? state)
     {
         _ = state;
-        Volatile.Write(ref _penumbraWatcherProcessingScheduled, 0);
         lock (_monitoringLock)
         {
             if (!CanProcessWatcherChanges())
             {
-                ScheduleWatcherProcessing(_penumbraWatcherTimer, PenumbraWatcherDelay, ref _penumbraWatcherProcessingScheduled);
+                SchedulePenumbraWatcherProcessing(PenumbraWatcherDelay);
                 return;
             }
 
-            var changes = _penumbraChanges.Drain();
+            var changes = _penumbraChanges.Drain(_timeProvider.GetUtcNow());
             if (changes.IsEmpty)
             {
+                SchedulePenumbraWatcherProcessing();
                 return;
             }
 
             if (changes.RequiresReconciliation)
             {
-                RequestReconciliation(ReconciliationTarget.Penumbra, ReconciliationReason.WatcherRecovery);
+                RequestReconciliation(ReconciliationTarget.Penumbra, ReconciliationReason.Retry);
+                SchedulePenumbraWatcherProcessing();
                 return;
             }
 
-            var retry = false;
             var started = Stopwatch.GetTimestamp();
             ReconciliationRunResult summary = ReconciliationRunResult.Empty;
+            Interlocked.Increment(ref _watcherProcessing);
             try
             {
                 foreach (var move in changes.Moves)
@@ -422,38 +438,23 @@ public sealed partial class CacheMonitor
                     _ = _fileCacheManager.MovePenumbraScope(move.PreviousPath, move.CurrentPath);
                 }
 
-                foreach (var scope in changes.Scopes)
+                foreach (var work in changes.Scopes)
                 {
-                    var policy = FileInventoryPolicy.ForPenumbra(
-                        scope,
-                        _configService.Current.BlockCharacterLegacyShpk);
-                    var inventory = FileInventoryScanner.Scan(policy);
-                    if (!inventory.Completed)
-                    {
-                        Logger.LogDebug(inventory.Error, "Could not reconcile Penumbra mod directory {Path}", scope);
-                        _penumbraChanges.AddScope(scope);
-                        summary = summary.AddFailure();
-                        retry = true;
-                        continue;
-                    }
-
-                    var result = _fileCacheManager.ReconcilePenumbraScope(
-                        policy,
-                        inventory.Entries,
-                        changes.RefreshPaths);
-                    summary = summary.AddScope(inventory.Entries.Count, result);
-                    if (result.HasDeferredFiles)
-                    {
-                        _penumbraChanges.AddScope(scope);
-                        retry = true;
-                    }
+                    summary = summary.Combine(ReconcilePenumbraScope(work, CancellationToken.None));
                 }
             }
             catch (Exception exception)
             {
-                Logger.LogWarning(exception, "Failed reconciling Penumbra filesystem changes; requesting Penumbra reconciliation");
-                RequestReconciliation(ReconciliationTarget.Penumbra, ReconciliationReason.WatcherRecovery);
+                foreach (var work in changes.Scopes)
+                {
+                    CompletePenumbraScope(work, [new(work.Path, exception)]);
+                }
                 return;
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _watcherProcessing);
+                SchedulePenumbraWatcherProcessing();
             }
 
             LogReconciliationSummary(
@@ -462,22 +463,22 @@ public sealed partial class CacheMonitor
                 "FilesystemEvents",
                 started,
                 summary);
+        }
+    }
 
-            if (retry || !_penumbraChanges.IsEmpty)
+    private void SchedulePenumbraWatcherProcessing(TimeSpan minimumDelay = default)
+    {
+        lock (_penumbraTimerLock)
+        {
+            if (Volatile.Read(ref _disposeState) != 0 || Volatile.Read(ref _monitoringState) == 0)
             {
-                if (retry)
-                {
-                    foreach (var path in changes.RefreshPaths)
-                    {
-                        _penumbraChanges.AddRefreshPath(path);
-                    }
-                }
-
-                ScheduleWatcherProcessing(
-                    _penumbraWatcherTimer,
-                    retry ? PenumbraRetryDelay : PenumbraWatcherDelay,
-                    ref _penumbraWatcherProcessingScheduled);
+                return;
             }
+
+            var delay = _penumbraChanges.GetDelay(_timeProvider.GetUtcNow());
+            _penumbraWatcherTimer.Change(delay is { } pending
+                ? (pending < minimumDelay ? minimumDelay : pending)
+                : Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         }
     }
 
@@ -512,11 +513,13 @@ public sealed partial class CacheMonitor
         queue.Clear();
     }
 
-    private static void ResetWatcherProcessing(Timer timer, PenumbraChangeQueue queue, ref int scheduled)
+    private void ResetPenumbraWatcherProcessing()
     {
-        Volatile.Write(ref scheduled, 0);
-        timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
-        queue.Clear();
+        lock (_penumbraTimerLock)
+        {
+            _penumbraWatcherTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            _penumbraChanges.Clear();
+        }
     }
 
     internal readonly record struct WatcherChange(WatcherChangeTypes ChangeType);
@@ -548,103 +551,6 @@ public sealed partial class CacheMonitor
             {
                 var changes = _changes;
                 _changes = new(StringComparer.OrdinalIgnoreCase);
-                return changes;
-            }
-        }
-    }
-
-    private readonly record struct PenumbraScopeMove(string PreviousPath, string CurrentPath);
-
-    private readonly record struct PenumbraChanges(
-        string[] Scopes,
-        HashSet<string> RefreshPaths,
-        PenumbraScopeMove[] Moves,
-        bool RequiresReconciliation)
-    {
-        public bool IsEmpty => Scopes.Length == 0
-            && RefreshPaths.Count == 0
-            && Moves.Length == 0
-            && !RequiresReconciliation;
-    }
-
-    private sealed class PenumbraChangeQueue
-    {
-        private readonly Lock _lock = new();
-        private HashSet<string> _scopes = new(StringComparer.OrdinalIgnoreCase);
-        private HashSet<string> _refreshPaths = new(StringComparer.OrdinalIgnoreCase);
-        private List<PenumbraScopeMove> _moves = [];
-        private bool _requiresReconciliation;
-
-        public bool IsEmpty
-        {
-            get
-            {
-                lock (_lock)
-                {
-                    return _scopes.Count == 0
-                        && _refreshPaths.Count == 0
-                        && _moves.Count == 0
-                        && !_requiresReconciliation;
-                }
-            }
-        }
-
-        public void AddScope(string path)
-        {
-            lock (_lock)
-            {
-                _scopes.Add(path);
-            }
-        }
-
-        public void EnqueueMove(string previousPath, string currentPath)
-        {
-            lock (_lock)
-            {
-                _moves.Add(new(previousPath, currentPath));
-            }
-        }
-
-        public void AddRefreshPath(string path)
-        {
-            lock (_lock)
-            {
-                _refreshPaths.Add(path);
-            }
-        }
-
-        public void RequestReconciliation()
-        {
-            lock (_lock)
-            {
-                _requiresReconciliation = true;
-            }
-        }
-
-        public void Clear()
-        {
-            lock (_lock)
-            {
-                _scopes.Clear();
-                _refreshPaths.Clear();
-                _moves.Clear();
-                _requiresReconciliation = false;
-            }
-        }
-
-        public PenumbraChanges Drain()
-        {
-            lock (_lock)
-            {
-                var changes = new PenumbraChanges(
-                    [.. _scopes],
-                    _refreshPaths,
-                    [.. _moves],
-                    _requiresReconciliation);
-                _scopes = new(StringComparer.OrdinalIgnoreCase);
-                _refreshPaths = new(StringComparer.OrdinalIgnoreCase);
-                _moves = [];
-                _requiresReconciliation = false;
                 return changes;
             }
         }

@@ -2,7 +2,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.Utility;
 using LightlessSync.LightlessConfiguration.Models;
-using LightlessSync.PlayerData.Handlers;
+using LightlessSync.WebAPI.Files.Models;
 using Microsoft.Extensions.Logging;
 using System.Numerics;
 
@@ -91,13 +91,14 @@ internal partial class DownloadUi
 
         foreach (var transfer in snapshot.Entries)
         {
-            if (transfer.Handler is null)
+            var handler = _downloadUiState.ResolveCurrentHandler(transfer.OwnerKey, transfer.Handler);
+            if (handler is null)
             {
                 _downloadUiState.ClearSmoothedPosition(transfer.DownloadKey);
                 continue;
             }
 
-            var gameObject = transfer.Handler.GetGameObject();
+            var gameObject = handler.GetGameObject();
             if (gameObject == null)
             {
                 _downloadUiState.ClearSmoothedPosition(transfer.DownloadKey);
@@ -191,9 +192,9 @@ internal partial class DownloadUi
 
         var headerText = metrics.State switch
         {
-            DownloadUiTransferState.Downloading or DownloadUiTransferState.Decompressing =>
+            DownloadProgressState.Downloading or DownloadProgressState.Decompressing =>
                 $"Preparing {metrics.ProcessedFiles}/{metrics.ProcessingTotalFiles} files",
-            DownloadUiTransferState.Completed => $"Completed {metrics.TotalFiles}/{metrics.TotalFiles} files",
+            DownloadProgressState.Completed => $"Completed {metrics.TotalFiles}/{metrics.TotalFiles} files",
             _ => $"Downloading {metrics.TransferredFiles}/{metrics.TotalFiles} files",
         };
         var bytesText =
@@ -207,11 +208,10 @@ internal partial class DownloadUi
         var totalSpeedSize = ImGui.CalcTextSize(speedText);
 
         var contentWidth = Math.Max(headerSize.X, Math.Max(bytesSize.X, totalSpeedSize.X));
-        DownloadUiTransferEntry[] orderedEntries = [];
+        IReadOnlyList<DownloadUiTransferEntry> orderedEntries = [];
         if (frame.ShowPlayerLinesTransferWindow)
         {
-            orderedEntries = snapshot.Entries.ToArray();
-            Array.Sort(orderedEntries, static (left, right) => right.Metrics.TotalBytes.CompareTo(left.Metrics.TotalBytes));
+            orderedEntries = snapshot.EntriesBySize;
             foreach (var entry in orderedEntries)
             {
                 var line = $"{entry.Name}   {entry.DetailText}";
@@ -375,7 +375,7 @@ internal partial class DownloadUi
 
     private static string FormatCompactTransferText(DownloadUiTransferEntry transfer)
     {
-        if (transfer.Metrics.State is not (DownloadUiTransferState.Downloading or DownloadUiTransferState.Decompressing))
+        if (transfer.Metrics.State is not (DownloadProgressState.Downloading or DownloadProgressState.Decompressing))
         {
             return transfer.StatusText;
         }
@@ -392,7 +392,7 @@ internal partial class DownloadUi
         ImDrawListPtr drawList,
         Vector2 minimum,
         Vector2 maximum,
-        in DownloadUiTransferMetrics metrics,
+        in DownloadProgressMetrics metrics,
         uint backgroundColor,
         float rounding)
     {

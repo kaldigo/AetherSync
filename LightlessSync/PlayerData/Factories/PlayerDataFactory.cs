@@ -1,15 +1,12 @@
-﻿using FFXIVClientStructs.FFXIV.Client.Game.Object;
-using LightlessSync.API.Data.Enum;
+﻿using LightlessSync.API.Data.Enum;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.PlayerData.Integrations;
 using LightlessSync.Services;
 using LightlessSync.Services.ActorTracking;
-using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Collections.Immutable;
-using System.Runtime.InteropServices;
 using ObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
 
 namespace LightlessSync.PlayerData.Factories;
@@ -26,21 +23,19 @@ internal sealed class PlayerDataFactory
     private readonly Func<ObjectKind, ImmutableArray<CharacterFieldIntegration>> _captureIntegrationsFor;
     private readonly IReadOnlyList<CharacterFieldIntegration> _captureSources;
     private readonly DalamudUtilService _dalamudUtil;
-    private readonly DrawObjectTrackingService _drawObjectTracking;
     private readonly IpcManager _ipcManager;
     private readonly ILogger<PlayerDataFactory> _logger;
     private readonly PerformanceCollectorService _performanceCollector;
     private readonly CharacterSyncAlgebra _syncAlgebra;
 
     public PlayerDataFactory(ILogger<PlayerDataFactory> logger, DalamudUtilService dalamudUtil, IpcManager ipcManager,
-        DrawObjectTrackingService drawObjectTracking, ActorDrawReadinessService actorDrawReadiness,
+        ActorDrawReadinessService actorDrawReadiness,
         PerformanceCollectorService performanceCollector, IntegrationRegistry integrationRegistry,
         CharacterSyncAlgebra syncAlgebra)
     {
         _logger = logger;
         _dalamudUtil = dalamudUtil;
         _ipcManager = ipcManager;
-        _drawObjectTracking = drawObjectTracking;
         _actorDrawReadiness = actorDrawReadiness;
         _performanceCollector = performanceCollector;
         _captureSources = integrationRegistry.CaptureIntegrations;
@@ -54,7 +49,6 @@ internal sealed class PlayerDataFactory
         _logger = logger;
         _dalamudUtil = null!;
         _ipcManager = null!;
-        _drawObjectTracking = null!;
         _actorDrawReadiness = null!;
         _performanceCollector = null!;
         _syncAlgebra = syncAlgebra;
@@ -69,38 +63,26 @@ internal sealed class PlayerDataFactory
     /// Capture method used by the CharaData system (MCDO/MCDF/gpose lobby). See CaptureFullAsync
     /// and CaptureIncrementalAsync below for the methods used by the pair system.
     /// </summary>
-    public async Task<LocalFullCaptureResult?> CapturePlayerAsync(GameObjectHandler playerRelatedObject,
+    public async Task<LocalFullCaptureResult> CapturePlayerAsync(GameObjectHandler playerRelatedObject,
         CancellationToken token)
     {
         EnsureCriticalCaptureIntegrationsAvailable();
 
-        try
+        if (playerRelatedObject.ObjectKind != ObjectKind.Player)
         {
-            if (playerRelatedObject.ObjectKind != ObjectKind.Player)
-            {
-                throw new InvalidOperationException("Registry-backed CharaData export supports only the player target.");
-            }
-
-            var environment = new SinglePlayerFullCaptureEnvironment(this, playerRelatedObject);
-            return await _performanceCollector.LogPerformance(this, $"CreateCharacterData>{playerRelatedObject.ObjectKind}",
-                    async () => await CaptureFullDetachedAsync(CharacterSyncAlgebra.Empty,
-                            ImmutableDictionary<ObjectKind, LocalModCaptureSidecar>.Empty,
-                            ObjectKindSet.From(ObjectKind.Player),
-                            environment, token)
-                        .ConfigureAwait(false))
-                .ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            _logger.LogDebug("Canceled creating Character data for {object}", playerRelatedObject);
-            throw;
-        }
-        catch (Exception e)
-        {
-            _logger.LogWarning(e, "Failed to create {object} data", playerRelatedObject);
+            throw new InvalidOperationException("Registry-backed CharaData export supports only the player target.");
         }
 
-        return null;
+        var environment = new SinglePlayerFullCaptureEnvironment(this, playerRelatedObject);
+        var capture = await _performanceCollector.LogPerformance(this, $"CreateCharacterData>{playerRelatedObject.ObjectKind}",
+                async () => await CaptureFullDetachedAsync(CharacterSyncAlgebra.Empty,
+                        ImmutableDictionary<ObjectKind, LocalModCaptureSidecar>.Empty,
+                        ObjectKindSet.From(ObjectKind.Player),
+                        environment, token)
+                    .ConfigureAwait(false))
+            .ConfigureAwait(false);
+        await environment.EnsureCurrentAsync(token).ConfigureAwait(false);
+        return capture;
     }
 
     public Task<LocalFullCaptureResult> CaptureFullAsync(CharacterSyncSnapshot baseline,
@@ -135,7 +117,7 @@ internal sealed class PlayerDataFactory
             {
                 if (objectKind == ObjectKind.Player)
                 {
-                    throw new InvalidOperationException("The local player became unreadable during full capture.");
+                    throw new LocalCaptureUnavailableException("The local player became unreadable during full capture.");
                 }
 
                 var absentFields = _syncAlgebra.Bindings.Where(field => field.ObjectKinds.Contains(objectKind))
@@ -154,11 +136,15 @@ internal sealed class PlayerDataFactory
             var singletonKind = ObjectKindSet.From(objectKind);
             foreach (var source in _captureIntegrationsFor(objectKind))
             {
+                var context = environment.CreateContext(snapshot, sidecars);
+                var required = context.Purpose == LocalCapturePurpose.CharacterData
+                    ? source.IsRequiredForCharacterDataCapture
+                    : source.IsRequiredForFullCapture;
                 LocalCaptureResult result;
                 try
                 {
                     result = await source.CaptureSlot
-                        .CaptureFullAsync(singletonKind, environment.CreateContext(snapshot, sidecars), objectCts.Token)
+                        .CaptureFullAsync(singletonKind, context, objectCts.Token)
                         .AsTask()
                         .WaitAsync(objectCts.Token)
                         .ConfigureAwait(false);
@@ -167,12 +153,13 @@ internal sealed class PlayerDataFactory
                 {
                     throw;
                 }
-                catch (OptionalPluginUnavailableForCaptureException) when (!source.IsRequiredForFullCapture)
+                catch (OptionalPluginUnavailableForCaptureException exception) when (!source.IsRequiredForFullCapture
+                    && (!required || CharacterIntegrationIpcState.IsMissingOrDisabled(exception.State)))
                 {
                     unavailableSources.Add(source);
                     continue;
                 }
-                catch (Exception exception) when (!source.IsRequiredForFullCapture)
+                catch (Exception exception) when (!required)
                 {
                     unavailableSources.Add(source);
                     _logger.LogWarning(exception,
@@ -235,6 +222,11 @@ internal sealed class PlayerDataFactory
             {
                 throw;
             }
+            catch (LocalCaptureUnavailableException exception)
+            {
+                _logger.LogDebug("Deferring local {integration} capture: {reason}", source.DisplayName, exception.Message);
+                retrySources.Add(source);
+            }
             catch (Exception exception)
             {
                 _logger.LogWarning(exception,
@@ -262,121 +254,46 @@ internal sealed class PlayerDataFactory
             throw new InvalidOperationException("Penumbra or Glamourer is not connected");
         }
 
-        if (!await IsCaptureTargetAvailableAsync(playerRelatedObject).ConfigureAwait(false))
+        var identity = await _dalamudUtil.RunOnFrameworkThread(() =>
+        {
+            playerRelatedObject.Refresh();
+            return playerRelatedObject.CaptureIdentity();
+        }, token).ConfigureAwait(false);
+        if (!identity.IsPresent)
         {
             return false;
         }
 
-        await EnsureCaptureTargetStabilizedAsync(playerRelatedObject, token).ConfigureAwait(false);
-        return true;
-    }
-
-    private async Task<bool> IsCaptureTargetAvailableAsync(GameObjectHandler playerRelatedObject)
-    {
-        var pointerIsZero = playerRelatedObject.Address == IntPtr.Zero ||
-                            await CheckForNullDrawObject(playerRelatedObject.Address).ConfigureAwait(false);
-
-        if (pointerIsZero)
-        {
-            _logger.LogTrace("Pointer was zero for {objectKind}; couldn't build character", playerRelatedObject.ObjectKind);
-            return false;
-        }
-
-        return true;
-    }
-
-    private async Task EnsureCaptureTargetStabilizedAsync(GameObjectHandler playerRelatedObject, CancellationToken token)
-    {
-        _logger.LogDebug("Preparing character data capture for {obj}", playerRelatedObject);
-        await EnsureObjectPresentAsync(playerRelatedObject, token).ConfigureAwait(false);
-        token.ThrowIfCancellationRequested();
-
-        await _actorDrawReadiness.WaitUntilNotDrawingAsync(_logger, playerRelatedObject, Guid.NewGuid(),
+        var ready = await _actorDrawReadiness.WaitUntilNotDrawingAsync(_logger, playerRelatedObject, Guid.NewGuid(),
                 ActorDrawReadinessService.ActorDrawWaitOptions.WithGlobalBlockRetry(30000), token)
             .ConfigureAwait(false);
-
         token.ThrowIfCancellationRequested();
-        if (await CheckForNullDrawObject(playerRelatedObject.Address).ConfigureAwait(false))
+        if (!ready)
+            throw new LocalCaptureUnavailableException("The capture target is not ready");
+        await _dalamudUtil.RunOnFrameworkThread(() =>
         {
-            throw new InvalidOperationException("DrawObject became null during build (actor despawned)");
-        }
+            playerRelatedObject.Refresh();
+            EnsureCaptureTargetReady(identity, playerRelatedObject.CaptureIdentity(), playerRelatedObject.CurrentDrawCondition);
+        }, token).ConfigureAwait(false);
+        return true;
     }
 
-    private static class CaptureTargetLayout
+    internal static void EnsureCaptureTargetReady(GameObjectHandler.ObjectIdentity expected,
+        GameObjectHandler.ObjectIdentity current, GameObjectHandler.DrawCondition drawCondition)
     {
-        public static int DrawObjectOffset { get; } = (int)Marshal.OffsetOf<GameObject>(nameof(GameObject.DrawObject));
+        if (!current.IsPresent || !expected.IsSameActor(current)
+            || current.DrawObjectAddress == nint.Zero || drawCondition != GameObjectHandler.DrawCondition.None)
+            throw new LocalCaptureUnavailableException("The capture target changed or is still redrawing");
     }
 
-    private async Task<bool> CheckForNullDrawObject(IntPtr playerPointer)
-    {
-        var basePtr = playerPointer;
-        if (basePtr == nint.Zero)
-        {
-            return true;
-        }
-
-        if (_drawObjectTracking.HooksActive &&
-            _drawObjectTracking.TryGetDrawObject(basePtr, out var drawObject) &&
-            drawObject != nint.Zero)
-        {
-            return false;
-        }
-
-        return await _dalamudUtil.RunOnFrameworkThread(() =>
-            {
-                if (!PtrGuard.LooksLikePtr(basePtr, _dalamudUtil.IsWine))
-                {
-                    return true;
-                }
-
-                var drawObjAddr = basePtr + CaptureTargetLayout.DrawObjectOffset;
-
-                if (!PtrGuard.IsReadable(drawObjAddr, (nuint)IntPtr.Size))
-                {
-                    return true;
-                }
-
-                if (!PtrGuard.TryReadIntPtr(drawObjAddr, _dalamudUtil.IsWine, out var drawObj))
-                {
-                    return true;
-                }
-
-                if (drawObj != 0 && !PtrGuard.LooksLikePtr(drawObj, _dalamudUtil.IsWine))
-                {
-                    return true;
-                }
-
-                return drawObj == 0;
-            })
-            .ConfigureAwait(false);
-    }
-
-    private async Task EnsureObjectPresentAsync(GameObjectHandler handler, CancellationToken ct)
-    {
-        var remaining = 10000;
-        while (remaining > 0)
-        {
-            ct.ThrowIfCancellationRequested();
-
-            var obj = await _dalamudUtil.CreateGameObjectAsync(handler.Address).ConfigureAwait(false);
-            if (await _dalamudUtil.IsObjectPresentAsync(obj).ConfigureAwait(false))
-            {
-                return;
-            }
-
-            _logger.LogTrace("Character is null but it shouldn't be, waiting");
-            await Task.Delay(50, ct).ConfigureAwait(false);
-            remaining -= 50;
-        }
-    }
-
-    private sealed class SinglePlayerFullCaptureEnvironment(PlayerDataFactory owner, GameObjectHandler player)
+    internal sealed class SinglePlayerFullCaptureEnvironment(PlayerDataFactory owner, GameObjectHandler player)
         : ILocalFullCaptureEnvironment
     {
         private readonly IReadOnlyDictionary<ObjectKind, GameObjectHandler> _trackedObjects =
             new Dictionary<ObjectKind, GameObjectHandler> { [ObjectKind.Player] = player };
+        private GameObjectHandler.ObjectIdentity _identity;
 
-        public ValueTask<bool> EnsureReadyAsync(ObjectKind objectKind, CancellationToken cancellationToken)
+        public async ValueTask<bool> EnsureReadyAsync(ObjectKind objectKind, CancellationToken cancellationToken)
         {
             if (objectKind != ObjectKind.Player)
             {
@@ -384,13 +301,24 @@ internal sealed class PlayerDataFactory
                     "The single-player capture environment supports only the player target.");
             }
 
-            return new ValueTask<bool>(owner.EnsureCaptureReadyAsync(player, cancellationToken));
+            if (!await owner.EnsureCaptureReadyAsync(player, cancellationToken).ConfigureAwait(false))
+                return false;
+
+            _identity = await owner._dalamudUtil.RunOnFrameworkThread(player.CaptureSnapshotIdentity, cancellationToken)
+                .ConfigureAwait(false);
+            return _identity.IsPresent;
+        }
+
+        public Task EnsureCurrentAsync(CancellationToken cancellationToken)
+        {
+            return owner._dalamudUtil.RunOnFrameworkThread(() => player.EnsureSnapshotCurrent(_identity), cancellationToken);
         }
 
         public LocalCaptureContext CreateContext(CharacterSyncSnapshot snapshot,
             IReadOnlyDictionary<ObjectKind, LocalModCaptureSidecar> currentModSidecars)
         {
-            return new LocalCaptureContext(snapshot, _trackedObjects, currentModSidecars: currentModSidecars);
+            return new LocalCaptureContext(snapshot, _trackedObjects, currentModSidecars: currentModSidecars,
+                purpose: LocalCapturePurpose.CharacterData);
         }
     }
 }

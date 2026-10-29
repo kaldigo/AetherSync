@@ -1,4 +1,3 @@
-using System.Numerics;
 using System.Runtime.InteropServices;
 using OtterTex;
 using SixLabors.ImageSharp.PixelFormats;
@@ -71,6 +70,7 @@ internal static unsafe class IndexDownscaler
         int blockMultiple)
     {
         Rgba32* currentOwner = null;
+        ScratchImage? output = null;
         var current = source;
 
         try
@@ -80,26 +80,31 @@ internal static unsafe class IndexDownscaler
                 var nextWidth = Math.Max(targetWidth, Math.Max(blockMultiple, current.Width / 2));
                 var nextHeight = Math.Max(targetHeight, Math.Max(blockMultiple, current.Height / 2));
                 var nextPixelCount = checked(nextWidth * nextHeight);
+                if (nextWidth == current.Width / 2
+                    && nextHeight == current.Height / 2
+                    && nextWidth == (long)targetWidth * 2
+                    && nextHeight == (long)targetHeight * 2
+                    && targetWidth >= blockMultiple
+                    && targetHeight >= blockMultiple)
+                {
+                    output = ScratchImage.Initialize2D(DXGIFormat.R8G8B8A8UNorm, targetWidth, targetHeight, 1, 1);
+                    var image = output.GetImage(0, 0, 0);
+                    DownscaleFinalTwoPasses(current, (byte*)image.Pixels, image.RowPitch, targetWidth, targetHeight);
+                    return output;
+                }
+
+                if (nextWidth == targetWidth && nextHeight == targetHeight)
+                {
+                    output = ScratchImage.Initialize2D(DXGIFormat.R8G8B8A8UNorm, nextWidth, nextHeight, 1, 1);
+                    var image = output.GetImage(0, 0, 0);
+                    DownscalePixels(current, (byte*)image.Pixels, image.RowPitch, nextWidth, nextHeight);
+                    return output;
+                }
+
                 var nextOwner = (Rgba32*)NativeMemory.Alloc((nuint)nextPixelCount, (nuint)sizeof(Rgba32));
                 try
                 {
-                    var next = new Span<Rgba32>(nextOwner, nextPixelCount);
-                    for (var y = 0; y < nextHeight; y++)
-                    {
-                        var srcY = Math.Min(current.Height - 1, y * 2);
-                        var nextRow = next.Slice(y * nextWidth, nextWidth);
-                        for (var x = 0; x < nextWidth; x++)
-                        {
-                            var srcX = Math.Min(current.Width - 1, x * 2);
-                            var rightX = Math.Min(current.Width - 1, srcX + 1);
-                            var bottomY = Math.Min(current.Height - 1, srcY + 1);
-                            nextRow[x] = DownscaleIndexBlock(
-                                current.GetPixel(srcX, srcY),
-                                current.GetPixel(rightX, srcY),
-                                current.GetPixel(srcX, bottomY),
-                                current.GetPixel(rightX, bottomY));
-                        }
-                    }
+                    DownscalePixels(current, (byte*)nextOwner, nextWidth * sizeof(Rgba32), nextWidth, nextHeight);
 
                     NativeMemory.Free(currentOwner);
                     currentOwner = nextOwner;
@@ -117,15 +122,74 @@ internal static unsafe class IndexDownscaler
                 return CreateScratchImage(current.AsSpan(), current.Width, current.Height);
             }
 
-            var pixelCount = checked(current.Width * current.Height);
-            currentOwner = (Rgba32*)NativeMemory.Alloc((nuint)pixelCount, (nuint)sizeof(Rgba32));
-            var pixels = new Span<Rgba32>(currentOwner, pixelCount);
-            current.CopyTo(pixels);
-            return CreateScratchImage(pixels, current.Width, current.Height);
+            _ = checked(current.Width * current.Height);
+            output = ScratchImage.Initialize2D(DXGIFormat.R8G8B8A8UNorm, current.Width, current.Height, 1, 1);
+            var outputImage = output.GetImage(0, 0, 0);
+            current.CopyTo((byte*)outputImage.Pixels, outputImage.RowPitch);
+            return output;
+        }
+        catch
+        {
+            output?.Dispose();
+            throw;
         }
         finally
         {
             NativeMemory.Free(currentOwner);
+        }
+    }
+
+    private static void DownscalePixels(PixelSource source, byte* destination, int rowPitch, int width, int height)
+    {
+        for (var y = 0; y < height; y++)
+        {
+            var srcY = Math.Min(source.Height - 1, y * 2);
+            var row = new Span<Rgba32>(destination + (y * rowPitch), width);
+            for (var x = 0; x < width; x++)
+            {
+                var srcX = Math.Min(source.Width - 1, x * 2);
+                var rightX = Math.Min(source.Width - 1, srcX + 1);
+                var bottomY = Math.Min(source.Height - 1, srcY + 1);
+                row[x] = DownscaleIndexBlock(
+                    source.GetPixel(srcX, srcY),
+                    source.GetPixel(rightX, srcY),
+                    source.GetPixel(srcX, bottomY),
+                    source.GetPixel(rightX, bottomY));
+            }
+        }
+    }
+
+    private static void DownscaleFinalTwoPasses(PixelSource source, byte* destination, int rowPitch, int width, int height)
+    {
+        for (var y = 0; y < height; y++)
+        {
+            var srcY = y * 4;
+            var row = new Span<Rgba32>(destination + (y * rowPitch), width);
+            for (var x = 0; x < width; x++)
+            {
+                var srcX = x * 4;
+                Rgba32 topLeft = DownscaleIndexBlock(
+                    source.GetPixel(srcX, srcY),
+                    source.GetPixel(srcX + 1, srcY),
+                    source.GetPixel(srcX, srcY + 1),
+                    source.GetPixel(srcX + 1, srcY + 1));
+                Rgba32 topRight = DownscaleIndexBlock(
+                    source.GetPixel(srcX + 2, srcY),
+                    source.GetPixel(srcX + 3, srcY),
+                    source.GetPixel(srcX + 2, srcY + 1),
+                    source.GetPixel(srcX + 3, srcY + 1));
+                Rgba32 bottomLeft = DownscaleIndexBlock(
+                    source.GetPixel(srcX, srcY + 2),
+                    source.GetPixel(srcX + 1, srcY + 2),
+                    source.GetPixel(srcX, srcY + 3),
+                    source.GetPixel(srcX + 1, srcY + 3));
+                Rgba32 bottomRight = DownscaleIndexBlock(
+                    source.GetPixel(srcX + 2, srcY + 2),
+                    source.GetPixel(srcX + 3, srcY + 2),
+                    source.GetPixel(srcX + 2, srcY + 3),
+                    source.GetPixel(srcX + 3, srcY + 3));
+                row[x] = DownscaleIndexBlock(topLeft, topRight, bottomLeft, bottomRight);
+            }
         }
     }
 
@@ -135,136 +199,15 @@ internal static unsafe class IndexDownscaler
         return scratch.ThrowIfError(creationInfo);
     }
 
-    private static Rgba32 DownscaleIndexBlock(in Rgba32 topLeft, in Rgba32 topRight, in Rgba32 bottomLeft, in Rgba32 bottomRight)
+    internal static Rgba32 DownscaleIndexBlock(in Rgba32 topLeft, in Rgba32 topRight, in Rgba32 bottomLeft, in Rgba32 bottomRight)
     {
-        Span<Rgba32> ordered = stackalloc Rgba32[4]
-        {
-            bottomLeft,
-            bottomRight,
-            topRight,
-            topLeft
-        };
+        int left = (bottomLeft.R + 8) >> 4;
+        int right = (bottomRight.R + 8) >> 4;
+        int upperRight = (topRight.R + 8) >> 4;
+        int upperLeft = (topLeft.R + 8) >> 4;
 
-        Span<float> weights = stackalloc float[4];
-        var symbols = QuantizeSymbols(ordered);
-        AccumulateSampleWeights(
-            new Vector4(symbols.Z, symbols.W, symbols.X, symbols.Y), weights, 2, 3, 0, 1);
-        AccumulateSampleWeights(
-            new Vector4(symbols.W, symbols.Z, symbols.Y, symbols.X), weights, 3, 2, 1, 0);
-        AccumulateSampleWeights(
-            new Vector4(symbols.Y, symbols.X, symbols.W, symbols.Z), weights, 1, 0, 3, 2);
-        AccumulateSampleWeights(symbols, weights, 0, 1, 2, 3);
-        return ordered[IndexOfMax(weights)];
+        return right == upperLeft && left != upperRight ? bottomRight : bottomLeft;
     }
-
-    private static void AccumulateSampleWeights(
-        in Vector4 symbols,
-        Span<float> weights,
-        int order0,
-        int order1,
-        int order2,
-        int order3)
-    {
-        var equality = BuildEquality(symbols, symbols.W);
-        var selector = BuildSelector(equality, symbols);
-
-        const uint lut = 0x00000C07u;
-
-        if (((lut >> (int)selector) & 1u) != 0u)
-        {
-            weights[order3] += 1f;
-            return;
-        }
-
-        if (selector == 3u)
-        {
-            equality = BuildEquality(symbols, symbols.Z);
-        }
-
-        var weight = ComputeWeight(equality);
-        var factor = 1f / weight;
-
-        var wW = equality.W * 0.5625f * factor;
-        var wX = equality.X * 0.1875f * factor;
-        var wZ = equality.Z * 0.1875f * factor;
-        var wY = equality.Y * 0.0625f * factor;
-
-        if (wW > 0f)
-        {
-            weights[order3] += wW;
-        }
-
-        if (wX > 0f)
-        {
-            weights[order0] += wX;
-        }
-
-        if (wZ > 0f)
-        {
-            weights[order2] += wZ;
-        }
-
-        if (wY > 0f)
-        {
-            weights[order1] += wY;
-        }
-    }
-
-    private static Vector4 QuantizeSymbols(ReadOnlySpan<Rgba32> colors)
-        => new(
-            Quantize(colors[0].R / 255f),
-            Quantize(colors[1].R / 255f),
-            Quantize(colors[2].R / 255f),
-            Quantize(colors[3].R / 255f));
-
-    private static float Quantize(float value)
-    {
-        var clamped = Math.Clamp(value, 0f, 1f);
-        return (MathF.Round(clamped * 16f) + 0.5f) / 16f;
-    }
-
-    private static Vector4 BuildEquality(in Vector4 symbols, float reference)
-        => new(
-            AreEqual(symbols.X, reference) ? 1f : 0f,
-            AreEqual(symbols.Y, reference) ? 1f : 0f,
-            AreEqual(symbols.Z, reference) ? 1f : 0f,
-            AreEqual(symbols.W, reference) ? 1f : 0f);
-
-    private static uint BuildSelector(in Vector4 equality, in Vector4 symbols)
-    {
-        uint selector = 1;
-        if (equality.X > 0.5f) selector |= 4u;
-        if (equality.Y > 0.5f) selector |= 8u;
-        if (equality.Z > 0.5f) selector |= 16u;
-        if (AreEqual(symbols.X, symbols.Z)) selector |= 2u;
-
-        return selector;
-    }
-
-    private static float ComputeWeight(in Vector4 equality)
-        => (equality.W * 0.5625f)
-         + (equality.X * 0.1875f)
-         + (equality.Z * 0.1875f)
-         + (equality.Y * 0.0625f);
-
-    private static int IndexOfMax(ReadOnlySpan<float> values)
-    {
-        var bestIndex = -1;
-        var bestValue = 0f;
-
-        for (var i = 0; i < values.Length; i++)
-        {
-            if (values[i] > bestValue)
-            {
-                bestValue = values[i];
-                bestIndex = i;
-            }
-        }
-
-        return bestIndex;
-    }
-
-    private static bool AreEqual(float a, float b) => MathF.Abs(a - b) <= 1e-5f;
 
     private readonly ref struct PixelSource
     {
@@ -301,11 +244,11 @@ internal static unsafe class IndexDownscaler
         public ReadOnlySpan<Rgba32> AsSpan()
             => new(_pixels, checked(Width * Height));
 
-        public void CopyTo(Span<Rgba32> destination)
+        public void CopyTo(byte* destination, int rowPitch)
         {
             for (var y = 0; y < Height; y++)
             {
-                var row = destination.Slice(y * Width, Width);
+                var row = new Span<Rgba32>(destination + (y * rowPitch), Width);
                 for (var x = 0; x < Width; x++)
                 {
                     row[x] = GetPixel(x, y);

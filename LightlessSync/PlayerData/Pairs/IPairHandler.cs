@@ -10,6 +10,7 @@ public interface IPairHandler : IPairPerformanceSubject
     bool IsVisible { get; }
     bool ScheduledForDeletion { get; }
     long LastAppliedDataBytes { get; }
+    PairTriangleMetrics? Triangles { get; }
     new string? PlayerName { get; }
     string PlayerNameHash { get; }
     nint PlayerCharacter { get; }
@@ -48,6 +49,8 @@ public interface IPairHandler : IPairPerformanceSubject
     {
         return RetireAsync(reason);
     }
+
+    Task RetireAsync(string reason, CancellationToken cancellationToken, Task appearanceRelease);
 
     void SetUploading(bool uploading);
     Task SetPaused(bool paused);

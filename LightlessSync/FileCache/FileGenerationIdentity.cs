@@ -76,7 +76,7 @@ internal static partial class FileGenerationIdentityReader
         }
     }
 
-    public static bool TryRead(SafeFileHandle handle, out FileGenerationSnapshot snapshot)
+    public static bool TryRead(SafeFileHandle handle, out FileGenerationSnapshot snapshot, FileGenerationIdentity? previousIdentity = null)
     {
         snapshot = default;
         try
@@ -89,11 +89,13 @@ internal static partial class FileGenerationIdentityReader
                 return false;
             }
 
-            var identity = new FileGenerationIdentity(
-                id.VolumeSerialNumber,
-                id.FileIdLow,
-                id.FileIdHigh,
-                basic.ChangeTime);
+            FileGenerationIdentity identity = previousIdentity is not null
+                && previousIdentity.VolumeSerialNumber == id.VolumeSerialNumber
+                && previousIdentity.FileIdLow == id.FileIdLow
+                && previousIdentity.FileIdHigh == id.FileIdHigh
+                && previousIdentity.ChangeTime == basic.ChangeTime
+                    ? previousIdentity
+                    : new FileGenerationIdentity(id.VolumeSerialNumber, id.FileIdLow, id.FileIdHigh, basic.ChangeTime);
             if (!identity.IsValid || standard.EndOfFile < 0)
             {
                 return false;

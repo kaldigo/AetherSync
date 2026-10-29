@@ -28,6 +28,9 @@ using LightlessSync.Utils;
 using LightlessSync.UtilsEnum.Enum;
 using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.Files;
+using LightlessSync.WebAPI.Routing;
+using LightlessSync.API.Routing;
+using Microsoft.Extensions.DependencyInjection;
 using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
@@ -228,7 +231,8 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         ApiController apiController,
         IpcManager ipcManager, CacheMonitor cacheMonitor,
         ITextureProvider textureProvider,
-        DalamudUtilService dalamudUtilService, HttpClient httpClient,
+        DalamudUtilService dalamudUtilService, [FromKeyedServices(GatewayDirectory.HttpClientKey)] HttpClient httpClient,
+        GatewayRouteService gatewayRoutes,
         EstateBroadcastCoordinator estateBroadcastCoordinator,
         LightFinderSyncshellService lightFinderSyncshellService,
         NameplateService nameplateService,
@@ -277,6 +281,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
             EstateBroadcastCoordinator = estateBroadcastCoordinator,
             LightFinderSyncshellService = lightFinderSyncshellService,
             HttpClient = httpClient,
+            GatewayRoutes = gatewayRoutes,
             NameplateService = nameplateService,
             ActorObjectService = actorObjectService,
             OptimizationSettingsPanel = _optimizationSettingsPanel,
@@ -303,14 +308,14 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
             .AddTitleBarButton(FontAwesomeIcon.FileAlt, "View Update Notes", () => Mediator.Publish(new UiToggleMessage(typeof(UpdateNotesUi))))
             .Apply();
 
-        Mediator.Subscribe<OpenSettingsUiMessage>(this, (_) => Toggle());
-        Mediator.Subscribe<OpenLightfinderSettingsMessage>(this, (_) =>
+        SubscribeUi<OpenSettingsUiMessage>((_) => Toggle());
+        SubscribeUi<OpenLightfinderSettingsMessage>((_) =>
         {
             IsOpen = true;
             _selectGeneralTabOnNextDraw = true;
             _selectedNavigationSection = "Lightfinder";
         });
-        Mediator.Subscribe<OpenPerformanceSettingsMessage>(this, msg =>
+        SubscribeUi<OpenPerformanceSettingsMessage>(msg =>
         {
             IsOpen = true;
             _selectGeneralTabOnNextDraw = false;
@@ -322,18 +327,18 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
                 _ => null,
             };
         });
-        Mediator.Subscribe<OpenDiagnosticSettingsMessage>(this, msg =>
+        SubscribeUi<OpenDiagnosticSettingsMessage>(msg =>
         {
             IsOpen = true;
             _selectGeneralTabOnNextDraw = false;
             _selectedMainTab = MainSettingsTab.Diagnostics;
             _selectedNavigationSection = "Diagnostics Tools";
         });
-        Mediator.Subscribe<SwitchToIntroUiMessage>(this, (_) => IsOpen = false);
-        Mediator.Subscribe<CutsceneStartMessage>(this, (_) => UiSharedService_GposeStart());
-        Mediator.Subscribe<CutsceneEndMessage>(this, (_) => UiSharedService_GposeEnd());
+        SubscribeUi<SwitchToIntroUiMessage>((_) => IsOpen = false);
+        SubscribeUi<CutsceneStartMessage>((_) => UiSharedService_GposeStart());
+        SubscribeUi<CutsceneEndMessage>((_) => UiSharedService_GposeEnd());
         Mediator.Subscribe<DownloadStartedMessage>(this,
-            msg => _currentDownloads[msg.DownloadKey] = new DownloadUiTrackedEntry(msg.Handler, msg.OwnerKey, msg.DisplayName, msg.DownloadStatus));
+            msg => _currentDownloads[msg.DownloadKey] = new DownloadUiTrackedEntry(msg.Handler, msg.OwnerKey, msg.DisplayName, msg.DownloadStatus, msg.Progress));
         Mediator.Subscribe<DownloadFinishedMessage>(this, msg => _currentDownloads.TryRemove(msg.DownloadKey, out _));
         Mediator.Subscribe<DownloadClearedMessage>(this, msg =>
         {
@@ -361,6 +366,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         _transfersTab.OnClose();
         _diagnosticsTab.OnClose();
         _serviceTab.OnClose();
+        _debugTab.OnClose();
 
         base.OnClose();
     }
@@ -818,7 +824,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
 
         if (!string.IsNullOrEmpty(tooltip) && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem))
         {
-            ImGui.SetTooltip(tooltip);
+            UiSharedService.DrawLightlessTooltipText(tooltip);
         }
 
         ImGui.SameLine(0f, 8f * ImGuiHelpers.GlobalScale);
@@ -1184,7 +1190,6 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
             _sidebarDotBackdropRenderer.Dispose();
             _infoColumnDotBackdropRenderer.Dispose();
             _settingsMainDotBackdropRenderer.Dispose();
-            _optimizationSettingsPanel.Dispose();
             base.Dispose(disposing);
         }
     }

@@ -66,9 +66,11 @@ namespace LightlessSync.Services.Intoner
             IntonerLayoutSummaryDto summary, CancellationToken cancellationToken)
         {
             IntonerLayoutSnapshotDto snapshot;
+            ImmutableArray<IntonerApi.WorldObject> objects;
             try
             {
                 snapshot = await snapshots.DownloadAsync(summary.LayoutRef, cancellationToken).ConfigureAwait(false);
+                objects = IntonerLayoutSourceConverter.ReadObjects(snapshot);
             }
             catch (OperationCanceledException)
             {
@@ -114,7 +116,7 @@ namespace LightlessSync.Services.Intoner
                     return new IntonerLayoutPreparationResult.Failure(message, !forbidden);
                 }
 
-                var (objects, collections) = IntonerLayoutSourceConverter.Convert(snapshot, files.PathsByHash);
+                var collections = IntonerLayoutSourceConverter.ConvertCollections(snapshot.Collections, files.PathsByHash);
 
                 var prepared = new PreparedIntonerLayout(summary.LayoutRef, summary.Name, objects, collections, files);
                 files = null;
@@ -124,7 +126,7 @@ namespace LightlessSync.Services.Intoner
             {
                 throw;
             }
-            catch (Exception ex) when (ex is InvalidDataException or MessagePack.MessagePackSerializationException)
+            catch (InvalidDataException)
             {
                 return new IntonerLayoutPreparationResult.Failure(
                     "The Intoner layout snapshot could not be converted into a temporary source.", false);

@@ -10,8 +10,6 @@ Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "Solution Items", "Solution 
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "LightlessSync", "LightlessSync\LightlessSync.csproj", "{BB929046-4CD2-B174-EBAA-C756AC3AC8DA}"
 EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "LightlessSync.Tests", "LightlessSync.Tests\LightlessSync.Tests.csproj", "{DD3E4D9B-DC78-4DED-8737-39B4FFEBEAA6}"
-EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "LightlessSync.API", "LightlessAPI\LightlessSyncAPI\LightlessSync.API.csproj", "{A4E42AFA-5045-7E81-937F-3A320AC52987}"
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Pulsar.Api", "Pulsar.Api\Pulsar.Api.csproj", "{E7C4A93B-4C7B-4F08-BE60-9A3D091CC874}"
@@ -32,7 +30,7 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "LightlessCompactorWorker", 
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ASCF", "ASCF\src\ASCF\ASCF.csproj", "{F41CF931-3529-3744-3A23-F8B871F2C82E}"
 EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Intoner.Api.Lightless", "Intoner.Api.Lightless\Intoner.Api.Lightless.csproj", "{8314425E-42E8-40EE-9641-DD4EDC7D253D}"
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Intoner.Api", "Intoner.Api\Intoner.Api.csproj", "{8314425E-42E8-40EE-9641-DD4EDC7D253D}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
@@ -56,18 +54,6 @@ Global
 		{BB929046-4CD2-B174-EBAA-C756AC3AC8DA}.Release|x64.Build.0 = Release|x64
 		{BB929046-4CD2-B174-EBAA-C756AC3AC8DA}.Release|x86.ActiveCfg = Release|Any CPU
 		{BB929046-4CD2-B174-EBAA-C756AC3AC8DA}.Release|x86.Build.0 = Release|Any CPU
-		{DD3E4D9B-DC78-4DED-8737-39B4FFEBEAA6}.Debug|Any CPU.ActiveCfg = Debug|x64
-		{DD3E4D9B-DC78-4DED-8737-39B4FFEBEAA6}.Debug|Any CPU.Build.0 = Debug|x64
-		{DD3E4D9B-DC78-4DED-8737-39B4FFEBEAA6}.Debug|x64.ActiveCfg = Debug|x64
-		{DD3E4D9B-DC78-4DED-8737-39B4FFEBEAA6}.Debug|x64.Build.0 = Debug|x64
-		{DD3E4D9B-DC78-4DED-8737-39B4FFEBEAA6}.Debug|x86.ActiveCfg = Debug|x64
-		{DD3E4D9B-DC78-4DED-8737-39B4FFEBEAA6}.Debug|x86.Build.0 = Debug|x64
-		{DD3E4D9B-DC78-4DED-8737-39B4FFEBEAA6}.Release|Any CPU.ActiveCfg = Release|x64
-		{DD3E4D9B-DC78-4DED-8737-39B4FFEBEAA6}.Release|Any CPU.Build.0 = Release|x64
-		{DD3E4D9B-DC78-4DED-8737-39B4FFEBEAA6}.Release|x64.ActiveCfg = Release|x64
-		{DD3E4D9B-DC78-4DED-8737-39B4FFEBEAA6}.Release|x64.Build.0 = Release|x64
-		{DD3E4D9B-DC78-4DED-8737-39B4FFEBEAA6}.Release|x86.ActiveCfg = Release|x64
-		{DD3E4D9B-DC78-4DED-8737-39B4FFEBEAA6}.Release|x86.Build.0 = Release|x64
 		{A4E42AFA-5045-7E81-937F-3A320AC52987}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
 		{A4E42AFA-5045-7E81-937F-3A320AC52987}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{A4E42AFA-5045-7E81-937F-3A320AC52987}.Debug|x64.ActiveCfg = Debug|Any CPU

@@ -1,11 +1,8 @@
-using LightlessSync.API.Data;
-using ObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
-
 namespace LightlessSync.PlayerData.Pairs;
 
-/// <summary> narrow file replacement view used by performance checks </summary>
+/// <summary> supplies the player texture identities needed by performance checks </summary>
 internal interface IPlayerPerformanceDataView
 {
-    string? ReplacementSetCacheKey { get; }
-    bool TryGetFileReplacements(ObjectKind objectKind, out IReadOnlyList<FileReplacementData>? replacements);
+    /// <summary> unique player texture hashes in replacement order, excluding explicit file swaps </summary>
+    IReadOnlyList<string> PlayerTextureHashes { get; }
 }

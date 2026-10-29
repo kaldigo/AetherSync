@@ -3,8 +3,10 @@ using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.System.Framework;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.UI;
+using FFXIVClientStructs.FFXIV.Client.UI.Arrays;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using LightlessSync.LightlessConfiguration;
+using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI;
 using LightlessSync.UI.Services;
@@ -27,9 +29,12 @@ public unsafe class LightFinderNativePlateHandler : DisposableMediatorSubscriber
 
     private readonly ILogger<LightFinderNativePlateHandler> _logger;
     private readonly IClientState _clientState;
+    private readonly IFramework _framework;
     private readonly LightlessConfigService _configService;
     private readonly PairUiService _pairUiService;
+    private readonly ActorObjectService _actors;
     private readonly NameplateUpdateHookService _nameplateUpdateHookService;
+    private readonly LightFinderIconGlyph _iconGlyph = new();
 
     private readonly int[] _cachedNameplateTextWidths = new int[AddonNamePlate.NumNamePlateObjects];
     private readonly int[] _cachedNameplateTextHeights = new int[AddonNamePlate.NumNamePlateObjects];
@@ -42,19 +47,24 @@ public unsafe class LightFinderNativePlateHandler : DisposableMediatorSubscriber
     private uint _lastSignatureUpdateFrame;
     private bool _isUpdating;
     private string _lastLabelContent = DefaultLabelText;
+    private int _redrawRequested;
 
     public LightFinderNativePlateHandler(
         ILogger<LightFinderNativePlateHandler> logger,
         IClientState clientState,
+        IFramework framework,
         LightlessConfigService configService,
         LightlessMediator mediator,
         PairUiService pairUiService,
-        NameplateUpdateHookService nameplateUpdateHookService) : base(logger, mediator)
+        NameplateUpdateHookService nameplateUpdateHookService,
+        ActorObjectService actors) : base(logger, mediator)
     {
         _logger = logger;
         _clientState = clientState;
+        _framework = framework;
         _configService = configService;
         _pairUiService = pairUiService;
+        _actors = actors;
         _nameplateUpdateHookService = nameplateUpdateHookService;
         _lastRenderer = _configService.Current.LightfinderLabelRenderer;
 
@@ -69,6 +79,7 @@ public unsafe class LightFinderNativePlateHandler : DisposableMediatorSubscriber
     public Task StartAsync(CancellationToken cancellationToken)
     {
         _nameplateUpdateHookService.NameplateUpdated += OnNameplateUpdated;
+        Mediator.Subscribe<PriorityFrameworkUpdateMessage>(this, _ => ApplyRequestedNameplateRedraw());
         return Task.CompletedTask;
     }
 
@@ -79,8 +90,7 @@ public unsafe class LightFinderNativePlateHandler : DisposableMediatorSubscriber
     {
         _nameplateUpdateHookService.NameplateUpdated -= OnNameplateUpdated;
         UnsubscribeAll();
-        TryDestroyNameplateNodes();
-        return Task.CompletedTask;
+        return FrameworkThreadUtility.TryRunAsync(_framework, TryDestroyNameplateNodes);
     }
 
     /// <summary>
@@ -176,29 +186,36 @@ public unsafe class LightFinderNativePlateHandler : DisposableMediatorSubscriber
     }
 
     /// <summary>
-    /// Requests a full nameplate update through the native addon.
+    /// Schedules a full nameplate update on the framework thread.
     /// </summary>
     private void RequestNameplateRedraw()
     {
         if (!IsSignatureMode)
             return;
 
-        var raptureAtkModule = GetRaptureAtkModule();
-        if (raptureAtkModule == null)
-            return;
-
-        var namePlateAddon = GetNamePlateAddon(raptureAtkModule);
-        if (namePlateAddon == null)
-            return;
-
-        namePlateAddon->DoFullUpdate = 1;
+        Interlocked.Exchange(ref _redrawRequested, 1);
     }
 
-    private HashSet<string> VisibleUserHashes
-        => _pairUiService.GetSnapshot().PairsByUid.Values
-            .Where(u => u.IsVisible && !string.IsNullOrEmpty(u.Ident))
-            .Select(u => u.Ident)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+    private void ApplyRequestedNameplateRedraw()
+    {
+        if (Interlocked.Exchange(ref _redrawRequested, 0) == 0 || !IsSignatureMode)
+            return;
+
+        if (GetNamePlateAddon(GetRaptureAtkModule()) == null)
+            return;
+
+        var stage = AtkStage.Instance();
+        var numbers = stage == null ? null : stage->GetNumberArrayData(NumberArrayType.NamePlate);
+        if (numbers == null || numbers->IntArray == null || numbers->Size < sizeof(NamePlateNumberArray) / sizeof(int))
+            return;
+
+        var data = (NamePlateNumberArray*)numbers->IntArray;
+        var count = Math.Clamp(data->ActiveNamePlateCount, 0, AddonNamePlate.NumNamePlateObjects);
+        for (int i = 0; i < count; ++i)
+            data->ObjectData[i].UpdateFlags |= 3;
+        data->ForceNamePlateRebake = true;
+        numbers->UpdateState = 2;
+    }
 
     /// <summary>
     /// Creates/updates LightFinder label nodes for active broadcasts.
@@ -256,14 +273,14 @@ public unsafe class LightFinderNativePlateHandler : DisposableMediatorSubscriber
             return;
 
         var config = _configService.Current;
-        var visibleUserHashesSnapshot = VisibleUserHashes;
+        var visibleUserHashesSnapshot = config.LightfinderLabelShowPaired ? null : _pairUiService.GetVisiblePairHashes();
         var labelColor = UIColors.Get("Lightfinder");
         var edgeColor = UIColors.Get("LightfinderEdge");
         var scaleMultiplier = Math.Clamp(config.LightfinderLabelScale, 0.5f, 2.0f);
         var baseScale = config.LightfinderLabelUseIcon ? 1.0f : 0.5f;
         var effectiveScale = baseScale * scaleMultiplier;
         var labelContent = config.LightfinderLabelUseIcon
-            ? LightFinderPlateHandler.NormalizeIconGlyph(config.LightfinderLabelIconGlyph)
+            ? _iconGlyph.Get(config.LightfinderLabelIconGlyph)
             : DefaultLabelText;
 
         if (!config.LightfinderLabelUseIcon && (string.IsNullOrWhiteSpace(labelContent) || string.Equals(labelContent, "-", StringComparison.Ordinal)))
@@ -286,7 +303,8 @@ public unsafe class LightFinderNativePlateHandler : DisposableMediatorSubscriber
         var defaultNodeHeight = (int)Math.Round(AtkNodeHelpers.DefaultTextNodeHeight * effectiveScale);
 
         var safeCount = Math.Min(ui3DModule->NamePlateObjectInfoCount, vec.Length);
-        var visibleIndices = new bool[AddonNamePlate.NumNamePlateObjects];
+        Span<bool> visibleIndices = stackalloc bool[AddonNamePlate.NumNamePlateObjects];
+        visibleIndices.Clear();
 
         for (int i = 0; i < safeCount; ++i)
         {
@@ -306,15 +324,14 @@ public unsafe class LightFinderNativePlateHandler : DisposableMediatorSubscriber
             if ((ObjectKind)gameObject->ObjectKind != ObjectKind.Pc)
                 continue;
 
-            var cid = DalamudUtilService.GetHashedCIDFromPlayerPointer((nint)gameObject);
-            if (cid == null || !_activeBroadcastingCids.Contains(cid))
+            if (!_actors.TryGetHashedCidFromAddressSnapshot((nint)gameObject, out var cid)
+                || !_activeBroadcastingCids.Contains(cid))
                 continue;
 
-            if (!config.LightfinderLabelShowOwn && NativeGameObjectUtils.IsLocalPlayer(objectInfo->GameObject))
+            if (!config.LightfinderLabelShowOwn && _actors.IsLiveLocalPlayer((nint)objectInfo->GameObject))
                 continue;
 
-            var hidePaired = !config.LightfinderLabelShowPaired;
-            if (hidePaired && visibleUserHashesSnapshot.Contains(cid))
+            if (visibleUserHashesSnapshot?.Contains(cid) == true)
                 continue;
 
             var nameplateObject = namePlateAddon->NamePlateObjectArray[nameplateIndex];
@@ -687,7 +704,7 @@ public unsafe class LightFinderNativePlateHandler : DisposableMediatorSubscriber
     /// <summary>
     /// Hides all LightFinder nodes not marked as visible this frame.
     /// </summary>
-    private static void HideUnmarkedNodes(AddonNamePlate* namePlateAddon, bool[] visibleIndices)
+    private static void HideUnmarkedNodes(AddonNamePlate* namePlateAddon, ReadOnlySpan<bool> visibleIndices)
     {
         if (namePlateAddon == null)
             return;

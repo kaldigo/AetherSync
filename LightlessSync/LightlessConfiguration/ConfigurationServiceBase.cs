@@ -27,7 +27,7 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
     {
         get
         {
-            var current = _currentConfigInternal.Value;
+            var current = Volatile.Read(ref _currentConfigInternal).Value;
             if (Interlocked.Exchange(ref _saveDefaultConfigPending, 0) != 0)
             {
                 Save();
@@ -96,12 +96,12 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
         if (!Directory.Exists(configBackupFolder))
             return null;
 
-        List<string> existingBackups;
+        List<FileInfo> existingBackups;
         try
         {
-            var configName = Path.GetFileNameWithoutExtension(ConfigurationName);
-            existingBackups = Directory.EnumerateFiles(configBackupFolder, configName + "*")
-                .OrderByDescending(File.GetLastWriteTimeUtc)
+            existingBackups = new DirectoryInfo(configBackupFolder)
+                .EnumerateFiles(ConfigurationSaveService.GetBackupSearchPattern(ConfigurationName))
+                .OrderByDescending(file => file.LastWriteTimeUtc)
                 .ToList();
         }
         catch
@@ -114,22 +114,22 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
             T? config;
             try
             {
-                using var stream = OpenConfigReadStream(file);
+                using var stream = OpenConfigReadStream(file.FullName);
                 config = JsonSerializer.Deserialize<T>(stream);
             }
             catch
             {
-                TryDelete(file);
+                TryDelete(file.FullName);
                 continue;
             }
 
             if (config is null)
             {
-                TryDelete(file);
+                TryDelete(file.FullName);
                 continue;
             }
 
-            try { File.Copy(file, ConfigurationPath, true); }
+            try { File.Copy(file.FullName, ConfigurationPath, true); }
             catch { }
             return config;
         }
@@ -157,7 +157,9 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
                 var lastWriteTime = GetConfigLastWriteTime();
                 if (lastWriteTime != _configLastWriteTime)
                 {
-                    _currentConfigInternal = LazyConfig();
+                    var reloaded = LazyConfig();
+                    _ = reloaded.Value;
+                    Volatile.Write(ref _currentConfigInternal, reloaded);
                     ConfigReload?.Invoke(this, EventArgs.Empty);
                 }
             }

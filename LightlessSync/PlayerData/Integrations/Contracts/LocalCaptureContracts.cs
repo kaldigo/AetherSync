@@ -1,4 +1,5 @@
 using LightlessSync.API.Data.Enum;
+using LightlessSync.FileCache;
 using LightlessSync.PlayerData.Data;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.PlayerData.Pairs;
@@ -6,6 +7,8 @@ using LightlessSync.Services.Mediator;
 using System.Collections.Immutable;
 
 namespace LightlessSync.PlayerData.Integrations;
+
+internal sealed class LocalCaptureUnavailableException(string message) : InvalidOperationException(message);
 
 internal interface ILocalMessageSubscriptionSink
 {
@@ -486,6 +489,12 @@ internal interface ILocalFullCaptureEnvironment : ILocalCaptureEnvironment
     ValueTask<bool> EnsureReadyAsync(ObjectKind objectKind, CancellationToken cancellationToken);
 }
 
+internal enum LocalCapturePurpose
+{
+    PairSync,
+    CharacterData
+}
+
 internal readonly struct LocalCaptureContext
 {
     private static readonly IReadOnlyDictionary<ObjectKind, GameObjectHandler> EmptyTrackedObjects =
@@ -503,8 +512,10 @@ internal readonly struct LocalCaptureContext
     public LocalCaptureContext(CharacterSyncSnapshot currentSnapshot,
         IReadOnlyDictionary<ObjectKind, GameObjectHandler> trackedObjects,
         Func<ObjectKind, LocalModCaptureSidecar?>? captureTrackedModState = null,
-        IReadOnlyDictionary<ObjectKind, LocalModCaptureSidecar>? currentModSidecars = null)
+        IReadOnlyDictionary<ObjectKind, LocalModCaptureSidecar>? currentModSidecars = null,
+        LocalCapturePurpose purpose = LocalCapturePurpose.PairSync)
     {
+        Purpose = purpose;
         CurrentSnapshot = currentSnapshot;
         TrackedObjects = trackedObjects;
         _targetKinds = CaptureTargetKinds(trackedObjects);
@@ -520,8 +531,10 @@ internal readonly struct LocalCaptureContext
     internal LocalCaptureContext(CharacterSyncSnapshot currentSnapshot,
         IReadOnlyDictionary<ObjectKind, nint> targetAddresses,
         Func<ObjectKind, LocalModCaptureSidecar?>? captureTrackedModState = null,
-        IReadOnlyDictionary<ObjectKind, LocalModCaptureSidecar>? currentModSidecars = null)
+        IReadOnlyDictionary<ObjectKind, LocalModCaptureSidecar>? currentModSidecars = null,
+        LocalCapturePurpose purpose = LocalCapturePurpose.PairSync)
     {
+        Purpose = purpose;
         CurrentSnapshot = currentSnapshot;
         TrackedObjects = null;
         _targetKinds = CaptureTargetKinds(targetAddresses);
@@ -535,6 +548,8 @@ internal readonly struct LocalCaptureContext
     }
 
     private CharacterSyncSnapshot CurrentSnapshot { get; }
+
+    public LocalCapturePurpose Purpose { get; }
 
     public IReadOnlyDictionary<ObjectKind, GameObjectHandler> TrackedObjects => field ?? EmptyTrackedObjects;
 
@@ -691,21 +706,24 @@ internal readonly struct LocalIncrementalCaptureResult(
     public ObjectKindSet PatchedModKinds { get; } = patchedModKinds;
 
     /// <summary>
-    /// Sources whose capture failed unexpectedly.
+    /// Sources whose capture must be retried without replacing their previous values.
     /// </summary>
     public ImmutableArray<CharacterFieldIntegration> RetrySources { get; } = retrySources?.ToImmutableArray() ?? [];
 }
 
 internal sealed class LocalModCaptureSidecar(
     IEnumerable<FileReplacement> physicalReplacements,
-    IReadOnlySet<string>? activeTransientGamePaths = null)
+    IReadOnlySet<string>? activeTransientGamePaths = null,
+    TransientResourceManager.ResourceObservationStamp? resourceObservationStamp = null)
 {
     public static LocalModCaptureSidecar Empty { get; } = new([]);
+
+    public TransientResourceManager.ResourceObservationStamp? ResourceObservationStamp { get; } = resourceObservationStamp;
 
     public ImmutableArray<LocalFileReplacementData> PhysicalReplacements { get; } = physicalReplacements
         .Select(static replacement => new LocalFileReplacementData(replacement.Hash, replacement.ResolvedPath, [
             .. replacement.GamePaths.Where(static path => !string.IsNullOrWhiteSpace(path))
-                .Select(static path => path.Replace('\\', '/').ToLowerInvariant())
+                .Select(FileReplacement.NormalizeGamePath)
                 .Distinct(StringComparer.Ordinal)
                 .Order(StringComparer.Ordinal)
         ]))

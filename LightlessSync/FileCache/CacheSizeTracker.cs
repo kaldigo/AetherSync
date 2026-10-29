@@ -24,8 +24,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
     private readonly FileCompactor _fileCompactor;
     private readonly PairManager _pairManager;
     private readonly StorageCapacityService _storageCapacity;
-    private readonly Lock _cacheSizeStateLock = new();
-    private readonly Dictionary<string, CacheEvictionCandidate> _trackedCacheCandidates = new(StringComparer.OrdinalIgnoreCase);
+    private CacheInventory Inventory => _fileDbManager.CacheInventory;
     private readonly ConcurrentDictionary<string, byte> _activeCacheMaintenanceDownloads = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _periodicCalculationTokenSource = new();
     private readonly SemaphoreSlim _cacheSizeAuditSemaphore = new(1, 1);
@@ -35,18 +34,13 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
     private Task? _periodicCalculationTask;
     private Task? _cacheSizeAuditTask;
     private Task? _cacheSizeDirtyAuditTask;
-    private long _trackedCacheSizeBytes;
-    private long _trackedBytesChangedSinceAudit;
     private long _lastDownloadActivityUtcTicks = DateTime.UtcNow.Ticks;
     private bool _cacheSizeAuditWorkerRunning;
     private bool _cacheSizeAuditRerunPending;
     private bool _cacheSizeAuditForceFullPending;
     private bool _cacheSizeDirtyAuditWorkerRunning;
     private bool _cacheSizeDirtyAuditRerunPending;
-    private DateTime _lastCacheSizeAuditUtc = DateTime.MinValue;
     private bool _cacheSizeMaintenanceReady;
-    private bool _cacheSizeInitialized;
-    private bool _cacheSizeDirty = true;
     private bool _periodicCalculationStarted;
     private long _requestedFreeSpaceBytes;
     private static readonly TimeSpan CacheSizeAuditMinInterval = TimeSpan.FromMinutes(1);
@@ -55,7 +49,6 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
     private const int CacheEvictionDeleteAttempts = 3;
     private const long CacheSizeAuditMutationThresholdBytes = 128L * 1024 * 1024;
 
-    private readonly record struct CacheEvictionCandidate(string FullPath, long Size, DateTime LastAccessTimeUtc);
 
     private enum CacheEvictionState
     {
@@ -94,13 +87,23 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
         Mediator.Subscribe<StorageCapacityRecoveredMessage>(this,
             _ => Interlocked.Exchange(ref _requestedFreeSpaceBytes, 0));
         _fileDbManager.CachePathAddedOrUpdated += TrackCacheCandidateAddOrUpdate;
+        _fileDbManager.CachePathUsed += TrackCacheCandidateUse;
         _fileDbManager.CachePathRemoved += TrackCacheCandidateRemoval;
         _fileDbManager.CacheInventoryReset += ResetTrackedCacheState;
         _fileDbManager.CacheInventoryDirty += MarkTrackedCacheDirty;
         _fileCompactor.FileSizeOnDiskChanged += OnTrackedFileSizeChanged;
     }
 
-    public long FileCacheSize { get; private set; }
+    private int _cacheSizeAuditInProgress;
+
+    public long FileCacheSize
+    {
+        get
+        {
+            var state = Inventory.Snapshot;
+            return Volatile.Read(ref _cacheSizeAuditInProgress) != 0 || !state.Initialized ? -1 : state.Size;
+        }
+    }
 
     public long FileCacheDriveFree => _storageCapacity.Snapshot.AvailableFreeBytes;
 
@@ -258,34 +261,18 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
             MarkTrackedCacheDirty();
             return;
         }
-
         if (!_fileDbManager.CanMutateCacheFilePath(filePath))
-        {
             return;
-        }
-
-        var queueDirtyAudit = false;
-        lock (_cacheSizeStateLock)
-        {
-            if (_trackedCacheCandidates.TryGetValue(filePath, out var existing))
-            {
-                var updated = existing with { Size = newSizeOnDisk };
-                _trackedCacheCandidates[filePath] = updated;
-                _trackedCacheSizeBytes += newSizeOnDisk - existing.Size;
-                _trackedBytesChangedSinceAudit += Math.Abs(newSizeOnDisk - existing.Size);
-                FileCacheSize = _trackedCacheSizeBytes;
-            }
-            else
-            {
-                _cacheSizeDirty = true;
-                queueDirtyAudit = true;
-            }
-        }
-
-        if (queueDirtyAudit)
-        {
+        bool known = Inventory.ChangeSize(filePath, newSizeOnDisk);
+        if (!known)
             QueueDebouncedCacheSizeAudit();
-        }
+    }
+
+    private void TrackCacheCandidateUse(string path)
+    {
+        if (Inventory.TryGet(path, out var candidate) && candidate.Size >= 0)
+            return;
+        TrackCacheCandidateAddOrUpdate(path);
     }
 
     private void TrackCacheCandidateAddOrUpdate(string path)
@@ -297,16 +284,42 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
             return;
         }
 
-        if (!TryBuildTrackedCacheCandidate(path, out var candidate))
+        long rootEpoch = Inventory.RootEpoch;
+        if (string.IsNullOrWhiteSpace(path) || !_fileDbManager.CanMutateCacheFilePath(path))
         {
             MarkTrackedCacheDirty();
             return;
         }
 
-        lock (_cacheSizeStateLock)
+        try
         {
-            UpsertTrackedCacheCandidateUnsafe(candidate);
+            var file = new FileInfo(path);
+            if (Inventory.BeginObservation(file.FullName, rootEpoch) is not { } observation)
+            {
+                MarkTrackedCacheDirty();
+                return;
+            }
+            bool registered = false;
+            try
+            {
+                file.Refresh();
+                if (file.Exists)
+                {
+                    long size = GetFileSizeOnDisk(file, _dalamudUtil?.IsWine ?? false);
+                    registered = Inventory.TryRegister(observation, new(file.FullName, size, file.LastAccessTimeUtc));
+                    if (registered) return;
+                }
+            }
+            finally
+            {
+                if (!registered) Inventory.AbandonObservation(file.FullName, observation);
+            }
         }
+        catch (Exception ex)
+        {
+            Logger.LogTrace(ex, "Failed building tracked cache candidate for {path}", path);
+        }
+        MarkTrackedCacheDirty();
     }
 
     private void TrackCacheCandidateRemoval(string path)
@@ -322,10 +335,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
             return;
         }
 
-        lock (_cacheSizeStateLock)
-        {
-            RemoveTrackedCacheCandidateUnsafe(path);
-        }
+        Inventory.Remove(path);
     }
 
     private void ResetTrackedCacheState()
@@ -335,29 +345,14 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
 
     private void ResetTrackedCacheState(bool queueImmediateAudit)
     {
-        lock (_cacheSizeStateLock)
-        {
-            _trackedCacheCandidates.Clear();
-            _trackedCacheSizeBytes = 0;
-            _trackedBytesChangedSinceAudit = 0;
-            _cacheSizeInitialized = false;
-            _cacheSizeDirty = true;
-            FileCacheSize = -1;
-        }
-
+        Inventory.ResetAudit();
         if (queueImmediateAudit)
-        {
             QueueImmediateCacheSizeAudit();
-        }
     }
 
     private void MarkTrackedCacheDirty()
     {
-        lock (_cacheSizeStateLock)
-        {
-            _cacheSizeDirty = true;
-        }
-
+        Inventory.MarkDirty();
         QueueDebouncedCacheSizeAudit();
     }
 
@@ -576,64 +571,6 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
         }
     }
 
-    private void UpsertTrackedCacheCandidateUnsafe(CacheEvictionCandidate candidate)
-    {
-        if (_trackedCacheCandidates.TryGetValue(candidate.FullPath, out var existing))
-        {
-            _trackedCacheSizeBytes -= existing.Size;
-            _trackedBytesChangedSinceAudit += Math.Abs(candidate.Size - existing.Size);
-        }
-        else
-        {
-            _trackedBytesChangedSinceAudit += candidate.Size;
-        }
-
-        _trackedCacheCandidates[candidate.FullPath] = candidate;
-        _trackedCacheSizeBytes += candidate.Size;
-        _cacheSizeInitialized = true;
-        FileCacheSize = _trackedCacheSizeBytes;
-    }
-
-    private void RemoveTrackedCacheCandidateUnsafe(string path)
-    {
-        if (_trackedCacheCandidates.Remove(path, out var existing))
-        {
-            _trackedCacheSizeBytes = Math.Max(0, _trackedCacheSizeBytes - existing.Size);
-            _trackedBytesChangedSinceAudit += existing.Size;
-            _cacheSizeInitialized = true;
-            FileCacheSize = _trackedCacheSizeBytes;
-        }
-    }
-
-    private bool TryBuildTrackedCacheCandidate(string path, out CacheEvictionCandidate candidate)
-    {
-        candidate = default;
-        if (string.IsNullOrWhiteSpace(path)
-            || !_fileDbManager.CanMutateCacheFilePath(path))
-        {
-            return false;
-        }
-
-        try
-        {
-            var file = new FileInfo(path);
-            file.Refresh();
-            if (!file.Exists)
-            {
-                return false;
-            }
-
-            var size = GetFileSizeOnDisk(file, _dalamudUtil?.IsWine ?? false);
-            candidate = new CacheEvictionCandidate(file.FullName, size, file.LastAccessTimeUtc);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Logger.LogTrace(ex, "Failed building tracked cache candidate for {path}", path);
-            return false;
-        }
-    }
-
     private void RecalculateFileCacheSizeCore(CancellationToken token, bool forceFullAudit)
     {
         if (!_cacheSizeMaintenanceReady)
@@ -641,11 +578,11 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
             return;
         }
 
-        if (string.IsNullOrEmpty(_configService.Current.CacheFolder) ||
-            !Directory.Exists(_configService.Current.CacheFolder))
+        long rootEpoch = Inventory.RootEpoch;
+        string cacheFolder = Inventory.Snapshot.Root;
+        if (cacheFolder.Length == 0 || !Directory.Exists(cacheFolder))
         {
-            ResetTrackedCacheState(queueImmediateAudit: false);
-            FileCacheSize = 0;
+            Inventory.MarkRootUnavailable(rootEpoch);
             return;
         }
 
@@ -655,77 +592,45 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
         {
             PerformFullCacheSizeAudit(token);
         }
-        else
-        {
-            lock (_cacheSizeStateLock)
-            {
-                FileCacheSize = _trackedCacheSizeBytes;
-            }
-        }
-
         RunTrackedCacheEviction(token);
     }
 
     private bool ShouldPerformFullCacheSizeAudit(bool forceFullAudit)
     {
-        lock (_cacheSizeStateLock)
-        {
-            if (!_cacheSizeInitialized)
-            {
-                return true;
-            }
-        }
-
+        var state = Inventory.Snapshot;
+        if (!state.HasFullAudit)
+            return true;
         if (ShouldDeferCacheMaintenanceForDownloads())
-        {
             return false;
-        }
-
-        lock (_cacheSizeStateLock)
-        {
-            if (_cacheSizeDirty)
-            {
-                return forceFullAudit || DateTime.UtcNow - _lastCacheSizeAuditUtc >= CacheSizeAuditMinInterval;
-            }
-
-            return _trackedBytesChangedSinceAudit >= CacheSizeAuditMutationThresholdBytes
-                && DateTime.UtcNow - _lastCacheSizeAuditUtc >= CacheSizeAuditMinInterval;
-        }
+        return (forceFullAudit && state.Dirty)
+            || ((state.Dirty || state.BytesChanged >= CacheSizeAuditMutationThresholdBytes)
+                && DateTime.UtcNow - state.LastAuditUtc >= CacheSizeAuditMinInterval);
     }
 
     private void PerformFullCacheSizeAudit(CancellationToken token)
     {
-        FileCacheSize = -1;
-        var candidates = BuildFullCacheCandidateSnapshot(token);
-        if (candidates == null)
+        Volatile.Write(ref _cacheSizeAuditInProgress, 1);
+        try
         {
-            return;
-        }
-
-        lock (_cacheSizeStateLock)
-        {
-            _trackedCacheCandidates.Clear();
-            long totalSize = 0;
-            foreach (var candidate in candidates)
+            var audit = Inventory.BeginAudit();
+            var candidates = BuildFullCacheCandidateSnapshot(audit.Root, token);
+            if (Inventory.CompleteAudit(audit, candidates))
             {
-                _trackedCacheCandidates[candidate.FullPath] = candidate;
-                totalSize += candidate.Size;
+                _fileDbManager.RestoreCacheUsage(token);
+                return;
             }
-
-            _trackedCacheSizeBytes = totalSize;
-            _trackedBytesChangedSinceAudit = 0;
-            _cacheSizeInitialized = true;
-            _cacheSizeDirty = false;
-            _lastCacheSizeAuditUtc = DateTime.UtcNow;
-            FileCacheSize = totalSize;
+            QueueDebouncedCacheSizeAudit();
+        }
+        finally
+        {
+            Volatile.Write(ref _cacheSizeAuditInProgress, 0);
         }
     }
 
-    private List<CacheEvictionCandidate>? BuildFullCacheCandidateSnapshot(CancellationToken token)
+    private List<CacheInventoryCandidate> BuildFullCacheCandidateSnapshot(string cacheFolder, CancellationToken token)
     {
         bool isWine = _dalamudUtil?.IsWine ?? false;
-        List<CacheEvictionCandidate> candidates = [];
-        var cacheFolder = _configService.Current.CacheFolder;
+        List<CacheInventoryCandidate> candidates = [];
         AddFolderCandidates(cacheFolder, candidates, token, isWine);
         AddFolderCandidates(Path.Combine(cacheFolder, TextureDerivedCacheService.Xubc7FolderName), candidates, token, isWine);
         AddFolderCandidates(Path.Combine(cacheFolder, "downscaled"), candidates, token, isWine);
@@ -733,26 +638,25 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
         return candidates;
     }
 
-    private void AddFolderCandidates(string directory, List<CacheEvictionCandidate> candidates, CancellationToken token, bool isWine)
+    private void AddFolderCandidates(string directory, List<CacheInventoryCandidate> candidates, CancellationToken token, bool isWine)
     {
         if (!Directory.Exists(directory))
         {
             return;
         }
 
-        foreach (var path in Directory.EnumerateFiles(directory))
+        foreach (FileInfo file in new DirectoryInfo(directory).EnumerateFiles())
         {
             token.ThrowIfCancellationRequested();
 
             try
             {
-                var file = new FileInfo(path);
                 var size = GetFileSizeOnDisk(file, isWine);
-                candidates.Add(new CacheEvictionCandidate(file.FullName, size, file.LastAccessTimeUtc));
+                candidates.Add(new CacheInventoryCandidate(file.FullName, size, file.LastAccessTimeUtc));
             }
             catch (Exception ex)
             {
-                Logger.LogTrace(ex, "Error getting size for {file}", path);
+                Logger.LogTrace(ex, "Error getting size for {file}", file.FullName);
             }
         }
     }
@@ -765,29 +669,21 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
             Interlocked.Read(ref _requestedFreeSpaceBytes),
             storage.RequiredFreeBytes);
 
-        List<CacheEvictionCandidate> candidates;
+        List<CacheInventoryCandidate> candidates;
         long currentSize;
         CacheEvictionPlan evictionPlan;
-        lock (_cacheSizeStateLock)
+        var state = Inventory.Snapshot;
+        if (!state.HasFullAudit || !state.UsageRestored)
+            return;
+        currentSize = state.Size;
+        evictionPlan = StorageCapacityPolicy.CreateCacheEvictionPlan(
+            currentSize, maxCacheInBytes, storage.AvailableFreeBytes, requestedFreeSpaceBytes);
+        if (!evictionPlan.IsRequired)
         {
-            if (!_cacheSizeInitialized)
-            {
-                return;
-            }
-
-            currentSize = _trackedCacheSizeBytes;
-            evictionPlan = StorageCapacityPolicy.CreateCacheEvictionPlan(
-                currentSize, maxCacheInBytes, storage.AvailableFreeBytes, requestedFreeSpaceBytes);
-            if (!evictionPlan.IsRequired)
-            {
-                FileCacheSize = currentSize;
-                ResolveCacheStorageLimitAlert();
-                return;
-            }
-
-            candidates = [.. _trackedCacheCandidates.Values];
+            ResolveCacheStorageLimitAlert();
+            return;
         }
-
+        candidates = Inventory.GetEvictionCandidates();
         if (ShouldDeferCacheMaintenanceForDownloads(ignoreIdleDelay: evictionPlan.StoragePressure))
         {
             return;
@@ -802,15 +698,11 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
         {
             token.ThrowIfCancellationRequested();
 
-            lock (_cacheSizeStateLock)
+            long size = Inventory.Snapshot.Size;
+            if (size <= evictionTarget)
             {
-                if (_trackedCacheSizeBytes <= evictionTarget)
-                {
-                    FileCacheSize = _trackedCacheSizeBytes;
-                    break;
-                }
+                break;
             }
-
             if (_fileDbManager.IsManagedCacheWriteActive(candidate.FullPath))
             {
                 continue;
@@ -837,10 +729,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
             var eviction = EvictCacheCandidate(candidate, cacheFolder, token);
             if (eviction.State is CacheEvictionState.Deleted or CacheEvictionState.AlreadyMissing)
             {
-                lock (_cacheSizeStateLock)
-                {
-                    RemoveTrackedCacheCandidateUnsafe(candidate.FullPath);
-                }
+                Inventory.Remove(candidate.FullPath);
             }
             else if (eviction.State == CacheEvictionState.Locked)
             {
@@ -852,13 +741,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
             }
         }
 
-        long finalSize;
-        lock (_cacheSizeStateLock)
-        {
-            FileCacheSize = _trackedCacheSizeBytes;
-            finalSize = _trackedCacheSizeBytes;
-        }
-
+        long finalSize = Inventory.Snapshot.Size;
         _storageCapacity.Refresh();
         if (evictionPlan.CacheLimitExceeded && finalSize > evictionPlan.CacheLimitTargetBytes)
         {
@@ -961,7 +844,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
         }
     }
 
-    private CacheEvictionOutcome EvictCacheCandidate(CacheEvictionCandidate candidate, string cacheFolder, CancellationToken token)
+    private CacheEvictionOutcome EvictCacheCandidate(CacheInventoryCandidate candidate, string cacheFolder, CancellationToken token)
     {
         if (!_fileDbManager.CanMutateCacheFilePath(candidate.FullPath))
         {
@@ -1085,6 +968,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
     protected override void Dispose(bool disposing)
     {
         _fileDbManager.CachePathAddedOrUpdated -= TrackCacheCandidateAddOrUpdate;
+        _fileDbManager.CachePathUsed -= TrackCacheCandidateUse;
         _fileDbManager.CachePathRemoved -= TrackCacheCandidateRemoval;
         _fileDbManager.CacheInventoryReset -= ResetTrackedCacheState;
         _fileDbManager.CacheInventoryDirty -= MarkTrackedCacheDirty;

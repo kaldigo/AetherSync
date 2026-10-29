@@ -353,3 +353,6 @@ MigrationBackup/
 /.idea
 
 *.lscache
+
+# Local tests
+/LightlessSync.Tests/

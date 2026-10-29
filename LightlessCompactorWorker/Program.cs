@@ -1,7 +1,9 @@
 using LightlessSync.FileCache;
+using LightlessSync.Platform;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 
@@ -31,8 +33,6 @@ internal static class Program
             return 2;
         }
 
-        TrySetLowPriority();
-
         using ILoggerFactory loggerFactory = LoggerFactory.Create(builder =>
         {
             builder.SetMinimumLevel(options.LogLevel);
@@ -44,7 +44,11 @@ internal static class Program
         });
 
         ILogger<WofCompactionEngine> logger = loggerFactory.CreateLogger<WofCompactionEngine>();
-        var engine = new WofCompactionEngine(logger, options.IsWine);
+        var paths = new PlatformPaths(OSPlatform.Windows);
+        var fileSystem = new PlatformFileSystem(paths, new UnixCommandRunner(paths));
+        var engine = new WofCompactionEngine(logger, options.IsWine, fileSystem);
+
+        TrySetLowPriority();
 
         if (!string.IsNullOrWhiteSpace(options.FilePath))
             return engine.Compact(options.FilePath).Succeeded ? 0 : 1;

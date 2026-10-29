@@ -2,6 +2,7 @@
 using Dalamud.Plugin.Services;
 using Dalamud.Utility.Signatures;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Numerics;
 using System.Runtime.InteropServices;
@@ -166,18 +167,27 @@ public unsafe class VfxSpawnManager : DisposableMediatorSubscriberBase
         if (id == null) return;
         if (_spawnedObjects.Remove(id.Value, out var value))
         {
-            Logger.LogDebug("Despawning {obj:X}", value.Address);
-            _staticVfxRemove((VfxStruct*)value.Address);
+            RemoveVfx(value.Address);
         }
+    }
+
+    private void RemoveVfx(nint address)
+    {
+        if (FrameworkUnloadUtility.IsGameFrameworkExiting())
+            return;
+
+        Logger.LogDebug("Despawning {obj:X}", address);
+        _staticVfxRemove((VfxStruct*)address);
     }
 
     private void RemoveAllVfx()
     {
         foreach (var obj in _spawnedObjects.Values)
         {
-            Logger.LogDebug("Despawning {obj:X}", obj);
-            _staticVfxRemove((VfxStruct*)obj.Address);
+            RemoveVfx(obj.Address);
         }
+
+        _spawnedObjects.Clear();
     }
 
     protected override void Dispose(bool disposing)

@@ -31,7 +31,10 @@ internal sealed class PairOutboundDistributionCoordinator : IDisposable
 {
     private abstract record Command;
 
-    private sealed record ObserveDesired(PairOutboundDesiredObservation? Observation) : Command;
+    private sealed record ObserveDesired : Command
+    {
+        public PairOutboundDesiredObservation? Observation { get; set; }
+    }
 
     private sealed record ConnectionChanged(ApiConnectionSession? Session) : Command;
 
@@ -69,6 +72,9 @@ internal sealed class PairOutboundDistributionCoordinator : IDisposable
     private readonly Channel<Command> _commands = Channel.CreateUnbounded<Command>(
         new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
 
+    private readonly Lock _commandLock = new();
+    private ObserveDesired? _pendingObservation;
+
     private readonly CancellationTokenSource _lifetime = new();
     private readonly Lock _shutdownLock = new();
     private readonly Task _runTask;
@@ -83,6 +89,7 @@ internal sealed class PairOutboundDistributionCoordinator : IDisposable
     private ApiConnectionSession? _session;
     private CharacterSyncSnapshot? _desired; // current desired snapshot that should be sent to visible pairs
     private PreparedState? _prepared; // patches recording fields successfully prepared (e.g. uploaded files)
+    private string? _preparationServiceUri;
     private DateTimeOffset? _retryAt;
     private bool _stateRefreshRequested;
 
@@ -153,7 +160,31 @@ internal sealed class PairOutboundDistributionCoordinator : IDisposable
 
     private void QueueObservation(PairOutboundDesiredObservation? observation)
     {
-        Queue(new ObserveDesired(observation));
+        lock (_commandLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            if (observation is not null && _pendingObservation is { Observation: { } previous } pending)
+            {
+                pending.Observation = previous.RecapturedObjectKinds.Count == 0
+                    ? observation
+                    : observation with
+                    {
+                        RecapturedObjectKinds = previous.RecapturedObjectKinds.Union(observation.RecapturedObjectKinds)
+                    };
+                return;
+            }
+
+            _pendingObservation = null;
+            ObserveDesired command = new() { Observation = observation };
+            if (_commands.Writer.TryWrite(command) && observation is not null)
+            {
+                _pendingObservation = command;
+            }
+        }
     }
 
     private void QueueConnectionSession(ApiConnectionSession? session)
@@ -163,7 +194,11 @@ internal sealed class PairOutboundDistributionCoordinator : IDisposable
 
     private bool Queue(Command command)
     {
-        return Volatile.Read(ref _disposed) == 0 && _commands.Writer.TryWrite(command);
+        lock (_commandLock)
+        {
+            _pendingObservation = null;
+            return Volatile.Read(ref _disposed) == 0 && _commands.Writer.TryWrite(command);
+        }
     }
 
     private async Task RetireAsync()
@@ -172,16 +207,20 @@ internal sealed class PairOutboundDistributionCoordinator : IDisposable
         _observations.ObservationChanged -= QueueObservation;
         _sessionSource.Unsubscribe(QueueConnectionSession);
         _commands.Writer.TryComplete();
-        await _lifetime.CancelAsync().ConfigureAwait(false);
         try
         {
-            await _runTask.ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
-        {
+            await ShutdownSequence.CancelAndDrainAsync(_lifetime, _runTask).ConfigureAwait(false);
         }
         finally
         {
+            lock (_commandLock)
+            {
+                _pendingObservation = null;
+                while (_commands.Reader.TryRead(out _))
+                {
+                }
+            }
+
             _lifetime.Dispose();
         }
     }
@@ -217,9 +256,27 @@ internal sealed class PairOutboundDistributionCoordinator : IDisposable
         }
     }
 
+    private bool TryReadCommand(out Command? command)
+    {
+        lock (_commandLock)
+        {
+            if (!_commands.Reader.TryRead(out command))
+            {
+                return false;
+            }
+
+            if (ReferenceEquals(command, _pendingObservation))
+            {
+                _pendingObservation = null;
+            }
+
+            return true;
+        }
+    }
+
     private void DrainCommands()
     {
-        while (_commands.Reader.TryRead(out var command))
+        while (TryReadCommand(out var command))
         {
             switch (command)
             {
@@ -278,6 +335,12 @@ internal sealed class PairOutboundDistributionCoordinator : IDisposable
             return;
         }
 
+        if (session is not null && !string.Equals(_preparationServiceUri, session.ServiceUri, StringComparison.Ordinal))
+        {
+            _prepared = null;
+            _preparationServiceUri = session.ServiceUri;
+        }
+
         _session = session;
         _asserted.Clear();
         _retryAt = null;
@@ -319,7 +382,8 @@ internal sealed class PairOutboundDistributionCoordinator : IDisposable
 
     private async Task<bool> TryAdvanceConvergenceAsync(CancellationToken cancellationToken)
     {
-        if (_session is not { } session || _desired is not { } desired || _eligible.Count == 0)
+        if (_session is not { } session || session.Lifetime.IsCancellationRequested ||
+            _desired is not { } desired || _eligible.Count == 0)
         {
             return false;
         }

@@ -115,8 +115,11 @@ internal static class Bc7FNativeModule
                 NativeLibrary.GetExport(libraryHandle, "LightlessBc7f_EncodeImage2D"));
 
             _ = getVersion();
+            bindings = new Bc7FNativeBindings(encodeImage2D,
+                Marshal.GetDelegateForFunctionPointer<CreateBgraEncoderDelegate>(NativeLibrary.GetExport(libraryHandle, "LightlessBc7f_CreateBgraEncoder")),
+                Marshal.GetDelegateForFunctionPointer<EncodeBgraPrefixDelegate>(NativeLibrary.GetExport(libraryHandle, "LightlessBc7f_EncodeBgraPrefix")),
+                Marshal.GetDelegateForFunctionPointer<FreeBgraEncoderDelegate>(NativeLibrary.GetExport(libraryHandle, "LightlessBc7f_FreeBgraEncoder")));
             _libraryHandle = libraryHandle;
-            bindings = new Bc7FNativeBindings(encodeImage2D);
             failureReason = null;
             return true;
         }
@@ -144,11 +147,29 @@ internal static class Bc7FNativeModule
     internal sealed class Bc7FNativeBindings
     {
         internal Bc7FNativeBindings(
-            LightlessBc7fEncodeImage2DDelegate encodeImage2D)
+            LightlessBc7fEncodeImage2DDelegate encodeImage2D,
+            CreateBgraEncoderDelegate createBgra,
+            EncodeBgraPrefixDelegate encodePrefix,
+            FreeBgraEncoderDelegate freeBgra)
         {
             EncodeImage2D = encodeImage2D;
+            CreateBgra = createBgra;
+            EncodePrefix = encodePrefix;
+            FreeBgra = freeBgra;
         }
 
         internal LightlessBc7fEncodeImage2DDelegate EncodeImage2D { get; }
+        internal CreateBgraEncoderDelegate CreateBgra { get; }
+        internal EncodeBgraPrefixDelegate EncodePrefix { get; }
+        internal FreeBgraEncoderDelegate FreeBgra { get; }
     }
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate nint CreateBgraEncoderDelegate(uint width, uint height);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate int EncodeBgraPrefixDelegate(nint encoder, nint source, ulong availableBytes, nint output, ulong outputBytes);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate void FreeBgraEncoderDelegate(nint encoder);
 }

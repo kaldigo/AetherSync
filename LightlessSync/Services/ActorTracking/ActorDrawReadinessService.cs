@@ -22,8 +22,9 @@ public sealed class ActorDrawReadinessService(
     private const int DefaultPollIntervalMs = 250;
     private const int DefaultGlobalBlockRetryDelayMs = 750;
 
-    private readonly ActorRuntimeStateCache _runtimeStates = new(actorObjectService);
     private readonly GlobalDrawBlockTracker _globalDrawBlock = new(DefaultPollIntervalMs);
+    private readonly ActorRuntimeStateCache _runtimeStates = new(address =>
+        actorObjectService.TryGetObjectRuntimeStateOnFrameworkThread(address, out var state) ? state : null);
 
     private bool IsGlobalDrawBlocked => _globalDrawBlock.IsActive;
 
@@ -36,12 +37,11 @@ public sealed class ActorDrawReadinessService(
     public Task StopAsync(CancellationToken cancellationToken)
     {
         framework.Update -= OnFrameworkUpdate;
-        _runtimeStates.Clear();
         _globalDrawBlock.Clear();
         return Task.CompletedTask;
     }
 
-    public async Task<bool> InvokeOnFrameworkWhenNotDrawingAsync(
+    public Task<bool> InvokeOnFrameworkWhenNotDrawingAsync(
         ILogger callerLogger,
         GameObjectHandler handler,
         Guid operationId,
@@ -49,39 +49,25 @@ public sealed class ActorDrawReadinessService(
         int timeoutMs,
         CancellationToken token)
     {
-        var ready = await WaitUntilNotDrawingAsync(
-            callerLogger,
-            handler,
-            operationId,
-            ActorDrawWaitOptions.TargetOnly(timeoutMs),
-            token).ConfigureAwait(false);
-        if (!ready)
-            return false;
-
-        var actionAddress = handler.Address;
-        var invoked = await framework.RunOnTick(() =>
-        {
-            if (handler.GetGameObject() is not ICharacter character)
-                return false;
-
-            action(character);
-            return true;
-        }, cancellationToken: token).ConfigureAwait(false);
-
-        InvalidateRuntimeState(actionAddress);
-        return invoked;
+        return WaitForReadinessAsync(callerLogger, handler, operationId, ActorDrawWaitOptions.TargetOnly(timeoutMs),
+            action, token);
     }
 
-    public async Task<bool> WaitUntilNotDrawingAsync(
+    public Task<bool> WaitUntilNotDrawingAsync(
         ILogger callerLogger,
         GameObjectHandler handler,
         Guid operationId,
         ActorDrawWaitOptions options,
         CancellationToken token = default)
     {
-        if (!clientState.IsLoggedIn)
-            return true;
+        return WaitForReadinessAsync(callerLogger, handler, operationId, options, null, token);
+    }
 
+    private async Task<bool> WaitForReadinessAsync(ILogger callerLogger, GameObjectHandler handler, Guid operationId,
+        ActorDrawWaitOptions options, Action<ICharacter>? action, CancellationToken token)
+    {
+        bool loggedIn = false;
+        GameObjectHandler.ObjectIdentity? target = null;
         using var globalDrawBlockWait = options.IncludeGlobalDrawBlock
             ? _globalDrawBlock.BeginWait(options.PollIntervalMs)
             : default;
@@ -89,15 +75,46 @@ public sealed class ActorDrawReadinessService(
         using var drawWaitProfile = OperationTimingProfile.MeasureCurrent("draw.wait");
         var maxAttempts = Math.Max(1, options.GlobalBlockRetryLimit + 1);
 
-        using (OperationTimingProfile.MeasureCurrent("draw.link_wait"))
-        {
-            await WaitForDrawObjectLinkAsync(handler, options, token).ConfigureAwait(false);
-        }
-
         for (var attempt = 1; attempt <= maxAttempts; attempt++)
         {
-            var waitedMs = 0;
-            var lastQuery = ActorDrawQuery.Empty;
+            using CancellationTokenSource waitCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            waitCts.CancelAfter(Math.Max(0, options.TimeoutMs));
+            CancellationToken waitToken = waitCts.Token;
+            ValueStopwatch elapsed = ValueStopwatch.StartNew();
+            ActorDrawQuery lastQuery = ActorDrawQuery.Empty;
+            string stage = "actor identity";
+            int polls = 0;
+
+            void CheckDeadline()
+            {
+                if (elapsed.ElapsedMilliseconds >= options.TimeoutMs)
+                    waitCts.Cancel();
+                waitToken.ThrowIfCancellationRequested();
+            }
+
+            GameObjectHandler.ObjectIdentity CaptureIdentity()
+            {
+                CheckDeadline();
+                loggedIn = clientState.IsLoggedIn;
+                return loggedIn ? handler.CaptureIdentity() : default;
+            }
+
+            void InvokeAction(ICharacter character)
+            {
+                CheckDeadline();
+                action!(character);
+            }
+
+            Action<ICharacter>? checkedAction = action is null ? null : InvokeAction;
+            ActorDrawQuery PollOnFrameworkThread()
+            {
+                Volatile.Write(ref stage, "actor readiness");
+                CheckDeadline();
+                polls++;
+                return QueryOnFrameworkThread(handler, ref target, options.IncludeGlobalDrawBlock,
+                    checkedAction, waitToken);
+            }
+
             try
             {
                 callerLogger.LogTrace(
@@ -107,22 +124,41 @@ public sealed class ActorDrawReadinessService(
                     attempt,
                     maxAttempts);
 
-                await DelayAsync(options.InitialDelayMs, token).ConfigureAwait(false);
-                waitedMs += options.InitialDelayMs;
-
-                while (!token.IsCancellationRequested && waitedMs < options.TimeoutMs)
+                if (attempt == 1)
                 {
+                    target = await FrameworkThreadUtility.RunAsync(framework, CaptureIdentity, waitToken).ConfigureAwait(false);
+                    if (!loggedIn)
+                        return action is null;
+                    if (!target.Value.IsPresent)
+                        target = null;
+
+                    stage = "draw object link";
+                    using (OperationTimingProfile.MeasureCurrent("draw.link_wait"))
+                    {
+                        await WaitForDrawObjectLinkAsync(handler, options, waitToken).ConfigureAwait(false);
+                    }
+                }
+
+                stage = "initial delay";
+                await DelayAsync(options.InitialDelayMs, waitToken).ConfigureAwait(false);
+
+                while (true)
+                {
+                    CheckDeadline();
+                    stage = "framework queue";
                     ActorDrawQuery query;
                     using (OperationTimingProfile.MeasureCurrent("draw.poll"))
                     {
-                        query = await QueryAsync(handler, options.IncludeGlobalDrawBlock).ConfigureAwait(false);
+                        query = await FrameworkThreadUtility.RunAsync(framework, PollOnFrameworkThread, waitToken)
+                            .ConfigureAwait(false);
                     }
 
                     lastQuery = query;
-                    if (ShouldStopForUnavailableTarget(options, query.Address))
+                    CheckDeadline();
+                    if (query.TargetChanged || ShouldStopForUnavailableTarget(options, query.Address))
                     {
                         callerLogger.LogTrace(
-                            "[{operationId}] Draw wait stopped because {handler} is no longer available",
+                            "[{operationId}] Draw wait stopped because {handler} changed or is no longer available",
                             operationId,
                             handler);
                         return false;
@@ -130,20 +166,21 @@ public sealed class ActorDrawReadinessService(
 
                     if (!query.IsDrawing)
                     {
-                        if (waitedMs >= Math.Min(options.TimeoutMs, 1000))
+                        if (elapsed.ElapsedMilliseconds >= Math.Min(options.TimeoutMs, 1000))
                         {
                             callerLogger.LogDebug(
-                                "[{operationId}] Draw wait completed after {waitedMs}ms for {handler} (address=0x{address:X}, objectIndex={objectIndex}, condition={condition}, globalBlock={globalBlock})",
+                                "[{operationId}] Draw wait completed after {elapsedMs}ms for {handler} (address=0x{address:X}, objectIndex={objectIndex}, condition={condition}, globalBlock={globalBlock}, polls={polls})",
                                 operationId,
-                                waitedMs,
+                                elapsed.ElapsedMilliseconds,
                                 handler,
                                 (long)query.Address,
                                 query.ObjectIndex,
                                 query.DrawCondition,
-                                query.GlobalBlockActive);
+                                query.GlobalBlockActive,
+                                polls);
                         }
 
-                        callerLogger.LogTrace("[{operationId}] Finished drawing after {waitedMs}ms", operationId, waitedMs);
+                        callerLogger.LogTrace("[{operationId}] Finished drawing after {elapsedMs}ms", operationId, elapsed.ElapsedMilliseconds);
                         return true;
                     }
 
@@ -153,50 +190,55 @@ public sealed class ActorDrawReadinessService(
                         handler,
                         query.DrawCondition,
                         query.GlobalBlockActive);
-                    waitedMs += options.PollIntervalMs;
-                    await DelayAsync(options.PollIntervalMs, token).ConfigureAwait(false);
+                    stage = "poll delay";
+                    await DelayAsync(options.PollIntervalMs, waitToken).ConfigureAwait(false);
                 }
-
-                if (token.IsCancellationRequested)
-                {
-                    callerLogger.LogTrace("[{operationId}] Draw wait canceled after {waitedMs}ms for {handler}", operationId, waitedMs, handler);
-                    return false;
-                }
-
-                var globalBlockActive = options.IncludeGlobalDrawBlock && IsGlobalDrawBlocked;
-                if (!globalBlockActive || attempt >= maxAttempts)
-                {
-                    callerLogger.LogDebug(
-                        "[{operationId}] Draw wait timeout for {handler} after {waitedMs}ms (condition={condition}, address=0x{address:X}, objectIndex={objectIndex}, globalBlock={globalBlock}, attempts={attempt}/{maxAttempts})",
-                        operationId,
-                        handler,
-                        waitedMs,
-                        lastQuery.DrawCondition,
-                        (long)lastQuery.Address,
-                        lastQuery.ObjectIndex,
-                        globalBlockActive || lastQuery.GlobalBlockActive,
-                        attempt,
-                        maxAttempts);
-                    return false;
-                }
-
-                callerLogger.LogDebug(
-                    "[{operationId}] Draw wait timed out for {handler} with global draw block active; retrying in {delayMs}ms ({attempt}/{maxAttempts})",
-                    operationId,
-                    handler,
-                    options.GlobalBlockRetryDelayMs,
-                    attempt,
-                    maxAttempts);
-                await Task.Delay(options.GlobalBlockRetryDelayMs, token).ConfigureAwait(false);
             }
             catch (AccessViolationException ex)
             {
                 callerLogger.LogWarning(ex, "Error accessing {handler}, object does not exist anymore?", handler);
                 return false;
             }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                callerLogger.LogTrace("[{operationId}] Draw wait canceled after {elapsedMs}ms for {handler} (stage={stage})",
+                    operationId, elapsed.ElapsedMilliseconds, handler, Volatile.Read(ref stage));
+                return false;
+            }
+            catch (OperationCanceledException) when (waitCts.IsCancellationRequested)
+            {
+                callerLogger.LogDebug(
+                    "[{operationId}] Draw wait timeout for {handler} after {elapsedMs}ms (stage={stage}, polls={polls}, condition={condition}, address=0x{address:X}, objectIndex={objectIndex}, globalBlock={globalBlock}, attempts={attempt}/{maxAttempts})",
+                    operationId,
+                    handler,
+                    elapsed.ElapsedMilliseconds,
+                    Volatile.Read(ref stage),
+                    polls,
+                    lastQuery.DrawCondition,
+                    (long)lastQuery.Address,
+                    lastQuery.ObjectIndex,
+                    options.IncludeGlobalDrawBlock && IsGlobalDrawBlocked || lastQuery.GlobalBlockActive,
+                    attempt,
+                    maxAttempts);
+            }
             catch (OperationCanceledException)
             {
                 callerLogger.LogTrace("[{operationId}] Draw wait canceled for {handler}", operationId, handler);
+                return false;
+            }
+
+            if (!options.IncludeGlobalDrawBlock || !IsGlobalDrawBlocked || attempt >= maxAttempts)
+                return false;
+
+            callerLogger.LogDebug(
+                "[{operationId}] Draw wait timed out for {handler} with global draw block active; retrying in {delayMs}ms ({attempt}/{maxAttempts})",
+                operationId, handler, options.GlobalBlockRetryDelayMs, attempt, maxAttempts);
+            try
+            {
+                await DelayAsync(options.GlobalBlockRetryDelayMs, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
                 return false;
             }
         }
@@ -204,27 +246,61 @@ public sealed class ActorDrawReadinessService(
         return false;
     }
 
-    private async Task<ActorDrawQuery> QueryAsync(
-        GameObjectHandler handler,
-        bool includeGlobalDrawBlock)
+    private ActorDrawQuery QueryOnFrameworkThread(GameObjectHandler handler,
+        ref GameObjectHandler.ObjectIdentity? target, bool includeGlobalDrawBlock, Action<ICharacter>? action,
+        CancellationToken token)
     {
-        var address = handler.Address;
-        if (address == nint.Zero)
-            return new ActorDrawQuery(address, 0, NativeObjectDrawCondition.ObjectZero, IsDrawing: true, GlobalBlockActive: false);
+        token.ThrowIfCancellationRequested();
+        var current = handler.CaptureIdentity();
+        if (!current.IsPresent)
+            return ActorDrawQuery.Empty with { TargetChanged = target.HasValue };
 
-        var runtimeState = await _runtimeStates.GetAsync(address).ConfigureAwait(false);
-        if (runtimeState.Success)
+        target ??= current;
+        if (!target.Value.IsSameActor(current) || handler.GetGameObject() is not ICharacter character ||
+            character.Address != current.Address || character.ObjectIndex != current.ObjectIndex ||
+            character.GameObjectId != current.GameObjectId || character.EntityId != current.EntityId)
         {
-            handler.ApplyRuntimeState(runtimeState.State);
+            return ActorDrawQuery.Empty with { TargetChanged = true };
         }
 
-        var targetDrawing = !runtimeState.Success || !runtimeState.State.IsReady;
         var globalDrawing = includeGlobalDrawBlock && IsGlobalDrawBlocked;
+        if (action is null)
+        {
+            var state = _runtimeStates.ReadForPolling(current, framework.LastUpdateUTC);
+            return EvaluateReadiness(target.Value, current, state, globalDrawing, null, token);
+        }
+
+        var expected = target.Value;
+        return _runtimeStates.WithFreshState(current, state =>
+            EvaluateReadiness(expected, current, state, globalDrawing, () => action(character), token));
+    }
+
+    internal static ActorDrawQuery EvaluateReadiness(GameObjectHandler.ObjectIdentity target,
+        GameObjectHandler.ObjectIdentity current, ActorObjectService.ObjectRuntimeState? state, bool globalDrawing,
+        Action? action, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (!target.IsPresent || !target.IsSameActor(current))
+            return ActorDrawQuery.Empty with { TargetChanged = true };
+
+        if (state is not { } runtimeState)
+            return new ActorDrawQuery(current.Address, current.ObjectIndex, NativeObjectDrawCondition.ObjectZero,
+                IsDrawing: true, globalDrawing);
+
+        if (runtimeState.Address != current.Address || runtimeState.ObjectIndex != current.ObjectIndex)
+            return ActorDrawQuery.Empty with { TargetChanged = true };
+
+        var drawing = !runtimeState.IsReady || globalDrawing;
+        if (!drawing)
+        {
+            action?.Invoke();
+        }
+
         return new ActorDrawQuery(
-            runtimeState.Success ? runtimeState.State.Address : address,
-            runtimeState.Success ? runtimeState.State.ObjectIndex : (ushort)0,
-            runtimeState.Success ? runtimeState.State.DrawCondition : NativeObjectDrawCondition.ObjectZero,
-            targetDrawing || globalDrawing,
+            runtimeState.Address,
+            runtimeState.ObjectIndex,
+            runtimeState.DrawCondition,
+            drawing,
             globalDrawing);
     }
 
@@ -249,7 +325,7 @@ public sealed class ActorDrawReadinessService(
         var drawingDetected = false;
         if (clientState.IsLoggedIn)
         {
-            if (NativeGameObjectUtils.TryGetLocalPlayer(out var localPlayer) && localPlayer != null)
+            if (actorObjectService.TryGetLiveLocalPlayer(out var localPlayer))
             {
                 var localAddress = (nint)localPlayer;
                 if (localAddress != nint.Zero)
@@ -359,15 +435,10 @@ public sealed class ActorDrawReadinessService(
     private static Task DelayAsync(int delayMs, CancellationToken token)
         => delayMs > 0 ? Task.Delay(delayMs, token) : Task.CompletedTask;
 
-    private void InvalidateRuntimeState(nint address)
-    {
-        _runtimeStates.Invalidate(address);
-    }
-
     private void OnFrameworkUpdate(IFramework _)
     {
         using var profile = LightlessProfiler.Measure(ProfileZone.ActorReadinessUpdate);
-        var frame = _runtimeStates.AdvanceFrame();
+        _runtimeStates.BeginFrame(framework.LastUpdateUTC);
         var scanGlobalDrawBlock = _globalDrawBlock.TryConsumeScan(out var hasGlobalDrawBlockWaiters);
         if (scanGlobalDrawBlock)
         {
@@ -378,17 +449,17 @@ public sealed class ActorDrawReadinessService(
         {
             _globalDrawBlock.ClearActiveState();
         }
-
-        _runtimeStates.Prune(frame);
     }
 
-    private readonly record struct ActorDrawQuery(
+    internal readonly record struct ActorDrawQuery(
         nint Address,
         ushort ObjectIndex,
         NativeObjectDrawCondition DrawCondition,
         bool IsDrawing,
         bool GlobalBlockActive)
     {
+        public bool TargetChanged { get; init; }
+
         public static ActorDrawQuery Empty => new(nint.Zero, 0, NativeObjectDrawCondition.ObjectZero, IsDrawing: true, GlobalBlockActive: false);
     }
 

@@ -10,6 +10,7 @@ using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI.Components;
 using LightlessSync.UI.FreyjaUI;
 using LightlessSync.Utils;
+using LightlessSync.WebAPI.Routing;
 using Microsoft.AspNetCore.Http.Connections;
 using Microsoft.Extensions.Logging;
 using System.Net.Http.Headers;
@@ -20,7 +21,7 @@ using System.Text.Json;
 
 namespace LightlessSync.UI.Settings.Tabs;
 
-public sealed class ServiceSettingsTab
+public sealed partial class ServiceSettingsTab
 {
     private readonly SettingsContext _ctx;
     private readonly ILogger _logger;
@@ -79,7 +80,7 @@ public sealed class ServiceSettingsTab
             "Census" => "census statistics upload service data",
             "Character Management" => "character management world name home server cid",
             "Secret Key Management" => "secret key authentication oauth auth login",
-            "Service Configuration" => "service server uri url endpoint connection",
+            "Service Configuration" => "service server uri url endpoint connection gateway",
             "Permission Settings" => "permissions permission default sync",
             _ => string.Empty,
         };
@@ -122,6 +123,7 @@ public sealed class ServiceSettingsTab
                 SettingsSearchTarget.Create("Add custom service", "add custom service uri name self hosted server"),
                 SettingsSearchTarget.Create("Service identity", "service uri name endpoint url label"),
                 SettingsSearchTarget.Create("Transport", "transport websocket server sent events long polling connection"),
+                SettingsSearchTarget.Create("Gateways", "gateway regional automatic direct proxy connection"),
                 SettingsSearchTarget.Create("Authentication", "auth provider secret key discord oauth xivauth"),
                 SettingsSearchTarget.Create("Delete service", "remove delete service server ctrl"),
                 SettingsSearchTarget.ForCard("Add custom service", "Custom Service URI", "custom service uri endpoint url"),
@@ -317,10 +319,11 @@ public sealed class ServiceSettingsTab
             DrawCurrentCharacterStatusCard(state.SelectedServer);
         }
 
+        var worlds = _ctx.UiShared.WorldData.OrderBy(world => world.Value, StringComparer.Ordinal).ToArray();
         var index = 0;
-        foreach (var item in state.SelectedServer.Authentications.ToList())
+        foreach (var item in state.SelectedServer.Authentications.Snapshot)
         {
-            DrawCharacterEntryCard(state.SelectedServer, state.SelectedIndex, state.UseOauth, index, item);
+            DrawCharacterEntryCard(state.SelectedServer, state.SelectedIndex, state.UseOauth, index, item, worlds);
             index++;
         }
     }
@@ -347,7 +350,7 @@ public sealed class ServiceSettingsTab
                 "Add a secret key below to start configuring characters for this service.");
         }
 
-        foreach (var item in state.SelectedServer.SecretKeys.ToList())
+        foreach (var item in state.SelectedServer.SecretKeys.ToArray())
         {
             DrawSecretKeyEntryCard(state.SelectedServer, item);
         }
@@ -361,6 +364,7 @@ public sealed class ServiceSettingsTab
         DrawAddCustomServiceCard();
         DrawServiceIdentityCard(state.SelectedServer);
         DrawServiceTransportCard(state.SelectedServer);
+        DrawServiceRouteCard(state.SelectedServer);
         DrawServiceAuthenticationCard(state.SelectedServer);
         DrawDeleteServiceCard(state.SelectedServer);
     }
@@ -541,7 +545,7 @@ public sealed class ServiceSettingsTab
     {
         var youName = _ctx.DalamudUtilService.GetPlayerName();
         var youWorld = _ctx.DalamudUtilService.GetHomeWorldId();
-        return !selectedServer.Authentications.Exists(a =>
+        return !selectedServer.Authentications.Snapshot.Exists(a =>
             string.Equals(a.CharacterName, youName, StringComparison.Ordinal) && a.WorldId == youWorld);
     }
 
@@ -551,18 +555,6 @@ public sealed class ServiceSettingsTab
         var accent = UIColors.Get("LightlessYellow");
         var layout = BeginSettingsCard(title);
         DrawYourCharacterSection(selectedServer, layout.ContentStartX);
-        EndSettingsCard(title, accent, layout);
-    }
-
-    private void DrawCharacterEntryCard(ServerStorage selectedServer, int idx, bool useOauth, int entryIndex, Authentication item)
-    {
-        var title = string.IsNullOrWhiteSpace(item.CharacterName)
-            ? $"Character Entry {entryIndex + 1}"
-            : item.CharacterName;
-        var accent = UIColors.Get("LightlessPurple");
-        var layout = BeginSettingsCard(title);
-        var entryIndexRef = entryIndex;
-        DrawCharacterEntry(selectedServer, idx, useOauth, layout.ContentStartX, layout.ContentWidth, ref entryIndexRef, item);
         EndSettingsCard(title, accent, layout);
     }
 
@@ -603,12 +595,12 @@ public sealed class ServiceSettingsTab
         }
 
         AddSettingsCardSectionSpacing(layout.ContentStartX);
-        if (!selectedServer.Authentications.Exists(p => p.SecretKeyIdx == item.Key))
+        if (!selectedServer.Authentications.Snapshot.Exists(p => p.SecretKeyIdx == item.Key))
         {
             SetCardContentStart(layout.ContentStartX);
             if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Trash, "Delete Secret Key") && UiSharedService.CtrlPressed())
             {
-                selectedServer.SecretKeys.Remove(item.Key);
+                selectedServer.SecretKeys.TryRemove(item.Key, out _);
                 _ctx.ServerConfigurationManager.Save();
             }
 
@@ -635,9 +627,7 @@ public sealed class ServiceSettingsTab
         SetCardContentStart(layout.ContentStartX);
         if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Plus, "Add new Secret Key"))
         {
-            selectedServer.SecretKeys.Add(
-                selectedServer.SecretKeys.Any() ? selectedServer.SecretKeys.Max(p => p.Key) + 1 : 0,
-                new SecretKey { FriendlyName = "New Secret Key" });
+            selectedServer.AddSecretKey(new SecretKey { FriendlyName = "New Secret Key" });
             _ctx.ServerConfigurationManager.Save();
         }
 
@@ -788,6 +778,59 @@ public sealed class ServiceSettingsTab
             "Keep this on WebSockets unless you are diagnosing connection issues.",
             "If needed, try ServerSentEvents before LongPolling.");
 
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private void DrawServiceRouteCard(ServerStorage selectedServer)
+    {
+        const string title = "Gateways";
+        Vector4 accent = UIColors.Get("LightlessPurple");
+        SettingsCardLayout layout = BeginSettingsCard(title);
+        SetCardContentStart(layout.ContentStartX);
+        float rowStartX = ImGui.GetCursorScreenPos().X;
+        bool enableGateways = selectedServer.EnableGateways;
+        if (UiSharedService.ToggleSwitch("##service-enable-gateways", ref enableGateways))
+        {
+            selectedServer.EnableGateways = enableGateways;
+            _ctx.ServerConfigurationManager.Save();
+        }
+        ImGui.SameLine(0f, 10f * ImGuiHelpers.GlobalScale);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted("Connect through a gateway");
+        float toggleWidth = ImGui.GetItemRectMax().X - rowStartX;
+
+        var status = _ctx.GatewayRoutes.GetStatus(selectedServer);
+        var session = _ctx.ApiController.ConnectionSession;
+        ServiceRoute? active = _ctx.ApiController.IsConnected && session is not null && ReferenceEquals(session.Server, selectedServer)
+            ? session.Route : null;
+        string connectionText = active switch
+        {
+            null => "Not connected",
+            { IsDirect: true } => "Connected directly",
+            _ => $"Connected through {active.Name}",
+        };
+        float connectionWidth = ImGui.CalcTextSize(connectionText).X;
+        if (toggleWidth + connectionWidth + 24f * layout.Scale <= layout.ContentWidth)
+        {
+            ImGui.SameLine(layout.ContentStartX + layout.ContentWidth - connectionWidth);
+            ImGui.AlignTextToFramePadding();
+        }
+        else
+        {
+            AddSettingsCardSectionSpacing(layout.ContentStartX);
+        }
+
+        using (ImRaii.PushColor(ImGuiCol.Text, ImGui.GetStyle().Colors[(int)ImGuiCol.TextDisabled]))
+            UiSharedService.TextWrapped(connectionText, layout.ContentStartX + layout.ContentWidth);
+
+        if (enableGateways && status.Failure is not null)
+        {
+            DrawSettingsCardInfoCallout(layout.ContentStartX, layout.ContentWidth,
+                UIColors.Get("LightlessYellow"), status.Failure);
+        }
+        DrawSettingsCardInfoCallout(layout.ContentStartX, layout.ContentWidth,
+            "Try this if you're having trouble connecting. Gateways let you reach the same service through another server.",
+            "Lightless chooses the connection automatically. Leave this off to connect directly.");
         EndSettingsCard(title, accent, layout);
     }
 
@@ -1077,6 +1120,7 @@ public sealed class ServiceSettingsTab
         }
 
         _selectedServerIndex = index;
+        _editingCharacter = null;
         _ctx.UiShared.ResetOAuthTasksState();
         _secretKeysConversionCts = _secretKeysConversionCts.CancelRecreate();
         _secretKeysConversionTask = null;
@@ -1199,7 +1243,7 @@ public sealed class ServiceSettingsTab
 
         if (ImGui.Button("Delete everything", new Vector2(buttonSize, 0)))
         {
-            _ = Task.Run(_ctx.FileTransferManager.DeleteAllFiles);
+            _ = _ctx.FileTransferManager.DeleteAllFiles();
             _deleteFilesPopupModalShown = false;
         }
 
@@ -1233,7 +1277,7 @@ public sealed class ServiceSettingsTab
 
         if (ImGui.Button("Delete account", new Vector2(buttonSize, 0)))
         {
-            _ = Task.Run(_ctx.ApiController.UserDelete);
+            _ = _ctx.ApiController.UserDelete();
             _deleteAccountPopupModalShown = false;
             _ctx.Mediator.Publish(new SwitchToIntroUiMessage());
         }
@@ -1272,7 +1316,7 @@ public sealed class ServiceSettingsTab
         if (selectedServer.UseOAuth2 && !string.IsNullOrEmpty(selectedServer.OAuthToken))
         {
             bool hasSetSecretKeysButNoUid =
-                selectedServer.Authentications.Exists(u =>
+                selectedServer.Authentications.Snapshot.Exists(u =>
                     u.SecretKeyIdx != -1 && string.IsNullOrEmpty(u.UID));
             if (hasSetSecretKeysButNoUid)
             {
@@ -1337,7 +1381,7 @@ public sealed class ServiceSettingsTab
         string youName = _ctx.DalamudUtilService.GetPlayerName();
         uint youWorld = _ctx.DalamudUtilService.GetHomeWorldId();
         ulong youCid = _ctx.DalamudUtilService.GetCID();
-        if (!selectedServer.Authentications.Exists(a =>
+        if (!selectedServer.Authentications.Snapshot.Exists(a =>
                 string.Equals(a.CharacterName, youName, StringComparison.Ordinal) && a.WorldId == youWorld))
         {
             SetCardContentStart(contentStartX);
@@ -1347,7 +1391,7 @@ public sealed class ServiceSettingsTab
                 "You have currently no character configured that corresponds to your current name and world.",
                 ImGuiColors.DalamudRed);
             var authWithCid = youCid != 0
-                ? selectedServer.Authentications.Find(f => f.LastSeenCID != 0 && f.LastSeenCID == youCid)
+                ? selectedServer.Authentications.Snapshot.Find(f => f.LastSeenCID != 0 && f.LastSeenCID == youCid)
                 : null;
             if (authWithCid != null)
             {
@@ -1385,136 +1429,6 @@ public sealed class ServiceSettingsTab
         }
     }
 
-    private void DrawCharacterEntry(ServerStorage selectedServer, int idx, bool useOauth, float contentStartX, float contentWidth, ref int i, Authentication item)
-    {
-        using var charaId = ImRaii.PushId("selectedChara" + i);
-
-        var worldIdx = (ushort)item.WorldId;
-        var data = _ctx.UiShared.WorldData.OrderBy(u => u.Value, StringComparer.Ordinal)
-            .ToDictionary(k => k.Key, k => k.Value);
-
-        Dictionary<int, SecretKey> keys = [];
-
-        if (!useOauth)
-        {
-            keys = selectedServer.SecretKeys;
-        }
-
-        string youName = _ctx.DalamudUtilService.GetPlayerName();
-        uint youWorld = _ctx.DalamudUtilService.GetHomeWorldId();
-        bool thisIsYou = string.Equals(youName, item.CharacterName, StringComparison.OrdinalIgnoreCase)
-            && youWorld == worldIdx;
-
-        bool misManaged = false;
-        if (selectedServer.UseOAuth2 && !string.IsNullOrEmpty(selectedServer.OAuthToken) &&
-            string.IsNullOrEmpty(item.UID))
-        {
-            misManaged = true;
-        }
-
-        if (!selectedServer.UseOAuth2 && item.SecretKeyIdx == -1)
-        {
-            misManaged = true;
-        }
-
-        Vector4 color = UIColors.Get("LightlessBlue");
-        string text = thisIsYou ? "Your Current Character" : string.Empty;
-        if (misManaged)
-        {
-            text += " [MISMANAGED (" + (selectedServer.UseOAuth2 ? "No UID Set" : "No Secret Key Set") +
-                    ")]";
-            color = ImGuiColors.DalamudRed;
-        }
-
-        if (selectedServer.Authentications.Where(e => e != item).Any(e =>
-                string.Equals(e.CharacterName, item.CharacterName, StringComparison.Ordinal)
-                && e.WorldId == item.WorldId))
-        {
-            text += " [DUPLICATE]";
-            color = ImGuiColors.DalamudRed;
-        }
-
-        if (!string.IsNullOrEmpty(text))
-        {
-            text = text.Trim();
-            SetCardContentStart(contentStartX);
-            _ctx.UiShared.BigText(text, color);
-        }
-
-        var charaName = item.CharacterName;
-        if (DrawTextInputRow(
-                contentStartX,
-                contentWidth,
-                "##character-name",
-                "Character Name",
-                ref charaName,
-                64))
-        {
-            item.CharacterName = charaName;
-            _ctx.ServerConfigurationManager.Save();
-        }
-
-        SetCardContentStart(contentStartX);
-        _ctx.UiShared.DrawCombo("World##" + item.CharacterName + i, data, (w) => w.Value,
-            (w) =>
-            {
-                if (item.WorldId != w.Key)
-                {
-                    item.WorldId = w.Key;
-                    _ctx.ServerConfigurationManager.Save();
-                }
-            },
-            EqualityComparer<KeyValuePair<ushort, string>>.Default.Equals(
-                data.FirstOrDefault(f => f.Key == worldIdx), default)
-                ? data.First()
-                : data.First(f => f.Key == worldIdx));
-
-        if (!useOauth)
-        {
-            SetCardContentStart(contentStartX);
-            _ctx.UiShared.DrawCombo("Secret Key###" + item.CharacterName + i, keys,
-                (w) => w.Value.FriendlyName,
-                (w) =>
-                {
-                    if (w.Key != item.SecretKeyIdx)
-                    {
-                        item.SecretKeyIdx = w.Key;
-                        _ctx.ServerConfigurationManager.Save();
-                    }
-                },
-                EqualityComparer<KeyValuePair<int, SecretKey>>.Default.Equals(
-                    keys.FirstOrDefault(f => f.Key == item.SecretKeyIdx), default)
-                    ? keys.First()
-                    : keys.First(f => f.Key == item.SecretKeyIdx));
-        }
-        else
-        {
-            SetCardContentStart(contentStartX);
-            _ctx.UiShared.DrawUIDComboForAuthentication(i, item, selectedServer, _logger);
-        }
-
-        bool isAutoLogin = item.AutoLogin;
-        SetCardContentStart(contentStartX);
-        if (UiSharedService.ToggleSwitch("##service-auto-login", ref isAutoLogin))
-        {
-            item.AutoLogin = isAutoLogin;
-            _ctx.ServerConfigurationManager.Save();
-        }
-
-        ImGui.SameLine(0f, 10f * ImGuiHelpers.GlobalScale);
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted("Automatically login to Lightless");
-
-        SetCardContentStart(contentStartX);
-        _ctx.UiShared.DrawHelpText(
-            "When enabled and logging into this character in XIV, Lightless will automatically connect to the current service.");
-        SetCardContentStart(contentStartX);
-        if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Trash, "Delete Character") &&
-            UiSharedService.CtrlPressed())
-            _ctx.ServerConfigurationManager.RemoveCharacterFromServer(idx, item);
-        UiSharedService.AttachToolTip("Hold CTRL to delete this entry.");
-    }
-
     private void DrawAddCharacterButtons(ServerStorage selectedServer, int idx, float contentStartX)
     {
         if (DrawAddCurrentCharacterButton(selectedServer, idx, contentStartX))
@@ -1529,6 +1443,7 @@ public sealed class ServiceSettingsTab
         if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Plus, "Add new character"))
         {
             _ctx.ServerConfigurationManager.AddEmptyCharacterToServer(idx);
+            _editingCharacter = selectedServer.Authentications.LastOrDefault();
         }
     }
 
@@ -1536,7 +1451,7 @@ public sealed class ServiceSettingsTab
     {
         string youName = _ctx.DalamudUtilService.GetPlayerName();
         uint youWorld = _ctx.DalamudUtilService.GetHomeWorldId();
-        if (selectedServer.Authentications.Exists(c =>
+        if (selectedServer.Authentications.Snapshot.Exists(c =>
                 string.Equals(c.CharacterName, youName, StringComparison.Ordinal)
                 && c.WorldId == youWorld))
         {
@@ -1547,6 +1462,7 @@ public sealed class ServiceSettingsTab
         if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.User, "Add current character"))
         {
             _ctx.ServerConfigurationManager.AddCurrentCharacterToServer(idx);
+            _editingCharacter = selectedServer.Authentications.LastOrDefault();
         }
 
         return true;
@@ -1556,6 +1472,8 @@ public sealed class ServiceSettingsTab
     private async Task<(bool Success, bool partialSuccess, string Result)> ConvertSecretKeysToUIDs(
         ServerStorage serverStorage, CancellationToken token)
     {
+        string serviceUri = serverStorage.ServerUri;
+        string? oauthToken = serverStorage.OAuthToken;
         List<Authentication> failedConversions = [.. serverStorage.Authentications.Where(u => u.SecretKeyIdx == -1 && string.IsNullOrEmpty(u.UID))];
         List<Authentication> conversionsToAttempt = [.. serverStorage.Authentications.Where(u => u.SecretKeyIdx != -1 && string.IsNullOrEmpty(u.UID))];
         List<Authentication> successfulConversions = [];
@@ -1583,16 +1501,16 @@ public sealed class ServiceSettingsTab
                 string.Join(", ", failedConversions.Select(k => k.CharacterName)));
         }
 
-        if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(serverStorage.ServerUri, out var baseUri))
+        if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(serverStorage.ServerUri, out _))
         {
             return (false, false, "The service URI is invalid. Failed to convert all entries.");
         }
 
-        var oauthCheckUri = LightlessAuth.GetUIDsBasedOnSecretKeyFullPath(baseUri);
-        var requestContent = JsonContent.Create(secretKeyMapping.Select(k => k.Key).ToList());
-        HttpRequestMessage requestMessage = new(HttpMethod.Post, oauthCheckUri);
-        requestMessage.Headers.Authorization = new AuthenticationHeaderValue("Bearer", serverStorage.OAuthToken);
-        requestMessage.Content = requestContent;
+        ServiceRoute route = await _ctx.GatewayRoutes.SelectAsync(serverStorage, token).ConfigureAwait(false);
+        var oauthCheckUri = LightlessAuth.GetUIDsBasedOnSecretKeyFullPath(route.BaseUri);
+        using HttpRequestMessage requestMessage = new(HttpMethod.Post, oauthCheckUri);
+        requestMessage.Headers.Authorization = new AuthenticationHeaderValue("Bearer", oauthToken);
+        requestMessage.Content = JsonContent.Create(secretKeyMapping.Keys);
 
         using var response = await _ctx.HttpClient.SendAsync(requestMessage, token).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
@@ -1609,36 +1527,47 @@ public sealed class ServiceSettingsTab
             return (false, false, $"Failed to parse the server response. Failed to convert all entries.");
         }
 
-        foreach (var entry in secretKeyMapping)
+        return await _ctx.DalamudUtilService.RunOnFrameworkThread(() =>
         {
-            if (!secretKeyUidMapping.TryGetValue(entry.Key, out var assignedUid) || string.IsNullOrEmpty(assignedUid))
+            if (!string.Equals(serverStorage.ServerUri, serviceUri, StringComparison.Ordinal)
+                || !ReferenceEquals(serverStorage.OAuthToken, oauthToken))
             {
-                failedConversions.AddRange(entry.Value);
-                continue;
+                return (false, false, "The service or login changed. Please try the conversion again.");
             }
 
-            foreach (var auth in entry.Value)
+            foreach (var entry in secretKeyMapping)
             {
-                auth.UID = assignedUid;
-                successfulConversions.Add(auth);
+                foreach (var auth in entry.Value)
+                {
+                    if (!serverStorage.Authentications.Any(current => ReferenceEquals(current, auth))
+                        || !string.IsNullOrEmpty(auth.UID)
+                        || !serverStorage.SecretKeys.TryGetValue(auth.SecretKeyIdx, out var key)
+                        || !string.Equals(key.Key, entry.Key, StringComparison.Ordinal))
+                        continue;
+
+                    if (!secretKeyUidMapping.TryGetValue(entry.Key, out var assignedUid) || string.IsNullOrEmpty(assignedUid))
+                    {
+                        failedConversions.Add(auth);
+                        continue;
+                    }
+                    auth.UID = assignedUid;
+                    successfulConversions.Add(auth);
+                }
             }
-        }
 
-        if (successfulConversions.Count > 0)
-            _ctx.ServerConfigurationManager.Save();
+            if (successfulConversions.Count > 0)
+                _ctx.ServerConfigurationManager.Save();
 
-        StringBuilder sb = new();
-        sb.Append("Conversion complete." + Environment.NewLine);
-        sb.Append($"Successfully converted {successfulConversions.Count} entries." + Environment.NewLine);
-        if (failedConversions.Count > 0)
-        {
-            sb.Append($"Failed to convert {failedConversions.Count} entries, assign those manually: ");
-            sb.Append(string.Join(", ", failedConversions.Select(k => k.CharacterName)));
-        }
-
-        _secretKeysConversionCts?.Dispose();
-        _secretKeysConversionCts = null;
-        return (true, failedConversions.Count != 0, sb.ToString());
+            StringBuilder sb = new();
+            sb.Append("Conversion complete." + Environment.NewLine);
+            sb.Append($"Successfully converted {successfulConversions.Count} entries." + Environment.NewLine);
+            if (failedConversions.Count > 0)
+            {
+                sb.Append($"Failed to convert {failedConversions.Count} entries, assign those manually: ");
+                sb.Append(string.Join(", ", failedConversions.Select(k => k.CharacterName)));
+            }
+            return (true, failedConversions.Count != 0, sb.ToString());
+        }, token).ConfigureAwait(false);
     }
 
 }

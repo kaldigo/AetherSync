@@ -4,7 +4,6 @@ using Dalamud.Interface.Colors;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
-using LightlessSync.API.Data;
 using LightlessSync.Services.Images;
 using LightlessSync.UI.Components.Selection;
 using Microsoft.Extensions.Logging;
@@ -25,8 +24,7 @@ public partial class EditProfileUi
 
     private readonly record struct ProfileImageEditorTarget(
         ProfileImageKind Kind,
-        int OpenVersion,
-        GroupData? Group);
+        ProfileEditorSession Session);
 
     private sealed class ProfileImageEditorSession(
         ProfileImageEditorTarget target,
@@ -42,19 +40,13 @@ public partial class EditProfileUi
         public string Error { get; set; } = string.Empty;
     }
 
-    private void BeginUserImageEdit(string path, ProfileImageKind kind, int openVersion)
-        => BeginProfileImageEdit(path, new ProfileImageEditorTarget(kind, openVersion, Group: null));
-
-    private void BeginGroupImageEdit(string path, ProfileImageKind kind, GroupData group, int openVersion)
-        => BeginProfileImageEdit(path, new ProfileImageEditorTarget(kind, openVersion, group));
-
     private void BeginProfileImageEdit(string path, ProfileImageEditorTarget target)
     {
         if (!IsCurrentImageEditorTarget(target))
             return;
 
         CancelProfileImageLoad();
-        CancellationTokenSource loadCts = new();
+        CancellationTokenSource loadCts = CancellationTokenSource.CreateLinkedTokenSource(target.Session.Token);
         lock (_profileImageLoadLock)
             _profileImageLoadCts = loadCts;
         int loadVersion = ++_profileImageLoadVersion;
@@ -133,21 +125,15 @@ public partial class EditProfileUi
         Vector2 previewSize = GetProfileImageEditorPreviewSize(target, scale);
         Vector2 minimumSize = new(680f * scale, previewSize.Y + 150f * scale);
         Vector2 maximumSize = new(minimumSize.X, ImGui.GetMainViewport().WorkSize.Y);
-        bool drawn = _profileImageEditorModal.Draw(
+        _profileImageEditorModal.Draw(
             title,
             minimumSize,
             maximumSize,
-            () =>
-            {
-                if (_profileImageEditorCloseRequested)
-                    ImGui.CloseCurrentPopup();
-                else
-                    DrawProfileImageEditorContent(session, target, previewSize, scale);
-            },
+            () => DrawProfileImageEditorContent(session, target, previewSize, scale),
             ImGuiWindowFlags.Popup | ImGuiWindowFlags.Modal | ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoSavedSettings);
 
         if (ReferenceEquals(_profileImageEditorSession, session)
-            && (_profileImageEditorCloseRequested || !drawn))
+            && !_profileImageEditorModal.IsOpen)
         {
             ReleaseProfileImageEditorSession();
         }
@@ -305,12 +291,6 @@ public partial class EditProfileUi
                 session.Crop,
                 session.Target.Kind,
                 session.WorkCts.Token).ConfigureAwait(false);
-            bool isCurrent = await _dalamudUtilService.RunOnFrameworkThread(
-                () => ReferenceEquals(_profileImageEditorSession, session)
-                    && IsCurrentImageEditorTarget(session.Target)).ConfigureAwait(false);
-            if (!isCurrent)
-                return;
-
             await _dalamudUtilService.RunOnFrameworkThread(() =>
             {
                 if (!ReferenceEquals(_profileImageEditorSession, session)
@@ -384,7 +364,7 @@ public partial class EditProfileUi
 
     private string GetProfileMediaPreviewScope(ProfileImageEditorTarget target)
     {
-        string owner = target.Group is null ? "user" : $"group-{target.Group.GID}";
+        string owner = target.Session.Group is null ? "user" : $"group-{target.Session.Group.GID}";
         return $"profile-editor-media-{owner}-{target.Kind.ToString().ToLowerInvariant()}";
     }
 
@@ -408,17 +388,15 @@ public partial class EditProfileUi
         });
 
     private bool IsCurrentImageEditorTarget(ProfileImageEditorTarget target)
-        => target.Group is { } group
-            ? IsCurrentGroupEditor(group, target.OpenVersion)
-            : IsCurrentUserEditor(target.OpenVersion);
+        => IsCurrentEditor(target.Session);
 
     private void CloseProfileImageEditor(bool releaseImmediately = false)
     {
         CancelProfileImageLoad();
         _profileImageLoadVersion++;
+        _profileImageEditorModal.Close();
         if (_profileImageEditorSession is not { } session)
         {
-            _profileImageEditorModal.Close();
             return;
         }
 
@@ -455,16 +433,7 @@ public partial class EditProfileUi
     protected override void Dispose(bool disposing)
     {
         if (disposing)
-        {
-            CloseProfileImageEditor(releaseImmediately: true);
-            if (_selfProfileUserData is { } user)
-            {
-                ProfileEditorLayoutCoordinator.Disable(user.UID);
-                ProfileEditorPreviewStore.Disable(user.UID);
-            }
-            ReleaseProfileMediaDraft();
-            ReleaseProfileFramePreviews();
-        }
+            CloseEditorSession();
         base.Dispose(disposing);
     }
 }

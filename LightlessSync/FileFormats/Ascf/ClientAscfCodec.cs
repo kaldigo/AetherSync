@@ -37,22 +37,16 @@ internal static class ClientAscfCodec
         throw new InvalidDataException("Encoded download file is neither .ascf nor wrapped LZ4.");
     }
 
-    public static async Task<DecodedFile> DecodeAscfDownloadStreamToFileAsync(
+    public static Task<DecodedFile> DecodeAscfDownloadStreamToFileAsync(
         Stream encodedStream,
         string outputPath,
         string expectedHash,
-        CancellationToken token)
+        IAscfStreamDecodeScheduler scheduler,
+        CancellationToken token,
+        AscfDecodedChunkConsumer? consumer = null)
     {
-        var result = await AscfFileReader
-            .DecodeStreamToRawFilePreferStoredHashesAsync(
-                encodedStream,
-                outputPath,
-                transform: null,
-                ClientAscfOptions.CreateHashingReader(expectedHash),
-                token)
-            .ConfigureAwait(false);
-
-        return new DecodedFile(result.RawSize, ValidateExpectedHash(result.Hashes, expectedHash, outputPath));
+        return DecodeAscfStreamToNewFileAsync(encodedStream, null, outputPath, expectedHash,
+            null, scheduler, token, consumer);
     }
 
     public static async Task<DecodedFile> DecodeBlockPayloadToFileAsync(
@@ -62,7 +56,9 @@ internal static class ClientAscfCodec
         string expectedHash,
         AscfBufferTransform transform,
         EncodedFileFormat format,
-        CancellationToken token)
+        IAscfStreamDecodeScheduler scheduler,
+        CancellationToken token,
+        AscfDecodedChunkConsumer? consumer = null)
     {
         if (encodedLength < 0)
         {
@@ -71,21 +67,14 @@ internal static class ClientAscfCodec
 
         if (format == EncodedFileFormat.Ascf)
         {
-            var result = await AscfFileReader
-                .DecodeStreamToRawFilePreferStoredHashesAsync(
-                    encodedStream,
-                    encodedLength,
-                    outputPath,
-                    transform,
-                    ClientAscfOptions.CreateHashingReader(expectedHash),
-                    token)
-                .ConfigureAwait(false);
-
-            return new DecodedFile(result.RawSize, ValidateExpectedHash(result.Hashes, expectedHash, outputPath));
+            return await DecodeAscfStreamToNewFileAsync(encodedStream, encodedLength, outputPath, expectedHash,
+                transform, scheduler, token, consumer).ConfigureAwait(false);
         }
 
         if (format == EncodedFileFormat.WrappedLz4)
         {
+            await scheduler.WaitForBytesAsync(encodedLength, token).ConfigureAwait(false);
+            await using var lease = await scheduler.AcquireAsync(token).ConfigureAwait(false);
             var result = await WrappedLz4FileFormat
                 .ExtractStreamToRawFileWithHashAsync(
                     encodedStream,
@@ -100,6 +89,48 @@ internal static class ClientAscfCodec
         }
 
         throw new InvalidDataException("Block payload is neither .ascf nor wrapped LZ4.");
+    }
+
+    private static async Task<DecodedFile> DecodeAscfStreamToNewFileAsync(
+        Stream encodedStream,
+        long? encodedLength,
+        string outputPath,
+        string expectedHash,
+        AscfBufferTransform? transform,
+        IAscfStreamDecodeScheduler scheduler,
+        CancellationToken token,
+        AscfDecodedChunkConsumer? consumer)
+    {
+        var output = new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+            ClientAscfOptions.Reader.BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        try
+        {
+            await using (output.ConfigureAwait(false))
+            {
+                return await DecodeAscfStreamAsync(encodedStream, encodedLength, output, expectedHash,
+                    transform, scheduler, token, consumer).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            TryDeleteFile(outputPath);
+            throw;
+        }
+    }
+
+    internal static async Task<DecodedFile> DecodeAscfStreamAsync(
+        Stream encodedStream,
+        long? encodedLength,
+        Stream output,
+        string expectedHash,
+        AscfBufferTransform? transform,
+        IAscfStreamDecodeScheduler scheduler,
+        CancellationToken token,
+        AscfDecodedChunkConsumer? consumer = null)
+    {
+        var result = await AscfFileReader.DecodeReadyStreamToRawStreamAsync(encodedStream, encodedLength,
+            output, transform, ClientAscfOptions.CreateHashingReader(expectedHash), scheduler, consumer, token).ConfigureAwait(false);
+        return new DecodedFile(result.RawSize, ValidateExpectedHash(result.Hashes, expectedHash));
     }
 
     private static string ValidateExpectedHash(AscfRawHashes hashes, string expectedHash)
@@ -137,27 +168,12 @@ internal static class ClientAscfCodec
         string expectedHash,
         CancellationToken token)
     {
-        var metadata = await AscfFileReader
-            .ReadMetadataAsync(encodedPath, ClientAscfOptions.Reader, token)
-            .ConfigureAwait(false);
-        if (CanUseStoredHash(expectedHash, metadata.StoredHashes))
-        {
-            var storedResult = await AscfFileReader
-                .DecodeFileToFileWithStoredHashesAsync(encodedPath, outputPath, ClientAscfOptions.Reader, token)
-                .ConfigureAwait(false);
-
-            return new DecodedFile(storedResult.RawSize, ValidateExpectedHash(storedResult.StoredHashes, expectedHash, outputPath));
-        }
-
         var result = await AscfFileReader
             .DecodeFileToRawFileAsync(encodedPath, outputPath, ClientAscfOptions.CreateHashingReader(expectedHash), token)
             .ConfigureAwait(false);
 
         return new DecodedFile(result.RawSize, ValidateExpectedHash(result.Hashes, expectedHash, outputPath));
     }
-
-    private static bool CanUseStoredHash(string expectedHash, AscfRawHashes storedHashes)
-        => storedHashes.HasHash(ClientAscfOptions.GetRawHashAlgorithm(expectedHash));
 
     private static void TryDeleteFile(string path)
     {

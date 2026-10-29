@@ -1,4 +1,10 @@
+using LightlessSync.Services.ActorTracking;
+
 namespace LightlessSync.Services.CharaData.Models;
 
-/// <summary> identifies one character by its table slot and observed address </summary>
-internal readonly record struct ActorIdentity(int TableIndex, nint Address, string Name);
+/// <summary> retains one tracked character lifetime across asynchronous work </summary>
+internal readonly record struct ActorIdentity(ActorObjectService.ActorDescriptor Descriptor, string Name)
+{
+    public int TableIndex => Descriptor.ObjectIndex;
+    public nint Address => Descriptor.Address;
+}

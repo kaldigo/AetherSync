@@ -312,7 +312,7 @@ internal sealed class AnimationValidationExplorerWindow : WindowMediatorSubscrib
         {
             ImGui.TextColored(new Vector4(1f, 0.7f, 0.3f, 1f), text);
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip($"Unrecognized bone count (possibly outdated skeleton mod):\n{bucket}: {boneCount} bones");
+                UiSharedService.DrawLightlessTooltipText($"Unrecognized bone count (possibly outdated skeleton mod):\n{bucket}: {boneCount} bones");
         }
         else
         {
@@ -459,7 +459,7 @@ internal sealed class AnimationValidationExplorerWindow : WindowMediatorSubscrib
             ImGui.TextColored(new Vector4(1f, 0.5f, 0.5f, 1f), TruncateHash(entry.Hash));
             if (ImGui.IsItemHovered())
             {
-                ImGui.SetTooltip(entry.Hash);
+                UiSharedService.DrawLightlessTooltipText(entry.Hash);
             }
 
             ImGui.TableNextColumn();

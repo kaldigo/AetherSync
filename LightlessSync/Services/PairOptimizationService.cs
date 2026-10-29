@@ -4,13 +4,15 @@ using LightlessSync.PlayerData.Integrations;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.ModelDecimation;
 using LightlessSync.Services.TextureCompression;
+using LightlessSync.Utils;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Threading.Channels;
 
 namespace LightlessSync.Services;
 
-public sealed class PairOptimizationService : IDisposable
+public sealed class PairOptimizationService : IHostedService, IDisposable
 {
     private static readonly TimeSpan OptimizationWaitTimeout = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan OptimizationWorkerRestartDelay = TimeSpan.FromMilliseconds(500);
@@ -18,7 +20,6 @@ public sealed class PairOptimizationService : IDisposable
     private const int OptimizationWorkerCount = 2;
 
     private readonly ILogger<PairOptimizationService> _logger;
-    private readonly PlayerPerformanceService _playerPerformanceService;
     private readonly PairAssetOptimizationScheduler _assetOptimizationScheduler;
     private readonly TextureDownscaleService _textureDownscaleService;
     private readonly ModelDecimationService _modelDecimationService;
@@ -28,18 +29,19 @@ public sealed class PairOptimizationService : IDisposable
     private readonly ConcurrentDictionary<PairUniqueIdentifier, ManualReprocessState> _manualReprocessStates = new();
     private readonly CancellationTokenSource _optimizationQueueCts = new();
     private readonly Task[] _optimizationWorkers;
+    private readonly RuntimeScopeWorkTracker _setupWork = new();
+    private readonly Lock _shutdownLock = new();
+    private Task? _shutdownTask;
     private int _disposeState;
 
     public PairOptimizationService(
         ILogger<PairOptimizationService> logger,
-        PlayerPerformanceService playerPerformanceService,
         PairAssetOptimizationScheduler assetOptimizationScheduler,
         TextureDownscaleService textureDownscaleService,
         ModelDecimationService modelDecimationService,
         PairManager pairManager)
     {
         _logger = logger;
-        _playerPerformanceService = playerPerformanceService;
         _assetOptimizationScheduler = assetOptimizationScheduler;
         _textureDownscaleService = textureDownscaleService;
         _modelDecimationService = modelDecimationService;
@@ -61,8 +63,7 @@ public sealed class PairOptimizationService : IDisposable
     }
 
     public static bool IsTextureOptimizationEnabled(PlayerPerformanceConfig config)
-        => config.EnableIndexTextureDownscale
-           || config.EnableNonIndexTextureMipTrim
+        => config.EnableTextureDownscale
            || config.EnableUncompressedTextureCompression;
 
     public void StartPairAssetReprocess(
@@ -234,8 +235,13 @@ public sealed class PairOptimizationService : IDisposable
                 return true;
             }
 
-            _ = EnqueueOptimizationWorkAsync(workItem.PairIdent);
-            return true;
+            if (_setupWork.TryRun(_ => EnqueueOptimizationWorkAsync(workItem.PairIdent), out _))
+            {
+                return true;
+            }
+
+            CancelPendingOptimizationWork(workItem.PairIdent);
+            return false;
         }
     }
 
@@ -380,16 +386,6 @@ public sealed class PairOptimizationService : IDisposable
                 }
                 finally
                 {
-                    if (textureHashes.Count > 0)
-                    {
-                        _playerPerformanceService.InvalidateEffectiveTextureSizes(textureHashes);
-                    }
-
-                    if (modelHashes.Count > 0)
-                    {
-                        _playerPerformanceService.InvalidateEffectiveModelMetrics(modelHashes);
-                    }
-
                     ReapplyPair(pairIdent);
                 }
 
@@ -655,8 +651,8 @@ public sealed class PairOptimizationService : IDisposable
             return;
         }
 
-        _ = Task.Run(
-            () =>
+        _setupWork.TryRun(
+            _ =>
             {
                 try
                 {
@@ -673,8 +669,10 @@ public sealed class PairOptimizationService : IDisposable
                 {
                     _logger.LogWarning(ex, "{OperationName} failed.", operationName);
                 }
+
+                return Task.CompletedTask;
             },
-            _optimizationQueueCts.Token);
+            out _);
     }
 
     private bool CanProcessPair()
@@ -740,8 +738,7 @@ public sealed class PairOptimizationService : IDisposable
                 continue;
             }
 
-            var pairData = pair.LastReceivedCharacterData;
-            if (!PairReferencesAssetHash(pairData, hash, isTextureAsset))
+            if (!pair.ReferencesReceivedFile(hash, isTextureAsset ? ".tex" : ".mdl"))
             {
                 continue;
             }
@@ -755,36 +752,6 @@ public sealed class PairOptimizationService : IDisposable
             }
 
             return true;
-        }
-
-        return false;
-    }
-
-    private static bool PairReferencesAssetHash(CharacterData? data, string hash, bool isTextureAsset)
-    {
-        if (data is null || string.IsNullOrWhiteSpace(hash))
-        {
-            return false;
-        }
-
-        foreach (var replacements in data.FileReplacements.Values)
-        {
-            foreach (var replacement in replacements)
-            {
-                if (!string.Equals(replacement.Hash, hash, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                var referencesAssetType = replacement.GamePaths.Any(
-                    gamePath => isTextureAsset
-                        ? gamePath.EndsWith(".tex", StringComparison.OrdinalIgnoreCase)
-                        : gamePath.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase));
-                if (referencesAssetType)
-                {
-                    return true;
-                }
-            }
         }
 
         return false;
@@ -825,30 +792,56 @@ public sealed class PairOptimizationService : IDisposable
             state.ModelTargets);
     }
 
-    public void Dispose()
+    public Task StartAsync(CancellationToken cancellationToken)
     {
-        if (Interlocked.Exchange(ref _disposeState, 1) != 0)
+        return Task.CompletedTask;
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken)
+    {
+        return ShutdownAsync();
+    }
+
+    private Task ShutdownAsync()
+    {
+        lock (_shutdownLock)
         {
-            return;
+            if (_shutdownTask is not null)
+            {
+                return _shutdownTask;
+            }
+
+            Interlocked.Exchange(ref _disposeState, 1);
+            _optimizationQueue.Writer.TryComplete();
+            Task setupShutdown = _setupWork.ShutdownAsync();
+            return _shutdownTask = Task.Run(() => ShutdownCoreAsync(setupShutdown));
         }
+    }
 
-        _optimizationQueue.Writer.TryComplete();
-        _optimizationQueueCts.Cancel();
-
+    private async Task ShutdownCoreAsync(Task setupShutdown)
+    {
         try
         {
-            Task.WaitAll(_optimizationWorkers, TimeSpan.FromSeconds(2));
+            await ShutdownSequence.RunAsync(
+                    () => ShutdownSequence.CancelAndDrainAsync(_optimizationQueueCts,
+                        Task.WhenAll(_optimizationWorkers)),
+                    () => setupShutdown,
+                    () =>
+                    {
+                        _setupWork.Dispose();
+                        return Task.CompletedTask;
+                    })
+                .ConfigureAwait(false);
         }
-        catch (AggregateException)
+        finally
         {
-            // ignore worker failures on shutdown
+            _optimizationQueueCts.Dispose();
         }
-        catch (OperationCanceledException)
-        {
-            // ignore
-        }
+    }
 
-        _optimizationQueueCts.Dispose();
+    public void Dispose()
+    {
+        ShutdownAsync().GetAwaiter().GetResult();
     }
 
     private readonly record struct PairOptimizationWorkItem(

@@ -24,6 +24,7 @@ internal readonly record struct FileCacheMutationOperation(
 public sealed class FileCacheMutationService : IDisposable
 {
     private const int HeaderLength = 12;
+    private const int RecordHeaderLength = sizeof(int) + sizeof(uint);
     private const int LegacyJournalVersion = 1;
     private const int MaxRecordLength = FileCacheBinaryCodec.MaxPathBytes + 256;
     private const int JournalVersion = FileCacheBinaryCodec.CurrentEntryVersion;
@@ -159,8 +160,8 @@ public sealed class FileCacheMutationService : IDisposable
     private void BeginRecord(FileCacheMutationType type)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        _recordBuffer.SetLength(0);
-        _recordBuffer.Position = 0;
+        _recordBuffer.SetLength(RecordHeaderLength);
+        _recordBuffer.Position = RecordHeaderLength;
         _recordWriter.Write((byte)type);
     }
 
@@ -168,21 +169,19 @@ public sealed class FileCacheMutationService : IDisposable
     {
         using var profile = LightlessProfiler.Measure(ProfileZone.FileCacheJournalAppend);
         _recordWriter.Flush();
-        if (_recordBuffer.Length is <= 0 or > MaxRecordLength)
+        var payloadLength = (int)_recordBuffer.Length - RecordHeaderLength;
+        if (payloadLength is <= 0 or > MaxRecordLength)
         {
-            throw new InvalidDataException($"Invalid file cache journal record length: {_recordBuffer.Length}");
+            throw new InvalidDataException($"Invalid file cache journal record length: {payloadLength}");
         }
 
         var recordStart = stream.Position;
         try
         {
-            var payload = _recordBuffer.GetBuffer().AsSpan(0, (int)_recordBuffer.Length);
-            Span<byte> header = stackalloc byte[sizeof(int) + sizeof(uint)];
-            BinaryPrimitives.WriteInt32LittleEndian(header, payload.Length);
-            BinaryPrimitives.WriteUInt32LittleEndian(header[sizeof(int)..], Crc32.HashToUInt32(payload));
-            stream.Write(header);
-            stream.Write(payload);
-            stream.Flush(flushToDisk: false);
+            var record = _recordBuffer.GetBuffer().AsSpan(0, (int)_recordBuffer.Length);
+            BinaryPrimitives.WriteInt32LittleEndian(record, payloadLength);
+            BinaryPrimitives.WriteUInt32LittleEndian(record[sizeof(int)..], Crc32.HashToUInt32(record[RecordHeaderLength..]));
+            stream.Write(record);
         }
         catch
         {
@@ -220,7 +219,7 @@ public sealed class FileCacheMutationService : IDisposable
                 FileMode.OpenOrCreate,
                 FileAccess.ReadWrite,
                 FileShare.Read,
-                4096,
+                1,
                 FileOptions.SequentialScan);
             try
             {

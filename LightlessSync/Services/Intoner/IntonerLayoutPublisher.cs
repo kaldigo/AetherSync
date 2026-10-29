@@ -8,7 +8,6 @@ using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.Files;
 using LightlessSync.WebAPI.SignalR;
-using MessagePack;
 using System.Collections.Immutable;
 using System.Security.Cryptography;
 using IntonerApi = Intoner.Objects.Api;
@@ -51,14 +50,14 @@ namespace LightlessSync.Services.Intoner
         internal int ResourceCount => Snapshot.ResourceHashes.Length;
         internal long TotalResourceBytes => Snapshot.TotalResourceBytes;
         internal int LocationCount => Snapshot.LocationCount;
-        internal ImmutableArray<IntonerLayoutLocationDto> AuthoredLocations => Snapshot.AuthoredLocations;
+        internal IReadOnlyList<IntonerLayoutLocationDto> AuthoredLocations => Snapshot.AuthoredLocations;
         internal ImmutableArray<IntonerApi.TemporarySourceBuildDiagnostic> BuildDiagnostics { get; }
     }
 
     internal sealed class PreparedIntonerLayoutSnapshot
     {
         internal PreparedIntonerLayoutSnapshot(byte[] normalizedBytes, string snapshotSha256, string[] resourceHashes,
-            int objectCount, long totalResourceBytes, int locationCount,
+            int objectCount, long totalResourceBytes,
             ImmutableArray<IntonerLayoutLocationDto> authoredLocations)
         {
             NormalizedBytes = normalizedBytes;
@@ -66,7 +65,6 @@ namespace LightlessSync.Services.Intoner
             ResourceHashes = resourceHashes;
             ObjectCount = objectCount;
             TotalResourceBytes = totalResourceBytes;
-            LocationCount = locationCount;
             AuthoredLocations = authoredLocations;
         }
 
@@ -75,8 +73,8 @@ namespace LightlessSync.Services.Intoner
         internal string[] ResourceHashes { get; }
         internal int ObjectCount { get; }
         internal long TotalResourceBytes { get; }
-        internal int LocationCount { get; }
-        internal ImmutableArray<IntonerLayoutLocationDto> AuthoredLocations { get; }
+        internal int LocationCount => AuthoredLocations.Count;
+        internal IReadOnlyList<IntonerLayoutLocationDto> AuthoredLocations { get; }
     }
 
     /// <summary>
@@ -93,9 +91,6 @@ namespace LightlessSync.Services.Intoner
         ApiController apiController)
     {
         private readonly record struct IndexedLocalResource(string Hash, long RawBytes);
-
-        private static readonly MessagePackSerializerOptions MessagePackOptions =
-            MessagePackSerializerOptions.Standard.WithSecurity(MessagePackSecurity.UntrustedData);
 
         private readonly SemaphoreSlim _mutationGate = new(1, 1);
 
@@ -156,20 +151,20 @@ namespace LightlessSync.Services.Intoner
             var token = operationCts.Token;
             token.ThrowIfCancellationRequested();
             RequireCurrentBinding(session, binding);
-            var capabilities = session.Connection.ServerCapabilities.IntonerLayouts;
-            var unavailableReason = snapshotClient.GetUnavailableReason(session);
-            if (unavailableReason is not null)
-            {
-                throw new IntonerLayoutException(unavailableReason);
-            }
+            var capabilities = snapshotClient.RequirePublishingCapabilities(session);
 
             var layoutResult = intoner.GetSavedLayout(localSavedLayoutId);
             var layout = RequireCall(layoutResult, "read the selected Intoner layout") ??
                          throw new InvalidOperationException("The selected Intoner layout no longer exists.");
+            var name = IntonerLayoutSnapshotNormalizer.NormalizeText(layout.Name, "publication name",
+                capabilities.MaxNameCharacters, required: true);
+            var normalizedDescription = target.Kind == IntonerLayoutPublicationTargetKind.Personal ? string.Empty
+                : IntonerLayoutSnapshotNormalizer.NormalizeText(description, "publication description",
+                    capabilities.MaxDescriptionCharacters, required: false);
 
             var operationId = Guid.NewGuid();
             var buildRequest = new IntonerApi.TemporarySourceBuildRequest($"Lightless.Publish.{operationId:N}",
-                Guid.NewGuid(), layout.Name, 1, layout.Content.Objects.Select(static item => item.Object).ToArray());
+                Guid.NewGuid(), name, 1, layout.Content.Objects.Select(static item => item.Object).ToArray());
             var buildCall = await intoner.BuildTemporarySourceAsync(buildRequest, token).ConfigureAwait(false);
             var build = RequireCall(buildCall, "build the selected Intoner layout") ??
                         throw new InvalidOperationException("Intoner returned no source build result.");
@@ -193,12 +188,11 @@ namespace LightlessSync.Services.Intoner
                     "The selected Intoner layout changed while it was being built. Please publish again.");
             }
 
-            var prepared = BuildSnapshot(build, buildCall.Availability, capabilities, token);
+            var prepared = BuildSnapshot(build.Source, capabilities, token);
             token.ThrowIfCancellationRequested();
             RequireCurrentBinding(session, binding);
             return new PreparedIntonerPublication(session, binding, layout.Revision, expectedServerPublicationRevision,
-                NormalizeName(layout.Name, capabilities.MaxNameCharacters),
-                NormalizeDescription(target, description, capabilities.MaxDescriptionCharacters), operationId, prepared,
+                name, normalizedDescription.Length == 0 ? null : normalizedDescription, operationId, prepared,
                 build.Diagnostics.ToImmutableArray());
         }
 
@@ -325,11 +319,10 @@ namespace LightlessSync.Services.Intoner
             }
         }
 
-        private PreparedIntonerLayoutSnapshot BuildSnapshot(IntonerApi.TemporarySourceBuildResult build,
-            IntonerApi.IntonerApiAvailability availability, IntonerLayoutCapabilitiesDto capabilities,
+        private PreparedIntonerLayoutSnapshot BuildSnapshot(IntonerApi.TemporarySourceApplyRequest source,
+            IntonerLayoutCapabilitiesDto capabilities,
             CancellationToken token)
         {
-            var source = build.Source!;
             var localPaths = source.Collections.SelectMany(static collection => collection.Redirects)
                 .Where(static redirect =>
                     redirect.Replacement.Kind == IntonerApi.TemporaryCollectionReplacementKind.LocalFile)
@@ -356,19 +349,11 @@ namespace LightlessSync.Services.Intoner
                 collections.Add(new IntonerLayoutCollectionDto(collection.CollectionId, collection.Name, redirects));
             }
 
-            var version = availability.Info?.Version ??
-                          throw new InvalidOperationException(
-                              "Intoner did not report an API version for the completed source build.");
-            var objectData = MessagePackSerializer.Serialize(source.Objects.ToArray(), MessagePackOptions);
-            var authoredLocations = source.Objects.Select(static item => item.CreatedIn)
-                .DistinctBy(static location => (location.WorldId, location.TerritoryId, location.DivisionId, location.WardId,
-                    location.HouseId, location.RoomId))
-                .Select(static location => new IntonerLayoutLocationDto(location.WorldId, location.WorldName,
-                    location.TerritoryId, location.TerritoryName, location.DivisionId, location.WardId, location.HouseId,
-                    location.RoomId))
-                .ToList();
+            var objectData = IntonerApi.WorldObjectSerializer.Serialize(source.Objects);
+            var authoredLocations = BuildLocations(source.Objects.Select(static item => item.CreatedIn));
             var snapshot = new IntonerLayoutSnapshotDto(IntonerLayoutSnapshotDto.CurrentFormatVersion,
-                version.Breaking, version.Feature, source.Objects.Count, objectData, authoredLocations, collections,
+                IntonerApi.ObjectApiVersions.Breaking, IntonerApi.ObjectApiVersions.Feature,
+                source.Objects.Count, objectData, authoredLocations, collections,
                 resourcesByHash.Values.ToList());
             var (normalized, normalizedBytes) = IntonerLayoutSnapshotCodec.EncodeAndValidate(snapshot, capabilities);
             var sha256 = Convert.ToHexStringLower(SHA256.HashData(normalizedBytes));
@@ -376,8 +361,23 @@ namespace LightlessSync.Services.Intoner
             var normalizedLocations = normalized.Locations.ToImmutableArray();
 
             return new PreparedIntonerLayoutSnapshot(normalizedBytes, sha256, resourceHashes, normalized.ObjectCount,
-                normalized.Resources.Sum(static resource => resource.RawBytes), normalizedLocations.Length,
+                normalized.Resources.Sum(static resource => resource.RawBytes),
                 normalizedLocations);
+        }
+
+        internal static List<IntonerLayoutLocationDto> BuildLocations(IEnumerable<IntonerApi.ObjectLocationData> locations)
+        {
+            List<IntonerLayoutLocationDto> summaries = [];
+            foreach (var location in locations.Distinct())
+            {
+                var selection = location.Worlds
+                    ?? throw new InvalidDataException("Intoner returned an object without a world selection.");
+                summaries.Add(new(new(selection.AllDataCenters, [.. selection.DataCenterIds], [.. selection.WorldIds]),
+                    location.TerritoryId, location.TerritoryName, location.DivisionId, location.WardId,
+                    location.HouseId, location.RoomId));
+            }
+
+            return summaries;
         }
 
         private static IntonerLayoutCollectionReplacementDto ToSnapshotReplacement(
@@ -449,33 +449,5 @@ namespace LightlessSync.Services.Intoner
 
         private static StringComparer LocalPathComparer =>
             OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-
-        private static string NormalizeName(string value, int maximumCharacters)
-        {
-            var name = value.Trim();
-            if (name.Length == 0 || maximumCharacters <= 0 || name.Length > maximumCharacters)
-            {
-                throw new InvalidOperationException("The selected Intoner layout name exceeds the server limit.");
-            }
-
-            return name;
-        }
-
-        private static string? NormalizeDescription(IntonerLayoutPublicationTargetDto target, string? description,
-            int maximumCharacters)
-        {
-            if (target.Kind == IntonerLayoutPublicationTargetKind.Personal)
-            {
-                return null;
-            }
-
-            var normalized = string.IsNullOrWhiteSpace(description) ? null : description.Trim();
-            if (normalized is not null && (maximumCharacters <= 0 || normalized.Length > maximumCharacters))
-            {
-                throw new InvalidOperationException("The Intoner layout description exceeds the server limit.");
-            }
-
-            return normalized;
-        }
     }
 }

@@ -238,7 +238,7 @@ public class UpdateNotesUi : WindowMediatorSubscriberBase
             
             if (ImGui.IsItemHovered())
             {
-                ImGui.SetTooltip("You can view this window again in the settings (title menu)");
+                UiSharedService.DrawLightlessTooltipText("You can view this window again in the settings (title menu)");
             }
         }
     }
