@@ -1,9 +1,8 @@
 using Dalamud.Game.ClientState.Objects.Enums;
 using Dalamud.Plugin.Services;
-using FFXIVClientStructs.FFXIV.Client.System.Framework;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
+using FFXIVClientStructs.FFXIV.Client.System.Framework;
 using FFXIVClientStructs.FFXIV.Client.UI;
-using FFXIVClientStructs.FFXIV.Client.UI.Arrays;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services.ActorTracking;
@@ -206,15 +205,7 @@ public unsafe class LightFinderNativePlateHandler : DisposableMediatorSubscriber
 
         var stage = AtkStage.Instance();
         var numbers = stage == null ? null : stage->GetNumberArrayData(NumberArrayType.NamePlate);
-        if (numbers == null || numbers->IntArray == null || numbers->Size < sizeof(NamePlateNumberArray) / sizeof(int))
-            return;
-
-        var data = (NamePlateNumberArray*)numbers->IntArray;
-        var count = Math.Clamp(data->ActiveNamePlateCount, 0, AddonNamePlate.NumNamePlateObjects);
-        for (int i = 0; i < count; ++i)
-            data->ObjectData[i].UpdateFlags |= 3;
-        data->ForceNamePlateRebake = true;
-        numbers->UpdateState = 2;
+        NameplateArrayUtility.RequestRedraw(numbers);
     }
 
     /// <summary>

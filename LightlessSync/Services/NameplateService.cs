@@ -24,7 +24,6 @@ public sealed unsafe class NameplateService : DisposableMediatorSubscriberBase
     private readonly LightlessConfigService _configService;
     private readonly IClientState           _clientState;
     private readonly IGameInteropProvider   _interop;
-    private readonly IGameGui               _gameGui;
     private readonly IFramework             _framework;
     private readonly PairUiService          _pairs;
     private readonly ActorObjectService     _actors;
@@ -44,13 +43,12 @@ public sealed unsafe class NameplateService : DisposableMediatorSubscriberBase
     private byte[] _colorClose = [];
 
     public NameplateService(ILogger<NameplateService> logger, LightlessConfigService configService,
-        IClientState clientState, IGameInteropProvider interop, IGameGui gameGui, IFramework framework,
+        IClientState clientState, IGameInteropProvider interop, IFramework framework,
         LightlessMediator mediator, PairUiService pairs, ActorObjectService actors) : base(logger, mediator)
     {
         _configService = configService;
         _clientState   = clientState;
         _interop       = interop;
-        _gameGui       = gameGui;
         _framework     = framework;
         _pairs         = pairs;
         _actors        = actors;
@@ -133,30 +131,28 @@ public sealed unsafe class NameplateService : DisposableMediatorSubscriberBase
             config.overrideFriendColor, config.overridePartyColor);
         var changed = settings != _settings;
         _settings = settings;
-        if (Interlocked.Exchange(ref _redrawRequested, 0) != 0 || _pairVersion != _pairs.PairStateVersion)
+        var redraw = Interlocked.Exchange(ref _redrawRequested, 0) != 0;
+        if (redraw || _pairVersion != _pairs.PairStateVersion)
             changed |= RefreshVisibleHashes();
         if (!_settings.Enabled && !_hasStyledNames)
             return;
         if (_renderHook == null)
         {
-            var addon = _gameGui.GetAddonByName("NamePlate");
-            if (addon.IsNull)
-                return;
-            _renderHook = _interop.HookFromAddress<AtkUnitBase.Delegates.OnRequestedUpdate>(
-                (nint)((AtkUnitBase*)addon.Address)->VirtualTable->OnRequestedUpdate, RenderNames);
+            // Direct game calls bypass the addon lifecycle vtable, which also changes when the addon is recreated.
+            _renderHook = _interop.HookFromSignature<AtkUnitBase.Delegates.OnRequestedUpdate>(
+                "4C 8B DC 41 56 48 81 EC 00 02 00 00", RenderNames);
             _renderHook.Enable();
             changed = true;
         }
-        if (changed)
+        if (changed || redraw)
             RequestNativeUpdate();
     }
 
     private static void RequestNativeUpdate()
     {
         var stage = AtkStage.Instance();
-        if (TryGetArrays(stage == null ? null : stage->AtkArrayDataHolder, out var numbers, out _)
-            && numbers->UpdateState == 0)
-            numbers->UpdateState = 1;
+        if (TryGetArrays(stage == null ? null : stage->AtkArrayDataHolder, out var numbers, out _))
+            NameplateArrayUtility.RequestRedraw(numbers);
     }
 
     internal static bool TryGetArrays(AtkArrayDataHolder* holder, out NumberArrayData* numbers, out StringArrayData* names)
@@ -276,11 +272,12 @@ public sealed unsafe class NameplateService : DisposableMediatorSubscriberBase
                 {
                     if (_renderHook != null && _hasStyledNames && !FrameworkUnloadUtility.IsGameFrameworkExiting())
                     {
-                        var addon = _gameGui.GetAddonByName("NamePlate");
+                        var manager = RaptureAtkUnitManager.Instance();
+                        var addon = manager == null ? null : manager->GetAddonByName("NamePlate");
                         var stage = AtkStage.Instance();
                         var holder = stage == null ? null : stage->AtkArrayDataHolder;
-                        if (!addon.IsNull && TryGetArrays(holder, out _, out _))
-                            RenderNames((AtkUnitBase*)addon.Address, holder->NumberArrays, holder->StringArrays);
+                        if (addon != null && TryGetArrays(holder, out _, out _))
+                            RenderNames(addon, holder->NumberArrays, holder->StringArrays);
                     }
                 }
                 finally

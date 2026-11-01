@@ -6,7 +6,6 @@ using FFXIVClientStructs.Havok.Animation.Playback.Control.Default;
 using FFXIVClientStructs.Havok.Animation.Rig;
 using FFXIVClientStructs.Havok.Common.Base.Container.Array;
 using System.Buffers;
-using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 
 namespace LightlessSync.Services.Animation;
@@ -58,7 +57,6 @@ internal static unsafe partial class SkeletonMappingValidator
 
     private const int MaxNativeShortCount = short.MaxValue;
     private const int StackBoneMapLimit = 512;
-    private const int MinimumDynamicQuantizedFrameCount = 2;
 
     public static bool TryValidateMapper(
         hkaDefaultAnimationControl* control,
@@ -357,190 +355,7 @@ internal static unsafe partial class SkeletonMappingValidator
         int transformRequest,
         int floatRequest,
         out SkeletonMappingValidationFailure failure)
-    {
-        failure = default;
-
-        if (data.Length < sizeof(QuantizedAnimationHeader))
-            return Fail("invalid quantized data", -1, data.Length, sizeof(QuantizedAnimationHeader), out failure);
-
-        var header = MemoryMarshal.Read<QuantizedAnimationHeader>(data);
-        if (transformRequest < 0)
-            return Fail("invalid quantized transform request", -1, transformRequest, 0, out failure);
-        if (floatRequest < 0)
-            return Fail("invalid quantized float request", -1, floatRequest, 0, out failure);
-
-        var headerSize = header.HeaderSize;
-        if (headerSize < sizeof(QuantizedAnimationHeader)
-         || headerSize > data.Length)
-        {
-            return Fail(
-                "invalid quantized data range",
-                -1,
-                headerSize,
-                data.Length,
-                out failure);
-        }
-
-        var minimumFrameCount = header.HasDynamicFrames ? MinimumDynamicQuantizedFrameCount : 1;
-        if (header.FrameCount < minimumFrameCount)
-        {
-            return Fail(
-                "invalid quantized frame count",
-                -1,
-                header.FrameCount,
-                minimumFrameCount,
-                out failure);
-        }
-
-        var requiredLength = (long)headerSize + (long)header.FrameCount * header.FrameSize;
-        if (requiredLength > data.Length)
-        {
-            return Fail(
-                "invalid quantized data range",
-                -1,
-                requiredLength > int.MaxValue ? int.MaxValue : (int)requiredLength,
-                data.Length,
-                out failure);
-        }
-
-        if (!TryValidateQuantizedMaskRange(
-                "transform",
-                sizeof(QuantizedAnimationHeader),
-                transformRequest,
-                data.Length,
-                out failure)
-         || !TryValidateQuantizedMaskRange(
-                "float",
-                sizeof(QuantizedAnimationHeader) + (long)transformRequest,
-                floatRequest,
-                data.Length,
-                out failure))
-        {
-            return false;
-        }
-
-        long staticTransformCount = header.StaticTransformCount;
-        long dynamicTransformCount = header.DynamicTransformCount;
-        long staticRotationIndices = header.StaticRotationIndicesOffset;
-        long staticFloatIndices = header.StaticFloatIndicesOffset;
-        long staticRotationValues = header.StaticRotationValuesOffset;
-        long staticFloatValues = header.StaticFloatValuesOffset;
-        long dynamicRotationIndices = header.DynamicRotationIndicesOffset;
-        long dynamicFloatIndices = header.DynamicFloatIndicesOffset;
-        long dynamicFloatOffsets = header.DynamicFloatOffsetsOffset;
-        long dynamicFloatScales = header.DynamicFloatScalesOffset;
-        var frameDataSize = 2 * dynamicTransformCount
-            + 6L * header.DynamicRotationCount
-            + 2L * header.DynamicFloatCount;
-
-        if (!HasRange(
-                sizeof(QuantizedAnimationHeader),
-                (long)header.SerializedTransformMaskCount + header.SerializedFloatMaskCount,
-                headerSize)
-         || !HasRange(header.StaticIndicesOffset, 2 * staticTransformCount, headerSize)
-         || !HasRange(staticRotationIndices, 2L * header.StaticRotationCount, headerSize)
-         || !HasRange(staticFloatIndices, 2L * header.StaticFloatCount, headerSize)
-         || !HasRange(header.StaticValuesOffset, 4 * staticTransformCount, headerSize)
-         || !HasRange(staticRotationValues, 6L * header.StaticRotationCount, headerSize)
-         || !HasRange(staticFloatValues, 4L * header.StaticFloatCount, headerSize)
-         || !HasRange(header.DynamicIndicesOffset, 2 * dynamicTransformCount, headerSize)
-         || !HasRange(dynamicRotationIndices, 2L * header.DynamicRotationCount, headerSize)
-         || !HasRange(dynamicFloatIndices, 2L * header.DynamicFloatCount, headerSize)
-         || !HasRange(header.DynamicOffsetsOffset, 4 * dynamicTransformCount, headerSize)
-         || !HasRange(header.DynamicScalesOffset, 4 * dynamicTransformCount, headerSize)
-         || !HasRange(dynamicFloatOffsets, 4L * header.DynamicFloatCount, headerSize)
-         || !HasRange(dynamicFloatScales, 4L * header.DynamicFloatCount, headerSize)
-         || frameDataSize > header.FrameSize)
-        {
-            return Fail("invalid quantized table range", -1, headerSize, data.Length, out failure);
-        }
-
-        return TryValidateQuantizedIndices(
-                data,
-                header.DynamicIndicesOffset,
-                dynamicTransformCount,
-                12L * transformRequest,
-                "quantized transform component",
-                out failure)
-            && TryValidateQuantizedIndices(
-                data,
-                dynamicFloatIndices,
-                header.DynamicFloatCount,
-                floatRequest,
-                "quantized float component",
-                out failure)
-            && TryValidateQuantizedRotationBatches(
-                data.Slice((int)staticRotationIndices, 2 * header.StaticRotationCount), transformRequest, out failure)
-            && TryValidateQuantizedRotationBatches(
-                data.Slice((int)dynamicRotationIndices, 2 * header.DynamicRotationCount), transformRequest, out failure);
-    }
-
-    private static bool TryValidateQuantizedRotationBatches(
-        ReadOnlySpan<byte> indices,
-        int transformRequest,
-        out SkeletonMappingValidationFailure failure)
-    {
-        failure = default;
-        long limit = 3L * transformRequest;
-        int count = indices.Length / sizeof(ushort);
-
-        for (int i = 0; i < (count & ~3) - 4; i += 4)
-        {
-            if (BinaryPrimitives.ReadUInt16LittleEndian(indices[(2 * (i + 3))..]) >= limit)
-                break;
-
-            for (int lane = 0; lane < 3; ++lane)
-            {
-                ushort value = BinaryPrimitives.ReadUInt16LittleEndian(indices[(2 * (i + lane))..]);
-                if (value >= limit)
-                    return Fail("quantized rotation destination", i + lane, value, (int)Math.Min(limit, int.MaxValue), out failure);
-            }
-        }
-
-        return true;
-    }
-
-    private static bool TryValidateQuantizedIndices(
-        ReadOnlySpan<byte> data,
-        long offset,
-        long count,
-        long limit,
-        string reason,
-        out SkeletonMappingValidationFailure failure)
-    {
-        for (var i = 0L; i < count; i++)
-        {
-            var value = BinaryPrimitives.ReadUInt16LittleEndian(data[(int)(offset + 2 * i)..]);
-            if (value >= limit)
-                return Fail(reason, (int)i, value, (int)Math.Min(limit, int.MaxValue), out failure);
-        }
-
-        failure = default;
-        return true;
-    }
-
-    private static bool TryValidateQuantizedMaskRange(
-        string kind,
-        long offset,
-        int request,
-        int dataLength,
-        out SkeletonMappingValidationFailure failure)
-    {
-        failure = default;
-        var length = Math.Max(sizeof(uint), Align4((long)request));
-        return HasRange(offset, length, dataLength) || Fail(
-            $"invalid quantized {kind} mask range",
-            -1,
-            (int)Math.Min(offset + length, int.MaxValue),
-            dataLength,
-            out failure);
-    }
-
-    private static long Align4(long value)
-        => (value + 3) & ~3L;
-
-    private static bool HasRange(long offset, long length, long containerLength)
-        => length == 0 || offset >= 0 && length > 0 && offset <= containerLength - length;
+        => QuantizedPayloadValidator.TryValidateLayout(data, transformRequest, floatRequest, out _, out failure);
 
     internal static bool TryValidateMapping(
         hkaAnimationBinding* binding,
