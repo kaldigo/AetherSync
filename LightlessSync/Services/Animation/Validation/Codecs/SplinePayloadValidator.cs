@@ -28,7 +28,7 @@ internal ref struct SplinePayloadValidator(ReadOnlySpan<byte> bytes, long native
     {
         int padding = 0;
         int work = workBudget;
-        long nativeReadableBytes = data.Length > 8192 ? (long)data.Length + 16 : data.Length;
+        long nativeReadableBytes = (long)data.Length + AnimationGuardPolicy.NativeByteArrayReadableTail;
         SplinePayloadValidator reader = default;
         int lastSampleBlock = maximumSampleFrame > 0 ? Math.Min((maximumSampleFrame - 1) / frameStride, blocks - 1) : 0;
 

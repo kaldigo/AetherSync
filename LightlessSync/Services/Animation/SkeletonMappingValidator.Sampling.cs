@@ -264,6 +264,9 @@ internal static unsafe partial class SkeletonMappingValidator
             ref readonly var partition = ref partitions[partitionIndex];
             var startBone = partition.StartBoneIndex;
             var partitionBoneCount = partition.NumBones;
+            if (partitionBoneCount < 0)
+                return Fail("negative skeleton partition bone count", partitionIndex, partitionBoneCount, 0, out failure);
+
             if (partitionBoneCount > 0
              && (startBone < 0
               || startBone > boneCount - partitionBoneCount
