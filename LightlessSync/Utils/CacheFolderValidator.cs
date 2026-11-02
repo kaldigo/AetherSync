@@ -53,6 +53,10 @@ namespace LightlessSync.Utils
                 {
                     if (!DownloadArtifactPaths.HasOnlyArtifacts(entry)) return false;
                 }
+                else if (name.Equals(CacheUsagePaths.DirectoryName, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!CacheUsagePaths.HasOnlyUsageFiles(entry)) return false;
+                }
                 else if (!(name.Equals(TextureDerivedCacheService.Xubc7FolderName, StringComparison.OrdinalIgnoreCase)
                     || name.Equals("downscaled", StringComparison.OrdinalIgnoreCase)
                     || name.Equals("decimated", StringComparison.OrdinalIgnoreCase))

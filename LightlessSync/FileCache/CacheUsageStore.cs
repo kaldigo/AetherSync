@@ -18,7 +18,7 @@ internal sealed class CacheUsageStore
     private readonly record struct Header(long RecordsStart, long SnapshotLength);
     private readonly record struct RecordScan(long End, bool HasObsoleteEntries);
 
-    internal static string GetPath(string root) => Path.Combine(root, ".lightless", "usage.bin");
+    internal static string GetPath(string root) => CacheUsagePaths.GetPath(root);
 
     /// <summary> Checkpoints the inventory only if it still belongs to the validated root. </summary>
     internal void Write(CacheInventory inventory, string root, CancellationToken token) => WriteCore(inventory, root, token, false);
