@@ -53,13 +53,11 @@ namespace LightlessSync.Platform
                 return Path.GetFullPath(processPath);
             }
 
-            nint library = NativeLibrary.Load("kernel32.dll");
             nint result = 0;
             try
             {
-                nint address = NativeLibrary.GetExport(library, "wine_get_unix_file_name");
                 fixed (char* source = Path.GetFullPath(processPath))
-                    result = ((delegate* unmanaged[Cdecl]<char*, nint>)address)(source);
+                    result = WineGetUnixFileName(source);
                 if (result == 0)
                     throw new IOException("Wine could not translate the process path");
 
@@ -69,7 +67,6 @@ namespace LightlessSync.Platform
             {
                 if (result != 0)
                     _ = HeapFree(GetProcessHeap(), 0, result);
-                NativeLibrary.Free(library);
             }
         }
 
@@ -90,11 +87,9 @@ namespace LightlessSync.Platform
             if (unixPath.Contains('\\'))
                 throw new ArgumentException("Wine cannot represent a Unix filename containing a backslash", nameof(unixPath));
 
-            nint library = NativeLibrary.Load("kernel32.dll");
             nint result = 0;
             try
             {
-                nint address = NativeLibrary.GetExport(library, "wine_get_dos_file_name");
                 int length = WideCharToMultiByte(UnixCodePage, RejectInvalidCharacters, unixPath, -1, null, 0, null, null);
                 if (length <= 0)
                     throw new Win32Exception(Marshal.GetLastPInvokeError());
@@ -105,7 +100,7 @@ namespace LightlessSync.Platform
                         throw new Win32Exception(Marshal.GetLastPInvokeError());
                     if (!string.Equals(DecodeUnixPath(destination), unixPath, StringComparison.Ordinal))
                         throw new IOException("The path cannot be represented in Wine's Unix encoding");
-                    result = ((delegate* unmanaged[Cdecl]<byte*, nint>)address)(destination);
+                    result = WineGetDosFileName(destination);
                 }
 
                 return Marshal.PtrToStringUni(result)
@@ -116,7 +111,6 @@ namespace LightlessSync.Platform
                 // wine returns process heap allocations
                 if (result != 0)
                     _ = HeapFree(GetProcessHeap(), 0, result);
-                NativeLibrary.Free(library);
             }
         }
 
@@ -146,6 +140,12 @@ namespace LightlessSync.Platform
             if (path.Contains('\0'))
                 throw new ArgumentException("Paths cannot contain a null character", nameof(path));
         }
+
+        [LibraryImport("kernel32.dll", EntryPoint = "wine_get_unix_file_name")]
+        private static partial nint WineGetUnixFileName(char* path);
+
+        [LibraryImport("kernel32.dll", EntryPoint = "wine_get_dos_file_name")]
+        private static partial nint WineGetDosFileName(byte* path);
 
         [LibraryImport("kernel32.dll", SetLastError = true)]
         private static partial int MultiByteToWideChar(uint codePage, uint flags, byte* source, int sourceLength,
