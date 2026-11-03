@@ -93,8 +93,21 @@ namespace LightlessSync.Platform
                 start.ArgumentList.Add(unixDirectory + "/control.sh");
                 using Process process = new() { StartInfo = start };
                 token.ThrowIfCancellationRequested();
-                if (!process.Start())
-                    throw new IOException("Could not start the Unix command supervisor");
+
+                // This will return `false` for non-PE executables (aka, Unix ones, like ELF).
+                //
+                // In this chunk of Wine code:
+                //     https://github.com/wine-mirror/wine/blob/415a275e3844c252ad385b46023095e9401ca234/dlls/ntdll/unix/process.c#L764
+                // if the binary isn't DOS/PE (`MZ` header), attempt a native fork_and_exec; if that succeeds,
+                // it (1) nulls out the handle ptr, (2) returns a zeroed info struct, and (3) returns *success*.
+                //
+                // Then in .NET land:
+                //     https://github.com/dotnet/runtime/blob/60629d14374c56f1cb51819049ad1fa529307f8d/src/libraries/System.Diagnostics.Process/src/System/Diagnostics/Process.Windows.cs#L651
+                // if the ptr is null (bool IsInvalid => handle == IntPtr.Zero), Process.Start returns `false`.
+                //
+                // This is still safe for us. We read the file outputs directly, below.
+                _ = process.Start();
+
                 safeToDelete = false;
 
                 Stopwatch elapsed = Stopwatch.StartNew();
