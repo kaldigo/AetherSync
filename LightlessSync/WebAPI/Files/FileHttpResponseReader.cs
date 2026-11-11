@@ -1,5 +1,8 @@
+using Microsoft.Extensions.Logging;
 using System.Buffers;
 using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
 
 namespace LightlessSync.WebAPI.Files;
 
@@ -28,6 +31,29 @@ internal static class FileHttpResponseReader
         {
             throw new HttpRequestException(ex.Message, ex, response.StatusCode);
         }
+        catch (TimeoutException ex) when (!response.IsSuccessStatusCode)
+        {
+            throw new HttpRequestException(ex.Message, ex, response.StatusCode);
+        }
+    }
+
+    internal static string RequireSuccessBody(HttpResponseMessage response, string operation, string content, ILogger logger)
+    {
+        if (!response.IsSuccessStatusCode)
+        {
+            string body = FileHttpResponseDiagnostics.TrimBody(content);
+            logger.LogWarning("{operation} returned HTTP {status}: {body}", operation, response.StatusCode, body);
+            throw new HttpRequestException(
+                $"{operation} returned HTTP {(int)response.StatusCode} ({response.StatusCode}): {body}",
+                null, response.StatusCode);
+        }
+
+        if (!string.IsNullOrWhiteSpace(content))
+            return content;
+
+        logger.LogWarning("{operation} returned blank success body (status={status}, contentLength={contentLength})",
+            operation, response.StatusCode, response.Content.Headers.ContentLength);
+        throw new HttpRequestException($"{operation} returned blank success body");
     }
 
     private static async Task<BufferedContent> ReadContentAsync(HttpContent content, int maximumBytes, CancellationToken token)
@@ -88,6 +114,26 @@ internal static class FileHttpResponseReader
         private byte[]? _buffer = buffer;
 
         internal ReadOnlyMemory<byte> Payload => GetBuffer().AsMemory(0, length);
+
+        internal async Task<T?> ReadJsonAsync<T>(HttpResponseMessage response, string operation, ILogger logger, CancellationToken token)
+        {
+            if (!response.IsSuccessStatusCode)
+                RequireSuccessBody(response, operation, await ReadAsStringAsync(token).ConfigureAwait(false), logger);
+
+            try
+            {
+                return await this.ReadFromJsonAsync<T>(JsonSerializerOptions.Web, token).ConfigureAwait(false);
+            }
+            catch (JsonException ex)
+            {
+                string content = RequireSuccessBody(response, operation, await ReadAsStringAsync(token).ConfigureAwait(false), logger);
+                string body = FileHttpResponseDiagnostics.TrimBody(content);
+                logger.LogWarning(ex, "{operation} returned unreadable payload (status={status}, length={length}): {body}",
+                    operation, response.StatusCode, content.Length, body);
+                throw new JsonException(
+                    $"{operation} returned unreadable payload (status={response.StatusCode}, length={content.Length}): {body}", ex);
+            }
+        }
 
         private byte[] GetBuffer()
             => _buffer ?? throw new ObjectDisposedException(nameof(BufferedContent));

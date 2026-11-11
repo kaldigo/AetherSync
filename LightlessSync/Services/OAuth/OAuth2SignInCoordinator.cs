@@ -222,18 +222,14 @@ public sealed class OAuth2SignInCoordinator : IDisposable
         OAuth2Provider provider = operation.Provider;
         try
         {
-            // If we don't know if a server supports a provider, probe for it now
-            var capInfo = _capabilityProbe.Get(server);
-            if (capInfo is null || capInfo.For(provider).IsUnknown)
-            {
-                capInfo = await _capabilityProbe.EnsureAndAwaitAsync(server, ct).ConfigureAwait(false);
-            }
+            // Refresh expired or unknown provider support before starting sign-in.
+            var capInfo = await _capabilityProbe.EnsureAndAwaitAsync(server, ct).ConfigureAwait(false);
 
-            var endpoint = capInfo?.EndpointFor(provider);
+            var endpoint = capInfo.EndpointFor(provider);
             if (endpoint is null)
             {
-                var providerCap = capInfo?.For(provider);
-                var reason = providerCap?.IsUnsupported == true
+                var providerCap = capInfo.For(provider);
+                var reason = providerCap.IsUnsupported
                     ? $"{provider.DisplayName()} not supported by this server."
                     : "Couldn't reach the server to check sign-in support. Try again in a moment.";
                 TrySetFailure(server, operation, new OAuth2SignInFailure(reason));

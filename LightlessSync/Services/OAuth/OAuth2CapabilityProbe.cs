@@ -41,12 +41,7 @@ public sealed class OAuth2CapabilityProbe
     public void Ensure(ServerStorage server)
     {
         if (_inFlight.ContainsKey(server)) return;
-        if (_cache.TryGetValue(server, out var cached))
-        {
-            if (cached.Info.Discord.IsSupported && cached.Info.XIVAuth.IsSupported) return;
-            var retryAfter = cached.Info.AnyUnknown ? UnknownReprobeAfter : UnsupportedReprobeAfter;
-            if (_clock.GetElapsedTime(cached.CachedAt) < retryAfter) return;
-        }
+        if (GetFreshCachedInfo(server, retryUnknown: false) is not null) return;
 
         _ = GetOrStartProbe(server);
     }
@@ -59,13 +54,23 @@ public sealed class OAuth2CapabilityProbe
             return await existing.WaitAsync(ct).ConfigureAwait(false);
         }
 
-        if (_cache.TryGetValue(server, out var cached) && !cached.Info.AnyUnknown)
+        if (GetFreshCachedInfo(server, retryUnknown: true) is { } cached)
         {
-            return cached.Info;
+            return cached;
         }
 
         var task = GetOrStartProbe(server);
         return await task.WaitAsync(ct).ConfigureAwait(false);
+    }
+
+    private OAuth2CapabilityInfo? GetFreshCachedInfo(ServerStorage server, bool retryUnknown)
+    {
+        if (!_cache.TryGetValue(server, out var cached)) return null;
+        if (cached.Info.Discord.IsSupported && cached.Info.XIVAuth.IsSupported) return cached.Info;
+        if (retryUnknown && cached.Info.AnyUnknown) return null;
+
+        var retryAfter = cached.Info.AnyUnknown ? UnknownReprobeAfter : UnsupportedReprobeAfter;
+        return _clock.GetElapsedTime(cached.CachedAt) < retryAfter ? cached.Info : null;
     }
 
     public void Invalidate(ServerStorage server)

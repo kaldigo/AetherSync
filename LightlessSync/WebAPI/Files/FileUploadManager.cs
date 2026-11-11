@@ -51,7 +51,6 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
     private const int _defaultAscfUploadChunkSize = 4 * 1024 * 1024;
     private const int _maxChunkUploadSessionAttempts = 2;
     private const int _maxChunkUploadChunkAttempts = 2;
-    private static readonly JsonSerializerOptions _httpJsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly TimeSpan _maxChunkRetryWait = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan _oversizedUploadNotificationCooldown = TimeSpan.FromMinutes(5);
 
@@ -401,34 +400,12 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
         FilesSendDto filesSendDto = new() { FileHashes = hashes, UIDs = uids };
         using var response = await _orchestrator.SendJsonRequestAsync(connection, HttpMethod.Post,
-                LightlessFiles.ServerFilesFilesSendFullPath(connection.FilesServiceUri), filesSendDto, ct)
+                LightlessFiles.ServerFilesFilesSendFullPath(connection.FilesServiceUri), filesSendDto, ct, HttpCompletionOption.ResponseHeadersRead)
             .ConfigureAwait(false);
 
-        using HttpContent buffered = await FileHttpResponseReader.ReadBufferedAsync(response, DownloadPlanDto.MaximumBytes, ct).ConfigureAwait(false);
-        var content = await buffered.ReadAsStringAsync(ct).ConfigureAwait(false);
-        if (!response.IsSuccessStatusCode)
-        {
-            throw new HttpRequestException(
-                $"FilesSend returned HTTP {(int)response.StatusCode} ({response.StatusCode}) for {hashes.Count} hashes: {FileHttpResponseDiagnostics.TrimBody(content)}",
-                null, response.StatusCode);
-        }
-
-        if (string.IsNullOrWhiteSpace(content))
-        {
-            throw new HttpRequestException("FilesSend returned blank success body");
-        }
-
-        try
-        {
-            return JsonSerializer.Deserialize<List<UploadFileDto>>(content, _httpJsonOptions) ??
-                   throw new JsonException("FilesSend returned null payload");
-        }
-        catch (JsonException ex)
-        {
-            throw new JsonException(
-                $"FilesSend returned unreadable payload for {hashes.Count} hashes: {FileHttpResponseDiagnostics.TrimBody(content)}",
-                ex);
-        }
+        using var buffered = await FileHttpResponseReader.ReadBufferedAsync(response, DownloadPlanDto.MaximumBytes, ct).ConfigureAwait(false);
+        return await buffered.ReadJsonAsync<List<UploadFileDto>>(response, $"FilesSend for {hashes.Count} hashes", Logger, ct).ConfigureAwait(false)
+            ?? throw new JsonException("FilesSend returned null payload");
     }
 
     private HashSet<string> GetUnverifiedFiles(IReadOnlyDictionary<ObjectKind, List<FileReplacementData>> fileReplacements)

@@ -22,7 +22,6 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Headers;
-using System.Net.Http.Json;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -1268,9 +1267,9 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
             }
 
             var response = routeRequest != null
-                ? await _orchestrator.SendJsonRequestAsync(session.Connection, HttpMethod.Post, uri, routeRequest, ct)
+                ? await _orchestrator.SendJsonRequestAsync(session.Connection, HttpMethod.Post, uri, routeRequest, ct, HttpCompletionOption.ResponseHeadersRead)
                     .ConfigureAwait(false)
-                : await _orchestrator.SendJsonRequestAsync(session.Connection, HttpMethod.Post, uri, hashRequest!, ct)
+                : await _orchestrator.SendJsonRequestAsync(session.Connection, HttpMethod.Post, uri, hashRequest!, ct, HttpCompletionOption.ResponseHeadersRead)
                     .ConfigureAwait(false);
 
             if (response.StatusCode != HttpStatusCode.TooManyRequests)
@@ -1626,7 +1625,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
                 Logger.LogDebug("Resume range not satisfiable for {url}; restarting from 0", SanitizeDirectUrl(requestUrl.ToString()));
                 continue;
             }
-            catch (HttpRequestException ex) when (ex.InnerException is TimeoutException || ex.StatusCode == null)
+            catch (Exception ex) when (ex is HttpRequestException request && (request.InnerException is TimeoutException || request.StatusCode is null)
+                || ex is TaskCanceledException && !ct.IsCancellationRequested)
             {
                 downloadSlot.Release();
                 response?.Dispose();
@@ -1635,7 +1635,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
                     || !authenticate && connection.GetDownloadFallback(requestUrl, ex, ct) is not null) throw;
                 retryCount++;
 
-                Logger.LogWarning(ex, "Timeout during download of {requestUrl}. Attempt {attempt} of {maxRetries}", requestUrl, retryCount, maxRetries);
+                Logger.LogWarning(ex, "Download request failed for {requestUrl}. Attempt {attempt} of {maxRetries}", requestUrl, retryCount, maxRetries);
 
                 if (retryCount >= maxRetries || ct.IsCancellationRequested)
                 {
@@ -1648,29 +1648,6 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
                     : retryDelay;
                 reportServerBackoff?.Invoke(wait);
                 await Task.Delay(wait, ct).ConfigureAwait(false);
-            }
-            catch (TaskCanceledException ex) when (!ct.IsCancellationRequested)
-            {
-                downloadSlot.Release();
-                response?.Dispose();
-                if (downloadSlot.Routing?.CanRetryOnAnotherOrigin == true
-                    || !authenticate && connection.GetDownloadFallback(requestUrl, ex, ct) is not null) throw;
-                retryCount++;
-
-                Logger.LogWarning(
-                    "Cancellation/timeout during download of {requestUrl}. Attempt {attempt} of {maxRetries}",
-                    requestUrl,
-                    retryCount,
-                    maxRetries);
-
-                if (retryCount >= maxRetries)
-                {
-                    Logger.LogError("Max retries reached for {requestUrl} after TaskCanceledException", requestUrl);
-                    throw;
-                }
-
-                reportServerBackoff?.Invoke(retryDelay);
-                await Task.Delay(retryDelay, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -1916,7 +1893,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
             && tag is { Length: 78 }
             && tag.StartsWith("\"wire-blake3-", StringComparison.Ordinal)
             && tag[^1] == '"'
-            && tag[13..^1].All(Uri.IsHexDigit);
+            && tag.AsSpan(13, 64).IndexOfAnyExcept("0123456789abcdefABCDEF") < 0;
     }
 
     internal static bool ShouldPreservePartialDownload(Exception exception, CancellationToken token)
@@ -4132,67 +4109,17 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
 
     private async Task<T?> ReadJsonResponseAsync<T>(HttpResponseMessage response, string operation, CancellationToken ct)
     {
-        using HttpContent buffered = await FileHttpResponseReader.ReadBufferedAsync(response, DownloadPlanDto.MaximumBytes, ct).ConfigureAwait(false);
-        try
-        {
-            if (!response.IsSuccessStatusCode)
-                RequireSuccessBody(response, operation, await buffered.ReadAsStringAsync(ct).ConfigureAwait(false));
-
-            Task<T?> parsing;
-            using (LightlessProfiler.Measure(ProfileZone.DownloadResponseParse))
-                parsing = buffered.ReadFromJsonAsync<T>(_httpJsonOptions, ct);
-            return await parsing.ConfigureAwait(false);
-        }
-        catch (JsonException ex)
-        {
-            string content = RequireSuccessBody(response, operation, await buffered.ReadAsStringAsync(ct).ConfigureAwait(false));
-            var body = FileHttpResponseDiagnostics.TrimBody(content);
-            Logger.LogWarning(
-                ex,
-                "{operation} returned unreadable payload (status={status}, length={length}): {body}",
-                operation,
-                response.StatusCode,
-                content.Length,
-                body);
-            throw new JsonException(
-                $"{operation} returned unreadable payload (status={response.StatusCode}, length={content.Length}): {body}",
-                ex);
-        }
+        using var buffered = await FileHttpResponseReader.ReadBufferedAsync(response, DownloadPlanDto.MaximumBytes, ct).ConfigureAwait(false);
+        Task<T?> parsing;
+        using (LightlessProfiler.Measure(ProfileZone.DownloadResponseParse))
+            parsing = buffered.ReadJsonAsync<T>(response, operation, Logger, ct);
+        return await parsing.ConfigureAwait(false);
     }
 
     private async Task<string> ReadSuccessBodyAsync(HttpResponseMessage response, string operation, CancellationToken ct)
     {
         using HttpContent buffered = await FileHttpResponseReader.ReadBufferedAsync(response, DownloadPlanDto.MaximumBytes, ct).ConfigureAwait(false);
-        return RequireSuccessBody(response, operation, await buffered.ReadAsStringAsync(ct).ConfigureAwait(false));
-    }
-
-    private string RequireSuccessBody(HttpResponseMessage response, string operation, string content)
-    {
-        if (!response.IsSuccessStatusCode)
-        {
-            var body = FileHttpResponseDiagnostics.TrimBody(content);
-            Logger.LogWarning(
-                "{operation} returned HTTP {status}: {body}",
-                operation,
-                response.StatusCode,
-                body);
-            throw new HttpRequestException(
-                $"{operation} returned HTTP {(int)response.StatusCode} ({response.StatusCode}): {body}",
-                null,
-                response.StatusCode);
-        }
-
-        if (!string.IsNullOrWhiteSpace(content))
-        {
-            return content;
-        }
-
-        Logger.LogWarning(
-            "{operation} returned blank success body (status={status}, contentLength={contentLength})",
-            operation,
-            response.StatusCode,
-            response.Content.Headers.ContentLength);
-        throw new HttpRequestException($"{operation} returned blank success body");
+        return FileHttpResponseReader.RequireSuccessBody(response, operation, await buffered.ReadAsStringAsync(ct).ConfigureAwait(false), Logger);
     }
 
     private static DateTime GetRandomDayInThePast()
