@@ -16,6 +16,9 @@ public static partial class CachePathUtils
             return canonical;
         }
 
+        if (paths.ResolveUnixDirectory(path) is { } resolvedDirectory)
+            return resolvedDirectory;
+
         UnixCommandResult result = commands.Run("/bin/sh",
             ["-c", "cd -P \"$1\" || exit\nprintf '%s\\000' \"$PWD\"", "lightless-realpath", paths.ToUnixPath(path)],
             timeout: TimeSpan.FromSeconds(5));

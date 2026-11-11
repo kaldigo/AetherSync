@@ -1,14 +1,14 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
+using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.API.Data.Enum;
-using LightlessSync.API.Dto.Group;
 using LightlessSync.FileCache;
 using LightlessSync.Interop.Ipc;
-using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.Events;
-using LightlessSync.UI.Style;
+using LightlessSync.UI.FreyjaUI;
+using LightlessSync.WebAPI.Files;
 using Microsoft.Extensions.Logging;
 using System.Globalization;
 using System.Numerics;
@@ -156,6 +156,73 @@ public static class SettingsHelper
     }
 
     public static string FormatBytes(long value) => value < 0 ? "n/a" : UiSharedService.ByteToString(value);
+
+    internal static string FormatSpeedTestResult(FileTransferSpeedTestResult result)
+        => result.Error is { } error ? $"{result.Server}: {error}" : $"{result.Server}: ~{FormatBytesPerSecond(result.BytesPerSecond)}";
+
+    internal static async Task<IReadOnlyList<string>> RunSpeedTestAsync(
+        FileTransferOrchestrator transfers, FileTransferServerList catalog, CancellationToken token)
+    {
+        IReadOnlyList<FileTransferSpeedTestResult> results = await transfers.RunSpeedTestAsync(catalog, token).ConfigureAwait(false);
+        return results.Select(FormatSpeedTestResult).ToArray();
+    }
+
+    internal static FileTransferCatalogSnapshot DrawDownloadServerCatalog(SettingsContext context, float width)
+    {
+        using var group = ImRaii.Group();
+        FileTransferCatalogSnapshot catalog = context.FileTransferOrchestrator.DownloadCatalog;
+        if (width >= 340f * ImGuiHelpers.GlobalScale)
+        {
+            using var padding = ImRaii.PushStyle(ImGuiStyleVar.CellPadding, Vector2.Zero);
+            using var table = ImRaii.Table("##download-catalog", 2,
+                ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoSavedSettings, new Vector2(width, 0));
+            if (table)
+            {
+                float buttonWidth = ActionButton.CalcWidth(FontAwesomeIcon.Sync, "Refresh");
+                ImGui.TableSetupColumn("Availability", ImGuiTableColumnFlags.WidthStretch);
+                ImGui.TableSetupColumn("Refresh", ImGuiTableColumnFlags.WidthFixed, buttonWidth);
+                ImGui.TableNextRow();
+                ImGui.TableNextColumn();
+                ImGui.AlignTextToFramePadding();
+                DrawStatus(ImGui.GetContentRegionAvail().X);
+                ImGui.TableNextColumn();
+                DrawRefresh();
+            }
+        }
+        else
+        {
+            DrawStatus(width);
+            DrawRefresh();
+        }
+        return catalog;
+
+        void DrawStatus(float availableWidth)
+        {
+            using var wrap = ImRaiiScope.TextWrapPos(ImGui.GetCursorPosX() + availableWidth);
+            using var color = ImRaii.PushColor(ImGuiCol.Text, catalog.Error is null
+                ? ImGui.GetStyle().Colors[(int)ImGuiCol.TextDisabled] : UIColors.Get("LightlessYellow"));
+            ImGui.TextUnformatted(FormatDownloadServerStatus(catalog));
+        }
+
+        void DrawRefresh()
+        {
+            using var disabled = ImRaii.Disabled(catalog.Connection is null || catalog.IsLoading);
+            if (!context.UiShared.IconTextButton(FontAwesomeIcon.Sync, "Refresh")) return;
+            context.FileTransferOrchestrator.RefreshDownloadServers();
+            catalog = context.FileTransferOrchestrator.DownloadCatalog;
+        }
+    }
+
+    internal static string FormatDownloadServerStatus(FileTransferCatalogSnapshot catalog)
+    {
+        if (catalog.Connection is null) return "Connect to load available regions and file servers.";
+        if (catalog.IsLoading) return catalog.Servers is null ? "Loading regions and file servers..." : "Updating regions and file servers. Your current choices remain available.";
+        if (catalog.Error is not null) return catalog.Servers is null ? "Could not load file servers. Select Refresh to retry." : "Refresh failed. Showing the last available regions and file servers.";
+        if (catalog.Servers is not { } servers) return "No file servers are available yet.";
+        return servers.SupportsRegionSelection
+            ? $"{servers.Regions.Count} regions / {servers.Servers.Count} file servers"
+            : $"{servers.Servers.Count} file servers. This service does not publish region choices.";
+    }
 
     public static string FormatBytesPerSecond(double value)
     {

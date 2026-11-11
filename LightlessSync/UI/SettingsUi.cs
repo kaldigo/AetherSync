@@ -294,7 +294,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         _generalTab = new GeneralSettingsTab(_settingsContext);
         _notificationsTab = new NotificationsSettingsTab(_settingsContext);
         _storageTab = new StorageSettingsTab(_settingsContext, _workTracker);
-        _transfersTab = new TransfersSettingsTab(_settingsContext);
+        _transfersTab = new TransfersSettingsTab(_settingsContext, _workTracker);
         _diagnosticsTab = new DiagnosticsSettingsTab(_settingsContext, _workTracker);
         _debugTab = new DebugSettingsTab(_settingsContext);
         _performanceTab = new PerformanceSettingsTab(_settingsContext);
@@ -356,7 +356,6 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
     public override void OnOpen()
     {
         _uiShared.ResetOAuthTasksState();
-        _transfersTab.OnOpen();
     }
 
     public override void OnClose()
@@ -1186,6 +1185,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         finally
         {
             _storageTab.Dispose();
+            _transfersTab.OnClose();
             _diagnosticsTab.Dispose();
             _sidebarDotBackdropRenderer.Dispose();
             _infoColumnDotBackdropRenderer.Dispose();

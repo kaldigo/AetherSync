@@ -10,22 +10,26 @@ public sealed class OAuth2CapabilityProbe
 {
     private readonly ILogger<OAuth2CapabilityProbe> _logger;
     private readonly ServerConfigurationManager _serverConfigurationManager;
+    private readonly TimeProvider _clock;
     private readonly Lock _probeLock = new();
 
-    private sealed record CachedProbe(OAuth2CapabilityInfo Info, DateTime CachedAt);
+    private sealed record CachedProbe(OAuth2CapabilityInfo Info, long CachedAt);
 
     private readonly ConcurrentDictionary<ServerStorage, CachedProbe> _cache = new();
     private readonly ConcurrentDictionary<ServerStorage, Task<OAuth2CapabilityInfo>> _inFlight = new();
     private static readonly TimeSpan UnknownReprobeAfter = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan UnsupportedReprobeAfter = TimeSpan.FromMinutes(5);
 
     public event Action<ServerStorage>? Changed;
 
     public OAuth2CapabilityProbe(
         ILogger<OAuth2CapabilityProbe> logger,
-        ServerConfigurationManager serverConfigurationManager)
+        ServerConfigurationManager serverConfigurationManager,
+        TimeProvider? clock = null)
     {
         _logger = logger;
         _serverConfigurationManager = serverConfigurationManager;
+        _clock = clock ?? TimeProvider.System;
     }
 
     public OAuth2CapabilityInfo? Get(ServerStorage server)
@@ -39,13 +43,9 @@ public sealed class OAuth2CapabilityProbe
         if (_inFlight.ContainsKey(server)) return;
         if (_cache.TryGetValue(server, out var cached))
         {
-            if (!cached.Info.AnyUnknown) return; // no need to recheck if all are known
-
-            var now = DateTime.UtcNow;
-            var staleUnknown =
-                (cached.Info.Discord.IsUnknown && (now - cached.Info.Discord.ObservedAt) >= UnknownReprobeAfter) ||
-                (cached.Info.XIVAuth.IsUnknown && (now - cached.Info.XIVAuth.ObservedAt) >= UnknownReprobeAfter);
-            if (!staleUnknown) return; // continue waiting
+            if (cached.Info.Discord.IsSupported && cached.Info.XIVAuth.IsSupported) return;
+            var retryAfter = cached.Info.AnyUnknown ? UnknownReprobeAfter : UnsupportedReprobeAfter;
+            if (_clock.GetElapsedTime(cached.CachedAt) < retryAfter) return;
         }
 
         _ = GetOrStartProbe(server);
@@ -119,7 +119,7 @@ public sealed class OAuth2CapabilityProbe
                 : new OAuth2CapabilityInfo(
                     ProviderCapability.OfUnknown(now),
                     ProviderCapability.OfUnknown(now));
-            _cache[server] = new CachedProbe(info, now);
+            _cache[server] = new CachedProbe(info, _clock.GetTimestamp());
             _inFlight.TryRemove(server, out _);
         }
 

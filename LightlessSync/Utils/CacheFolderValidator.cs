@@ -1,15 +1,18 @@
 using LightlessSync.Platform;
 using LightlessSync.FileCache;
 using LightlessSync.Services.TextureCompression;
+using Microsoft.Extensions.Logging;
 using System.ComponentModel;
 
 namespace LightlessSync.Utils
 {
     /// <summary> validates cache directory selection for setup and storage settings </summary>
-    public sealed class CacheFolderValidator(IPlatformPaths paths, IUnixCommandRunner commands)
+    public sealed class CacheFolderValidator(IPlatformPaths paths, IUnixCommandRunner commands, ILogger<CacheFolderValidator> logger)
     {
         internal string? Validate(string folder, string penumbra, string game, bool requireEmpty = true)
         {
+            string checkedPath = folder;
+            string checkedFolder = "cache";
             try
             {
                 if (string.IsNullOrWhiteSpace(folder) || !Path.IsPathFullyQualified(folder))
@@ -17,11 +20,13 @@ namespace LightlessSync.Utils
                 if (folder.Any(char.IsControl))
                     return "Choose a folder path without control characters.";
                 if (!Directory.Exists(folder)) return "Choose an existing folder.";
-                string resolved = CachePathUtils.ResolveDirectory(folder, paths, commands);
-                if (Conflicts(resolved, penumbra))
+                string resolved = Resolve(folder, "cache");
+                if (Conflicts(penumbra, "Penumbra mod"))
                     return "Keep the cache and Penumbra mod folders separate. Neither can be inside the other.";
-                if (Conflicts(resolved, game))
+                if (Conflicts(game, "game installation"))
                     return "Choose a folder outside your game installation.";
+                checkedPath = folder;
+                checkedFolder = "cache";
                 if (IsCloudPath(folder) || IsCloudPath(resolved))
                     return "Choose a folder outside OneDrive.";
                 if (requireEmpty && Directory.EnumerateFileSystemEntries(folder).Any())
@@ -29,11 +34,25 @@ namespace LightlessSync.Utils
                 if (!requireEmpty && !HasOnlyCacheFiles(folder))
                     return "Choose an empty folder or an existing Lightless cache. This folder contains other files or linked directories.";
                 return CachePathUtils.IsDirectoryWritable(folder) ? null : "Lightless cannot write to this folder. Choose another location.";
+
+                bool Conflicts(string other, string kind)
+                    => !string.IsNullOrWhiteSpace(other)
+                        && CachePathUtils.AreCanonicalPathsOverlapping(resolved, Resolve(other, kind), paths.SupportsUnix);
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException
                 or NotSupportedException or Win32Exception or TimeoutException or DllNotFoundException or EntryPointNotFoundException)
             {
-                return "Lightless could not resolve or access this folder. Check its permissions and drive mapping, or choose another location.";
+                logger.LogWarning(exception,
+                    "Could not validate {FolderKind} directory {Path} while selecting cache directory {CacheFolder} on {HostPlatform} (Wine: {IsWine})",
+                    checkedFolder, checkedPath, folder, paths.HostPlatform, paths.IsWine);
+                return $"Lightless could not check the {checkedFolder} folder. See /xllog for the cause.";
+            }
+
+            string Resolve(string path, string kind)
+            {
+                checkedPath = path;
+                checkedFolder = kind;
+                return CachePathUtils.ResolveDirectory(path, paths, commands);
             }
         }
 
@@ -80,12 +99,5 @@ namespace LightlessSync.Utils
             => path.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries)
                 .Any(part => part.Equals("OneDrive", StringComparison.OrdinalIgnoreCase)
                     || part.StartsWith("OneDrive - ", StringComparison.OrdinalIgnoreCase));
-
-        private bool Conflicts(string resolved, string other)
-        {
-            if (string.IsNullOrWhiteSpace(other)) return false;
-            string target = CachePathUtils.ResolveDirectory(other, paths, commands);
-            return CachePathUtils.AreCanonicalPathsOverlapping(resolved, target, paths.SupportsUnix);
-        }
     }
 }

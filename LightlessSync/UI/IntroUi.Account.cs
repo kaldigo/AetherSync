@@ -4,6 +4,7 @@ using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.OAuth;
+using LightlessSync.UI.Components;
 using LightlessSync.UI.Style;
 using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.Extensions.Logging;
@@ -64,11 +65,16 @@ namespace LightlessSync.UI
             Vector2 step = _widgets.AccountStep(1, "Sign in", legacyReady ? "Secret key saved" : signedIn ? _oauth.GetLinkedUsername(server) ?? "Account linked" : "", signedIn || legacyReady, !signedIn && !legacyReady);
             using (ImRaii.PushIndent(30 * ImGuiHelpers.GlobalScale))
             {
-                if (legacyReady && !connected)
+                if (_oauth.GetPendingSignInConfirmation(server) is { } confirmation)
+                {
+                    OAuth2StatusPanel.DrawSignInConfirmation(_oauth, server, confirmation);
+                }
+                else if (legacyReady && !connected)
                 {
                     DrawSecretKey(server);
                     if (ImGui.SmallButton("Use browser sign-in"))
                     {
+                        _oauth.Unlink(server);
                         server.UseOAuth2 = true;
                         _servers.Save();
                     }
@@ -209,6 +215,7 @@ namespace LightlessSync.UI
             {
                 if (ImGui.Button("Save key & connect"))
                 {
+                    _oauth.Unlink(server);
                     int index = server.AddSecretKey(new SecretKey { FriendlyName = $"Setup ({DateTime.Now:yyyy-MM-dd})", Key = _secretKey.ToUpperInvariant() });
                     server.UseOAuth2 = false;
                     server.AuthProvider = AuthProvider.SecretKey;

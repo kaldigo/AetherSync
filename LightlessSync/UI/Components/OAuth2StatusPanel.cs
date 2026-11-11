@@ -1,6 +1,7 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Colors;
+using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.OAuth;
@@ -49,8 +50,16 @@ public sealed class OAuth2StatusPanel
         }
     }
 
+    internal void Unlink(ServerStorage server) => _state.Unlink(server);
+
     private void DrawInner(ServerStorage server, bool verbose, bool centered)
     {
+        if (_state.GetPendingSignInConfirmation(server) is { } confirmation)
+        {
+            DrawSignInConfirmation(_state, server, confirmation, centered);
+            return;
+        }
+
         var uiState = _state.ComputeState(server);
         switch (uiState)
         {
@@ -174,6 +183,30 @@ public sealed class OAuth2StatusPanel
             : "Opened a browser window. Complete sign-in there.");
         if (_ui.IconTextButton(FontAwesomeIcon.Ban, "Cancel sign-in", center: centered ? true : null))
             _state.CancelSignIn(server);
+    }
+
+    internal static void DrawSignInConfirmation(OAuth2StateService state, ServerStorage server,
+        OAuth2SignInConfirmation confirmation, bool centered = false)
+    {
+        using var id = ImRaii.PushId(confirmation.AttemptId.ToString("N"));
+        UiSharedService.TextWrapped("Confirm this is your account before Lightless uses it.");
+        UiSharedService.TextWrapped($"{confirmation.Provider.DisplayName()}: {confirmation.AccountName}");
+        UiSharedService.TextWrapped(string.IsNullOrEmpty(confirmation.Uid)
+            ? "UID: selected after sign-in"
+            : $"UID: {confirmation.Uid}");
+        UiSharedService.TextWrapped($"Service: {confirmation.ServiceUri}");
+
+        const string confirmLabel = "Confirm account";
+        const string cancelLabel = "Cancel";
+        if (centered)
+        {
+            float width = ImGuiHelpers.GetButtonSize(confirmLabel).X + ImGuiHelpers.GetButtonSize(cancelLabel).X
+                + ImGui.GetStyle().ItemSpacing.X;
+            ImGui.SetCursorPosX(ImGui.GetCursorPosX() + MathF.Max(0f, (ImGui.GetContentRegionAvail().X - width) / 2f));
+        }
+        if (ImGui.Button(confirmLabel)) state.ConfirmSignIn(server, confirmation.AttemptId);
+        ImGui.SameLine();
+        if (ImGui.Button(cancelLabel)) state.CancelSignIn(server, confirmation.AttemptId);
     }
 
     private static OAuth2UrlHandling GetClickUrlHandling()
@@ -326,7 +359,7 @@ public sealed class OAuth2StatusPanel
         using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
         {
             if (ImGui.SmallButton("Sign out"))
-                _state.Unlink(server);
+                Unlink(server);
         }
         UiSharedService.AttachToolTip("Sign out of your Lightless account on this server." + UiSharedService.TooltipSeparator
             + "Hold CTRL and click to sign out. You'll need to sign in again to use Lightless.");
@@ -340,7 +373,7 @@ public sealed class OAuth2StatusPanel
         if (_ui.IconTextButton(FontAwesomeIcon.SignInAlt, $"Sign in with {providerName}", center: centered ? true : null))
         {
             var urlHandling = GetClickUrlHandling();
-            _state.Unlink(server);
+            Unlink(server);
             _ = _state.SignInAsync(server, provider, urlHandling);
         }
         AttachSignInTooltip();
