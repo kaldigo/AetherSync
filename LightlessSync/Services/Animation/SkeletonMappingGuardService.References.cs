@@ -1,7 +1,6 @@
 using Dalamud.Hooking;
 using Iced.Intel;
 using LightlessSync.Interop.NativeCode;
-using System.Runtime.InteropServices;
 
 namespace LightlessSync.Services.Animation;
 
@@ -43,12 +42,10 @@ internal sealed partial class SkeletonMappingGuardService
         try
         {
             ValidateSamplingLayouts();
-            nint workerCall = ResolveUniqueSamplingAddress(SamplingWorkerSignature, token);
-            if (Marshal.ReadByte(workerCall) != 0xE8)
+            Instruction workerCall = ReadSamplingInstructions(ResolveUniqueSamplingAddress(SamplingWorkerSignature, token))[0];
+            if (workerCall.Code != Code.Call_rel32_64)
                 throw new InvalidOperationException("Animation sampling worker call has changed");
-            nint worker = workerCall + 5 + Marshal.ReadInt32(workerCall + 1);
-            Instruction[] code = NativeExecutableCodeMemory.ReadInstructions(worker,
-                sigScanner.Module.BaseAddress + (nint)sigScanner.TextSectionOffset, sigScanner.TextSectionSize);
+            Instruction[] code = ReadSamplingInstructions((nint)workerCall.NearBranchTarget);
             nint[] calls = ReferencePosePatches.Select(patch => ResolveUniqueSamplingAddress(patch.Signature, token)).ToArray();
             int mapperOffset = ValidateReferencePoseFrame(code, calls);
             for (int i = 0; i < ReferencePosePatches.Length; ++i)
@@ -71,6 +68,10 @@ internal sealed partial class SkeletonMappingGuardService
             throw;
         }
     }
+
+    private Instruction[] ReadSamplingInstructions(nint address)
+        => NativeExecutableCodeMemory.ReadInstructions(address,
+            sigScanner.Module.BaseAddress + (nint)sigScanner.TextSectionOffset, sigScanner.TextSectionSize, sigScanner.TextSectionBase);
 
     private nint ResolveUniqueSamplingAddress(string signature, CancellationToken token)
     {

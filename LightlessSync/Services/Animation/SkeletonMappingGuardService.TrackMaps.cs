@@ -82,8 +82,7 @@ internal sealed partial class SkeletonMappingGuardService
         foreach (var patch in TrackMapPatches)
         {
             nint match = ResolveUniqueSamplingAddress(patch.Signature, token);
-            Instruction[] code = NativeExecutableCodeMemory.ReadInstructions(match,
-                sigScanner.Module.BaseAddress + (nint)sigScanner.TextSectionOffset, sigScanner.TextSectionSize);
+            Instruction[] code = ReadSamplingInstructions(match);
             Instruction instruction = FindTrackMapCorrection(code, patch.Read);
             nint address = (nint)instruction.IP;
             if (patch.Read != TrackMapRead.BoneMask)
