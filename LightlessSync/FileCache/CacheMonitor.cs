@@ -260,7 +260,8 @@ public sealed partial class CacheMonitor : DisposableMediatorSubscriberBase, IHo
         StartWatchersIfReady();
         lock (_scanLock)
         {
-            if (!_configService.Current.InitialScanComplete)
+            if (!_configService.Current.InitialScanComplete
+                && !string.IsNullOrWhiteSpace(_configService.Current.CacheFolder))
             {
                 _reconciliationRequests.Add(
                     ReconciliationTarget.All,

@@ -395,20 +395,10 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     public async Task<bool> CheckClientHealth()
     {
         ApiConnectionSession? session = ConnectionSession;
-        return session is not null
-            && await CheckClientHealthAsync(session, CancellationToken.None).ConfigureAwait(false);
-    }
-
-    private async Task<bool> CheckClientHealthAsync(
-        ApiConnectionSession session,
-        CancellationToken cancellationToken)
-    {
         try
         {
-            return await session.InvokeAsync<bool>(
-                nameof(CheckClientHealth),
-                [],
-                cancellationToken).ConfigureAwait(false);
+            return session is not null
+                && await CheckClientHealthAsync(session, CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -416,6 +406,9 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             return false;
         }
     }
+
+    private static Task<bool> CheckClientHealthAsync(ApiConnectionSession session, CancellationToken cancellationToken)
+        => session.InvokeAsync<bool>(nameof(CheckClientHealth), [], cancellationToken);
 
     public async Task RefreshChatChannelsAsync()
     {
@@ -1212,9 +1205,9 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             (SystemInfoDto value) => _ = Client_UpdateSystemInfo(value));
 
         RegisterInbound(scope, hub, nameof(Client_UserSendOffline), (UserDto value) => _ = Client_UserSendOffline(value));
-        RegisterCatalogInvalidatingInbound(scope, hub, nameof(Client_UserAddClientPair),
+        RegisterInbound(scope, hub, nameof(Client_UserAddClientPair),
             (UserPairDto value) => _ = Client_UserAddClientPair(value));
-        RegisterCatalogInvalidatingInbound(scope, hub, nameof(Client_TemporarySyncPairChanged),
+        RegisterInbound(scope, hub, nameof(Client_TemporarySyncPairChanged),
             (TemporarySyncPairDto value) => _ = Client_TemporarySyncPairChanged(value));
         RegisterIntonerCatalogInvalidation(scope, hub);
         RegisterInbound(scope, hub, nameof(Client_UserReceiveCharacterData),
@@ -1225,7 +1218,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             (PairInboundDto<PairVisualDeltaDto> value) => _ = Client_PairReceiveVisualDelta(value));
         RegisterInbound(scope, hub, nameof(Client_PairReceiveModDelta),
             (OnlineUserModDataDto value) => _ = Client_PairReceiveModDelta(value));
-        RegisterCatalogInvalidatingInbound(scope, hub, nameof(Client_UserRemoveClientPair),
+        RegisterInbound(scope, hub, nameof(Client_UserRemoveClientPair),
             (UserDto value) => _ = Client_UserRemoveClientPair(value));
         RegisterInbound(scope, hub, nameof(Client_UserSendOnline),
             (OnlineUserIdentDto value) => _ = Client_UserSendOnline(value));
@@ -1250,11 +1243,11 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             (GroupDto value) => _ = Client_GroupDelete(value));
         RegisterInbound(scope, hub, nameof(Client_GroupPairChangeUserInfo),
             (GroupPairUserInfoDto value) => _ = Client_GroupPairChangeUserInfo(value));
-        RegisterCatalogInvalidatingInbound(scope, hub, nameof(Client_GroupPairJoined),
+        RegisterInbound(scope, hub, nameof(Client_GroupPairJoined),
             (GroupPairFullInfoDto value) => _ = Client_GroupPairJoined(value));
         RegisterCatalogInvalidatingInbound(scope, hub, nameof(Client_GroupPairLeft),
             (GroupPairDto value) => _ = Client_GroupPairLeft(value));
-        RegisterCatalogInvalidatingInbound(scope, hub, nameof(Client_GroupSendFullInfo),
+        RegisterInbound(scope, hub, nameof(Client_GroupSendFullInfo),
             (GroupFullInfoDto value) => _ = Client_GroupSendFullInfo(value));
         RegisterInbound(scope, hub, nameof(Client_GroupSendInfo), (GroupInfoDto value) => _ = Client_GroupSendInfo(value));
         RegisterInbound(scope, hub, nameof(Client_GroupSendProfile),

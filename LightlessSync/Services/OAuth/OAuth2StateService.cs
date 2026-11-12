@@ -81,12 +81,12 @@ public sealed class OAuth2StateService : DisposableMediatorSubscriberBase
     public OAuth2UiState ComputeState(ServerStorage server)
     {
         if (!server.UseOAuth2) return OAuth2UiState.Disconnected;
+        if (_signIn.IsSigningIn(server)) return OAuth2UiState.SigningIn;
         if (_capability.IsFetching(server)) return OAuth2UiState.Unknown;
         var cap = _capability.Get(server);
         if (cap is null) return OAuth2UiState.Unknown;
         if (cap.SupportsNone) return OAuth2UiState.Unsupported;
         if (!cap.SupportsAny) return OAuth2UiState.Unknown; // some provider still unknown, none supported yet
-        if (_signIn.IsSigningIn(server)) return OAuth2UiState.SigningIn;
         if (string.IsNullOrEmpty(server.OAuthToken)) return OAuth2UiState.Disconnected;
         if (_token.IsStale(server)) return OAuth2UiState.Stale;
         var currentAuth = _uid.GetCurrentCharacterAuth(server);
@@ -108,6 +108,9 @@ public sealed class OAuth2StateService : DisposableMediatorSubscriberBase
     public Task SignInAsync(ServerStorage server, OAuth2Provider provider, OAuth2UrlHandling urlHandling = OAuth2UrlHandling.OpenBrowser) => _signIn.Start(server, provider, urlHandling);
     public string? GetPendingSignInUrl(ServerStorage server) => _signIn.GetPendingUrl(server);
     public void CancelSignIn(ServerStorage server) => _signIn.Cancel(server);
+    public bool CancelSignIn(ServerStorage server, Guid attemptId) => _signIn.Cancel(server, attemptId);
+    public OAuth2SignInConfirmation? GetPendingSignInConfirmation(ServerStorage server) => _signIn.GetPendingConfirmation(server);
+    public bool ConfirmSignIn(ServerStorage server, Guid attemptId) => _signIn.Confirm(server, attemptId);
     public OAuth2SignInFailure? GetLastSignInFailure(ServerStorage server) => _signIn.LastFailure(server);
     public OAuth2UrlHandling GetSignInUrlHandling(ServerStorage server) => _signIn.UrlHandling(server);
 
@@ -139,8 +142,8 @@ public sealed class OAuth2StateService : DisposableMediatorSubscriberBase
 
     public void Unlink(ServerStorage server)
     {
-        _capability.OnUnlink(server);
         _signIn.OnUnlink(server);
+        _capability.OnUnlink(server);
         _token.OnUnlink(server);
         _uid.OnUnlink(server);
         _serverConfigurationManager.InvalidateOAuthSession(server);

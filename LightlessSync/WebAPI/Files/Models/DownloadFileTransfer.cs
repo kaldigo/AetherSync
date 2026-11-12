@@ -1,12 +1,19 @@
-﻿using LightlessSync.API.Dto.Files;
+using LightlessSync.API.Dto.Files;
 
 namespace LightlessSync.WebAPI.Files.Models;
 
 public class DownloadFileTransfer : FileTransfer
 {
-    public DownloadFileTransfer(DownloadFileDto dto) : base(CloneDto(dto))
+    public DownloadFileTransfer(DownloadFileDto dto) : this(dto, null)
     {
     }
+
+    internal DownloadFileTransfer(DownloadFileDto dto, DownloadRoutingContext? routing) : base(CloneDto(dto))
+    {
+        Routing = routing;
+    }
+
+    internal DownloadRoutingContext? Routing { get; private set; }
 
     public override bool CanBeTransferred => Dto.FileExists && !Dto.IsForbidden && Dto.Size > 0;
     public Uri DownloadUri => new(Dto.Url);
@@ -27,9 +34,12 @@ public class DownloadFileTransfer : FileTransfer
     public long TotalRaw => Dto.RawSize;
     private DownloadFileDto Dto => (DownloadFileDto)TransferDto;
 
-    public void UpdateFromDto(DownloadFileDto dto)
+    public void UpdateFromDto(DownloadFileDto dto) => UpdateFromDto(dto, null);
+
+    internal void UpdateFromDto(DownloadFileDto dto, DownloadRoutingContext? routing)
     {
         TransferDto = CloneDto(dto);
+        Routing = routing;
     }
 
     public DownloadFileDerivedDto? FindDerivedFile(string kind, string profile)
@@ -65,11 +75,11 @@ public class DownloadFileTransfer : FileTransfer
         };
     }
 
-    private static List<DownloadFileDerivedDto> CloneDerivedFiles(List<DownloadFileDerivedDto>? derivedFiles)
+    private static List<DownloadFileDerivedDto>? CloneDerivedFiles(List<DownloadFileDerivedDto>? derivedFiles)
     {
         if (derivedFiles is null)
         {
-            return new List<DownloadFileDerivedDto>();
+            return null;
         }
 
         List<DownloadFileDerivedDto> cloned = new(derivedFiles.Count);
