@@ -27,6 +27,7 @@ namespace LightlessSync.Services.Mediator;
 #pragma warning disable S2094
 public record SwitchToIntroUiMessage : MessageBase;
 public record SwitchToMainUiMessage : MessageBase;
+public record OpenMainUiMessage : MessageBase;
 public record OpenSettingsUiMessage : MessageBase;
 public record OpenLightfinderSettingsMessage : MessageBase;
 public record LightfinderBroadcastCacheChangedMessage : MessageBase;

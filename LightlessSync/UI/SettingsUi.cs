@@ -308,7 +308,6 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
             .AddTitleBarButton(FontAwesomeIcon.FileAlt, "View Update Notes", () => Mediator.Publish(new UiToggleMessage(typeof(UpdateNotesUi))))
             .Apply();
 
-        SubscribeUi<OpenSettingsUiMessage>((_) => Toggle());
         SubscribeUi<OpenLightfinderSettingsMessage>((_) =>
         {
             IsOpen = true;

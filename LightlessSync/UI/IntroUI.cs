@@ -58,7 +58,11 @@ namespace LightlessSync.UI
             RespectCloseHotkey = false;
             Flags = ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoResize | ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoScrollbar;
             SubscribeUi<SwitchToMainUiMessage>(_ => IsOpen = false);
-            SubscribeUi<SwitchToIntroUiMessage>(_ => IsOpen = true);
+            SubscribeUi<SwitchToIntroUiMessage>(_ =>
+            {
+                IsOpen = true;
+                BringToFront();
+            });
         }
 
         public override void OnOpen()

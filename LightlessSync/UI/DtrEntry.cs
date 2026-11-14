@@ -178,11 +178,11 @@ public sealed class DtrEntry : IDisposable, IHostedService
         {
             if (interactionEvent.ModifierKeys.HasFlag(ClickModifierKeys.Shift))
             {
-                _lightlessMediator.Publish(new UiToggleMessage(typeof(SettingsUi)));
+                _lightlessMediator.Publish(new OpenSettingsUiMessage());
             }
             else
             {
-                _lightlessMediator.Publish(new UiToggleMessage(typeof(CompactUi)));
+                _lightlessMediator.Publish(new OpenMainUiMessage());
             }
             return;
         }
