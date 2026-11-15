@@ -17,7 +17,6 @@ namespace LightlessSync.UI
     {
         private Task? _connectionTask;
         private string _secretKey = string.Empty;
-        private bool _linkCopied;
         private bool _connectionAttempted;
         private ServerStorage? _accountServer;
 
@@ -43,7 +42,6 @@ namespace LightlessSync.UI
                 _accountServer = server;
                 _secretKey = string.Empty;
                 _connectionAttempted = false;
-                _linkCopied = false;
             }
             _oauth.EnsureCapabilityFetched(server);
             _oauth.NotifyPanelVisible(server);
@@ -81,19 +79,7 @@ namespace LightlessSync.UI
                 }
                 else if (!signedIn && state == OAuth2UiState.SigningIn)
                 {
-                    UiSharedService.ColorText("Waiting for browser sign-in…", PopupSurfaceStyle.Accent);
-                    Note("Finish signing in through your browser, then return here.");
-                    string? url = _oauth.GetPendingSignInUrl(server);
-                    using (ImRaii.Disabled(url is null))
-                    {
-                        if (ImGui.Button(_linkCopied ? "Link copied" : "Copy sign-in link") && url is not null)
-                        {
-                            ImGui.SetClipboardText(url);
-                            _linkCopied = true;
-                        }
-                    }
-                    ImGui.SameLine();
-                    if (ImGui.Button("Cancel sign-in")) _oauth.CancelSignIn(server);
+                    OAuth2StatusPanel.DrawSignInProgress(_oauth, server);
                 }
                 else if (!signedIn)
                 {
@@ -169,9 +155,8 @@ namespace LightlessSync.UI
                 capabilities?.For(provider).IsSupported == true, width)) return;
             server.UseOAuth2 = true;
             _servers.Save();
-            _linkCopied = UiSharedService.ShiftPressed();
             _connectionAttempted = false;
-            _ = _oauth.SignInAsync(server, provider, _linkCopied ? OAuth2UrlHandling.CopyToClipboard : OAuth2UrlHandling.OpenBrowser);
+            _ = _oauth.SignInAsync(server, provider, OAuth2StatusPanel.GetClickUrlHandling());
         }
 
         private void DrawIdentity(ServerStorage server, OAuth2UiState state)

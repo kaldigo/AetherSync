@@ -19,8 +19,6 @@ internal sealed class PluginLifecycle(
     Func<string, ShutdownParticipants, IHost> hostFactory) : IAsyncDisposable
 {
     private const int TraceFileRetentionCount = 9;
-    private const int TraceFileDeleteRetryCount = 5;
-    private static readonly TimeSpan TraceFileDeleteRetryDelay = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan ExternalCleanupTimeout = TimeSpan.FromSeconds(30);
 
     private readonly ShutdownParticipants _terminalShutdown = new();
@@ -158,30 +156,32 @@ internal sealed class PluginLifecycle(
         return traceDirectory;
     }
 
-    private static async Task CleanupOldTraceFilesAsync(string traceDirectory, CancellationToken cancellationToken)
+    internal static Task CleanupOldTraceFilesAsync(string traceDirectory, CancellationToken cancellationToken)
     {
-        foreach (var file in new DirectoryInfo(traceDirectory).EnumerateFiles()
-                     .OrderByDescending(static file => file.LastWriteTimeUtc)
-                     .Skip(TraceFileRetentionCount))
+        return Task.Run(() =>
         {
-            for (var attempt = 1; attempt <= TraceFileDeleteRetryCount; ++attempt)
+            try
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                try
+                foreach (var file in new DirectoryInfo(traceDirectory).EnumerateFiles()
+                             .OrderByDescending(static file => file.LastWriteTimeUtc)
+                             .Skip(TraceFileRetentionCount))
                 {
-                    file.Delete();
-                    break;
-                }
-                catch when (attempt < TraceFileDeleteRetryCount)
-                {
-                    await Task.Delay(TraceFileDeleteRetryDelay, cancellationToken).ConfigureAwait(false);
-                }
-                catch
-                {
-                    break;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    try
+                    {
+                        file.Delete();
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        // Leave locked traces for a later startup.
+                    }
                 }
             }
-        }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Trace retention must not prevent the plugin from starting.
+            }
+        }, cancellationToken);
     }
 
     private static Exception? CaptureFailure(Exception? failure, Action action)
