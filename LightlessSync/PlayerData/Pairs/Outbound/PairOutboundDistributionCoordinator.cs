@@ -117,7 +117,11 @@ internal sealed class PairOutboundDistributionCoordinator : IDisposable
         _observations.ObservationChanged += QueueObservation;
         _sessionSource.Subscribe(QueueConnectionSession);
 
-        QueueObservation(_observations.CaptureObservation());
+        // Keep the initial read ordered with live observations.
+        lock (_commandLock)
+        {
+            QueueObservation(_observations.CaptureObservation());
+        }
         RecipientsChanged();
         shutdownParticipants.Register(ShutdownAsync);
     }

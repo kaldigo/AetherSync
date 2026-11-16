@@ -170,8 +170,8 @@ public record LightlessNotificationDismissMessage(string NotificationId) : Messa
 internal record NotificationAlertResolvedMessage(string AlertKey) : MessageBase;
 public record ClearAllNotificationsMessage : MessageBase;
 public record CharacterDataAnalyzedMessage : MessageBase;
-public record PenumbraStartRedrawMessage(IntPtr Address) : MessageBase;
-public record PenumbraEndRedrawMessage(IntPtr Address) : MessageBase;
+public record PenumbraStartRedrawMessage(Guid OperationId, IntPtr Address) : MessageBase;
+public record PenumbraEndRedrawMessage(Guid OperationId) : MessageBase;
 
 public record HubReconnectingMessage(long Generation, Exception? Exception) : SameThreadMessage;
 

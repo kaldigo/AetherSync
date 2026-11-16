@@ -10,7 +10,6 @@ using LightlessSync.WebAPI.Routing;
 using LightlessSync.Interop;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.Interop.Ipc.Framework;
-using LightlessSync.Interop.Ipc.Penumbra;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.PlayerData.Factories;
@@ -198,6 +197,7 @@ internal static class PluginHostFactory
         services.AddSingleton<ILocalCharacterDataSnapshotProvider>(sp =>
             sp.GetRequiredService<LocalCharacterDataSnapshotStore>());
         services.AddSingleton<GameObjectHandlerFactory>();
+        services.AddSingleton<LocalCapturePipeline>();
         services.AddSingleton<PlayerDataFactory>();
         services.AddSingleton<FileDownloadDeduplicator>();
         services.AddSingleton<ShardHealthTracker>();

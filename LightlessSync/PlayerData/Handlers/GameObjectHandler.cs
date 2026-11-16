@@ -44,13 +44,15 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
     private readonly Func<IntPtr> _getAddress;
     private readonly bool _isPlayerRelated;
     private readonly PerformanceCollectorService _performanceCollector;
-    private readonly Lock _frameworkUpdateGate = new();
+    private readonly Lock _localStateLock = new();
+    private HashSet<Guid>? _redrawOperations;
     private bool _frameworkUpdateSubscribed;
     private byte _classJob = 0;
     private int _generation;
     private uint _lastEntityId = uint.MaxValue;
     private Task? _delayedZoningTask;
-    private bool _haltProcessing = false;
+    private volatile bool _haltProcessing;
+    private bool _inCutscene;
     private long _activeFrameworkCheckUntilTick;
     private long _nextFrameworkCheckTick;
     private CancellationTokenSource _zoningCts = new();
@@ -75,28 +77,15 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
             EnableFrameworkUpdates();
             Mediator.Subscribe<ZoneSwitchEndMessage>(this, _ => ZoneSwitchEnd());
             Mediator.Subscribe<ZoneSwitchStartMessage>(this, _ => ZoneSwitchStart());
-            Mediator.Subscribe<CutsceneStartMessage>(this, _ => _haltProcessing = true);
+            Mediator.Subscribe<CutsceneStartMessage>(this, _ => SetCutscene(true));
             Mediator.Subscribe<CutsceneEndMessage>(this, _ =>
             {
-                _haltProcessing = false;
+                SetCutscene(false);
                 RequestImmediateFrameworkCheck();
                 ZoneSwitchEnd();
             });
-            Mediator.Subscribe<PenumbraStartRedrawMessage>(this, msg =>
-            {
-                if (msg.Address == Address)
-                {
-                    _haltProcessing = true;
-                }
-            });
-            Mediator.Subscribe<PenumbraEndRedrawMessage>(this, msg =>
-            {
-                if (msg.Address == Address)
-                {
-                    _haltProcessing = false;
-                    RequestImmediateFrameworkCheck();
-                }
-            });
+            Mediator.Subscribe<PenumbraStartRedrawMessage>(this, BeginRedraw);
+            Mediator.Subscribe<PenumbraEndRedrawMessage>(this, EndRedraw);
             Mediator.Subscribe<PenumbraRedrawMessage>(this, msg =>
             {
                 if (msg.Address != nint.Zero && msg.Address == Address && msg.ObjTblIdx == ObjectIndex)
@@ -204,7 +193,46 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         EntityId = uint.MaxValue;
         GameObjectId = ulong.MaxValue;
         ObjectIndex = 0;
-        _haltProcessing = false;
+        lock (_localStateLock)
+        {
+            _redrawOperations?.Clear();
+            _inCutscene = false;
+            _haltProcessing = false;
+        }
+    }
+
+    private void SetCutscene(bool active)
+    {
+        lock (_localStateLock)
+        {
+            _inCutscene = active;
+            _haltProcessing = active || _redrawOperations is { Count: > 0 };
+        }
+    }
+
+    private void BeginRedraw(PenumbraStartRedrawMessage message)
+    {
+        lock (_localStateLock)
+        {
+            if (message.Address == nint.Zero || message.Address != Address)
+                return;
+
+            (_redrawOperations ??= []).Add(message.OperationId);
+            _haltProcessing = true;
+        }
+    }
+
+    private void EndRedraw(PenumbraEndRedrawMessage message)
+    {
+        lock (_localStateLock)
+        {
+            if (_redrawOperations is not { } operations || !operations.Remove(message.OperationId))
+                return;
+
+            _haltProcessing = _inCutscene || operations.Count != 0;
+        }
+
+        RequestImmediateFrameworkCheck();
     }
 
     public void Refresh()
@@ -615,7 +643,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
 
     private void EnableFrameworkUpdates()
     {
-        lock (_frameworkUpdateGate)
+        lock (_localStateLock)
         {
             if (_frameworkUpdateSubscribed)
             {
