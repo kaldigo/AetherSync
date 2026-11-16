@@ -5,6 +5,7 @@ using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using static FFXIVClientStructs.FFXIV.Client.Game.Character.DrawDataContainer;
 using FFXIVGameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
@@ -34,6 +35,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
     private const int ActiveFrameworkCheckIntervalMs = 100;
     private const int ActiveFrameworkCheckDurationMs = 3000;
     private const int IdleFrameworkCheckIntervalMs = 1000;
+    private const int EquipmentSlotCount = 10;
     private const int WeaponStateOffset = 0xA20;
     private const int WeaponStateSize = 6;
 
@@ -95,6 +97,11 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
                     RequestImmediateFrameworkCheck();
                 }
             });
+            Mediator.Subscribe<PenumbraRedrawMessage>(this, msg =>
+            {
+                if (msg.Address != nint.Zero && msg.Address == Address && msg.ObjTblIdx == ObjectIndex)
+                    Mediator.Publish(new CreateCacheForObjectMessage(this));
+            });
             Mediator.Subscribe<OwnedObjectSlotChangedMessage>(this, msg =>
             {
                 if (IsRelevantOwnedSlotChange(msg))
@@ -143,7 +150,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
     public byte TribeId { get; private set; }
     private byte[] CustomizeData { get; set; } = new byte[26];
     private IntPtr DrawObjectAddress { get; set; }
-    private byte[] EquipSlotData { get; set; } = new byte[40];
+    private byte[] EquipSlotData { get; set; } = new byte[EquipmentSlotCount * Unsafe.SizeOf<EquipmentModelId>()];
     private ushort[] MainHandData { get; set; } = new ushort[3];
     private ushort[] OffHandData { get; set; } = new ushort[3];
 
@@ -338,7 +345,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
 
             var equipSpan = MemoryMarshal.AsBytes(
                 MemoryMarshal.CreateReadOnlySpan(
-                    ref chara->DrawData.EquipmentModelIds[0], 10));
+                    ref chara->DrawData.EquipmentModelIds[0], EquipmentSlotCount));
 
             equipDiff = CompareAndUpdateEquipByteData(equipSpan);
 

@@ -64,6 +64,7 @@ public sealed class PenumbraResource(
 
     internal string GetPlayerMetaManipulationsForCapture()
     {
+        DalamudUtil.EnsureIsOnFramework();
         if (!IsAvailable)
         {
             throw new InvalidOperationException("Penumbra IPC is unavailable");

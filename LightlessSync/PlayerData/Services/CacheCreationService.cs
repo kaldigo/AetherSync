@@ -117,7 +117,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase, I
 
     private void HandleTrackedModStateChanged(TrackedModStateChangedMessage message)
     {
-        if (_isZoning || !_localPairModStateCache.NeedsRefresh(message.Stamp))
+        if (!_localPairModStateCache.NeedsRefresh(message.Stamp))
         {
             return;
         }
