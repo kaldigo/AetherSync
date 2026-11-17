@@ -97,6 +97,7 @@ internal static class PluginHostFactory
         var configDir = dependencies.PluginInterface.ConfigDirectory.FullName;
 
         // Core infrastructure
+        services.AddSingleton(TimeProvider.System);
         services.AddSingleton(new WindowSystem("LightlessSync"));
         services.AddSingleton<FileDialogManager>();
         services.AddSingleton(new Dalamud.Localization("LightlessSync.Localization.", string.Empty, useEmbedded: true));
