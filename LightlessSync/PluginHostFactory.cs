@@ -57,12 +57,14 @@ using Microsoft.Extensions.Logging;
 using NReco.Logging.File;
 using System.Net;
 using System.Net.Http.Headers;
-using System.Reflection;
 
 namespace LightlessSync;
 
 internal static class PluginHostFactory
 {
+    private static readonly ProductInfoHeaderValue UserAgent = new("LightlessSync",
+        typeof(PluginHostFactory).Assembly.GetName().Version!.ToString(3));
+
     public static IHost Build(string traceDirectory, PluginHostDependencies dependencies,
         ShutdownParticipants terminalShutdown)
     {
@@ -129,7 +131,6 @@ internal static class PluginHostFactory
         services.AddSingleton<CacheFolderValidator>();
         services.AddSingleton<IPlatformFileSystem, PlatformFileSystem>();
         services.AddSingleton<FileCacheMutationService>();
-        services.AddSingleton<FileCacheHashService>();
         services.AddSingleton<CacheLeaseRegistry>();
         services.AddSingleton<FileCacheManager>();
         services.AddSingleton<StorageCapacityService>();
@@ -189,6 +190,7 @@ internal static class PluginHostFactory
         services.AddSingleton<MdlDecimationPipeline>();
         services.AddSingleton<ModelDecimationService>();
         services.AddSingleton<PairAssetResolutionScheduler>();
+        services.AddSingleton<PairAssetResolver>();
         services.AddSingleton<PairAssetOptimizationScheduler>();
         services.AddSingleton<PairOptimizationService>();
         services.AddSingleton<PairOutboundDispatchRules>();
@@ -294,34 +296,7 @@ internal static class PluginHostFactory
         services.AddSingleton<PairInboundFilterPolicy>();
         services.AddSingleton<PairUiService>();
         services.AddSingleton<TextureIconService>();
-        services.AddSingleton(sp => new PairHandlerFactory(
-            sp.GetRequiredService<ILoggerFactory>(),
-            sp.GetRequiredService<LightlessMediator>(),
-            sp.GetRequiredService<GameObjectHandlerFactory>(),
-            sp.GetRequiredService<IpcManager>(),
-            sp.GetRequiredService<FileDownloadManager>(),
-            sp.GetRequiredService<PluginWarningNotificationService>(),
-            sp.GetRequiredService<DalamudUtilService>(),
-            sp.GetRequiredService<ActorObjectService>(), sp.GetRequiredService<ActorDrawReadinessService>(),
-            dependencies.Framework,
-            sp.GetRequiredService<FileCacheManager>(),
-            sp.GetRequiredService<PlayerPerformanceConfigService>(),
-            sp.GetRequiredService<PlayerPerformanceService>(),
-            sp.GetRequiredService<XivDataAnalyzer>(),
-            sp.GetRequiredService<PairProcessingLimiter>(),
-            sp.GetRequiredService<ServerConfigurationManager>(),
-            sp.GetRequiredService<TextureDownscaleService>(),
-            sp.GetRequiredService<TextureDerivedCacheService>(),
-            sp.GetRequiredService<ModelDecimationService>(),
-            sp.GetRequiredService<PairAssetResolutionScheduler>(),
-            sp.GetRequiredService<PairAssetOptimizationScheduler>(), sp.GetRequiredService<PapAnimationService>(),
-            sp.GetRequiredService<PapRebuildArtifactProcessScope>(),
-            sp.GetRequiredService<LightlessConfigService>(),
-            sp.GetRequiredService<BlacklistService>(),
-            sp.GetRequiredService<SoundActivityMonitor>(), sp.GetRequiredService<PairInboundFilterPolicy>(),
-            sp.GetRequiredService<PairRedrawEventTracker>(), sp.GetRequiredService<PenumbraIntegration>(),
-            sp.GetRequiredService<PulsarIntegration>(), sp.GetRequiredService<PairIntegrationApplyRunner>(),
-            sp.GetRequiredService<PairIntegrationCleanupFactory>(), sp.GetRequiredService<CharacterSyncAlgebra>()));
+        services.AddSingleton<PairHandlerFactory>();
 
         services.AddSingleton(sp => new DtrEntry(sp.GetRequiredService<ILogger<DtrEntry>>(), dependencies.DtrBar,
             sp.GetRequiredService<LightlessConfigService>(),
@@ -390,26 +365,23 @@ internal static class PluginHostFactory
                 // "The DefaultRequestVersion property doesn't apply to the SendAsync method"
                 DefaultRequestVersion = HttpVersion.Version30,
             };
-            var ver = Assembly.GetExecutingAssembly().GetName().Version;
-            httpClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("LightlessSync",
-                $"{ver!.Major}.{ver.Minor}.{ver.Build}"));
+            httpClient.DefaultRequestHeaders.UserAgent.Add(UserAgent);
             return httpClient;
         });
 
-        services.AddKeyedSingleton<HttpClient>(GatewayDirectory.HttpClientKey, (_, _) =>
+        services.AddKeyedSingleton<SocketsHttpHandler>(GatewayDirectory.HttpClientKey, (_, _) => new()
         {
-            SocketsHttpHandler handler = new()
-            {
-                AllowAutoRedirect = false,
-                UseCookies = false,
-                EnableMultipleHttp2Connections = true,
-                PooledConnectionLifetime = TimeSpan.FromMinutes(2),
-                ConnectTimeout = TimeSpan.FromSeconds(10),
-            };
-            HttpClient client = new(handler);
-            Version version = Assembly.GetExecutingAssembly().GetName().Version!;
-            client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("LightlessSync",
-                $"{version.Major}.{version.Minor}.{version.Build}"));
+            AllowAutoRedirect = false,
+            UseCookies = false,
+            EnableMultipleHttp2Connections = true,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+            ConnectTimeout = TimeSpan.FromSeconds(10),
+        });
+        services.AddKeyedSingleton<HttpClient>(GatewayDirectory.HttpClientKey, (sp, _) => CreateServiceHttpClient(sp));
+        services.AddKeyedSingleton<HttpClient>(ServerConfigurationManager.TokenPollHttpClientKey, (sp, _) =>
+        {
+            HttpClient client = CreateServiceHttpClient(sp);
+            client.Timeout = ServerConfigurationManager.XivAuthLoginTimeout;
             return client;
         });
         services.AddSingleton<GatewayRouteService>();
@@ -587,6 +559,14 @@ internal static class PluginHostFactory
         services.AddHostedService(sp => sp.GetRequiredService<LightFinderPlateHandler>());
         services.AddHostedService(sp => sp.GetRequiredService<PlayerPerformanceService>());
         services.AddHostedService(sp => sp.GetRequiredService<LightFinderNativePlateHandler>());
+    }
+
+    private static HttpClient CreateServiceHttpClient(IServiceProvider services)
+    {
+        var handler = services.GetRequiredKeyedService<SocketsHttpHandler>(GatewayDirectory.HttpClientKey);
+        HttpClient client = new(handler, disposeHandler: false);
+        client.DefaultRequestHeaders.UserAgent.Add(UserAgent);
+        return client;
     }
 
     private static void AddConfigService<TService>(IServiceCollection services, Func<IServiceProvider, TService> factory)

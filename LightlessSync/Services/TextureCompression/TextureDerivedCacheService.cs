@@ -313,7 +313,7 @@ public sealed class TextureDerivedCacheService
 
     internal bool IsCompatibleSourcePath(string hash, string path, Xubc7TextureOutputPolicy policy)
         => IsCompatibleXubc7Path(hash, path, policy)
-            && (!_configService.Current.PreferXubc7TextureDownloads || !IsManagedOutputFolder(path, "downscaled"));
+            && (!_configService.Current.PreferXubc7TextureDownloads || !IsManagedOutputFolder(path, TextureDownscaleService.FolderName));
 
     private static bool IsManagedOutputFolder(string path, string folder)
     {

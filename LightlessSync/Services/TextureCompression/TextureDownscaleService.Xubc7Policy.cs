@@ -46,7 +46,7 @@ namespace LightlessSync.Services.TextureCompression
 
             string candidate = output.HasValue
                 ? _downscaledPaths.GetPreferredPath(output.Value.CacheKey, sourcePath,
-                    () => Path.Combine(GetCacheRoot(), "downscaled", output.Value.CacheKey + ".tex"))
+                    () => Path.Combine(GetCacheRoot(), FolderName, output.Value.CacheKey + ".tex"))
                 : GetPreferredPath(hash, sourcePath);
             return string.Equals(candidate, sourcePath, StringComparison.OrdinalIgnoreCase)
                 || !IsCurrentDownscaledTexture(sourcePath, candidate, kind, allowDownscale, output)
@@ -123,14 +123,14 @@ namespace LightlessSync.Services.TextureCompression
         internal static bool IsXubc7DownscaledCachePath(string hash, string path)
         {
             if (!FileCacheKey.TryNormalizeHash(hash, out string normalizedHash)
-                || !string.Equals(Path.GetFileName(Path.GetDirectoryName(path)), "downscaled", StringComparison.OrdinalIgnoreCase))
+                || !string.Equals(Path.GetFileName(Path.GetDirectoryName(path)), FolderName, StringComparison.OrdinalIgnoreCase))
                 return false;
 
             return Xubc7TextureCacheKey.IsOptimizedFileName(normalizedHash, Path.GetFileName(path));
         }
 
         internal static IEnumerable<string> EnumerateDownscaledCachePaths(string cacheFolder, string hash)
-            => ManagedAssetPathUtils.EnumerateTextureCachePaths(Path.Combine(cacheFolder, "downscaled"),
+            => ManagedAssetPathUtils.EnumerateTextureCachePaths(Path.Combine(cacheFolder, FolderName),
                 FileCacheKey.NormalizeHash(hash), Xubc7TextureCacheKey.GetOptimizedVariantPrefix(hash));
 
         internal Xubc7TextureOutputSettings CaptureXubc7OutputSettings(bool allowDownscale = true)

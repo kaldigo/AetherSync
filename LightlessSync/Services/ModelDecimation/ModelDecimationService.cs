@@ -308,7 +308,11 @@ public sealed class ModelDecimationService
 
         _failedHashes.TryRemove(hash, out _);
         string candidate = ModelDecimationCache.GetPath(_configService.Current.CacheFolder, hash);
-        return _decimatedPaths.TryClear(hash, deleteFile, TryDelete, () => File.Exists(candidate) ? candidate : null);
+        return _decimatedPaths.TryClear(hash, deleteFile, path =>
+        {
+            _fileCacheManager.TryDeleteCacheFile(path);
+            _cachedOutputValidator.Forget(path);
+        }, () => File.Exists(candidate) ? candidate : null);
     }
 
     public Task WaitForPendingJobsAsync(IEnumerable<string>? hashes, CancellationToken token)
@@ -512,103 +516,10 @@ public sealed class ModelDecimationService
     private void RegisterDecimatedModel(string hash, string sourcePath, string destination, bool preserveOriginal)
     {
         _decimatedPaths.Track(hash, destination);
-        _fileCacheManager.ReportCachePathAddedOrUpdated(destination);
         _outputVersions.AddOrUpdate(hash, 1, static (_, version) => version + 1);
-
-        if (preserveOriginal)
-        {
-            return;
-        }
-
-        var performanceConfig = _performanceConfigService.Current;
-        if (performanceConfig.KeepOriginalModelFiles)
-        {
-            return;
-        }
-
-        if (string.Equals(sourcePath, destination, StringComparison.OrdinalIgnoreCase))
-        {
-            return;
-        }
-
-        if (!TryReplaceCacheEntryWithDecimated(hash, sourcePath, destination))
-        {
-            return;
-        }
-
-        TryDelete(sourcePath);
-    }
-
-    private bool TryReplaceCacheEntryWithDecimated(string hash, string sourcePath, string destination)
-    {
-        try
-        {
-            var cacheEntry = _fileCacheManager.GetFileCacheByHash(hash);
-            if (cacheEntry is null || !cacheEntry.IsCacheEntry)
-            {
-                return !File.Exists(sourcePath);
-            }
-
-            var cacheFolder = _configService.Current.CacheFolder;
-            if (string.IsNullOrEmpty(cacheFolder))
-            {
-                return false;
-            }
-
-            if (!destination.StartsWith(cacheFolder, StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
-
-            var info = new FileInfo(destination);
-            if (!info.Exists)
-            {
-                return false;
-            }
-
-            var originalSize = cacheEntry.Size.GetValueOrDefault();
-            if (originalSize <= 0 && !string.IsNullOrWhiteSpace(sourcePath) && File.Exists(sourcePath))
-            {
-                originalSize = new FileInfo(sourcePath).Length;
-            }
-
-            if (originalSize <= 0)
-            {
-                originalSize = info.Length;
-            }
-
-            var relative = Path.GetRelativePath(cacheFolder, destination)
-                .Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
-            var sanitizedRelative = relative.TrimStart(Path.DirectorySeparatorChar);
-            var prefixed = Path.Combine(FileCacheManager.CachePrefix, sanitizedRelative);
-
-            var replacement = new FileCacheEntity(
-                hash,
-                prefixed,
-                info.LastWriteTimeUtc.Ticks,
-                originalSize,
-                cacheEntry.CompressedSize,
-                contentHash: Crypto.ComputeFileHash(destination, Crypto.DetectAlgo(hash)));
-            replacement.SetResolvedFilePath(destination);
-
-            if (!string.Equals(cacheEntry.PrefixedFilePath, prefixed, StringComparison.OrdinalIgnoreCase))
-            {
-                _fileCacheManager.RemoveHashedFile(cacheEntry.Hash, cacheEntry.PrefixedFilePath, removeDerivedFiles: false);
-            }
-
-            _fileCacheManager.RefreshFileMetadata(replacement, computeProperties: false);
-            _fileCacheManager.UpdateSizeInfo(hash, original: originalSize);
-            _fileCacheManager.RequestCheckpoint();
-
-            _logger.LogTrace("Replaced cache entry for model {Hash} to decimated path {Path}", hash, destination);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogTrace(ex, "Failed to replace cache entry for model {Hash}", hash);
-            _fileCacheManager.ReportCacheInventoryDirty();
-            return false;
-        }
+        if (_fileCacheManager.RegisterOptimizedFile(hash, sourcePath, destination,
+                preserveOriginal || _performanceConfigService.Current.KeepOriginalModelFiles))
+            _cachedOutputValidator.Forget(sourcePath);
     }
 
     private bool IsDecimationEnabled()
@@ -725,33 +636,5 @@ public sealed class ModelDecimationService
     {
         var candidate = ModelDecimationCache.GetPath(_configService.Current.CacheFolder, hash);
         return File.Exists(candidate) && _cachedOutputValidator.IsUsable(candidate) ? candidate : null;
-    }
-
-    private void TryDelete(string? path)
-    {
-        if (string.IsNullOrEmpty(path))
-        {
-            return;
-        }
-
-        if (!_fileCacheManager.CanMutateCacheFilePath(path))
-        {
-            _logger.LogWarning("Refusing to delete model file outside managed cache roots: {Path}", path);
-            return;
-        }
-
-        try
-        {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-                _cachedOutputValidator.Forget(path);
-                _fileCacheManager.ReportCachePathRemoved(path);
-            }
-        }
-        catch
-        {
-            _fileCacheManager.ReportCacheInventoryDirty();
-        }
     }
 }

@@ -413,9 +413,7 @@ public sealed class CharacterAnalyzer : DisposableMediatorSubscriberBase
         {
             token.ThrowIfCancellationRequested();
 
-            var fileCacheEntries = await _fileCacheManager
-                .GetAllFileCachesByHashAsync(fileEntry.Hash, ignoreCacheEntries: true, validate: false, token)
-                .ConfigureAwait(false);
+            var fileCacheEntries = _fileCacheManager.GetAllFileCachesByHash(fileEntry.Hash, ignoreCacheEntries: true, validate: false, token);
 
             if (activeReplacementsByHash.TryGetValue(fileEntry.Hash, out var activeReplacements))
             {

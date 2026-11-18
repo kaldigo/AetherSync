@@ -27,10 +27,22 @@ namespace LightlessSync.Platform
             if (IsWine)
                 return ResolveWineDirectory(Path.GetFullPath(processPath));
 
-            _ = UnixPathEncoding.GetByteCount(processPath);
-            nint result = RealPath(processPath, 0);
+            return ResolveExistingUnixPath(processPath)
+                ?? throw new DirectoryNotFoundException($"Directory is unavailable: {processPath}");
+        }
+
+        public static string? ResolveExistingUnixPath(string path)
+        {
+            ValidatePath(path);
+            _ = UnixPathEncoding.GetByteCount(path);
+            nint result = RealPath(path, 0);
             if (result == 0)
-                throw new Win32Exception(Marshal.GetLastPInvokeError());
+            {
+                int error = Marshal.GetLastPInvokeError();
+                if (error == 2 && new FileInfo(path).LinkTarget is null)
+                    return null;
+                throw new IOException("Could not resolve the Unix path", new Win32Exception(error));
+            }
             try
             {
                 return ValidateUnixDirectory(UnixPathEncoding.GetString(

@@ -28,11 +28,14 @@ public class ServerConfigurationManager
 {
     internal const string ServiceUriValidationMessage = "Service URI must be an absolute ws:// or wss:// root address without a path, query, or fragment.";
     private const int CurrentFolderOrderVersion = 1;
+    internal const string TokenPollHttpClientKey = "OAuthTokenPoll";
+    internal static readonly TimeSpan XivAuthLoginTimeout = TimeSpan.FromMinutes(2);
 
     private readonly ServerConfigService _configService;
     private readonly DalamudUtilService _dalamudUtil;
     private readonly LightlessConfigService _lightlessConfigService;
     private readonly HttpClient _httpClient;
+    private readonly HttpClient _tokenPollHttpClient;
     private readonly GatewayRouteService _routes;
     private readonly ILogger<ServerConfigurationManager> _logger;
     private readonly LightlessMediator _lightlessMediator;
@@ -48,7 +51,7 @@ public class ServerConfigurationManager
     public ServerConfigurationManager(ILogger<ServerConfigurationManager> logger, ServerConfigService configService,
         PairTagConfigService pairTagConfig, SyncshellTagConfigService syncshellTagConfig, NotesConfigService notesConfig, DalamudUtilService dalamudUtil,
         LightlessConfigService lightlessConfigService, [FromKeyedServices(GatewayDirectory.HttpClientKey)] HttpClient httpClient,
-        LightlessMediator lightlessMediator, GatewayRouteService routes)
+        [FromKeyedServices(TokenPollHttpClientKey)] HttpClient tokenPollHttpClient, LightlessMediator lightlessMediator, GatewayRouteService routes)
     {
         _logger = logger;
         _configService = configService;
@@ -58,6 +61,7 @@ public class ServerConfigurationManager
         _dalamudUtil = dalamudUtil;
         _lightlessConfigService = lightlessConfigService;
         _httpClient = httpClient;
+        _tokenPollHttpClient = tokenPollHttpClient;
         _routes = routes;
         _lightlessMediator = lightlessMediator;
         GetCurrentConfig();
@@ -1350,7 +1354,7 @@ public class ServerConfigurationManager
             request.Headers.Add(LightlessAuth.XIVAuth_VerifierHeader, login.Verifier);
         try
         {
-            using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            using HttpResponseMessage response = await _tokenPollHttpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
             string token = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             return ServerConfigurationMaintenance.TryReadOAuthToken(token, out _) ? token : null;
@@ -1372,7 +1376,7 @@ public class ServerConfigurationManager
         TimeSpan timeout = provider switch
         {
             OAuth2Provider.Discord => TimeSpan.FromSeconds(60),
-            OAuth2Provider.XIVAuth => TimeSpan.FromSeconds(120),
+            OAuth2Provider.XIVAuth => XivAuthLoginTimeout,
             _ => throw new ArgumentOutOfRangeException(nameof(provider)),
         };
         using CancellationTokenSource linkedCts = CancellationTokenSource.CreateLinkedTokenSource(token);

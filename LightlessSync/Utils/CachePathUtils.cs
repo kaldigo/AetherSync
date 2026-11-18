@@ -7,6 +7,10 @@ namespace LightlessSync.Utils;
 
 public static partial class CachePathUtils
 {
+    internal static StringComparison LocalPathComparison
+        => OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+    internal static StringComparer LocalPathComparer { get; } = StringComparer.FromComparison(LocalPathComparison);
+
     internal static string ResolveDirectory(string path, IPlatformPaths paths, IUnixCommandRunner commands)
     {
         if (!paths.SupportsUnix)
@@ -170,7 +174,7 @@ public static partial class CachePathUtils
             .Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
 
     private static bool IsPathUnderCore(string fullPath, string fullDirectory)
-        => IsPathUnderCore(fullPath, fullDirectory, StringComparison.OrdinalIgnoreCase, Path.DirectorySeparatorChar);
+        => IsPathUnderCore(fullPath, fullDirectory, LocalPathComparison, Path.DirectorySeparatorChar);
 
     private static bool IsPathUnderCore(string fullPath, string fullDirectory, StringComparison comparison, char separator)
     {
@@ -205,6 +209,17 @@ public static partial class CachePathUtils
         foreach (var segment in segments)
         {
             current = Path.Combine(current, segment);
+            if (!OperatingSystem.IsWindows())
+            {
+                try
+                {
+                    if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                        return true;
+                }
+                catch (FileNotFoundException) { break; }
+                catch (DirectoryNotFoundException) { break; }
+                continue;
+            }
             uint attributes = GetFileAttributesW(WindowsFilePath.EnsureExtendedPrefix(current));
             if (attributes == uint.MaxValue)
             {
@@ -279,6 +294,12 @@ public static partial class CachePathUtils
 
     private static unsafe bool TryGetFinalPath(string fullPath, out string finalPath)
     {
+        if (!OperatingSystem.IsWindows())
+        {
+            finalPath = PlatformPaths.ResolveExistingUnixPath(fullPath) ?? string.Empty;
+            return finalPath.Length != 0;
+        }
+
         finalPath = string.Empty;
         using var handle = CreateFileW(
             fullPath,

@@ -76,9 +76,7 @@ namespace LightlessSync.Utils
                 {
                     if (!CacheUsagePaths.HasOnlyUsageFiles(entry)) return false;
                 }
-                else if (!(name.Equals(TextureDerivedCacheService.Xubc7FolderName, StringComparison.OrdinalIgnoreCase)
-                    || name.Equals("downscaled", StringComparison.OrdinalIgnoreCase)
-                    || name.Equals("decimated", StringComparison.OrdinalIgnoreCase))
+                else if (!ManagedAssetPathUtils.IsDerivedDirectory(name)
                     || !HasOnlyCacheFiles(entry, includeDirectories: false)) return false;
             }
             return true;

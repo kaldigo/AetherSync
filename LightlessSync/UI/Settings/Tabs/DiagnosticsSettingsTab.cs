@@ -392,7 +392,7 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
                 if (_diagValidationTask.IsCompletedSuccessfully)
                 {
                     UiSharedService.TextWrapped(_diagValidationTask.Result.Count > 0
-                        ? $"Validation complete: removed {_diagValidationTask.Result.Count} invalid files ({SettingsHelper.FormatValidationResults(_diagValidationTask.Result)})."
+                        ? $"Validation found {_diagValidationTask.Result.Count} issues ({SettingsHelper.FormatValidationResults(_diagValidationTask.Result)})."
                         : "Validation complete. No issues found.");
                 }
                 else if (_diagValidationTask.IsCanceled)
@@ -926,7 +926,7 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
 
                 if (validationResult.Count > 0)
                 {
-                    sb.AppendLine($"Result: Removed {validationResult.Count} invalid files");
+                    sb.AppendLine($"Validation issues found: {validationResult.Count}");
                     sb.AppendLine($"Details: {SettingsHelper.FormatValidationResults(validationResult)}");
                 }
                 else

@@ -32,6 +32,7 @@ public sealed partial class TextureDownscaleService : IDisposable
         TextureScheduleDecisionKind Kind,
         string Reason);
 
+    internal const string FolderName = "downscaled";
     private const int BlockMultiple = 4;
 
     private readonly ILogger<TextureDownscaleService> _logger;
@@ -44,7 +45,7 @@ public sealed partial class TextureDownscaleService : IDisposable
     private readonly AssetReadinessService _assetReadinessService;
 
     private readonly TaskRegistry<TextureDownscaleTaskKey> _downscaleDeduplicator = new();
-    private readonly ProcessedAssetPathTracker _downscaledPaths = new("downscaled");
+    private readonly ProcessedAssetPathTracker _downscaledPaths = new(FolderName);
     private readonly ConcurrentDictionary<string, byte> _suppressedHashes = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, long> _outputVersions = new(StringComparer.OrdinalIgnoreCase);
     private readonly TextureSizeCache _sizeCache;
@@ -538,7 +539,7 @@ public sealed partial class TextureDownscaleService : IDisposable
         }
 
         return _downscaledPaths.GetPreferredPath(hash, originalPath,
-            () => Path.Combine(cacheRoot, "downscaled", $"{hash}.tex"), pathExists);
+            () => Path.Combine(cacheRoot, FolderName, $"{hash}.tex"), pathExists);
     }
 
     internal long GetEffectiveSize(string hash, FileCacheEntity entry, long originalSize)
@@ -577,7 +578,7 @@ public sealed partial class TextureDownscaleService : IDisposable
 
         try
         {
-            string output = Path.Combine(input.CacheFolder, "downscaled", $"{input.Hash}.tex");
+            string output = Path.Combine(input.CacheFolder, FolderName, $"{input.Hash}.tex");
             string path = input.Suppressed ? input.SourcePath
                 : _downscaledPaths.GetPreferredPath(input.Hash, input.SourcePath, () => output, Exists);
             bool cacheable = _fileCacheManager.CanCacheFileSizes(path, input.CacheFolder);
