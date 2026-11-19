@@ -76,7 +76,8 @@ public sealed partial class CacheMonitor
                 _startupAuditPath = null;
             }
             ResetPenumbraWatcherProcessing();
-            Logger.LogWarning("Penumbra is not connected or its path is not set, cannot start its file watcher");
+            if (!string.IsNullOrWhiteSpace(penumbraPath))
+                Logger.LogWarning("Could not start the file watcher for the configured Penumbra mod directory");
             return;
         }
 

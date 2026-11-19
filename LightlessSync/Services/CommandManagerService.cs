@@ -79,6 +79,7 @@ public sealed class CommandManagerService : IDisposable
             {
                 _mediator.Publish(new NotificationMessage("Lightless disconnecting", "Cannot use /toggle while Lightless is still disconnecting",
                     NotificationType.Error));
+                return;
             }
 
             if (_serverConfigurationManager.CurrentServer == null) return;
@@ -90,11 +91,7 @@ public sealed class CommandManagerService : IDisposable
             } : !_serverConfigurationManager.CurrentServer.FullPause;
 
             if (fullPause != _serverConfigurationManager.CurrentServer.FullPause)
-            {
-                _serverConfigurationManager.CurrentServer.FullPause = fullPause;
-                _serverConfigurationManager.Save();
-                _ = _apiController.CreateConnectionsAsync();
-            }
+                _ = _apiController.SetConnectionPausedAsync(fullPause);
         }
         else if (string.Equals(splitArgs[0], "gpose", StringComparison.OrdinalIgnoreCase))
         {

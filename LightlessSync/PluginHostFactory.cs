@@ -43,6 +43,7 @@ using LightlessSync.UI.Components.Popup;
 using LightlessSync.UI.Handlers;
 using LightlessSync.UI.Optimization.Rows;
 using LightlessSync.UI.PairList;
+using LightlessSync.UI.ServerInfoBar;
 using LightlessSync.UI.Services;
 using LightlessSync.UI.Tags;
 using LightlessSync.Utils;
@@ -66,16 +67,16 @@ internal static class PluginHostFactory
         typeof(PluginHostFactory).Assembly.GetName().Version!.ToString(3));
 
     public static IHost Build(string traceDirectory, PluginHostDependencies dependencies,
-        ShutdownParticipants terminalShutdown)
+        ShutdownParticipants terminalShutdown, LightlessConfigService mainConfig)
     {
-        return new HostBuilder().UseContentRoot(dependencies.PluginInterface.ConfigDirectory.FullName)
+        return new HostBuilder().UseContentRoot(mainConfig.ConfigurationDirectory)
             .UseDefaultServiceProvider(options =>
             {
                 options.ValidateScopes = true;
                 options.ValidateOnBuild = true;
             })
             .ConfigureLogging(logging => ConfigureLogging(logging, traceDirectory, dependencies))
-            .ConfigureServices(services => ConfigureServices(services, dependencies, terminalShutdown))
+            .ConfigureServices(services => ConfigureServices(services, dependencies, terminalShutdown, mainConfig))
             .Build();
     }
 
@@ -94,9 +95,9 @@ internal static class PluginHostFactory
     }
 
     internal static void ConfigureServices(IServiceCollection services, PluginHostDependencies dependencies,
-        ShutdownParticipants terminalShutdown)
+        ShutdownParticipants terminalShutdown, LightlessConfigService mainConfig)
     {
-        var configDir = dependencies.PluginInterface.ConfigDirectory.FullName;
+        var configDir = mainConfig.ConfigurationDirectory;
 
         // Core infrastructure
         services.AddSingleton(TimeProvider.System);
@@ -298,15 +299,8 @@ internal static class PluginHostFactory
         services.AddSingleton<TextureIconService>();
         services.AddSingleton<PairHandlerFactory>();
 
-        services.AddSingleton(sp => new DtrEntry(sp.GetRequiredService<ILogger<DtrEntry>>(), dependencies.DtrBar,
-            sp.GetRequiredService<LightlessConfigService>(),
-            sp.GetRequiredService<LightlessMediator>(),
-            sp.GetRequiredService<PairUiService>(),
-            sp.GetRequiredService<PairRequestService>(),
-            sp.GetRequiredService<ApiController>(),
-            sp.GetRequiredService<ServerConfigurationManager>(),
-            sp.GetRequiredService<LightFinderService>(), sp.GetRequiredService<LightFinderPlayerService>(),
-            sp.GetRequiredService<DalamudUtilService>()));
+        services.AddSingleton<IServerInfoBarEntry, SyncStatusEntry>();
+        services.AddSingleton<IServerInfoBarEntry, LightfinderEntry>();
 
         // Light finder / redraw / context menu
         services.AddSingleton<RedrawManager>();
@@ -387,13 +381,8 @@ internal static class PluginHostFactory
         services.AddSingleton<GatewayRouteService>();
 
         // Lightless Config services
-        AddConfigService(services, sp =>
-        {
-            var cfg = new LightlessConfigService(configDir);
-            var theme = sp.GetRequiredService<UiThemeConfigService>();
-            LightlessSync.UI.Style.MainStyle.Init(cfg, theme);
-            return cfg;
-        });
+        services.AddSingleton(mainConfig);
+        services.AddSingleton<IConfigService<ILightlessConfiguration>>(mainConfig);
         AddConfigService(services, _ => new UiThemeConfigService(configDir));
         AddConfigService(services, _ => new ChatConfigService(configDir));
         AddConfigService(services, _ => new TempCollectionConfigService(configDir));
@@ -543,7 +532,7 @@ internal static class PluginHostFactory
         services.AddHostedService(sp => sp.GetRequiredService<PenumbraTempCollectionJanitor>());
         services.AddHostedService(sp => sp.GetRequiredService<DalamudUtilService>());
         services.AddHostedService(sp => sp.GetRequiredService<PerformanceCollectorService>());
-        services.AddHostedService(sp => sp.GetRequiredService<DtrEntry>());
+        services.AddHostedService<ServerInfoBarService>();
         services.AddHostedService(sp => sp.GetRequiredService<EventAggregator>());
         services.AddHostedService(sp => sp.GetRequiredService<IpcProvider>());
         services.AddHostedService(sp => sp.GetRequiredService<AnimationCacheSafetyService>());

@@ -479,6 +479,17 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     public Task CreateConnectionsAsync()
         => RunConnectionOperationAsync(CreateConnectionsCoreAsync);
 
+    internal Task SetConnectionPausedAsync(bool paused)
+    {
+        var server = _serverManager.CurrentServer;
+        if (server.FullPause != paused)
+        {
+            server.FullPause = paused;
+            _serverManager.Save();
+        }
+        return CreateConnectionsAsync();
+    }
+
     private async Task RunConnectionOperationAsync(
         Func<CancellationToken, Task> operation,
         TransportHandle? origin = null,
