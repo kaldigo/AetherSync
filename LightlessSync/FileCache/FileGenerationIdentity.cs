@@ -20,6 +20,9 @@ internal readonly record struct FileGenerationSnapshot(
     long LastModifiedTicks,
     long Length)
 {
+    public static FileGenerationSnapshot Read(SafeFileHandle handle)
+        => FileGenerationIdentityReader.TryRead(handle, out var snapshot) ? snapshot : ReadMetadata(handle);
+
     public static FileGenerationSnapshot ReadMetadata(SafeFileHandle handle)
         => new(null, File.GetLastWriteTimeUtc(handle).Ticks, RandomAccess.GetLength(handle));
 

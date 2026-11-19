@@ -151,8 +151,7 @@ public static class FileCacheHashService
     internal static (FileGenerationSnapshot File, int RawSize)? ReadWrappedUploadMetadata(string path)
     {
         using var stream = Crypto.OpenFileForHashing(path);
-        if (!FileGenerationIdentityReader.TryRead(stream.SafeFileHandle, out var file))
-            file = FileGenerationSnapshot.ReadMetadata(stream.SafeFileHandle);
+        var file = FileGenerationSnapshot.Read(stream.SafeFileHandle);
         Span<byte> header = stackalloc byte[WrappedLz4FileFormat.HeaderSize];
         return stream.ReadAtLeast(header, header.Length, throwOnEndOfStream: false) == header.Length
             && WrappedLz4FileFormat.TryReadHeader(file.Length, header, ClientAscfOptions.Lz4) is { } wrapped
@@ -174,8 +173,7 @@ public static class FileCacheHashService
         {
             cancellationToken.ThrowIfCancellationRequested();
             using var stream = Crypto.OpenFileForHashing(filePath);
-            if (!FileGenerationIdentityReader.TryRead(stream.SafeFileHandle, out var before))
-                before = FileGenerationSnapshot.ReadMetadata(stream.SafeFileHandle);
+            var before = FileGenerationSnapshot.Read(stream.SafeFileHandle);
 
             result = compute(stream);
 

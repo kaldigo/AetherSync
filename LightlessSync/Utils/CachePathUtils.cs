@@ -304,9 +304,9 @@ public static partial class CachePathUtils
         using var handle = CreateFileW(
             fullPath,
             FileReadAttributes,
-            FileShareRead | FileShareWrite | FileShareDelete,
+            SharedFileAccess,
             nint.Zero,
-            OpenExisting,
+            FileMode.Open,
             FileFlagBackupSemantics,
             nint.Zero);
         if (handle.IsInvalid)
@@ -349,11 +349,23 @@ public static partial class CachePathUtils
         }
     }
 
+    internal static SafeFileHandle? OpenExistingForRead(string path)
+    {
+        if (!OperatingSystem.IsWindows())
+            return File.Exists(path) ? File.OpenHandle(path, FileMode.Open, FileAccess.Read, SharedFileAccess) : null;
+
+        const uint genericRead = 0x80000000;
+        const uint securitySqosPresent = 0x00100000;
+        var fullPath = WindowsFilePath.EnsureExtendedPrefix(Path.GetFullPath(path));
+        var handle = CreateFileW(fullPath, genericRead, SharedFileAccess, 0, FileMode.Open, securitySqosPresent, 0);
+        if (!handle.IsInvalid)
+            return handle;
+        handle.Dispose();
+        return null;
+    }
+
     private const uint FileReadAttributes = 0x0080;
-    private const uint FileShareRead = 0x00000001;
-    private const uint FileShareWrite = 0x00000002;
-    private const uint FileShareDelete = 0x00000004;
-    private const uint OpenExisting = 3;
+    private const FileShare SharedFileAccess = FileShare.ReadWrite | FileShare.Delete;
     private const uint FileFlagBackupSemantics = 0x02000000;
 
     [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
@@ -363,9 +375,9 @@ public static partial class CachePathUtils
     private static extern SafeFileHandle CreateFileW(
         string fileName,
         uint desiredAccess,
-        uint shareMode,
+        FileShare shareMode,
         nint securityAttributes,
-        uint creationDisposition,
+        FileMode creationDisposition,
         uint flagsAndAttributes,
         nint templateFile);
 

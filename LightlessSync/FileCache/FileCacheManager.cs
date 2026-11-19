@@ -83,9 +83,6 @@ public sealed partial class FileCacheManager :
     private const int MaxValidationDecompressionParallelism = 2;
     private const long AscfMagicAsWrappedLz4RawSize = AscfFileFormat.Magic;
 
-    private Crypto.HashAlgo PrimaryFileHashAlgorithm
-        => _fileTransferOrchestrator.SupportsAscfUpload ? Crypto.HashAlgo.Blake3 : Crypto.HashAlgo.Sha1;
-
     private readonly SemaphoreSlim[] _compressionLocks = CreateSemaphoreStripes();
     private readonly ConcurrentDictionary<string, SizeInfo> _sizeCache =
         new(StringComparer.OrdinalIgnoreCase);
@@ -596,7 +593,7 @@ public sealed partial class FileCacheManager :
     private bool ShouldRefreshToPrimaryIdentity(FileCacheEntity fileCache)
         => !fileCache.PreservesLookupHashOnContentChange
             && IsSupportedHashLength(fileCache.Hash)
-            && Crypto.DetectAlgo(fileCache.Hash) != PrimaryFileHashAlgorithm;
+            && Crypto.DetectAlgo(fileCache.Hash) != _fileTransferOrchestrator.PreferredFileHashAlgorithm;
 
     private static bool IsDerivedCachePath(string prefixedPath)
         => prefixedPath.StartsWith(CachePrefix, StringComparison.OrdinalIgnoreCase)
@@ -818,25 +815,23 @@ public sealed partial class FileCacheManager :
         }
 
         if (lookupHash is not null)
-            return IndexHashedFile(fi.FullName, prefixedPath, cancellationToken, lookupHash);
+            return IndexHashedFile(fi.FullName, prefixedPath, cancellationToken, lookupHash, IndexIdentity.SourceAlias);
 
-        if (FileCacheKey.TryGetFileNameHash(fi.Name, out var sourceHash))
+        if (!FileCacheKey.TryGetFileNameHash(fi.Name, out var sourceHash))
+            return IndexHashedFile(fi.FullName, prefixedPath, cancellationToken);
+
+        if (IsDerivedCachePath(prefixedPath))
+            return IndexHashedFile(fi.FullName, prefixedPath, cancellationToken, sourceHash, IndexIdentity.SourceAlias);
+
+        if (fi.Extension.Equals(WrappedUploadExtension, StringComparison.OrdinalIgnoreCase))
         {
-            if (IsDerivedCachePath(prefixedPath))
-                return IndexHashedFile(fi.FullName, prefixedPath, cancellationToken, sourceHash);
-
-            if (fi.Extension.Equals(".bin", StringComparison.OrdinalIgnoreCase))
-                return IndexHashedFile(fi.FullName, prefixedPath, cancellationToken, sourceHash, requireMatch: true);
-
-            if (fi.Extension.Equals(WrappedUploadExtension, StringComparison.OrdinalIgnoreCase))
-            {
-                return FileCacheHashService.ReadWrappedUploadMetadata(fi.FullName) is { } wrapped
-                    ? TryStoreVerifiedFileCacheEntity(fi.FullName, sourceHash, prefixedPath, new(sourceHash, wrapped.File),
-                        (wrapped.RawSize, wrapped.File.Length)) : null;
-            }
+            return FileCacheHashService.ReadWrappedUploadMetadata(fi.FullName) is { } wrapped
+                ? TryStoreVerifiedFileCacheEntity(fi.FullName, sourceHash, prefixedPath, new(sourceHash, wrapped.File),
+                    (wrapped.RawSize, wrapped.File.Length)) : null;
         }
 
-        return IndexHashedFile(fi.FullName, prefixedPath, cancellationToken);
+        var identity = fi.Extension.Equals(".bin", StringComparison.OrdinalIgnoreCase) ? IndexIdentity.RequireMatch : IndexIdentity.Content;
+        return IndexHashedFile(fi.FullName, prefixedPath, cancellationToken, sourceHash, identity);
     }
 
     public FileCacheEntity? CreateCacheEntryWithKnownHash(string path, string hash, string? contentHash = null)
@@ -1178,21 +1173,53 @@ public sealed partial class FileCacheManager :
     internal FileCacheEntity? GetFileCacheByHash(string hash)
         => GetPreferredFileCacheByHash(hash, cacheOnly: false);
 
-    public bool HasUsableCacheEntryByHash(string hash)
+    internal FileCacheEntity? GetDownloadFileByHash(string hash, DownloadAssetKind kind, bool cacheOnly = false)
     {
-        hash = FileCacheKey.NormalizeHash(hash);
-        if (string.IsNullOrWhiteSpace(hash))
-        {
-            return false;
-        }
+        var preferred = GetPreferredFileCacheByHash(hash, cacheOnly);
+        if (preferred is null || (Matches(preferred, kind) && File.Exists(preferred.ResolvedFilepath)))
+            return preferred;
 
-        return GetPreferredFileCacheByHash(hash, cacheOnly: true) != null;
+        return FindAlternative(preferred.Hash, kind);
+
+        FileCacheEntity? FindAlternative(string indexedHash, DownloadAssetKind required)
+            => _fileCacheIndex.TryGetByHash(indexedHash, out var entries)
+                ? FindFirstValidatedPreferredEntry(entries, cacheOnly, entry => Matches(entry, required)) : null;
+
+        static bool Matches(FileCacheEntity entry, DownloadAssetKind kind)
+        {
+            string path = entry.PrefixedFilePath;
+            if (IsDerivedCachePath(path))
+                return false;
+            if (entry.HasSeparateTransferSize)
+                return (kind == DownloadAssetKind.Texture && AssetPathClassifier.IsTexturePath(path))
+                    || (kind == DownloadAssetKind.Model && AssetPathClassifier.IsModelPath(path));
+            return kind != DownloadAssetKind.EffectTexture || !entry.IsCacheEntry
+                || AssetPathClassifier.IsEffectTexturePath(path) || !Path.HasExtension(path);
+        }
     }
+
+    internal FileCacheEntity? ResolveDownloadSource(string hash, DownloadAssetKind kind, string? extension, bool cacheOnly = false)
+    {
+        var file = GetDownloadFileByHash(hash, kind, cacheOnly);
+        if (file is not { IsCacheEntry: true } || string.IsNullOrEmpty(extension) || Path.HasExtension(file.ResolvedFilepath))
+            return file;
+        var migrated = MigrateFileHashToExtension(file, extension);
+        if (migrated is not null)
+            return migrated;
+        return kind == DownloadAssetKind.EffectTexture ? FindOriginalWithExtension(hash, ".atex", cacheOnly)
+            : GetDownloadFileByHash(hash, kind, cacheOnly);
+    }
+
+    internal FileCacheEntity? FindOriginalWithExtension(string hash, string extension, bool cacheOnly = false)
+        => _fileCacheIndex.TryGetByHash(FileCacheKey.NormalizeHash(hash), out var entries)
+            ? FindFirstValidatedPreferredEntry(entries, cacheOnly, entry => !entry.HasSeparateTransferSize
+                && !IsDerivedCachePath(entry.PrefixedFilePath) && ManagedAssetPathUtils.HasExtension(entry.PrefixedFilePath, extension))
+            : null;
+
+    public bool HasUsableCacheEntryByHash(string hash) => GetPreferredFileCacheByHash(hash, cacheOnly: true) is not null;
 
     internal string? ResolveUsableManagedCachePathByHash(string hash)
-    {
-        return GetPreferredFileCacheByHash(hash, true)?.ResolvedFilepath;
-    }
+        => GetDownloadFileByHash(hash, DownloadAssetKind.Original, cacheOnly: true)?.ResolvedFilepath;
 
     internal bool TouchManagedCachePath(string? path)
     {
@@ -1511,7 +1538,7 @@ public sealed partial class FileCacheManager :
             }
 
             var validated = GetValidatedFileCache(candidate);
-            if (validated != null && IsEligiblePreferredEntry(validated, cacheOnly))
+            if (validated != null && IsEligiblePreferredEntry(validated, cacheOnly) && predicate(validated))
             {
                 return validated;
             }
@@ -1911,7 +1938,7 @@ public sealed partial class FileCacheManager :
         string originalPath,
         CancellationToken cancellationToken)
     {
-        if (!existing.IsCacheEntry && ShouldRefreshToPrimaryIdentity(existing)
+        if (ShouldRefreshToPrimaryIdentity(existing)
             && TryRefreshExternalFileIdentity(existing, out var refreshedHash, cancellationToken))
         {
             return refreshedHash;
@@ -1973,7 +2000,7 @@ public sealed partial class FileCacheManager :
                     _logger.LogDebug(
                         "Deferring file cache identity refresh while Penumbra file is changing: {Path}",
                         resolvedPath);
-                    RemoveIndexedEntry(current, removeDerivedFiles: false);
+                    RemoveIndexedEntry(current);
                     hash = string.Empty;
                     return false;
                 }
@@ -1987,14 +2014,14 @@ public sealed partial class FileCacheManager :
                         current.Hash);
                 }
 
-                var result = ApplyComputedFileMetadata(current, new(hashes.Get(PrimaryFileHashAlgorithm), file));
+                var result = ApplyComputedFileMetadata(current, new(hashes.Get(_fileTransferOrchestrator.PreferredFileHashAlgorithm), file));
                 hash = result == FileCacheRefreshResult.Unavailable ? string.Empty : current.Hash;
                 return hash.Length != 0;
             }
             catch (FileNotFoundException)
             {
                 _logger.LogDebug("Removing stale Penumbra file cache entry for missing file: {Path}", resolvedPath);
-                RemoveIndexedEntry(current, removeDerivedFiles: false);
+                RemoveIndexedEntry(current);
                 hash = string.Empty;
                 return false;
             }
@@ -2005,7 +2032,7 @@ public sealed partial class FileCacheManager :
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "Could not refresh Penumbra file identity for {Path}", resolvedPath);
-                RemoveIndexedEntry(current, removeDerivedFiles: false);
+                RemoveIndexedEntry(current);
                 hash = string.Empty;
                 return false;
             }
@@ -2020,13 +2047,13 @@ public sealed partial class FileCacheManager :
         }
     }
 
-    internal bool RemoveIndexedEntry(FileCacheEntity entry, bool removeDerivedFiles = true)
+    internal bool RemoveIndexedEntry(FileCacheEntity entry)
     {
         lock (_mutationSync)
         {
             if (!IsIndexedEntry(entry))
                 return false;
-            RemoveHashedFileInternal(entry.Hash, entry.PrefixedFilePath, removeDerivedFiles, persistMutation: true);
+            RemoveHashedFileInternal(entry.Hash, entry.PrefixedFilePath, removeDerivedFiles: false, persistMutation: true);
             return true;
         }
     }
@@ -2263,13 +2290,13 @@ public sealed partial class FileCacheManager :
                 managedLookupHash = null;
             var algorithm = fileCache.IsCacheEntry
                 ? Crypto.DetectAlgo(managedLookupHash ?? fileCache.EffectiveContentHash)
-                : PrimaryFileHashAlgorithm;
+                : _fileTransferOrchestrator.PreferredFileHashAlgorithm;
             if (FileCacheHashService.TryComputeStableRawFileHash(fileCache.ResolvedFilepath, algorithm, out var snapshot, cancellationToken))
                 return ApplyComputedFileMetadata(fileCache, snapshot, managedLookupHash);
 
             _logger.LogDebug("Deferring file cache refresh while the file is changing: {Path}", fileCache.ResolvedFilepath);
             if (!fileCache.IsCacheEntry)
-                RemoveIndexedEntry(fileCache, removeDerivedFiles: false);
+                RemoveIndexedEntry(fileCache);
             return FileCacheRefreshResult.Unavailable;
         }
     }
@@ -2293,7 +2320,7 @@ public sealed partial class FileCacheManager :
 
             if (lookupChanged)
             {
-                RemoveHashedFileInternal(oldHash, fileCache.PrefixedFilePath, removeDerivedFiles: !fileCache.IsCacheEntry, persistMutation: false);
+                RemoveHashedFileInternal(oldHash, fileCache.PrefixedFilePath, removeDerivedFiles: false, persistMutation: false);
             }
 
             fileCache.Hash = refreshedHash;
@@ -3271,7 +3298,7 @@ public sealed partial class FileCacheManager :
             RemoveHashedFileInternal(
                 existingByPath.Hash,
                 existingByPath.PrefixedFilePath,
-                removeDerivedFiles: true,
+                removeDerivedFiles: false,
                 persistMutation: false,
                 notificationBatch);
         }
@@ -3299,20 +3326,23 @@ public sealed partial class FileCacheManager :
         }
     }
 
+    private enum IndexIdentity { Content, SourceAlias, RequireMatch }
+
     private FileCacheEntity? IndexHashedFile(string path, string prefixedPath, CancellationToken cancellationToken,
-        string? lookupHash = null, bool requireMatch = false)
+        string? sourceHash = null, IndexIdentity identity = IndexIdentity.Content)
     {
-        var algorithm = lookupHash is null ? PrimaryFileHashAlgorithm : Crypto.DetectAlgo(lookupHash);
+        var algorithm = sourceHash is null ? _fileTransferOrchestrator.PreferredFileHashAlgorithm : Crypto.DetectAlgo(sourceHash);
         if (!FileCacheHashService.TryComputeStableRawFileHash(path, algorithm, out var snapshot, cancellationToken))
         {
             _logger.LogDebug("Deferring file cache entry while the file is changing: {Path}", path);
             return null;
         }
 
-        if (requireMatch && !string.Equals(lookupHash, snapshot.Hash, StringComparison.OrdinalIgnoreCase))
+        if (identity == IndexIdentity.RequireMatch && !string.Equals(sourceHash, snapshot.Hash, StringComparison.OrdinalIgnoreCase))
             return null;
 
-        return TryStoreVerifiedFileCacheEntity(path, lookupHash ?? snapshot.Hash, prefixedPath, snapshot);
+        var lookupHash = identity == IndexIdentity.SourceAlias ? sourceHash! : snapshot.Hash;
+        return TryStoreVerifiedFileCacheEntity(path, lookupHash, prefixedPath, snapshot);
     }
 
     private FileCacheEntity? IndexKnownFile(FileInfo file, string prefixedPath, string lookupHash, string contentHash)
@@ -3497,7 +3527,7 @@ public sealed partial class FileCacheManager :
                         cancellationToken))
                 {
                     _logger.LogDebug("Deferring file cache verification while Penumbra file is changing: {Path}", current.ResolvedFilepath);
-                    RemoveIndexedEntry(current, removeDerivedFiles: false);
+                    RemoveIndexedEntry(current);
                     return null;
                 }
 

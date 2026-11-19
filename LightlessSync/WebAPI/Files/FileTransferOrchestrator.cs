@@ -5,6 +5,7 @@ using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Utils;
 using LightlessSync.WebAPI.Files.Models;
 using LightlessSync.WebAPI.SignalR;
 using Microsoft.Extensions.DependencyInjection;
@@ -114,6 +115,7 @@ public partial class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     private readonly DownloadTransferScheduler _downloadScheduler;
     private readonly ConcurrencyMetrics _downloadSlotMetrics = new();
     private FileTransferConnection? _connection;
+    private volatile Crypto.HashAlgo _preferredFileHashAlgorithm = Crypto.HashAlgo.Blake3;
 
     private int CurrentlyUsedDownloadSlots => _downloadScheduler.UsedSlots;
 
@@ -143,6 +145,7 @@ public partial class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     private FileTransferCapabilitySnapshot CurrentCapabilities
         => Volatile.Read(ref _connection)?.Capabilities ?? FileTransferCapabilitySnapshot.Empty;
     public bool SupportsAscfUpload => CurrentCapabilities.SupportsAscfUpload;
+    internal Crypto.HashAlgo PreferredFileHashAlgorithm => _preferredFileHashAlgorithm;
     public bool SupportsAscfDownload => CurrentCapabilities.SupportsAscfDownload;
     public bool SupportsAscfResume => CurrentCapabilities.SupportsAscfResume;
     public bool SupportsAscfChunkUpload => CurrentCapabilities.SupportsAscfChunkUpload;
@@ -639,6 +642,8 @@ public partial class FileTransferOrchestrator : DisposableMediatorSubscriberBase
                 _forbiddenServiceUri = connection.Session.ServiceUri;
             }
 
+            if (connection is not null)
+                _preferredFileHashAlgorithm = connection.Capabilities.SupportsAscfUpload ? Crypto.HashAlgo.Blake3 : Crypto.HashAlgo.Sha1;
             Volatile.Write(ref _connection, connection);
         }
         _observedHttpProtocols.Clear();

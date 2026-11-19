@@ -97,6 +97,10 @@ public static class ManagedAssetPathUtils
     internal static bool HasExtension(string? path, string normalizedExtension)
         => path?.EndsWith(normalizedExtension, StringComparison.OrdinalIgnoreCase) == true;
 
+    internal static bool IsDerivedCachePath(string path, string cacheFolder, string? folderName = null)
+        => FileCacheKey.TryGetPathSuffix(path, cacheFolder, Path.DirectorySeparatorChar, out var suffix, out _)
+            && IsDerivedAssetPath(suffix, folderName);
+
     internal static bool IsDerivedAssetPath(ReadOnlySpan<char> path, string? folderName = null)
     {
         foreach (Range segment in path.SplitAny("/\\"))

@@ -20,6 +20,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using System.Buffers;
 using System.Collections.Concurrent;
+using System.Collections.ObjectModel;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Numerics;
@@ -46,6 +47,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
     private readonly FileDownloadDeduplicator _downloadDeduplicator;
     private readonly AssetReadinessService _assetReadinessService;
     private readonly DownloadMetadataCache _downloadMetadata = new(TimeProvider.System);
+    private readonly DownloadSourceHistory _sourceHistory = new();
 
     private readonly ConcurrentDictionary<string, DownloadSession> _activeSessions = new(StringComparer.Ordinal);
     private readonly KeyedSerialTaskQueue<string, DownloadRequest> _downloadQueue;
@@ -287,7 +289,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
 
     private int AddKnownTransfersForOwner(
         string? ownerKey,
-        IReadOnlySet<string> requestedHashes,
+        IEnumerable<string> requestedHashes,
         Dictionary<string, DownloadFileTransfer> transfersByHash)
     {
         if (string.IsNullOrWhiteSpace(ownerKey))
@@ -367,6 +369,17 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         }
 
         return _orchestrator.HasForbiddenTransfer(hash);
+    }
+
+    internal (string? AlternateHash, DownloadedTextureCandidates Textures) FindCacheSources(
+        DownloadPreparationResult preparation, DownloadFileTransfer transfer)
+    {
+        if (preparation.Connection is not { } connection || !transfer.CanBeTransferred)
+            return default;
+
+        preparation.Assets.TryGetValue(transfer.Hash, out var asset);
+        var file = asset.CanUseXubc7 ? GetXubc7DirectFile(connection, transfer) : null;
+        return _sourceHistory.FindSources(connection.Session.ServiceUri, transfer, file, asset.OutputPolicy);
     }
 
     private bool ShouldUseDirectDownloads()
@@ -578,13 +591,18 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
 
     public async Task<DownloadExecutionResult> DownloadFiles(GameObjectHandler? gameObject, List<FileReplacementData> fileReplacementDto, CancellationToken ct, bool skipDownscale = false, bool skipDecimation = false, string? ownerUid = null, DownloadPriority priority = DownloadPriority.Normal)
     {
-        var preparation = await PrepareDownloadsAsync(
-            gameObject,
-            fileReplacementDto,
-            new Dictionary<string, DownloadFileTransfer>(StringComparer.OrdinalIgnoreCase),
-            ct,
-            ownerUid,
-            allowTextureDownscale: !skipDownscale).ConfigureAwait(false);
+        var assets = BuildAssetPlan(fileReplacementDto, !skipDownscale, token: ct);
+        foreach (var (hash, asset) in assets)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (FindLocalDownload(hash, asset) is not null)
+                assets.Remove(hash);
+        }
+        if (assets.Count == 0)
+            return DownloadExecutionResult.Completed;
+
+        var preparation = await PrepareAssetPlanAsync(GetDownloadStateVersion(), gameObject, assets,
+            ReadOnlyDictionary<string, DownloadFileTransfer>.Empty, ct, ownerUid).ConfigureAwait(false);
         var downloads = preparation.Transfers as List<DownloadFileTransfer> ?? [.. preparation.Transfers];
         if (downloads.Count == 0)
         {
@@ -601,10 +619,26 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
                 skipDecimation,
                 ownerUid,
                 priority,
-                preparation.Xubc7OutputPolicies,
-                preparation.OriginalTextureHashes)
+                preparation.Assets)
             .ConfigureAwait(false);
     }
+
+    internal string? FindLocalDownload(FileReplacementData file)
+    {
+        var asset = DownloadAssetRequest.Create(file, path => _modelDecimationService.IsDecimationAllowedForPath(path),
+            _textureDownloadOptimizationService.CaptureOutputPolicy(true));
+        return FindLocalDownload(file.Hash, asset);
+    }
+
+    private string? FindLocalDownload(string hash, DownloadAssetRequest asset)
+        => asset.CanUseXubc7 ? _textureDownloadOptimizationService.ResolveCachedTexture(hash, asset.OutputPolicy)
+            : _fileDbManager.ResolveDownloadSource(hash, asset.SourceKind, asset.GamePath.Length == 0 ? null : asset.Extension, asset.ManagedOnly)?.ResolvedFilepath;
+
+    private Dictionary<string, DownloadAssetRequest> BuildAssetPlan(IReadOnlyList<FileReplacementData> files,
+        bool allowDownscale, Func<string, bool>? requiresOriginal = null, CancellationToken token = default)
+        => files.Count == 0 ? new(StringComparer.OrdinalIgnoreCase)
+            : DownloadAssetRequest.Build(files, path => _modelDecimationService.IsDecimationAllowedForPath(path),
+                _textureDownloadOptimizationService.CaptureOutputPolicy(allowDownscale), requiresOriginal, token);
 
     public Task<DownloadExecutionResult> DownloadFiles(GameObjectHandler? gameObject, List<FileReplacementData> fileReplacementDto, List<DownloadFileTransfer> downloads, CancellationToken ct, bool skipDownscale = false, bool skipDecimation = false, string? ownerUid = null, DownloadPriority priority = DownloadPriority.Normal)
         => DownloadFiles(
@@ -628,8 +662,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         bool skipDecimation = false,
         string? ownerUid = null,
         DownloadPriority priority = DownloadPriority.Normal,
-        IReadOnlyDictionary<string, Xubc7TextureOutputPolicy>? xubc7OutputPolicies = null,
-        IReadOnlySet<string>? originalTextureHashes = null)
+        IReadOnlyDictionary<string, DownloadAssetRequest>? assets = null)
     {
         var session = new DownloadSession(
             connection,
@@ -639,14 +672,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
             ownerUid,
             priority)
         {
-            Xubc7OutputPolicies = xubc7OutputPolicies is null
-                ? _textureDownloadOptimizationService.ResolveXubc7OutputPolicies(
-                    fileReplacementDto, !skipDownscale, originalTextureHashes)
-                : new Dictionary<string, Xubc7TextureOutputPolicy>(xubc7OutputPolicies, StringComparer.OrdinalIgnoreCase),
-            OriginalTextureHashes = originalTextureHashes is null
-                ? null
-                : new HashSet<string>(originalTextureHashes, StringComparer.OrdinalIgnoreCase),
-            Xubc7TextureOnlyHashes = BuildXubc7TextureOnlyHashSet(fileReplacementDto) ?? [],
+            Assets = assets ?? BuildAssetPlan(fileReplacementDto, !skipDownscale, token: ct),
         };
         var completion = new TaskCompletionSource<DownloadExecutionResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         var request = new DownloadRequest(session, fileReplacementDto, ct, skipDownscale, skipDecimation, completion);
@@ -818,6 +844,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         }
         finally
         {
+            _sourceHistory.Dispose();
             base.Dispose(disposing);
         }
     }
@@ -863,28 +890,12 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         public DownloadProgressTotals Progress { get; } = new();
         public ConcurrentDictionary<string, DownloadClaim> OwnedDownloads { get; } = new(StringComparer.OrdinalIgnoreCase);
         public ConcurrentDictionary<string, string> OwnedDownloadExtensions { get; } = new(StringComparer.OrdinalIgnoreCase);
-        public IReadOnlyDictionary<string, Xubc7TextureOutputPolicy>? Xubc7OutputPolicies { get; init; }
-        public IReadOnlySet<string>? OriginalTextureHashes { get; init; }
-        public IReadOnlySet<string>? Xubc7TextureOnlyHashes { get; init; }
+        public IReadOnlyDictionary<string, DownloadAssetRequest> Assets { get; init; }
+            = ReadOnlyDictionary<string, DownloadAssetRequest>.Empty;
         public HashSet<string> Xubc7DerivedDownloadHashes { get; } = new(StringComparer.OrdinalIgnoreCase);
 
-        public Xubc7TextureOutputPolicy GetXubc7OutputPolicy(string hash)
-        {
-            if (OriginalTextureHashes?.Contains(hash) != true
-                && Xubc7OutputPolicies is not null && Xubc7OutputPolicies.TryGetValue(hash, out var policy))
-                return policy;
-
-            return Xubc7TextureOutputPolicy.Full;
-        }
-
         public string GetDownloadClaimKey(string hash)
-            => CanUseXubc7Derived(hash) && Xubc7DerivedDownloadHashes.Contains(hash)
-                ? $"{GetXubc7OutputPolicy(hash).GetCacheKey(hash)}|derived:xubc7"
-                : hash;
-
-        public bool CanUseXubc7Derived(string hash)
-            => OriginalTextureHashes?.Contains(hash) != true
-                && (Xubc7TextureOnlyHashes is null || Xubc7TextureOnlyHashes.Contains(hash));
+            => Assets.TryGetValue(hash, out var asset) ? asset.GetClaimKey(hash, Xubc7DerivedDownloadHashes.Contains(hash)) : hash;
 
         public void RecordFailure(DownloadExecutionFailureKind failureKind)
         {
@@ -1377,67 +1388,6 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
             FileOptions.Asynchronous | FileOptions.SequentialScan);
         stream.SetLength(length);
         await stream.FlushAsync(ct).ConfigureAwait(false);
-    }
-
-    private Dictionary<string, (string Extension, string GamePath)> BuildReplacementLookup(List<FileReplacementData> fileReplacement)
-    {
-        Dictionary<string, (string Extension, string GamePath)> map = new(StringComparer.OrdinalIgnoreCase);
-        HashSet<string>? restrictedModelHashes = null;
-        foreach (FileReplacementData replacement in fileReplacement)
-        {
-            if (replacement is null || string.IsNullOrWhiteSpace(replacement.Hash))
-            {
-                continue;
-            }
-
-            bool hasEntry = map.TryGetValue(replacement.Hash, out var entry);
-            if (hasEntry && entry.GamePath.Length > 0
-                && (!entry.Extension.Equals("mdl", StringComparison.OrdinalIgnoreCase)
-                    || restrictedModelHashes?.Contains(replacement.Hash) == true))
-            {
-                continue;
-            }
-
-            foreach (string gamePath in replacement.GamePaths ?? [])
-            {
-                if (string.IsNullOrWhiteSpace(gamePath))
-                {
-                    continue;
-                }
-
-                if (!hasEntry || entry.GamePath.Length == 0)
-                {
-                    string extension;
-                    try
-                    {
-                        extension = Path.GetExtension(gamePath).TrimStart('.');
-                    }
-                    catch
-                    {
-                        extension = string.Empty;
-                    }
-
-                    entry = (string.IsNullOrWhiteSpace(extension) ? "bin" : extension, gamePath);
-                    hasEntry = true;
-                }
-
-                if (!entry.Extension.Equals("mdl", StringComparison.OrdinalIgnoreCase))
-                {
-                    break;
-                }
-
-                if (!_modelDecimationService.IsDecimationAllowedForPath(gamePath))
-                {
-                    entry.GamePath = gamePath;
-                    (restrictedModelHashes ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase)).Add(replacement.Hash);
-                    break;
-                }
-            }
-
-            map[replacement.Hash] = hasEntry ? entry : ("bin", string.Empty);
-        }
-
-        return map;
     }
 
     internal delegate void DownloadDataCallback(Span<byte> data);
@@ -2140,7 +2090,6 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         DownloadSession session,
         string downloadStatusKey,
         ProgressiveFileReadStream fileBlockStream,
-        Dictionary<string, (string Extension, string GamePath)> replacementLookup,
         TextureDownloadOptimizationSession textureOptimization,
         IReadOnlyDictionary<string, long> rawSizeLookup,
         string downloadLabel,
@@ -2168,7 +2117,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
                         continue;
                     }
 
-                    if (!replacementLookup.TryGetValue(fileHash, out var repl))
+                    if (!session.Assets.TryGetValue(fileHash, out var repl))
                     {
                         failed = true;
                         Logger.LogWarning("{dlName}: No replacement mapping for {fileHash}", downloadLabel, fileHash);
@@ -2264,7 +2213,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         Stream fileBlockStream,
         long fileLengthBytes,
         string filePath,
-        (string Extension, string GamePath) replacement,
+        DownloadAssetRequest replacement,
         TextureDownloadOptimizationSession textureOptimization,
         IReadOnlyDictionary<string, long> rawSizeLookup,
         string downloadLabel,
@@ -2363,16 +2312,24 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         }
     }
 
-    internal async Task<DownloadPreparationResult> PrepareDownloadsAsync(
+    internal Task<DownloadPreparationResult> PrepareDownloadsAsync(
         GameObjectHandler? gameObjectHandler,
         IReadOnlyList<FileReplacementData> fileReplacement,
         IReadOnlyDictionary<string, DownloadFileTransfer> knownTransfersByHash,
         CancellationToken ct,
         string? ownerUid = null,
         bool allowTextureDownscale = true,
-        IReadOnlySet<string>? originalTextureHashes = null)
+        Func<string, bool>? requiresOriginal = null)
     {
         long observedStateVersion = GetDownloadStateVersion();
+        var assets = BuildAssetPlan(fileReplacement, allowTextureDownscale, requiresOriginal, ct);
+        return PrepareAssetPlanAsync(observedStateVersion, gameObjectHandler, assets, knownTransfersByHash, ct, ownerUid);
+    }
+
+    private async Task<DownloadPreparationResult> PrepareAssetPlanAsync(long observedStateVersion, GameObjectHandler? gameObjectHandler,
+        Dictionary<string, DownloadAssetRequest> assets, IReadOnlyDictionary<string, DownloadFileTransfer> knownTransfersByHash,
+        CancellationToken ct, string? ownerUid)
+    {
         if (IsBlacklisted(ownerUid))
         {
             Logger.LogInformation("Download blocked: owner UID is blacklisted ({uid})", ownerUid);
@@ -2386,30 +2343,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         }
 
         var objectName = gameObjectHandler?.Name ?? "Unknown";
-        if (fileReplacement.Count == 0)
-        {
-            Logger.LogDebug("{dlName}: No file replacements provided", objectName);
-            return new DownloadPreparationResult(
-                DownloadPreparationDisposition.ResolvePending,
-                DownloadPreparationWaitReason.None,
-                [],
-                [],
-                observedStateVersion,
-                null);
-        }
-
-        HashSet<string> hashes = new(StringComparer.OrdinalIgnoreCase);
-        using (LightlessProfiler.Measure(ProfileZone.DownloadHashCollection))
-        {
-            foreach (var replacement in fileReplacement)
-            {
-                if (replacement != null && !string.IsNullOrWhiteSpace(replacement.Hash))
-                {
-                    hashes.Add(replacement.Hash);
-                }
-            }
-        }
-
+        var hashes = assets.Keys;
         if (hashes.Count == 0)
         {
             Logger.LogDebug("{dlName}: No valid hashes to download", objectName);
@@ -2426,13 +2360,6 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         Dictionary<string, DownloadFileTransfer> transfers = new(hashes.Count, StringComparer.OrdinalIgnoreCase);
         Dictionary<string, DownloadFileTransfer> fetchedTransfers = new(StringComparer.OrdinalIgnoreCase);
         List<string> missingHashes = new(hashes.Count);
-        var xubc7TextureHashes = ShouldRequestXubc7DerivedMetadata(connection)
-            ? BuildXubc7TextureOnlyHashSet(fileReplacement)
-            : null;
-        if (originalTextureHashes is not null)
-            xubc7TextureHashes?.ExceptWith(originalTextureHashes);
-        var xubc7OutputPolicies = _textureDownloadOptimizationService.ResolveXubc7OutputPolicies(
-            fileReplacement, allowTextureDownscale, originalTextureHashes);
         var shouldResolvePending = false;
         var ownerTransferHits = 0;
 
@@ -2459,27 +2386,14 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
                     continue;
                 }
 
-                if (_fileDbManager.HasUsableCacheEntryByHash(hash))
-                {
-                    shouldResolvePending = true;
-                    continue;
-                }
-
-                if (xubc7TextureHashes is not null
-                    && xubc7TextureHashes.Contains(hash)
-                    && _textureDerivedCacheService.HasUsableXubc7Texture(hash, xubc7OutputPolicies[hash]))
-                {
-                    shouldResolvePending = true;
-                    continue;
-                }
-
                 missingHashes.Add(hash);
             }
         }
 
         if (missingHashes.Count > 0)
         {
-            var metadata = await CollectDownloadMetadataAsync(connection, missingHashes, xubc7TextureHashes, ct)
+            var metadata = await CollectDownloadMetadataAsync(connection, missingHashes,
+                ShouldRequestXubc7DerivedMetadata(connection) ? assets : null, ct)
                 .ConfigureAwait(false);
             if (metadata.AddedForbidden)
             {
@@ -2524,8 +2438,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
                 observedStateVersion,
                 connection)
             {
-                Xubc7OutputPolicies = xubc7OutputPolicies,
-                OriginalTextureHashes = originalTextureHashes,
+                Assets = assets,
             };
         }
 
@@ -2556,7 +2469,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
     private async Task<(Dictionary<string, DownloadFileTransfer> TransfersByHash, bool AddedForbidden)> CollectDownloadMetadataAsync(
         FileTransferConnection connection,
         IReadOnlyList<string> missingHashes,
-        IReadOnlySet<string>? xubc7TextureHashes,
+        IReadOnlyDictionary<string, DownloadAssetRequest>? assets,
         CancellationToken ct)
     {
         if (missingHashes.Count == 0)
@@ -2584,7 +2497,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
                     continue;
                 }
 
-                var requestDerivedMetadata = xubc7TextureHashes?.Contains(hash) == true;
+                var requestDerivedMetadata = assets is not null && assets.TryGetValue(hash, out var asset) && asset.CanUseXubc7;
                 DownloadMetadataCache.Key metadataCacheKey = new(hash, connection.Id,
                     requestDerivedMetadata ? GetXubc7DerivedProfile(connection) : null);
 
@@ -2778,12 +2691,11 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         var objectName = session.ObjectName;
 
         var allowDirectDownloads = ShouldUseDirectDownloads();
-        var replacementLookup = BuildReplacementLookup(fileReplacement);
         var textureOptimization = _textureDownloadOptimizationService.CreateSession(
             fileReplacement,
             !skipDownscale,
             session.OptimizationPriority,
-            session.Xubc7OutputPolicies);
+            session.Assets);
         var rawSizeLookup = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var download in session.Downloads)
@@ -2812,9 +2724,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
 
         foreach (var download in directDownloads)
         {
-            if (session.CanUseXubc7Derived(download.Hash)
-                && replacementLookup.TryGetValue(download.Hash, out var replacement)
-                && ShouldUseXubc7DerivedDirect(session.Connection, download, replacement, out _))
+            if (session.Assets.TryGetValue(download.Hash, out var replacement)
+                && GetXubc7DirectFile(session, download, replacement) is not null)
                 session.Xubc7DerivedDownloadHashes.Add(download.Hash);
         }
 
@@ -2885,7 +2796,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
                 if (claim.IsOwner)
                 {
                     session.OwnedDownloads.TryAdd(download.Hash, claim);
-                    if (replacementLookup.TryGetValue(download.Hash, out var replacement)
+                    if (session.Assets.TryGetValue(download.Hash, out var replacement)
                         && !string.IsNullOrWhiteSpace(replacement.Extension)
                         && session.OwnedDownloadExtensions.TryAdd(download.Hash, replacement.Extension))
                     {
@@ -2923,7 +2834,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         using var storageReservationScope = storageReservation;
         directDownloads = OrderDirectDownloadsBySize(
             directDownloads,
-            download => GetExpectedDirectDownloadSize(session, download, replacementLookup));
+            download => GetExpectedDirectDownloadSize(session, download));
 
         if (waitTasks.Count > 0)
         {
@@ -2943,7 +2854,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
             session.Status[GetDirectDownloadStatusKey(d)] = new FileDownloadStatus(session.Progress)
             {
                 DownloadStatus = DownloadStatus.WaitingForSlot,
-                TotalBytes = GetExpectedDirectDownloadSize(session, d, replacementLookup),
+                TotalBytes = GetExpectedDirectDownloadSize(session, d),
                 TotalFiles = 1,
                 TransferredBytes = 0,
                 TransferredFiles = 0
@@ -2982,13 +2893,13 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         Task batchTask = batchChunks.Length == 0
             ? Task.CompletedTask
             : Parallel.ForEachAsync(batchChunks, new ParallelOptions { MaxDegreeOfParallelism = workerDop, CancellationToken = ct },
-                async (chunk, _) => await ProcessBatchChunkAsync(session, chunk, replacementLookup, textureOptimization, rawSizeLookup, decompressionTasks, ct, skipDecimation).ConfigureAwait(false));
+                async (chunk, _) => await ProcessBatchChunkAsync(session, chunk, textureOptimization, rawSizeLookup, decompressionTasks, ct, skipDecimation).ConfigureAwait(false));
 
         // direct downloads
         Task directTask = directDownloads.Count == 0
             ? Task.CompletedTask
             : Parallel.ForEachAsync(directDownloads, new ParallelOptions { MaxDegreeOfParallelism = workerDop, CancellationToken = ct },
-                async (d, _) => await ProcessDirectAsync(session, d, replacementLookup, textureOptimization, decompressionTasks, ct, skipDecimation).ConfigureAwait(false));
+                async (d, _) => await ProcessDirectAsync(session, d, textureOptimization, decompressionTasks, ct, skipDecimation).ConfigureAwait(false));
 
         Task<DownloadExecutionResult[]> dedupWaitTask = waitTasks.Count == 0
             ? Task.FromResult(Array.Empty<DownloadExecutionResult>())
@@ -3039,7 +2950,6 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
     private async Task ProcessBatchChunkAsync(
         DownloadSession session,
         QueuedDownloadBatch chunk,
-        Dictionary<string, (string Extension, string GamePath)> replacementLookup,
         TextureDownloadOptimizationSession textureOptimization,
         IReadOnlyDictionary<string, long> rawSizeLookup,
         TrackedTaskCollection decompressionTasks,
@@ -3075,7 +2985,6 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
                                     session,
                                     statusKey,
                                     stream,
-                                    replacementLookup,
                                     textureOptimization,
                                     rawSizeLookup,
                                     downloadLabel,
@@ -3361,19 +3270,14 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
     private async Task<bool> TryProcessXubc7DerivedDirectAsync(
         DownloadSession session,
         DownloadFileTransfer directDownload,
-        (string Extension, string GamePath) replacement,
+        DownloadAssetRequest replacement,
         string statusKey,
         DownloadProgress progress,
         CancellationToken ct,
         TextureDownloadOptimizationSession textureOptimization)
     {
         using var derivedProfile = OperationTimingProfile.MeasureCurrent("download.direct.derived");
-        if (!session.CanUseXubc7Derived(directDownload.Hash)
-            || !ShouldUseXubc7DerivedDirect(
-                session.Connection,
-                directDownload,
-                replacement,
-                out var derivedFile))
+        if (GetXubc7DirectFile(session, directDownload, replacement) is not { } derivedFile)
         {
             return false;
         }
@@ -3416,6 +3320,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
             try
             {
                 string? derivedPath = null;
+                DownloadedTexture? writtenFile = null;
                 DownloadTransferResult transfer;
                 SetStatus(session, statusKey, DownloadStatus.WaitingForSlot);
 
@@ -3437,12 +3342,12 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
                                 BeginProcessing(session, statusKey);
                                 using var processingProfile =
                                     OperationTimingProfile.MeasureCurrent("download.xubc7.process");
-                                derivedPath = await _textureDerivedCacheService
-                                    .TryPersistDownloadedXubc7Async(
+                                (derivedPath, writtenFile) = await _textureDerivedCacheService
+                                    .PersistDownloadAsync(
                                         directDownload.Hash,
                                         encodedStream,
                                         derivedFile.Profile,
-                                        session.GetXubc7OutputPolicy(directDownload.Hash),
+                                        replacement.OutputPolicy,
                                         token,
                                         encodedStream is ProgressiveFileReadStream source
                                             ? new DownloadAscfDecodeScheduler(source, 0, _downloadDecodeLimiter)
@@ -3471,6 +3376,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
                     throw new InvalidDataException($"{directDownload.Hash}: XUBC7 derived texture could not be persisted.");
                 }
 
+                if (writtenFile is not null)
+                    _sourceHistory.RememberTexture(session.Connection.Session.ServiceUri, directDownload, derivedFile, writtenFile);
                 textureOptimization.ScheduleDerivedTexture(directDownload.Hash, derivedPath, ct, "derived direct");
                 _sessionStats.RecordDirectSuccess(transfer.Metrics.BytesTransferred, null);
                 CompleteOwnedDownload(session, directDownload.Hash, true);
@@ -3555,44 +3462,30 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
 
     private long GetExpectedDirectDownloadSize(
         DownloadSession session,
-        DownloadFileTransfer download,
-        Dictionary<string, (string Extension, string GamePath)> replacementLookup)
+        DownloadFileTransfer download)
     {
-        return session.CanUseXubc7Derived(download.Hash)
-            && replacementLookup.TryGetValue(download.Hash, out var replacement)
-            && ShouldUseXubc7DerivedDirect(session.Connection, download, replacement, out var derivedFile)
-                ? derivedFile.Size
-                : download.Total;
+        return session.Assets.TryGetValue(download.Hash, out var replacement)
+            ? GetXubc7DirectFile(session, download, replacement)?.Size ?? download.Total
+            : download.Total;
     }
 
-    private bool ShouldUseXubc7DerivedDirect(
-        FileTransferConnection connection,
-        DownloadFileTransfer directDownload,
-        (string Extension, string GamePath) replacement,
-        out DownloadFileDerivedDto derivedFile)
+    private DownloadFileDerivedDto? GetXubc7DirectFile(DownloadSession session, DownloadFileTransfer transfer,
+        DownloadAssetRequest replacement)
+        => replacement.CanUseXubc7
+            ? GetXubc7DirectFile(session.Connection, transfer) : null;
+
+    private DownloadFileDerivedDto? GetXubc7DirectFile(FileTransferConnection connection, DownloadFileTransfer transfer)
     {
-        derivedFile = null!;
-        if (!ShouldRequestXubc7DerivedMetadata(connection) || !IsTextureReplacement(replacement))
-        {
-            return false;
-        }
-
-        var profile = GetXubc7DerivedProfile(connection);
-        derivedFile = directDownload.FindDerivedFile(LightlessFiles.Derived_Xubc7, profile)
-            ?? directDownload.FindDerivedFile(LightlessFiles.Derived_Xubc7, string.Empty)!;
-        return derivedFile is not null
-            && derivedFile.Size > 0
-            && derivedFile.DirectUrls is { Count: > 0 };
+        if (!ShouldRequestXubc7DerivedMetadata(connection))
+            return null;
+        var file = transfer.FindDerivedFile(LightlessFiles.Derived_Xubc7, GetXubc7DerivedProfile(connection))
+            ?? transfer.FindDerivedFile(LightlessFiles.Derived_Xubc7, string.Empty);
+        return file is { Size: > 0, DirectUrls.Count: > 0 } ? file : null;
     }
-
-    private static bool IsTextureReplacement((string Extension, string GamePath) replacement)
-        => AssetPathClassifier.IsTexturePath(replacement.GamePath)
-            || replacement.Extension.TrimStart('.').Equals("tex", StringComparison.OrdinalIgnoreCase);
 
     private async Task ProcessDirectAsync(
         DownloadSession session,
         DownloadFileTransfer directDownload,
-        Dictionary<string, (string Extension, string GamePath)> replacementLookup,
         TextureDownloadOptimizationSession textureOptimization,
         TrackedTaskCollection decompressionTasks,
         CancellationToken ct,
@@ -3608,7 +3501,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
             return;
         }
 
-        if (!replacementLookup.TryGetValue(directDownload.Hash, out var repl))
+        if (!session.Assets.TryGetValue(directDownload.Hash, out var repl))
         {
             Logger.LogWarning("{hash}: No replacement data found for direct download.", directDownload.Hash);
             SetStatus(session, directStatusKey, DownloadStatus.Failed);
@@ -3630,7 +3523,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         }
 
         var tempFilename = _fileDbManager.GetDownloadArtifactPath(
-            directDownload.Hash,
+            session.GetDownloadClaimKey(directDownload.Hash),
             GetDirectDownloadTempExtension(session.Connection));
         var decompressionQueued = false;
         var preservePartial = false;
@@ -3802,7 +3695,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         string statusKey,
         ProgressiveFileReadStream encodedStream,
         string finalFilename,
-        (string Extension, string GamePath) replacement,
+        DownloadAssetRequest replacement,
         TextureDownloadOptimizationSession textureOptimization,
         bool skipDecimation,
         CancellationToken token)
@@ -3851,7 +3744,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         string statusKey,
         string stagingFilename,
         string finalFilename,
-        (string Extension, string GamePath) replacement,
+        DownloadAssetRequest replacement,
         TextureDownloadOptimizationSession textureOptimization,
         bool skipDecimation,
         ClientAscfCodec.DecodedFile decodedFile,
@@ -4029,65 +3922,6 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
     private static string GetXubc7DerivedProfile(FileTransferConnection connection)
         => connection.Capabilities.Xubc7DerivedProfile;
 
-    internal static HashSet<string>? BuildXubc7TextureOnlyHashSet(
-        IReadOnlyList<FileReplacementData> fileReplacement)
-    {
-        HashSet<string>? textureHashes = null;
-        HashSet<string>? nonTextureHashes = null;
-        foreach (var replacement in fileReplacement)
-        {
-            if (replacement == null || string.IsNullOrWhiteSpace(replacement.Hash))
-            {
-                continue;
-            }
-
-            var hasPath = false;
-            var hasTexturePath = false;
-            var hasNonTexturePath = false;
-            foreach (var path in replacement.GamePaths ?? [])
-            {
-                if (string.IsNullOrWhiteSpace(path))
-                {
-                    continue;
-                }
-
-                hasPath = true;
-                if (AssetPathClassifier.IsTexturePath(path))
-                {
-                    hasTexturePath = true;
-                }
-                else
-                {
-                    hasNonTexturePath = true;
-                }
-            }
-
-            if (hasTexturePath)
-            {
-                textureHashes ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                textureHashes.Add(replacement.Hash);
-            }
-
-            if (!hasPath || hasNonTexturePath)
-            {
-                nonTextureHashes ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                nonTextureHashes.Add(replacement.Hash);
-            }
-        }
-
-        if (textureHashes is null)
-        {
-            return null;
-        }
-
-        if (nonTextureHashes is not null)
-        {
-            textureHashes.ExceptWith(nonTextureHashes);
-        }
-
-        return textureHashes.Count == 0 ? null : textureHashes;
-    }
-
     private async Task<Guid> ReadRequestIdResponseAsync(HttpResponseMessage response, int hashCount, CancellationToken ct)
     {
         var content = await ReadSuccessBodyAsync(response, $"RequestEnqueue for {hashCount} hashes", ct).ConfigureAwait(false);
@@ -4134,7 +3968,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         string fileHash,
         string stagingPath,
         string filePath,
-        (string Extension, string GamePath) replacement,
+        DownloadAssetRequest replacement,
         TextureDownloadOptimizationSession textureOptimization,
         bool skipDecimation,
         CancellationToken cancellationToken,
@@ -4224,7 +4058,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
                         }
                     }
 
-                    if (!skipDecimation)
+                    if (!skipDecimation && replacement.SourceKind == DownloadAssetKind.Model)
                     {
                         using (LightlessProfiler.Measure(ProfileZone.DownloadDecimationScheduling))
                         {

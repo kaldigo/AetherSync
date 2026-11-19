@@ -25,7 +25,7 @@ public sealed class ModelDecimationService
     private readonly Func<string, bool>                _isUsableCachedOutput;
 
     private readonly TaskRegistry<string> _decimationDeduplicator = new();
-    private readonly ProcessedAssetPathTracker _decimatedPaths = new(ModelDecimationCache.FolderName);
+    private readonly ProcessedAssetPathTracker _decimatedPaths;
     private readonly ConcurrentDictionary<string, byte> _failedHashes = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, long> _outputVersions = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _suppressedHashes = new(StringComparer.OrdinalIgnoreCase);
@@ -45,6 +45,7 @@ public sealed class ModelDecimationService
     {
         _logger                            = logger;
         _configService                     = configService;
+        _decimatedPaths                    = new(path => ModelDecimationCache.IsCachedOutput(path, configService.Current.CacheFolder));
         _fileCacheManager                  = fileCacheManager;
         _performanceConfigService          = performanceConfigService;
         _xivDataAnalyzer                   = xivDataAnalyzer;
@@ -102,8 +103,7 @@ public sealed class ModelDecimationService
             return true;
         }
 
-        _decimatedPaths.TryGetLiveTrackedPath(hash, out _, _isUsableCachedOutput);
-        if (_decimatedPaths.Contains(hash) || _failedHashes.ContainsKey(hash))
+        if (_decimatedPaths.TryGetLiveTrackedPath(hash, out _, _isUsableCachedOutput) || _failedHashes.ContainsKey(hash))
         {
             return false;
         }
@@ -221,7 +221,7 @@ public sealed class ModelDecimationService
     {
         var threshold = Math.Max(0, _performanceConfigService.Current.ModelDecimationTriangleThreshold);
         return IsDecimationEnabled()
-            && !ModelDecimationCache.IsDerivedPath(filePath)
+            && !ModelDecimationCache.IsCachedOutput(filePath, _configService.Current.CacheFolder)
             && IsDecimationAllowed(gamePath)
             && GetDecimationSupport(hash, filePath) == MdlDecimationSupport.Supported
             && !ShouldSkipByTriangleCache(hash, threshold);
@@ -252,7 +252,7 @@ public sealed class ModelDecimationService
 
     private string GetPreferredPathCore(string hash, string originalPath, string? gamePath)
     {
-        if (ModelDecimationCache.IsDerivedPath(originalPath) && !_cachedOutputValidator.IsUsable(originalPath))
+        if (ModelDecimationCache.IsCachedOutput(originalPath, _configService.Current.CacheFolder) && !_cachedOutputValidator.IsUsable(originalPath))
         {
             _decimatedPaths.Remove(hash);
             return string.Empty;
@@ -627,7 +627,7 @@ public sealed class ModelDecimationService
             return false;
         }
 
-        return !ModelDecimationCache.IsDerivedPath(filePath)
+        return !ModelDecimationCache.IsCachedOutput(filePath, _configService.Current.CacheFolder)
             && GetDecimationSupport(hash, filePath) == MdlDecimationSupport.Supported
             && TryNormalizeSettings(settings, out _);
     }

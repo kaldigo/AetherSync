@@ -17,6 +17,38 @@ public sealed partial class FileCacheManager
         public FileGenerationSnapshot? Verified;
     }
 
+    internal async ValueTask<(string Path, FileGenerationSnapshot File)?> FindVerifiedDownloadSourceAsync(
+        string requestedHash, string candidateHash, string? requiredExtension, CancellationToken token)
+    {
+        if (!_fileCacheIndex.TryGetByHash(FileCacheKey.NormalizeHash(candidateHash), out var entries))
+            return null;
+
+        foreach (var entry in entries)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!IsEligiblePreferredEntry(entry, cacheOnly: true) || entry.HasSeparateTransferSize
+                || (requiredExtension is not null && !ManagedAssetPathUtils.HasExtension(entry.PrefixedFilePath, requiredExtension)
+                    && !AssetPathClassifier.IsNeutralOriginal(entry.PrefixedFilePath, requiredExtension))
+                || IsDerivedCachePath(entry.PrefixedFilePath))
+                continue;
+
+            var path = ReplacePathPrefixes(entry).ResolvedFilepath;
+            if (string.IsNullOrEmpty(path))
+                continue;
+            try
+            {
+                var snapshot = await FileCacheHashService.ReadRecoveryHashAsync(path, requestedHash, batch: false, token).ConfigureAwait(false);
+                if (snapshot is { } verified && string.Equals(verified.Hash, requestedHash, StringComparison.OrdinalIgnoreCase))
+                    return (path, verified.File);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogDebug(ex, "Could not verify cached download source {Path}", path);
+            }
+        }
+        return null;
+    }
+
     /// <summary> Verifies unindexed files and returns the file generations that were indexed, in candidate order. </summary>
     internal Task<FileGenerationSnapshot?[]> RecoverCacheEntriesAsync((string Path, string Hash)[] candidates, CancellationToken token)
     {

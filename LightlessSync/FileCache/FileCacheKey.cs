@@ -150,18 +150,27 @@ internal static class FileCacheKey
     internal static bool TryBuildPrefixedPath(string path, string? baseDirectory, string prefix, out string prefixedPath, out int matchedLength)
     {
         prefixedPath = string.Empty;
+        if (!TryGetPathSuffix(path, baseDirectory, '\\', out var relative, out matchedLength))
+            return false;
+
+        prefixedPath = relative.IsEmpty ? prefix : string.Concat(prefix, "\\", relative.TrimStart('\\'));
+        return true;
+    }
+
+    internal static bool TryGetPathSuffix(string path, string? baseDirectory, char separator, out ReadOnlySpan<char> suffix, out int matchedLength)
+    {
+        suffix = default;
         matchedLength = 0;
         if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(baseDirectory))
             return false;
 
-        string normalized = NormalizePath(path);
-        ReadOnlySpan<char> root = NormalizePath(baseDirectory).AsSpan().TrimEnd('\\');
+        string normalized = NormalizePath(path, separator);
+        ReadOnlySpan<char> root = NormalizePath(baseDirectory, separator).AsSpan().TrimEnd(separator);
         if (!normalized.AsSpan().StartsWith(root, CachePathUtils.LocalPathComparison)
-            || (normalized.Length > root.Length && normalized[root.Length] != '\\'))
+            || (normalized.Length > root.Length && normalized[root.Length] != separator))
             return false;
 
-        ReadOnlySpan<char> relative = normalized.AsSpan(root.Length);
-        prefixedPath = relative.IsEmpty ? prefix : string.Concat(prefix, "\\", relative.TrimStart('\\'));
+        suffix = normalized.AsSpan(root.Length);
         matchedLength = root.Length;
         return true;
     }
