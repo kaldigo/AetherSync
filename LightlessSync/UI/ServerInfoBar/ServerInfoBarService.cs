@@ -17,25 +17,22 @@ internal sealed class ServerInfoBarService(IAddonLifecycle lifecycle, IFramework
     private readonly (IServerInfoBarEntry Entry, long RetryAfter)[] _entries = entries.Select(static entry => (entry, 0L)).ToArray();
     private readonly Lock _lock = new();
     private bool _running;
-    private bool _entriesUsed;
     private Task? _stop;
-    private string? _folder;
-    private Task<bool>? _folderCheck;
-    private long _nextFolderCheck;
-    private bool _folderExists;
 
     public Task StartAsync(CancellationToken cancellationToken)
+        => FrameworkThreadUtility.RunAsync(framework, Start, cancellationToken);
+
+    private void Start()
     {
-        cancellationToken.ThrowIfCancellationRequested();
         lock (_lock)
         {
-            if (!_running && _stop is null)
-            {
-                lifecycle.RegisterListener(AddonEvent.PostDraw, AddonName, OnDraw);
-                _running = true;
-            }
+            if (_running || _stop is not null || framework.IsFrameworkUnloading)
+                return;
+
+            lifecycle.RegisterListener(AddonEvent.PostDraw, AddonName, OnDraw);
+            RefreshEntries();
+            _running = true;
         }
-        return Task.CompletedTask;
     }
 
     private void OnDraw(AddonEvent type, AddonArgs args)
@@ -45,58 +42,43 @@ internal sealed class ServerInfoBarService(IAddonLifecycle lifecycle, IFramework
             if (!_running || !framework.IsInFrameworkUpdateThread || FrameworkUnloadUtility.IsUnloadActive(framework))
                 return;
 
-            var current = config.Current;
-            bool? ready = null;
-            long now = Environment.TickCount64;
-            foreach (ref var slot in _entries.AsSpan())
+            RefreshEntries(args);
+        }
+    }
+
+    private void RefreshEntries(AddonArgs? draw = null)
+    {
+        long now = Environment.TickCount64;
+        LightlessConfig? current = null;
+        bool? ready = null;
+        foreach (ref var slot in _entries.AsSpan())
+        {
+            if (now < slot.RetryAfter)
+                continue;
+
+            var entry = slot.Entry;
+            try
             {
-                var entry = slot.Entry;
-                if (now < slot.RetryAfter)
-                    continue;
-                try
+                if (draw is null || slot.RetryAfter != 0)
+                    entry.Register(bar);
+                if (draw is not null)
                 {
-                    if (entry.IsEnabled(current) && (ready ??= HasValidSetup(current, now)))
-                    {
-                        _entriesUsed = true;
-                        entry.Update(bar, args.Addon, current);
-                    }
+                    current ??= config.Current;
+                    if (entry.IsEnabled(current) && (ready ??= config.IsSetupReadyForDisplay(current)))
+                        entry.Update(draw.Addon, current);
                     else
-                        entry.Hide(args.Addon);
-                    slot.RetryAfter = 0;
+                        entry.Hide(draw.Addon);
                 }
-                catch (Exception ex)
-                {
-                    if (slot.RetryAfter == 0)
-                        logger.LogWarning(ex, "Could not update server info bar entry {Title}", entry.Title);
-                    slot.RetryAfter = now + 1000;
-                }
+                slot.RetryAfter = 0;
+            }
+            catch (Exception ex)
+            {
+                if (slot.RetryAfter == 0)
+                    logger.LogWarning(ex, "Could not update server info bar entry {Title}", entry.Title);
+                slot.RetryAfter = Environment.TickCount64 + 1000;
             }
         }
     }
-
-    private bool HasValidSetup(LightlessConfig current, long now)
-    {
-        if (current.SetupPending || !current.HasConfiguredStorage())
-            return false;
-
-        string path = current.CacheFolder;
-        if (_folderCheck is { IsCompletedSuccessfully: true } completed)
-        {
-            _folderExists = completed.Result;
-            _folderCheck = null;
-            _nextFolderCheck = now + 1000;
-        }
-        bool sameFolder = string.Equals(path, _folder, StringComparison.Ordinal);
-        if (_folderCheck is null && (!sameFolder || now >= _nextFolderCheck))
-        {
-            _folderExists &= sameFolder;
-            _folder = path;
-            _folderCheck = CheckFolderAsync(path);
-        }
-        return sameFolder && _folderExists;
-    }
-
-    private static Task<bool> CheckFolderAsync(string path) => Task.Run(() => Directory.Exists(path));
 
     public Task StopAsync(CancellationToken cancellationToken)
     {
@@ -109,7 +91,7 @@ internal sealed class ServerInfoBarService(IAddonLifecycle lifecycle, IFramework
 
             _running = false;
             lifecycle.UnregisterListener(AddonEvent.PostDraw, AddonName, OnDraw);
-            return _stop = _entriesUsed ? ReleaseEntriesAsync(cancellationToken) : Task.CompletedTask;
+            return _stop = ReleaseEntriesAsync(cancellationToken);
         }
     }
 
@@ -117,7 +99,7 @@ internal sealed class ServerInfoBarService(IAddonLifecycle lifecycle, IFramework
     {
         try
         {
-            if (!cancellationToken.IsCancellationRequested && !FrameworkUnloadUtility.IsUnloadActive(framework))
+            if (_entries.Any(static slot => slot.Entry.IsShown) && !framework.IsFrameworkUnloading)
             {
                 await FrameworkThreadUtility.TryRunAsync(framework, () =>
                 {
@@ -127,10 +109,6 @@ internal sealed class ServerInfoBarService(IAddonLifecycle lifecycle, IFramework
                     CleanUpEntries(entry => entry.Hide(addon));
                 }, cancellationToken).ConfigureAwait(false);
             }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested || FrameworkUnloadUtility.IsUnloadActive(framework))
-        {
-            // The game can start exiting after the callback is queued.
         }
         finally
         {

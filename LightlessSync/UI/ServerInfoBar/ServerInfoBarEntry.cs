@@ -6,20 +6,24 @@ using LightlessSync.LightlessConfiguration.Configurations;
 
 namespace LightlessSync.UI.ServerInfoBar;
 
+internal readonly record struct ServerInfoBarContent(string Text, string Tooltip, DtrColors Colors);
+
 internal interface IServerInfoBarEntry
 {
     string Title { get; }
 
+    bool IsShown { get; }
+
     bool IsEnabled(LightlessConfig config);
 
-    void Update(IDtrBar bar, AtkUnitBasePtr addon, LightlessConfig config);
+    void Register(IDtrBar bar);
+
+    void Update(AtkUnitBasePtr addon, LightlessConfig config);
 
     void Hide(AtkUnitBasePtr addon);
 
     void Remove();
 }
-
-internal readonly record struct ServerInfoBarContent(string Text, string Tooltip, DtrColors Colors);
 
 internal abstract class ServerInfoBarEntry<TState>(string title) : IServerInfoBarEntry where TState : struct, IEquatable<TState>
 {
@@ -30,19 +34,28 @@ internal abstract class ServerInfoBarEntry<TState>(string title) : IServerInfoBa
     private bool _refreshTooltip;
 
     public string Title => title;
+    public bool IsShown => _entry is { Shown: true };
     public abstract bool IsEnabled(LightlessConfig config);
     protected abstract TState ReadState(LightlessConfig config);
     protected abstract ServerInfoBarContent Format(TState state);
     protected abstract void OnClick(DtrInteractionEvent interaction);
 
-    public void Update(IDtrBar bar, AtkUnitBasePtr addon, LightlessConfig config)
+    public void Register(IDtrBar bar)
     {
-        _config = config;
+        if (_entry is not null)
+            return;
+
+        var entry = bar.Get(title);
+        entry.Shown = false;
+        entry.OnClick = HandleClick;
+        _entry = entry;
+    }
+
+    public void Update(AtkUnitBasePtr addon, LightlessConfig config)
+    {
         if (_entry is null)
-        {
-            _entry = bar.Get(title);
-            _entry.OnClick = HandleClick;
-        }
+            return;
+        _config = config;
         if (!_entry.Shown)
             _entry.Shown = true;
         if (_entry.UserHidden)
@@ -79,8 +92,7 @@ internal abstract class ServerInfoBarEntry<TState>(string title) : IServerInfoBa
 
         ServerInfoBarTooltip.TryUpdate(addon, _entry, null);
         _entry.Shown = false;
-        _state = null;
-        _refreshTooltip = false;
+        ClearContent();
     }
 
     public void Remove()
@@ -91,6 +103,11 @@ internal abstract class ServerInfoBarEntry<TState>(string title) : IServerInfoBa
         _entry.OnClick = null;
         _entry.Remove();
         _entry = null;
+        ClearContent();
+    }
+
+    private void ClearContent()
+    {
         _config = null;
         _state = null;
         _content = default;

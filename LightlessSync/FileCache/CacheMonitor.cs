@@ -174,6 +174,7 @@ public sealed partial class CacheMonitor : DisposableMediatorSubscriberBase, IHo
 
                 StopMonitoring();
                 _configService.Current.CacheFolder = folder;
+                _configService.CacheDirectory.Record(folder, true);
                 _configService.Current.InitialScanComplete = false;
                 _configService.Save();
                 error = null;
