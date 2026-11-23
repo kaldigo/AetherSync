@@ -26,53 +26,18 @@ public static class SettingsHelper
             ((color >> 16) & 0xFF) / 255f);
 
     public static uint Vector3ToPackedColor(Vector3 color)
-    {
-        static byte ToByte(float channel)
-        {
-            var scaled = MathF.Round(Math.Clamp(channel, 0f, 1f) * 255.0f);
-            return (byte)Math.Clamp((int)scaled, 0, 255);
-        }
-
-        var r = ToByte(color.X);
-        var g = ToByte(color.Y);
-        var b = ToByte(color.Z);
-        return (uint)(r | (g << 8) | (b << 16));
-    }
+        => PackChannel(color.X) | (PackChannel(color.Y) << 8) | (PackChannel(color.Z) << 16);
 
     public static Vector4 PackedThemeColorToVector4(uint packed)
-        => new(
-            (packed & 0xFF) / 255f,
-            ((packed >> 8) & 0xFF) / 255f,
-            ((packed >> 16) & 0xFF) / 255f,
-            ((packed >> 24) & 0xFF) / 255f);
+        => new(PackedColorToVector3(packed), (packed >> 24) / 255f);
 
     public static uint ThemeVector4ToPackedColor(Vector4 color)
-    {
-        static byte ToByte(float channel)
-        {
-            var scaled = MathF.Round(Math.Clamp(channel, 0f, 1f) * 255.0f);
-            return (byte)Math.Clamp((int)scaled, 0, 255);
-        }
+        => Vector3ToPackedColor(new Vector3(color.X, color.Y, color.Z)) | (PackChannel(color.W) << 24);
 
-        var r = ToByte(color.X);
-        var g = ToByte(color.Y);
-        var b = ToByte(color.Z);
-        var a = ToByte(color.W);
-        return (uint)(r | (g << 8) | (b << 16) | (a << 24));
-    }
+    private static uint PackChannel(float channel)
+        => (uint)Math.Clamp((int)MathF.Round(Math.Clamp(channel, 0f, 1f) * 255f), 0, 255);
 
-    public static DtrEntry.Colors SwapColorChannels(DtrEntry.Colors colors)
-        => new(SwapColorChannels(colors.Foreground), SwapColorChannels(colors.Glow));
-
-    public static uint SwapColorChannels(uint color)
-    {
-        if (color == 0)
-            return 0;
-
-        return ((color & 0xFFu) << 16) | (color & 0xFF00u) | ((color >> 16) & 0xFFu);
-    }
-
-    public static bool DrawDtrColorEditors(ref DtrEntry.Colors colors)
+    public static bool DrawDtrColorEditors(ref DtrColors colors)
     {
         var innerSpacing = ImGui.GetStyle().ItemInnerSpacing.X;
         var foregroundColor = PackedColorToVector3(colors.Foreground);
@@ -94,7 +59,7 @@ public static class SettingsHelper
         return changed;
     }
 
-    public static bool InputDtrColors(string label, ref DtrEntry.Colors colors)
+    public static bool InputDtrColors(string label, ref DtrColors colors)
     {
         using var id = ImRaii.PushId(label);
         var innerSpacing = ImGui.GetStyle().ItemInnerSpacing.X;

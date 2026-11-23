@@ -1,5 +1,5 @@
-using LightlessSync.Platform;
 using LightlessSync.FileCache;
+using LightlessSync.Platform;
 using LightlessSync.Services.TextureCompression;
 using Microsoft.Extensions.Logging;
 using System.ComponentModel;
@@ -56,7 +56,7 @@ namespace LightlessSync.Utils
             }
         }
 
-        private static bool HasOnlyCacheFiles(string folder, bool includeDirectories = true)
+        private static bool HasOnlyCacheFiles(string folder, string? outputFolder = null)
         {
             foreach (string entry in Directory.EnumerateFileSystemEntries(folder))
             {
@@ -65,9 +65,9 @@ namespace LightlessSync.Utils
                 string name = Path.GetFileName(entry);
                 if ((attributes & FileAttributes.Directory) == 0)
                 {
-                    if (!IsCacheFile(entry)) return false;
+                    if (!IsCacheFile(name, outputFolder)) return false;
                 }
-                else if (!includeDirectories) return false;
+                else if (outputFolder is not null) return false;
                 else if (name.Equals(DownloadArtifactPaths.DirectoryName, StringComparison.OrdinalIgnoreCase))
                 {
                     if (!DownloadArtifactPaths.HasOnlyArtifacts(entry)) return false;
@@ -76,23 +76,22 @@ namespace LightlessSync.Utils
                 {
                     if (!CacheUsagePaths.HasOnlyUsageFiles(entry)) return false;
                 }
-                else if (!(name.Equals(TextureDerivedCacheService.Xubc7FolderName, StringComparison.OrdinalIgnoreCase)
-                    || name.Equals("downscaled", StringComparison.OrdinalIgnoreCase)
-                    || name.Equals("decimated", StringComparison.OrdinalIgnoreCase))
-                    || !HasOnlyCacheFiles(entry, includeDirectories: false)) return false;
+                else if (!ManagedAssetPathUtils.IsDerivedDirectory(name)
+                    || !HasOnlyCacheFiles(entry, name)) return false;
             }
             return true;
         }
 
-        private static bool IsCacheFile(string path)
+        private static bool IsCacheFile(string name, string? outputFolder)
         {
-            string name = Path.GetFileName(path);
             if (name.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase)
                 || FileCacheKey.TryNormalizeHash(Path.GetFileNameWithoutExtension(name), out _)) return true;
             int separator = name.IndexOf('.');
-            return separator > 0 && FileCacheKey.TryNormalizeHash(name.AsSpan(0, separator), out string hash)
-                && (TextureDerivedCacheService.TryGetOutputPolicy(hash, path, out _)
-                    || TextureDownscaleService.IsXubc7DownscaledCachePath(hash, path));
+            if (separator <= 0 || !FileCacheKey.TryNormalizeHash(name.AsSpan(0, separator), out string hash)) return false;
+            if (string.Equals(outputFolder, TextureDerivedCacheService.Xubc7FolderName, StringComparison.OrdinalIgnoreCase))
+                return Xubc7TextureCacheKey.TryParseConvertedFileName(hash, name, out _);
+            return string.Equals(outputFolder, TextureDownscaleService.FolderName, StringComparison.OrdinalIgnoreCase)
+                && Xubc7TextureCacheKey.IsOptimizedFileName(hash, name);
         }
 
         private static bool IsCloudPath(string path)

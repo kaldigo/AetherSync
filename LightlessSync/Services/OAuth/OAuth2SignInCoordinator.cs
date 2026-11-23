@@ -21,7 +21,7 @@ public sealed class OAuth2SignInCoordinator : IDisposable
         public TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource<bool> Decision { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task Task => Completion.Task;
-        public string? BrowserUrl;
+        public OAuth2SignInLink? BrowserLink;
         public OAuth2SignInConfirmation? Confirmation;
         public DateTime ConfirmationExpiresAt;
 
@@ -39,7 +39,6 @@ public sealed class OAuth2SignInCoordinator : IDisposable
 
     private readonly ConcurrentDictionary<ServerStorage, SignInOperation> _signIns = new();
     private readonly ConcurrentDictionary<ServerStorage, OAuth2SignInFailure?> _lastFailures = new();
-    private readonly ConcurrentDictionary<ServerStorage, OAuth2UrlHandling> _urlHandling = new();
 
     // Raised on successful sign-in, after OAuthToken+AuthProvider are updated
     public event Func<ServerStorage, OAuth2Provider, Task>? SignedIn;
@@ -59,14 +58,12 @@ public sealed class OAuth2SignInCoordinator : IDisposable
     public bool IsSigningIn(ServerStorage server)
         => _signIns.TryGetValue(server, out var signIn) && !signIn.Task.IsCompleted;
 
-    public string? GetPendingUrl(ServerStorage server)
-        => _signIns.TryGetValue(server, out SignInOperation? operation) && !operation.Task.IsCompleted ? Volatile.Read(ref operation.BrowserUrl) : null;
+    public OAuth2SignInLink? GetPendingLink(ServerStorage server)
+        => _signIns.TryGetValue(server, out SignInOperation? operation) && !operation.Task.IsCompleted
+            && IsSameService(server, operation) ? Volatile.Read(ref operation.BrowserLink) : null;
 
     public OAuth2SignInFailure? LastFailure(ServerStorage server)
         => _lastFailures.GetValueOrDefault(server);
-
-    public OAuth2UrlHandling UrlHandling(ServerStorage server)
-        => _urlHandling.GetValueOrDefault(server, OAuth2UrlHandling.OpenBrowser);
 
     /// <summary>Returns the account awaiting approval for the current attempt, without its credentials.</summary>
     public OAuth2SignInConfirmation? GetPendingConfirmation(ServerStorage server)
@@ -127,7 +124,6 @@ public sealed class OAuth2SignInCoordinator : IDisposable
 
             previous = existing;
             _lastFailures.TryRemove(server, out _);
-            _urlHandling[server] = urlHandling;
             ServerConfigurationMaintenance.TryNormalizeServiceUri(server.ServerUri, out string serviceUri);
             operation = new SignInOperation(serviceUri, provider);
             _signIns[server] = operation;
@@ -236,12 +232,8 @@ public sealed class OAuth2SignInCoordinator : IDisposable
                 return;
             }
 
-            var token = provider switch
-            {
-                OAuth2Provider.Discord => await _serverConfigurationManager.GetDiscordOAuthToken(operation.ServiceUri, ct, urlHandling, url => Volatile.Write(ref operation.BrowserUrl, url)).ConfigureAwait(false),
-                OAuth2Provider.XIVAuth => await _serverConfigurationManager.GetXIVAuthOAuthToken(operation.ServiceUri, ct, urlHandling, url => Volatile.Write(ref operation.BrowserUrl, url)).ConfigureAwait(false),
-                _ => null,
-            };
+            string? token = await _serverConfigurationManager.GetOAuthTokenAsync(operation.ServiceUri, provider, ct,
+                urlHandling, link => Volatile.Write(ref operation.BrowserLink, link)).ConfigureAwait(false);
             if (token is null)
             {
                 TrySetFailure(server, operation,
@@ -304,7 +296,7 @@ public sealed class OAuth2SignInCoordinator : IDisposable
             operation.ConfirmationExpiresAt = DateTime.UtcNow.Add(ConfirmationWait);
             if (operation.ConfirmationExpiresAt > jwt.ValidTo)
                 operation.ConfirmationExpiresAt = jwt.ValidTo;
-            Volatile.Write(ref operation.BrowserUrl, null);
+            Volatile.Write(ref operation.BrowserLink, null);
         }
         try
         {

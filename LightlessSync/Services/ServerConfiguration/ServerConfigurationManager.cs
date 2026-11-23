@@ -1,5 +1,4 @@
 using Dalamud.Bindings.ImGui;
-using Dalamud.Utility;
 using LightlessSync.API.Routes;
 using LightlessSync.API.Routing;
 using LightlessSync.LightlessConfiguration;
@@ -29,11 +28,14 @@ public class ServerConfigurationManager
 {
     internal const string ServiceUriValidationMessage = "Service URI must be an absolute ws:// or wss:// root address without a path, query, or fragment.";
     private const int CurrentFolderOrderVersion = 1;
+    internal const string TokenPollHttpClientKey = "OAuthTokenPoll";
+    internal static readonly TimeSpan XivAuthLoginTimeout = TimeSpan.FromMinutes(2);
 
     private readonly ServerConfigService _configService;
     private readonly DalamudUtilService _dalamudUtil;
     private readonly LightlessConfigService _lightlessConfigService;
     private readonly HttpClient _httpClient;
+    private readonly HttpClient _tokenPollHttpClient;
     private readonly GatewayRouteService _routes;
     private readonly ILogger<ServerConfigurationManager> _logger;
     private readonly LightlessMediator _lightlessMediator;
@@ -49,7 +51,7 @@ public class ServerConfigurationManager
     public ServerConfigurationManager(ILogger<ServerConfigurationManager> logger, ServerConfigService configService,
         PairTagConfigService pairTagConfig, SyncshellTagConfigService syncshellTagConfig, NotesConfigService notesConfig, DalamudUtilService dalamudUtil,
         LightlessConfigService lightlessConfigService, [FromKeyedServices(GatewayDirectory.HttpClientKey)] HttpClient httpClient,
-        LightlessMediator lightlessMediator, GatewayRouteService routes)
+        [FromKeyedServices(TokenPollHttpClientKey)] HttpClient tokenPollHttpClient, LightlessMediator lightlessMediator, GatewayRouteService routes)
     {
         _logger = logger;
         _configService = configService;
@@ -59,6 +61,7 @@ public class ServerConfigurationManager
         _dalamudUtil = dalamudUtil;
         _lightlessConfigService = lightlessConfigService;
         _httpClient = httpClient;
+        _tokenPollHttpClient = tokenPollHttpClient;
         _routes = routes;
         _lightlessMediator = lightlessMediator;
         GetCurrentConfig();
@@ -1251,14 +1254,8 @@ public class ServerConfigurationManager
     public Task<ProviderCapability> CheckDiscordOAuth(string serverUri)
         => CheckOAuthEndpointAsync(serverUri, LightlessAuth.GetDiscordOAuthEndpointFullPath, "Discord Auth");
 
-    public Task<string?> GetDiscordOAuthToken(string serverUri, CancellationToken token, OAuth2UrlHandling urlHandling = OAuth2UrlHandling.OpenBrowser, Action<string>? onUrlReady = null)
-        => GetOAuthTokenAsync(serverUri, TimeSpan.FromSeconds(60), OAuth2Provider.Discord, token, urlHandling, onUrlReady);
-
     public Task<ProviderCapability> CheckXIVAuthOAuth(string serverUri)
         => CheckOAuthEndpointAsync(serverUri, LightlessAuth.GetXIVAuthEndpointFullPath, "XIVAuth");
-
-    public Task<string?> GetXIVAuthOAuthToken(string serverUri, CancellationToken token, OAuth2UrlHandling urlHandling = OAuth2UrlHandling.OpenBrowser, Action<string>? onUrlReady = null)
-        => GetOAuthTokenAsync(serverUri, TimeSpan.FromSeconds(120), OAuth2Provider.XIVAuth, token, urlHandling, onUrlReady);
 
     private async Task<ProviderCapability> CheckOAuthEndpointAsync(string serverUri, Func<Uri, Uri> endpointFactory, string providerName)
     {
@@ -1357,7 +1354,7 @@ public class ServerConfigurationManager
             request.Headers.Add(LightlessAuth.XIVAuth_VerifierHeader, login.Verifier);
         try
         {
-            using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            using HttpResponseMessage response = await _tokenPollHttpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
             string token = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             return ServerConfigurationMaintenance.TryReadOAuthToken(token, out _) ? token : null;
@@ -1369,37 +1366,51 @@ public class ServerConfigurationManager
         }
     }
 
-    private async Task<string?> GetOAuthTokenAsync(
+    public async Task<string?> GetOAuthTokenAsync(
         string serverUri,
-        TimeSpan timeout,
         OAuth2Provider provider,
         CancellationToken token,
-        OAuth2UrlHandling urlHandling,
-        Action<string>? onUrlReady)
+        OAuth2UrlHandling urlHandling = OAuth2UrlHandling.OpenBrowser,
+        Action<OAuth2SignInLink>? onUrlReady = null)
     {
-        string providerName = provider.DisplayName();
-        using CancellationTokenSource timeOutCts = new(timeout);
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(timeOutCts.Token, token);
+        TimeSpan timeout = provider switch
+        {
+            OAuth2Provider.Discord => TimeSpan.FromSeconds(60),
+            OAuth2Provider.XIVAuth => XivAuthLoginTimeout,
+            _ => throw new ArgumentOutOfRangeException(nameof(provider)),
+        };
+        using CancellationTokenSource linkedCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+        linkedCts.CancelAfter(timeout);
         try
         {
             OAuthLoginSession? login = await InitializeOAuthLoginAsync(serverUri, provider, linkedCts.Token).ConfigureAwait(false);
             if (login is null)
                 return null;
             linkedCts.Token.ThrowIfCancellationRequested();
-            onUrlReady?.Invoke(login.BrowserUri);
-            if (urlHandling == OAuth2UrlHandling.CopyToClipboard)
-                await _dalamudUtil.RunOnFrameworkThread(() => ImGui.SetClipboardText(login.BrowserUri), linkedCts.Token).ConfigureAwait(false);
-            else
-                Util.OpenLink(login.BrowserUri);
+            OAuth2SignInLink link = new(login.BrowserUri, PresentOAuthLinkAsync, _logger, linkedCts.Token);
+            onUrlReady?.Invoke(link);
+            _ = link.PresentAsync(urlHandling);
             return await CompleteOAuthLoginAsync(login, linkedCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            return null;
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failure getting {provider} token", providerName);
+            _logger.LogWarning(ex, "Failure getting {provider} token", provider.DisplayName());
             return null;
         }
-
+        finally
+        {
+            await linkedCts.CancelAsync().ConfigureAwait(false);
+        }
     }
+
+    private Task PresentOAuthLinkAsync(string url, OAuth2UrlHandling handling, CancellationToken cancellationToken)
+        => handling == OAuth2UrlHandling.CopyToClipboard
+            ? _dalamudUtil.RunOnFrameworkThread(() => ImGui.SetClipboardText(url), cancellationToken)
+            : BrowserLauncher.OpenAsync(new Uri(url), cancellationToken);
 
     private static string BuildOAuthSessionUri(Uri authUri, string sessionId)
     {
@@ -1409,7 +1420,7 @@ public class ServerConfigurationManager
         builder.Query = string.IsNullOrEmpty(query)
             ? sessionQuery
             : query + "&" + sessionQuery;
-        return builder.Uri.ToString();
+        return builder.Uri.AbsoluteUri;
     }
 
     public string GetUserFromOAuthToken(ServerStorage server)

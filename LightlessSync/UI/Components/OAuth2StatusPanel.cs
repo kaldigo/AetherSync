@@ -14,6 +14,8 @@ namespace LightlessSync.UI.Components;
 
 public sealed class OAuth2StatusPanel
 {
+    private const string CopyLinkHint = "Hold SHIFT and click to copy the sign-in link to your clipboard instead.";
+
     private readonly OAuth2StateService _state;
     private readonly UiSharedService _ui;
     private readonly ApiController _apiController;
@@ -38,16 +40,9 @@ public sealed class OAuth2StatusPanel
         _state.EnsureCapabilityFetched(server);
         _state.NotifyPanelVisible(server);
 
-        var indent = ImGui.GetCursorPosX() - ImGui.GetCursorStartPos().X;
-        if (indent > 0f) ImGui.Indent(indent);
-        try
-        {
-            DrawInner(server, verbose, centered);
-        }
-        finally
-        {
-            if (indent > 0f) ImGui.Unindent(indent);
-        }
+        float indent = ImGui.GetCursorPosX() - ImGui.GetCursorStartPos().X;
+        using var indentation = ImRaii.PushIndent(indent, scaled: false, condition: indent > 0f);
+        DrawInner(server, verbose, centered);
     }
 
     internal void Unlink(ServerStorage server) => _state.Unlink(server);
@@ -76,7 +71,7 @@ public sealed class OAuth2StatusPanel
                 break;
 
             case OAuth2UiState.SigningIn:
-                DrawSigningIn(server, centered);
+                DrawSignInProgress(_state, server, centered);
                 break;
 
             case OAuth2UiState.LinkedNoUid:
@@ -138,36 +133,12 @@ public sealed class OAuth2StatusPanel
         var cap = _state.GetCapability(server);
         if (cap is null) return;
 
-        bool? centerArg = centered ? true : null;
-        const string xivAuthLabel = "Sign in with XIVAuth";
-        const string discordLabel = "Sign in with Discord";
-
-        var xivAuth = cap.For(OAuth2Provider.XIVAuth);
-        var discord = cap.For(OAuth2Provider.Discord);
-
-        if (xivAuth.IsSupported && discord.IsSupported)
-        {
-            if (_ui.IconTextButton(FontAwesomeIcon.SignInAlt, xivAuthLabel))
-                _ = _state.SignInAsync(server, OAuth2Provider.XIVAuth, GetClickUrlHandling());
-            AttachSignInTooltip();
-            ImGui.SameLine();
-            if (_ui.IconTextButton(FontAwesomeIcon.SignInAlt, discordLabel))
-                _ = _state.SignInAsync(server, OAuth2Provider.Discord, GetClickUrlHandling());
-            AttachSignInTooltip();
-        }
-        else if (xivAuth.IsSupported)
-        {
-            if (_ui.IconTextButton(FontAwesomeIcon.SignInAlt, xivAuthLabel, center: centerArg))
-                _ = _state.SignInAsync(server, OAuth2Provider.XIVAuth, GetClickUrlHandling());
-            AttachSignInTooltip();
-        }
-        else if (discord.IsSupported)
-        {
-            if (_ui.IconTextButton(FontAwesomeIcon.SignInAlt, discordLabel, center: centerArg))
-                _ = _state.SignInAsync(server, OAuth2Provider.Discord, GetClickUrlHandling());
-            AttachSignInTooltip();
-        }
-        // else: neither supported (yet) — fall through to the failure-line render below.
+        bool both = cap.XIVAuth.IsSupported && cap.Discord.IsSupported;
+        if (cap.XIVAuth.IsSupported)
+            DrawSignInButton(server, OAuth2Provider.XIVAuth, centered && !both);
+        if (both) ImGui.SameLine();
+        if (cap.Discord.IsSupported)
+            DrawSignInButton(server, OAuth2Provider.Discord, centered && !both);
 
         var failure = _state.GetLastSignInFailure(server);
         if (failure is not null)
@@ -176,13 +147,63 @@ public sealed class OAuth2StatusPanel
         }
     }
 
-    private void DrawSigningIn(ServerStorage server, bool centered)
+    private void DrawSignInButton(ServerStorage server, OAuth2Provider provider, bool centered)
     {
-        UiSharedService.TextWrapped(_state.GetSignInUrlHandling(server) == OAuth2UrlHandling.CopyToClipboard
-            ? "Copied the sign-in URL to your clipboard. Open it in a browser to complete sign-in."
-            : "Opened a browser window. Complete sign-in there.");
-        if (_ui.IconTextButton(FontAwesomeIcon.Ban, "Cancel sign-in", center: centered ? true : null))
-            _state.CancelSignIn(server);
+        if (_ui.IconTextButton(FontAwesomeIcon.SignInAlt, GetSignInLabel(provider), center: centered ? true : null))
+            _ = _state.SignInAsync(server, provider, GetClickUrlHandling());
+        AttachSignInTooltip();
+    }
+
+    private static string GetSignInLabel(OAuth2Provider provider)
+        => provider == OAuth2Provider.XIVAuth ? "Sign in with XIVAuth" : "Sign in with Discord";
+
+    internal static void DrawSignInProgress(OAuth2StateService state, ServerStorage server, bool centered = false)
+    {
+        OAuth2SignInLink? link = state.GetPendingSignInLink(server);
+        UiSharedService.TextWrapped(link is null
+            ? "Preparing your sign-in link…"
+            : "Complete sign-in in your browser. If it hasn't opened, copy the sign-in link and open it manually.");
+        switch (link?.LastDelivery)
+        {
+            case { Handling: OAuth2UrlHandling.CopyToClipboard, Succeeded: true }:
+                UiSharedService.TextWrapped("Sign-in link copied to your clipboard.");
+                break;
+            case { Succeeded: false } delivery:
+                UiSharedService.ColorTextWrapped(delivery.Handling == OAuth2UrlHandling.CopyToClipboard
+                    ? "Couldn't copy the link. Try again or select the link below."
+                    : "Couldn't open your browser. Copy the sign-in link instead.", ImGuiColors.DalamudRed);
+                if (delivery.Handling == OAuth2UrlHandling.CopyToClipboard && link is not null)
+                {
+                    string url = link.Url;
+                    ImGui.SetNextItemWidth(-1);
+                    ImGui.InputText("##signInLink", ref url, url.Length + 1,
+                        ImGuiInputTextFlags.ReadOnly | ImGuiInputTextFlags.AutoSelectAll);
+                }
+                break;
+        }
+
+        const string openLabel = "Open browser";
+        const string copyLabel = "Copy sign-in link";
+        const string cancelLabel = "Cancel sign-in";
+        float available = ImGui.GetContentRegionAvail().X;
+        float width = ImGuiHelpers.GetButtonSize(openLabel).X + ImGuiHelpers.GetButtonSize(copyLabel).X
+            + ImGui.GetStyle().ItemSpacing.X;
+        float cancelWidth = ImGuiHelpers.GetButtonSize(cancelLabel).X;
+        bool singleRow = width + cancelWidth + ImGui.GetStyle().ItemSpacing.X <= available;
+        if (singleRow) width += cancelWidth + ImGui.GetStyle().ItemSpacing.X;
+        if (centered)
+            ImGui.SetCursorPosX(ImGui.GetCursorPosX() + MathF.Max(0f, (available - width) / 2f));
+        using (ImRaii.Disabled(link is not { IsAvailable: true }))
+        {
+            if (ImGui.Button(openLabel) && link is not null)
+                _ = link.PresentAsync(OAuth2UrlHandling.OpenBrowser);
+            ImGui.SameLine();
+            if (ImGui.Button(copyLabel) && link is not null)
+                _ = link.PresentAsync(OAuth2UrlHandling.CopyToClipboard);
+        }
+        if (singleRow) ImGui.SameLine();
+        else if (centered) ImGui.SetCursorPosX(ImGui.GetCursorPosX() + MathF.Max(0f, (available - cancelWidth) / 2f));
+        if (ImGui.Button(cancelLabel)) state.CancelSignIn(server);
     }
 
     internal static void DrawSignInConfirmation(OAuth2StateService state, ServerStorage server,
@@ -209,12 +230,12 @@ public sealed class OAuth2StatusPanel
         if (ImGui.Button(cancelLabel)) state.CancelSignIn(server, confirmation.AttemptId);
     }
 
-    private static OAuth2UrlHandling GetClickUrlHandling()
-        => UiSharedService.ShiftPressed() ? OAuth2UrlHandling.CopyToClipboard : OAuth2UrlHandling.OpenBrowser;
+    internal static OAuth2UrlHandling GetClickUrlHandling()
+        => ImGui.GetIO().KeyShift ? OAuth2UrlHandling.CopyToClipboard : OAuth2UrlHandling.OpenBrowser;
 
     private static void AttachSignInTooltip()
         => UiSharedService.AttachToolTip("Opens a browser window to sign in." + UiSharedService.TooltipSeparator
-            + "Hold SHIFT and click to copy the sign-in link to your clipboard instead.");
+            + CopyLinkHint);
 
     private void DrawLinkedNoUid(ServerStorage server, bool centered)
     {
@@ -370,7 +391,7 @@ public sealed class OAuth2StatusPanel
         var provider = _state.GetLinkedProvider(server) ?? OAuth2Provider.XIVAuth;
         var providerName = provider.DisplayName();
         ImGui.TextColored(ImGuiColors.DalamudRed, $"{providerName} session expired. Sign in again.");
-        if (_ui.IconTextButton(FontAwesomeIcon.SignInAlt, $"Sign in with {providerName}", center: centered ? true : null))
+        if (_ui.IconTextButton(FontAwesomeIcon.SignInAlt, GetSignInLabel(provider), center: centered ? true : null))
         {
             var urlHandling = GetClickUrlHandling();
             Unlink(server);
@@ -397,10 +418,11 @@ public sealed class OAuth2StatusPanel
             "oauth-signin",
             FontAwesomeIcon.SignInAlt,
             UiSharedService.GetBoolColor(input: true),
-            () => _ = _state.SignInAsync(server, provider))
+            () => _ = _state.SignInAsync(server, provider, GetClickUrlHandling()))
         {
-            Text = $"Sign in with {provider.DisplayName()}",
-            TooltipText = $"Open the browser to sign in with {provider.DisplayName()}.",
+            Text = GetSignInLabel(provider),
+            TooltipText = $"Open the browser to sign in with {provider.DisplayName()}." + UiSharedService.TooltipSeparator
+                + CopyLinkHint,
         };
     }
 

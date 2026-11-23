@@ -1,17 +1,21 @@
 using LightlessSync.API.Routing;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.ServerConfiguration;
+using LightlessSync.WebAPI.SignalR;
+using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
+using System.Net.WebSockets;
 using System.Text.Json;
 
 namespace LightlessSync.WebAPI.Routing
 {
     public sealed class GatewayRouteService
     {
+        private static readonly TimeSpan SelectionGracePeriod = TimeSpan.FromMilliseconds(100);
         internal static readonly GatewayService[] Services =
         [
             new(new Uri("https://sync.lightless-sync.org/"),
@@ -58,8 +62,7 @@ namespace LightlessSync.WebAPI.Routing
 
         public async Task<ServiceRoute> SelectAsync(ServerStorage server, CancellationToken cancellationToken)
         {
-            string serviceUri = server.ServerUri;
-            ServiceRoute direct = ServiceRoute.Direct(serviceUri);
+            ServiceRoute direct = ServiceRoute.Direct(server.ServerUri);
             if (!server.EnableGateways)
                 return direct;
             string? preferredGatewayId = server.PreferredGatewayId;
@@ -90,7 +93,7 @@ namespace LightlessSync.WebAPI.Routing
                         if (preferredGatewayId is null
                             ? !IsTemporarilyUnavailable(state, endpoint.BaseUri)
                             : string.Equals(endpoint.Id, preferredGatewayId, StringComparison.Ordinal))
-                            candidates.Add((new ServiceRoute(serviceUri, endpoint.BaseUri, endpoint.Id, endpoint.Name), endpoint.Priority));
+                            candidates.Add((new ServiceRoute(direct.ServiceUri, endpoint.BaseUri, endpoint.Id, endpoint.Name), endpoint.Priority));
 
                     if (preferredGatewayId is not null && candidates.Count == 0)
                     {
@@ -149,14 +152,18 @@ namespace LightlessSync.WebAPI.Routing
             bool networkFailure = false;
             while (pending.TryPop(out Exception? current))
             {
-                if (current is HttpRequestException http)
+                if (current is LightlessAuthFailureException { Failure.Kind: not AuthFailureKind.Transient })
+                    return false;
+                HttpStatusCode? status = current switch
                 {
-                    if (http.StatusCode is not (null or HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout))
-                        return false;
-                    networkFailure = true;
-                }
-                else if (current is TimeoutException or IOException or System.Net.Sockets.SocketException)
-                    networkFailure = true;
+                    LightlessAuthFailureException auth => auth.Failure.Status,
+                    HttpRequestException http => http.StatusCode,
+                    _ => null,
+                };
+                if (status is not (null or HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout))
+                    return false;
+                networkFailure |= status is not null || current is HttpRequestException or TimeoutException or IOException
+                    or System.Net.Sockets.SocketException or WebSocketException;
                 if (current is AggregateException aggregate)
                 {
                     foreach (Exception inner in aggregate.InnerExceptions)
@@ -184,16 +191,32 @@ namespace LightlessSync.WebAPI.Routing
         private async Task<ServiceRoute?> ProbeCandidatesAsync(List<(ServiceRoute Route, int Priority)> candidates,
             ServiceState state, CancellationToken cancellationToken)
         {
+            if (candidates.Count == 0)
+                return null;
+
+            bool IsPrevious(ServiceRoute route) => route == state.Selected
+                || string.Equals(route.GatewayId, state.LastSuccessfulGateway, StringComparison.Ordinal);
+            int previousIndex = candidates.FindIndex(candidate => IsPrevious(candidate.Route));
+            if (previousIndex > 0)
+            {
+                var previous = candidates[previousIndex];
+                candidates.RemoveAt(previousIndex);
+                candidates.Insert(0, previous);
+            }
+            using CancellationTokenSource probes = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             using SemaphoreSlim concurrency = new(4, 4);
+            TaskCompletionSource available = new(TaskCreationOptions.RunContinuationsAsynchronously);
             async Task<(ServiceRoute Route, int Priority, double Milliseconds)?> ProbeAsync((ServiceRoute Route, int Priority) candidate)
             {
                 bool entered = false;
                 try
                 {
-                    await concurrency.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    await concurrency.WaitAsync(probes.Token).ConfigureAwait(false);
                     entered = true;
-                    return await TryProbeRouteAsync(candidate.Route, cancellationToken).ConfigureAwait(false) is { } latency
-                        ? (candidate.Route, candidate.Priority, latency) : null;
+                    if (await TryProbeRouteAsync(candidate.Route, probes.Token).ConfigureAwait(false) is not { } latency)
+                        return null;
+                    available.TrySetResult();
+                    return (candidate.Route, candidate.Priority, latency);
                 }
                 catch (OperationCanceledException)
                 {
@@ -206,23 +229,22 @@ namespace LightlessSync.WebAPI.Routing
                 }
             }
 
-            var results = await Task.WhenAll(candidates.Select(ProbeAsync)).ConfigureAwait(false);
-            double fastest = double.MaxValue;
-            foreach (var result in results)
+            var pending = Task.WhenAll(candidates.Select(ProbeAsync));
+            await Task.WhenAny(pending, available.Task).ConfigureAwait(false);
+            if (!pending.IsCompleted)
             {
-                if (result is not { } healthy)
-                    continue;
-                fastest = Math.Min(fastest, healthy.Milliseconds);
+                await Task.WhenAny(pending, Task.Delay(SelectionGracePeriod, cancellationToken)).ConfigureAwait(false);
+                await probes.CancelAsync().ConfigureAwait(false);
             }
+            var results = await pending.ConfigureAwait(false);
+            double fastest = results.Min(result => result?.Milliseconds ?? double.MaxValue);
             ServiceRoute? best = null;
             (int Previous, int Priority, double Latency) bestScore = (int.MaxValue, int.MaxValue, double.MaxValue);
             foreach (var result in results)
             {
-                if (result is not { } healthy || healthy.Milliseconds > fastest + 100)
+                if (result is not { } healthy || healthy.Milliseconds > fastest + SelectionGracePeriod.TotalMilliseconds)
                     continue;
-                var score = (healthy.Route == state.Selected
-                    || string.Equals(healthy.Route.GatewayId, state.LastSuccessfulGateway, StringComparison.Ordinal) ? 0 : 1,
-                    healthy.Priority, healthy.Milliseconds);
+                var score = (IsPrevious(healthy.Route) ? 0 : 1, healthy.Priority, healthy.Milliseconds);
                 if (score.CompareTo(bestScore) >= 0)
                     continue;
                 best = healthy.Route;
@@ -233,38 +255,55 @@ namespace LightlessSync.WebAPI.Routing
 
         private async Task<double?> TryProbeRouteAsync(ServiceRoute route, CancellationToken cancellationToken)
         {
+            using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(TimeSpan.FromSeconds(2));
             try
             {
-                using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                deadline.CancelAfter(TimeSpan.FromSeconds(2));
-                return await ProbeRouteAsync(route, deadline.Token).ConfigureAwait(false);
+                if (!route.IsDirect)
+                {
+                    byte[] bytes = await ReadAsync(GatewayDirectory.StatusPath).ConfigureAwait(false);
+                    GatewayStatusDto? status = JsonSerializer.Deserialize<GatewayStatusDto>(bytes, GatewayDirectory.JsonOptions);
+                    DateTimeOffset now = DateTimeOffset.UtcNow;
+                    if (status is null || status.Version != GatewayDirectory.Version || !string.Equals(status.GatewayId, route.GatewayId, StringComparison.Ordinal)
+                        || status.ServiceUri != route.ServiceOrigin || status.Ready != GatewayCapabilities.All
+                        || status.CheckedAt > now.AddSeconds(5) || now - status.CheckedAt > TimeSpan.FromSeconds(15))
+                    {
+                        _logger.LogDebug("Gateway status rejected for {origin}: identity, capabilities or freshness did not match", route.BaseUri);
+                        return null;
+                    }
+                    await Task.WhenAll(GatewayDirectory.Roles.Keys.Where(role => !string.Equals(role, "hub", StringComparison.Ordinal))
+                        .Select(role => ReadAsync(GatewayDirectory.ProbePrefix + role))).ConfigureAwait(false);
+                }
+                long start = Stopwatch.GetTimestamp();
+                await ReadAsync(route.IsDirect ? "/health/ready" : GatewayDirectory.ProbePrefix + "hub").ConfigureAwait(false);
+                return Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogDebug("Service route probe timed out for {origin}", route.BaseUri);
+                return null;
             }
             catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or IOException or InvalidDataException or JsonException)
             {
+                if (ex is not (OperationCanceledException or HttpRequestException))
+                    _logger.LogDebug("Service route probe failed for {origin}: {failure}", route.BaseUri, ex.GetType().Name);
                 return null;
             }
-        }
 
-        private async Task<double?> ProbeRouteAsync(ServiceRoute route, CancellationToken cancellationToken)
-        {
-            if (!route.IsDirect)
+            async Task<byte[]> ReadAsync(string path)
             {
-                byte[] bytes = await GatewayDiscovery.ReadPublicAsync(_http, new Uri(route.BaseUri, GatewayDirectory.StatusPath), 4096, cancellationToken)
-                    .ConfigureAwait(false);
-                GatewayStatusDto? status = JsonSerializer.Deserialize<GatewayStatusDto>(bytes, GatewayDirectory.JsonOptions);
-                DateTimeOffset now = DateTimeOffset.UtcNow;
-                if (status is null || status.Version != GatewayDirectory.Version || !string.Equals(status.GatewayId, route.GatewayId, StringComparison.Ordinal)
-                    || status.ServiceUri != route.ServiceOrigin || status.Ready != GatewayCapabilities.All
-                    || status.CheckedAt > now.AddSeconds(5) || now - status.CheckedAt > TimeSpan.FromSeconds(15))
-                    return null;
-                await Task.WhenAll(GatewayDirectory.Roles.Keys.Where(role => !string.Equals(role, "hub", StringComparison.Ordinal))
-                    .Select(role => GatewayDiscovery.ReadPublicAsync(_http, new Uri(route.BaseUri, GatewayDirectory.ProbePrefix + role), 4096, cancellationToken)))
-                    .ConfigureAwait(false);
+                try
+                {
+                    return await GatewayDiscovery.ReadPublicAsync(_http, new Uri(route.BaseUri, path), 4096, deadline.Token)
+                        .ConfigureAwait(false);
+                }
+                catch (HttpRequestException ex)
+                {
+                    _logger.LogDebug("Service route probe failed for {origin} at {path}: HTTP {status}, transport {error}",
+                        route.BaseUri, path, ex.StatusCode, ex.HttpRequestError);
+                    throw;
+                }
             }
-            Uri probe = new(route.BaseUri, route.IsDirect ? "/health/ready" : GatewayDirectory.ProbePrefix + "hub");
-            long start = Stopwatch.GetTimestamp();
-            await GatewayDiscovery.ReadPublicAsync(_http, probe, 4096, cancellationToken).ConfigureAwait(false);
-            return Stopwatch.GetElapsedTime(start).TotalMilliseconds;
         }
     }
 }

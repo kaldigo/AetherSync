@@ -25,7 +25,7 @@ public class DownloadFileTransfer : FileTransfer
         }
         get => Dto.Size;
     }
-    public string? DirectDownloadUrl => ((DownloadFileDto)TransferDto).CDNDownloadUrl;
+    public string? DirectDownloadUrl => Dto.CDNDownloadUrl;
     public IReadOnlyList<string> HasFileDirectUrls => Dto.HasFileDirectUrls;
     public IReadOnlyList<string> PullThroughDirectUrls => Dto.PullThroughDirectUrls;
     public IReadOnlyList<string> QueueRouteHashes => Dto.QueueRouteHashes;
@@ -44,25 +44,16 @@ public class DownloadFileTransfer : FileTransfer
 
     public DownloadFileDerivedDto? FindDerivedFile(string kind, string profile)
     {
-        var normalizedProfile = NormalizeProfile(profile);
+        var requestedProfile = profile.AsSpan().Trim();
         foreach (var derived in DerivedFiles)
         {
-            if (!string.Equals(derived.Kind, kind, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            if (string.Equals(NormalizeProfile(derived.Profile), normalizedProfile, StringComparison.OrdinalIgnoreCase))
-            {
+            if (string.Equals(derived.Kind, kind, StringComparison.OrdinalIgnoreCase)
+                && derived.Profile.AsSpan().Trim().Equals(requestedProfile, StringComparison.OrdinalIgnoreCase))
                 return derived;
-            }
         }
 
         return null;
     }
-
-    private static string NormalizeProfile(string? profile)
-        => string.IsNullOrWhiteSpace(profile) ? string.Empty : profile.Trim();
 
     internal static DownloadFileDto CloneDto(DownloadFileDto dto)
     {
@@ -71,26 +62,10 @@ public class DownloadFileTransfer : FileTransfer
             HasFileDirectUrls = dto.HasFileDirectUrls is null ? [] : [.. dto.HasFileDirectUrls],
             PullThroughDirectUrls = dto.PullThroughDirectUrls is null ? [] : [.. dto.PullThroughDirectUrls],
             QueueRouteHashes = dto.QueueRouteHashes is null ? [] : [.. dto.QueueRouteHashes],
-            DerivedFiles = CloneDerivedFiles(dto.DerivedFiles),
-        };
-    }
-
-    private static List<DownloadFileDerivedDto>? CloneDerivedFiles(List<DownloadFileDerivedDto>? derivedFiles)
-    {
-        if (derivedFiles is null)
-        {
-            return null;
-        }
-
-        List<DownloadFileDerivedDto> cloned = new(derivedFiles.Count);
-        foreach (var derived in derivedFiles)
-        {
-            cloned.Add(derived with
+            DerivedFiles = dto.DerivedFiles?.ConvertAll(static file => file with
             {
-                DirectUrls = derived.DirectUrls is null ? new List<string>() : [.. derived.DirectUrls]
-            });
-        }
-
-        return cloned;
+                DirectUrls = file.DirectUrls is null ? [] : [.. file.DirectUrls],
+            }),
+        };
     }
 }

@@ -1891,19 +1891,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
 
     private void ToggleCompactBannerConnection()
     {
-        bool isConnectingOrConnected = _apiController.ServerState is ServerState.Connected or ServerState.Connecting or ServerState.Reconnecting;
-        if (isConnectingOrConnected && !_serverManager.CurrentServer.FullPause)
-        {
-            _serverManager.CurrentServer.FullPause = true;
-            _serverManager.Save();
-        }
-        else if (!isConnectingOrConnected && _serverManager.CurrentServer.FullPause)
-        {
-            _serverManager.CurrentServer.FullPause = false;
-            _serverManager.Save();
-        }
-
-        _ = _apiController.CreateConnectionsAsync();
+        _ = _apiController.SetConnectionPausedAsync(_apiController.ServerState is ServerState.Connected or ServerState.Connecting or ServerState.Reconnecting);
     }
 
     private void DrawConnectButton(float screenY, float textHeight)
