@@ -95,6 +95,11 @@ def generate(destination):
     branding=ROOT/'aethersync/tools/Branding/Branding.csproj'
     subprocess.run(['dotnet','run','--project',str(branding),'-c','Release','--','--self-test'],cwd=branding.parent,check=True)
     subprocess.run(['dotnet','run','--no-build','--project',str(branding),'-c','Release','--',str(project)],cwd=branding.parent,check=True)
+    # Update-note prose is embedded YAML, separate from C# labels. Keep upstream credits intact.
+    changelog=project/'Changelog/changelog.yaml'
+    text=changelog.read_text(encoding='utf-8-sig')
+    text=re.sub(r'(?<![\w./:\\\-])Lightless(?: Sync)?(?![\w./:\\\-])','AetherSync',text)
+    changelog.write_text(text,encoding='utf-8',newline='\n')
     manifest=json.loads((project/'AetherSync.json').read_text(encoding='utf-8-sig'))
     manifest.update(InternalName='AetherSync',Name='AetherSync',Author='kaldigo; Lightless Team',
         RepoUrl='https://github.com/kaldigo/AetherSync',

@@ -43,6 +43,9 @@ class IsolationTests(unittest.TestCase):
         self.assertIn('AetherSync Settings',settings)
         self.assertIn('https://lightless-web.kaldigo.co.uk/',settings)
         self.assertIn('https://docs.lightless-sync.org/',settings)
+        notes=(PROJECT/'Changelog/changelog.yaml').read_text(encoding='utf-8-sig')
+        self.assertNotRegex(notes,r'(?<![\w./:\\\-])Lightless(?: Sync)?(?![\w./:\\\-])')
+        self.assertEqual((PROJECT/'Changelog/credits.yaml').read_bytes(),(ROOT/'LightlessSync/Changelog/credits.yaml').read_bytes())
     def test_secret_key_case_is_preserved(self):
         account=(PROJECT/'UI/IntroUi.Account.cs').read_text(encoding='utf-8-sig')
         self.assertIn('Key = _secretKey }',account)
