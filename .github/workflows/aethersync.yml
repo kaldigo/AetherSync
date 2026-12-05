@@ -16,6 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       commit: ${{ steps.upstream.outputs.source }}
+      minimum: ${{ steps.upstream.outputs.minimum }}
     steps:
       - uses: actions/checkout@v6.0.2
         with:
@@ -52,7 +53,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         with:
           internal-name: AetherSync
-          minimum-version: '3.3.3.0'
+          minimum-version: ${{ needs.source.outputs.minimum }}
           source-commit: ${{ needs.source.outputs.commit }}
       - name: Generate the isolated client and validate transformation boundaries
         if: steps.plan.outputs.skip != 'true'
