@@ -45,6 +45,7 @@ def generate(destination):
     (project/'LightlessSync.csproj').rename(project/'AetherSync.csproj')
     (project/'LightlessSync.json').rename(project/'AetherSync.json')
     project.rename(dest/'AetherSync');project=dest/'AetherSync'
+    (project/'AetherSyncWireAliases.cs').write_text('global using API = global::LightlessSync.API;\n')
     replace_once(project/'Services/CommandManagerService.cs','"/lightless"','"/aethersync"')
     commands=project/'Services/CommandManagerService.cs'
     value=commands.read_text().replace('"/light"','"/aethsync"').replace('/light ', '/aethersync ')
