@@ -14,7 +14,7 @@ def package(tag):
     url=f'https://github.com/kaldigo/AetherSync/releases/download/{tag}/AetherSync.zip'
     manifest.update(DownloadLinkInstall=url,DownloadLinkUpdate=url,DownloadLinkTesting=url,
         IsTestingExclusive=True,IconUrl=f'https://raw.githubusercontent.com/kaldigo/AetherSync/{tag}/aethersync/assets/icon.png',
-        Changelog='Completes AetherSync display branding across settings, dialogs, notifications, tooltips and help text. Private-key casing, setup cache selection and official-plugin isolation are retained. Upstream documentation and community links remain clearly attributed.')
+        Changelog='Adds optional XIV Sync Manager actor handoff while retaining official Lightless priority without a manager. Handoff requires the manager to verify official pause and visibility state. AetherSync branding and existing account settings are retained.')
     artifacts=ROOT/'artifacts';artifacts.mkdir(exist_ok=True)
     archive=artifacts/'AetherSync.zip'
     with zipfile.ZipFile(built/'AetherSync/latest.zip') as original,zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED) as target:

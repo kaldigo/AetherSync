@@ -24,3 +24,8 @@ routine-merge policy used by other forks. Stable promotion is not enabled.
 
 The separate Aethersync workspace directory is XIV Sync Manager; it is unrelated
 to this plugin and is not modified by the rebrand.
+
+XIV Sync Manager can approve actor handoff through its optional
+`XivSyncManager.AllowAetherSyncForActor` call gate. AetherSync 3.3.3.6 and the
+updated manager are required together. Without the manager, or when it cannot
+confirm the official route is paused and hidden, official Lightless retains priority.

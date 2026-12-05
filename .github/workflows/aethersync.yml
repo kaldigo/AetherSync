@@ -63,6 +63,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -m unittest discover -s aethersync/tests -p 'test_*.py' -v
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet run --project aethersync/tests/Coexistence.Tests -c Release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Fetch Dalamud development references
         if: steps.plan.outputs.skip != 'true'
         shell: pwsh
