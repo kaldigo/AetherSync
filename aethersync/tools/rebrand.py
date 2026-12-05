@@ -1,0 +1,94 @@
+"""Generate an isolated client from tracked upstream source; keep wire contracts intact."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+ROOT=Path(__file__).resolve().parents[2]
+def replace_once(path, old, new):
+    text=path.read_text(encoding='utf-8-sig')
+    if text.count(old)!=1: raise ValueError(f'Upstream integration anchor changed: {path.name}: {old[:60]}')
+    path.write_text(text.replace(old,new,1),encoding='utf-8',newline='\n')
+
+def generate(destination):
+    dest=Path(destination).resolve()
+    assert dest.is_relative_to(ROOT.resolve()) and dest!=ROOT.resolve()
+    if dest.exists(): raise ValueError('Use a new output directory; generated sources are never overwritten')
+    files=subprocess.check_output(['git','ls-files','--recurse-submodules','-z'],cwd=ROOT).decode().split('\0')
+    api_hashes={}
+    for name in filter(None,files):
+        if name.startswith(('aethersync/','.github/')): continue
+        source=ROOT/name
+        if not source.is_file(): continue
+        target=dest/name
+        target.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(source,target)
+        if name.startswith('LightlessAPI/'):
+            api_hashes[name]=hashlib.sha256(source.read_bytes()).hexdigest()
+    project=dest/'LightlessSync'
+    own_files=list(project.rglob('*'))
+    for own_project in ['LightlessCompactor','LightlessCompactorWorker']:
+        own_files.extend((dest/own_project).rglob('*'))
+    for path in own_files:
+        if path.is_file() and path.suffix in ('.cs','.csproj','.json','.resx','.props','.targets'):
+            value=path.read_text(encoding='utf-8-sig')
+            value=re.sub(r'LightlessSync(?!\.API|API)', 'AetherSync',value)
+            value=value.replace('Lightless Sync','AetherSync')
+            value=re.sub(r'(#{2,3})Lightless',r'\1AetherSync',value)
+            value=re.sub(r'(?<=###)(?!AetherSync)([A-Za-z]\w*)',r'AetherSync\1',value)
+            if path.suffix=='.cs' and 'UI' in path.parts:
+                value=value.replace('"Lightless ', '"AetherSync ')
+            value=value.replace('Lightless_{uid}','AetherSync_{uid}').replace('"LightlessChara"','"AetherSyncChara"')
+            path.write_text(value,encoding='utf-8',newline='\n')
+    (project/'LightlessSync.csproj').rename(project/'AetherSync.csproj')
+    (project/'LightlessSync.json').rename(project/'AetherSync.json')
+    project.rename(dest/'AetherSync');project=dest/'AetherSync'
+    replace_once(project/'Services/CommandManagerService.cs','"/lightless"','"/aethersync"')
+    commands=project/'Services/CommandManagerService.cs'
+    value=commands.read_text().replace('"/light"','"/aethsync"').replace('/light ', '/aethersync ')
+    commands.write_text(value,newline='\n')
+    api=project/'WebAPI/SignalR/ApiController.cs'
+    replace_once(api,'"Follow the light (Official Central Server)"','"AetherSync (Kaldigo private server)"')
+    replace_once(api,'"wss://sync.lightless-sync.org"','"wss://lightless.kaldigo.co.uk"')
+    replace_once(project/'LightlessConfiguration/Configurations/ServerConfig.cs',
+        'UseOAuth2 = true, AuthProvider = AuthProvider.Discord','UseOAuth2 = false, AuthProvider = AuthProvider.SecretKey')
+    replace_once(project/'Interop/Ipc/IpcCallerGlamourer.cs','LockCode = 0x6D617265','LockCode = 0x4153594E')
+    # ImageSharp 4.1.4 security fixes, retaining future upstream versions as supplied.
+    csproj=project/'AetherSync.csproj'
+    value=csproj.read_text().replace('Include="SixLabors.ImageSharp" Version="4.1.3"','Include="SixLabors.ImageSharp" Version="4.1.4"')
+    csproj.write_text(value,newline='\n')
+    # Configure ownership checks before native handlers start; no changes to the official plugin.
+    replace_once(project/'Plugin.cs','        return _lifecycle.LoadAsync(cancellationToken);',
+        '        AetherSync.Interop.AetherSyncCoexistence.Initialize(pluginInterface);\n        return _lifecycle.LoadAsync(cancellationToken);')
+    replace_once(project/'PluginLifecycle.cs','            await configLoad.ConfigureAwait(false);',
+        '            await configLoad.ConfigureAwait(false);\n            if (string.IsNullOrWhiteSpace(_mainConfig.Current.CacheFolder))\n            {\n                _mainConfig.Current.CacheFolder = Path.Combine(dependencies.PluginInterface.ConfigDirectory.FullName, "cache");\n                Directory.CreateDirectory(_mainConfig.Current.CacheFolder);\n                _mainConfig.Save();\n            }')
+    handler=project/'PlayerData/Handlers/PairHandler.cs'
+    replace_once(handler,'    private bool CanExecutePlayerTargetEffectUnsafe(PairTarget target, bool requireVisible)\n    {',
+        '    private bool CanExecutePlayerTargetEffectUnsafe(PairTarget target, bool requireVisible)\n    {\n        if (AetherSync.Interop.AetherSyncCoexistence.IsOfficialOwner(target.Address)) return false;')
+    owned=project/'PlayerData/Pairs/PairOwnedObjectHandler.cs'
+    replace_once(owned,'        var binding = GetAdmittedApplyBinding(target);',
+        '        if (AetherSync.Interop.AetherSyncCoexistence.IsOfficialOwner(target.Address)) return false;\n        var binding = GetAdmittedApplyBinding(target);')
+    replace_once(owned,'    private bool ValidateCleanupTargetOnFrameworkThread(PairTarget target)\n    {',
+        '    private bool ValidateCleanupTargetOnFrameworkThread(PairTarget target)\n    {\n        if (AetherSync.Interop.AetherSyncCoexistence.IsOfficialOwner(target.Address)) return false;')
+    shutil.copyfile(ROOT/'aethersync/overlays/AetherSyncCoexistence.cs',project/'Interop/AetherSyncCoexistence.cs')
+    manifest=json.loads((project/'AetherSync.json').read_text())
+    manifest.update(InternalName='AetherSync',Name='AetherSync',Author='kaldigo; Lightless Team',
+        RepoUrl='https://github.com/kaldigo/AetherSync',
+        IconUrl='https://raw.githubusercontent.com/kaldigo/AetherSync/testing/aethersync/assets/icon.png',
+        Punchline='Private aether synchronization alongside Lightless.',
+        Description='A side-by-side Lightless client for the Kaldigo private server. Separate identity, configuration, commands, IPC and appearance ownership. Use /aethersync or /aethsync. Requires a personal server secret key.')
+    (project/'AetherSync.json').write_text(json.dumps(manifest,indent=2)+'\n')
+    for name,digest in api_hashes.items():
+        assert hashlib.sha256((dest/name).read_bytes()).hexdigest()==digest,'Wire API was modified'
+    report={'internal_name':'AetherSync','default_server':'wss://lightless.kaldigo.co.uk',
+        'upstream_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
+        'wire_api_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT/'LightlessAPI',text=True).strip(),
+        'wire_api_hashes':api_hashes,'glamourer_lock':'0x4153594E','commands':['/aethersync','/aethsync']}
+    (dest/'aethersync-report.json').write_text(json.dumps(report,indent=2)+'\n')
+    print(project/'AetherSync.csproj')
+
+if __name__=='__main__':
+    parser=argparse.ArgumentParser();parser.add_argument('--output',default='.aethersync-build');args=parser.parse_args()
+    generate(ROOT/args.output)

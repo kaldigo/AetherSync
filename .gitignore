@@ -356,3 +356,9 @@ MigrationBackup/
 
 # Local tests
 /LightlessSync.Tests/
+
+.aethersync-build/
+artifacts/
+**/__pycache__/
+
+.aethersync-build*/

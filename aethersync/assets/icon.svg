@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>AetherSync linked aether</title>
+  <defs><linearGradient id="aether"><stop stop-color="#00efbb"/><stop offset=".3" stop-color="#00e5d8"/><stop offset=".53" stop-color="#8887ff"/><stop offset=".76" stop-color="#d533ff"/><stop offset="1" stop-color="#f000ef"/></linearGradient></defs>
+  <rect width="512" height="512" fill="url(#aether)"/>
+  <rect x="10" y="10" width="492" height="492" rx="11" fill="#100f10"/>
+  <g fill="none" stroke="url(#aether)" stroke-width="34" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M174 224l-30 30a65 65 0 0 0 92 92l53-53a65 65 0 0 0 0-92"/>
+    <path d="M338 288l30-30a65 65 0 0 0-92-92l-53 53a65 65 0 0 0 0 92"/>
+  </g>
+  <path d="M143 169l32-32 32 32-32 32zM305 343l32-32 32 32-32 32z" fill="url(#aether)"/>
+</svg>

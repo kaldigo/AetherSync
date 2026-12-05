@@ -1,0 +1,26 @@
+# AetherSync
+
+A separate, automatically rebuilt Lightless client for `lightless.kaldigo.co.uk`.
+Install from kaldigo/DalamudPlugins with testing builds enabled. Commands are
+`/aethersync` and `/aethsync`. The default server uses a personal secret key from
+the private server's `account.sh` tool. Official Lightless can remain installed.
+
+Upstream source, ancestry, API contracts and submodule pins are retained. The
+repeatable build transformation changes the plugin identity, commands, IPC labels,
+Penumbra temporary collection names and Glamourer lock key. Source UI integrations
+remain upstream; transformation anchors fail closed if upstream changes them.
+The official plugin receives priority for player effects on actors it reports as
+handled. Pairing the same actor on both still requires in-game acceptance testing,
+including owned objects, redraws, reconnects and disabling either plugin.
+
+Six-hour automatic upstream updates merge the official branch into the testing
+fork, build and validate the exact merged commit, and publish immutable testing
+packages through the central repository's pinned shared release actions. Upstream
+dependencies remain pinned by submodule revisions and package manifests. The
+documented ImageSharp 4.1.3 -> 4.1.4 security correction is applied only when needed.
+Failed/conflicting updates do not replace the last published package. This is an
+owner-authorized automatic rebrand policy, rather than the documentation-only
+routine-merge policy used by other forks. Stable promotion is not enabled.
+
+The separate Aethersync workspace directory is XIV Sync Manager; it is unrelated
+to this plugin and is not modified by the rebrand.
