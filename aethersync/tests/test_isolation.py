@@ -1,8 +1,8 @@
 """Validate generated client identity and preserved network contracts before publication."""
-import hashlib,json,re,unittest,zipfile
+import hashlib,json,os,re,unittest,zipfile
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[2]
-BUILD=ROOT/'.aethersync-build'
+BUILD=ROOT/os.environ.get('AETHERSYNC_TEST_BUILD','.aethersync-build')
 PROJECT=BUILD/'AetherSync'
 
 class IsolationTests(unittest.TestCase):
@@ -30,6 +30,16 @@ class IsolationTests(unittest.TestCase):
     def test_window_ids_do_not_collide(self):
         for file in (PROJECT/'UI').rglob('*.cs'):
             self.assertNotRegex(file.read_text(encoding='utf-8-sig'),r'#{2,3}Lightless',str(file))
+        dtr=(PROJECT/'UI/ServerInfoBar/ServerInfoBarEntry.cs').read_text(encoding='utf-8-sig')
+        self.assertIn('bar.Get("AetherSync " + title)',dtr)
+    def test_all_command_hints_use_aethersync(self):
+        for file in PROJECT.rglob('*.cs'):
+            if 'obj' not in file.parts:
+                self.assertNotRegex(file.read_text(encoding='utf-8-sig'),r'/light\b',str(file))
+    def test_secret_key_case_is_preserved(self):
+        account=(PROJECT/'UI/IntroUi.Account.cs').read_text(encoding='utf-8-sig')
+        self.assertIn('Key = _secretKey }',account)
+        self.assertNotIn('_secretKey.ToUpperInvariant()',account)
     def test_wire_api_is_unchanged(self):
         report=json.loads((BUILD/'aethersync-report.json').read_text(encoding='utf-8-sig'))
         self.assertTrue(report['wire_api_hashes'])
@@ -38,6 +48,9 @@ class IsolationTests(unittest.TestCase):
     def test_separate_storage(self):
         lifecycle=(PROJECT/'PluginLifecycle.cs').read_text(encoding='utf-8-sig')
         self.assertIn('PluginInterface.ConfigDirectory.FullName',lifecycle)
-        self.assertIn('"cache"',lifecycle)
+        self.assertNotIn('_mainConfig.Current.CacheFolder =',lifecycle)
+        storage=(PROJECT/'UI/IntroUi.Storage.cs').read_text(encoding='utf-8-sig')
+        self.assertIn('ImGui.Button("Change cache folder...")',storage)
+        self.assertIn('_cacheMonitor.StopMonitoring();',storage)
 
 if __name__=='__main__':unittest.main()

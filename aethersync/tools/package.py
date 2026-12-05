@@ -14,7 +14,7 @@ def package(tag):
     url=f'https://github.com/kaldigo/AetherSync/releases/download/{tag}/AetherSync.zip'
     manifest.update(DownloadLinkInstall=url,DownloadLinkUpdate=url,DownloadLinkTesting=url,
         IsTestingExclusive=True,IconUrl=f'https://raw.githubusercontent.com/kaldigo/AetherSync/{tag}/aethersync/assets/icon.png',
-        Changelog='AetherSync testing release: isolated identity, private server default, native secret-key login and official Lightless actor priority. Automated builds do not replace one-time in-game coexistence acceptance.')
+        Changelog='Preserves private-key letter case, unlocks cache selection during setup, corrects all /aethersync command hints and separates status-bar entries from official Lightless. Private server default and actor priority are retained.')
     artifacts=ROOT/'artifacts';artifacts.mkdir(exist_ok=True)
     archive=artifacts/'AetherSync.zip'
     with zipfile.ZipFile(built/'AetherSync/latest.zip') as original,zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED) as target:

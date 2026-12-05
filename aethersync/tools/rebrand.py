@@ -36,6 +36,9 @@ def generate(destination):
             value=path.read_text(encoding='utf-8-sig')
             value=re.sub(r'LightlessSync(?!\.API|API)', 'AetherSync',value)
             value=value.replace('Lightless Sync','AetherSync')
+            value=value.replace('"/light"','"/aethsync"')
+            value=re.sub(r'/light\b','/aethersync',value)
+            value=value.replace('Open Lightless','Open AetherSync').replace('sign in to Lightless','sign in to AetherSync')
             value=re.sub(r'(#{2,3})Lightless',r'\1AetherSync',value)
             value=re.sub(r'(?<=###)(?!AetherSync)([A-Za-z]\w*)',r'AetherSync\1',value)
             if path.suffix=='.cs' and 'UI' in path.parts:
@@ -56,6 +59,13 @@ def generate(destination):
     replace_once(project/'LightlessConfiguration/Configurations/ServerConfig.cs',
         'UseOAuth2 = true, AuthProvider = AuthProvider.Discord','UseOAuth2 = false, AuthProvider = AuthProvider.SecretKey')
     replace_once(project/'Interop/Ipc/IpcCallerGlamourer.cs','LockCode = 0x6D617265','LockCode = 0x4153594E')
+    # Private keys are opaque, case-sensitive credentials; never normalize their case.
+    replace_once(project/'UI/IntroUi.Account.cs','Key = _secretKey.ToUpperInvariant()', 'Key = _secretKey')
+    replace_once(project/'UI/ServerInfoBar/ServerInfoBarEntry.cs','var entry = bar.Get(title);',
+        'var entry = bar.Get("AetherSync " + title);')
+    # First-time setup must be able to release a watcher before selecting storage.
+    replace_once(project/'UI/IntroUi.Storage.cs','            string folder = _configService.Current.CacheFolder;',
+        '            if (_cacheMonitor.LightlessWatcher is not null && ImGui.Button("Change cache folder..."))\n            {\n                _cacheMonitor.StopMonitoring();\n                _scanRequested = false;\n            }\n            string folder = _configService.Current.CacheFolder;')
     # ImageSharp 4.1.4 security fixes, retaining future upstream versions as supplied.
     csproj=project/'AetherSync.csproj'
     value=csproj.read_text(encoding='utf-8-sig').replace('Include="SixLabors.ImageSharp" Version="4.1.3"','Include="SixLabors.ImageSharp" Version="4.1.4"')
@@ -63,8 +73,6 @@ def generate(destination):
     # Configure ownership checks before native handlers start; no changes to the official plugin.
     replace_once(project/'Plugin.cs','        return _lifecycle.LoadAsync(cancellationToken);',
         '        AetherSync.Interop.AetherSyncCoexistence.Initialize(pluginInterface);\n        return _lifecycle.LoadAsync(cancellationToken);')
-    replace_once(project/'PluginLifecycle.cs','            await configLoad.ConfigureAwait(false);',
-        '            await configLoad.ConfigureAwait(false);\n            if (string.IsNullOrWhiteSpace(_mainConfig.Current.CacheFolder))\n            {\n                _mainConfig.Current.CacheFolder = Path.Combine(dependencies.PluginInterface.ConfigDirectory.FullName, "cache");\n                Directory.CreateDirectory(_mainConfig.Current.CacheFolder);\n                _mainConfig.Save();\n            }')
     handler=project/'PlayerData/Handlers/PairHandler.cs'
     replace_once(handler,'    private bool CanExecutePlayerTargetEffectUnsafe(PairTarget target, bool requireVisible)\n    {',
         '    private bool CanExecutePlayerTargetEffectUnsafe(PairTarget target, bool requireVisible)\n    {\n        if (AetherSync.Interop.AetherSyncCoexistence.IsOfficialOwner(target.Address)) return false;')
