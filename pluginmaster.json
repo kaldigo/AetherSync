@@ -3,7 +3,7 @@
     "Author": "kaldigo; Lightless Team",
     "Name": "AetherSync",
     "InternalName": "AetherSync",
-    "AssemblyVersion": "3.3.3.3",
+    "AssemblyVersion": "3.3.3.4",
     "Description": "A side-by-side Lightless client for the Kaldigo private server. Separate identity, configuration, commands, IPC and appearance ownership. Use /aethersync or /aethsync. Requires a personal server secret key.",
     "ApplicableVersion": "any",
     "RepoUrl": "https://github.com/kaldigo/AetherSync",
@@ -16,13 +16,13 @@
     "LoadSync": false,
     "CanUnloadAsync": false,
     "LoadPriority": 0,
-    "IconUrl": "https://raw.githubusercontent.com/kaldigo/AetherSync/v3.3.3.3/aethersync/assets/icon.png",
+    "IconUrl": "https://raw.githubusercontent.com/kaldigo/AetherSync/v3.3.3.4/aethersync/assets/icon.png",
     "Punchline": "Private aether synchronization alongside Lightless.",
     "AcceptsFeedback": true,
-    "DownloadLinkInstall": "https://github.com/kaldigo/AetherSync/releases/download/v3.3.3.3/AetherSync.zip",
-    "DownloadLinkUpdate": "https://github.com/kaldigo/AetherSync/releases/download/v3.3.3.3/AetherSync.zip",
-    "DownloadLinkTesting": "https://github.com/kaldigo/AetherSync/releases/download/v3.3.3.3/AetherSync.zip",
+    "DownloadLinkInstall": "https://github.com/kaldigo/AetherSync/releases/download/v3.3.3.4/AetherSync.zip",
+    "DownloadLinkUpdate": "https://github.com/kaldigo/AetherSync/releases/download/v3.3.3.4/AetherSync.zip",
+    "DownloadLinkTesting": "https://github.com/kaldigo/AetherSync/releases/download/v3.3.3.4/AetherSync.zip",
     "IsTestingExclusive": true,
-    "Changelog": "Preserves private-key letter case, unlocks cache selection during setup, corrects all /aethersync command hints and separates status-bar entries from official Lightless. Private server default and actor priority are retained."
+    "Changelog": "Completes AetherSync display branding across settings, dialogs, notifications, tooltips and help text. Private-key casing, setup cache selection and official-plugin isolation are retained. Upstream documentation and community links remain clearly attributed."
   }
 ]
