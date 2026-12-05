@@ -82,6 +82,19 @@ def generate(destination):
     replace_once(owned,'    private bool ValidateCleanupTargetOnFrameworkThread(PairTarget target)\n    {',
         '    private bool ValidateCleanupTargetOnFrameworkThread(PairTarget target)\n    {\n        if (AetherSync.Interop.AetherSyncCoexistence.IsOfficialOwner(target.Address)) return false;')
     shutil.copyfile(ROOT/'aethersync/overlays/AetherSyncCoexistence.cs',project/'Interop/AetherSyncCoexistence.cs')
+    # Keep support attribution accurate while linking the private service and fork.
+    for relative in ['UI/IntroUi.Account.cs','UI/IntroUi.Pages.cs','UI/SettingsUi.cs']:
+        path=project/relative
+        value=path.read_text(encoding='utf-8-sig').replace('"https://lightless-sync.org/"','"https://lightless-web.kaldigo.co.uk/"')
+        value=value.replace('"Lightless Discord"','"Upstream Discord"').replace('"open the official Lightless community Discord"','"open the upstream community Discord"')
+        value=value.replace('"Lightless Docs"','"Upstream documentation"').replace('"open the Lightless documentation"','"open the upstream documentation"')
+        value=value.replace('"Lightless Website"','"AetherSync website"').replace('"open the Lightless website"','"open the AetherSync website"')
+        value=value.replace('"Lightless Gitea"','"AetherSync source"').replace('"open the Lightless Gitea repo"','"open the AetherSync source repository"')
+        value=value.replace('"https://git.lightless-sync.org/"','"https://github.com/kaldigo/AetherSync"')
+        path.write_text(value,encoding='utf-8',newline='\n')
+    branding=ROOT/'aethersync/tools/Branding/Branding.csproj'
+    subprocess.run(['dotnet','run','--project',str(branding),'-c','Release','--','--self-test'],cwd=branding.parent,check=True)
+    subprocess.run(['dotnet','run','--no-build','--project',str(branding),'-c','Release','--',str(project)],cwd=branding.parent,check=True)
     manifest=json.loads((project/'AetherSync.json').read_text(encoding='utf-8-sig'))
     manifest.update(InternalName='AetherSync',Name='AetherSync',Author='kaldigo; Lightless Team',
         RepoUrl='https://github.com/kaldigo/AetherSync',

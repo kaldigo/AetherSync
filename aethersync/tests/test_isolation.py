@@ -1,5 +1,5 @@
 """Validate generated client identity and preserved network contracts before publication."""
-import hashlib,json,os,re,unittest,zipfile
+import hashlib,json,os,re,subprocess,unittest,zipfile
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[2]
 BUILD=ROOT/os.environ.get('AETHERSYNC_TEST_BUILD','.aethersync-build')
@@ -36,6 +36,13 @@ class IsolationTests(unittest.TestCase):
         for file in PROJECT.rglob('*.cs'):
             if 'obj' not in file.parts:
                 self.assertNotRegex(file.read_text(encoding='utf-8-sig'),r'/light\b',str(file))
+    def test_product_display_branding(self):
+        tool=ROOT/'aethersync/tools/Branding/Branding.csproj'
+        subprocess.run(['dotnet','run','--no-build','--project',str(tool),'-c','Release','--','--check',str(PROJECT)],cwd=tool.parent,check=True,capture_output=True)
+        settings=(PROJECT/'UI/SettingsUi.cs').read_text(encoding='utf-8-sig')
+        self.assertIn('AetherSync Settings',settings)
+        self.assertIn('https://lightless-web.kaldigo.co.uk/',settings)
+        self.assertIn('https://docs.lightless-sync.org/',settings)
     def test_secret_key_case_is_preserved(self):
         account=(PROJECT/'UI/IntroUi.Account.cs').read_text(encoding='utf-8-sig')
         self.assertIn('Key = _secretKey }',account)
