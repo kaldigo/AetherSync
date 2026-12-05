@@ -3,7 +3,7 @@
     "Author": "kaldigo; Lightless Team",
     "Name": "AetherSync",
     "InternalName": "AetherSync",
-    "AssemblyVersion": "3.3.3.6",
+    "AssemblyVersion": "3.3.3.7",
     "Description": "A side-by-side Lightless client for the Kaldigo private server. Separate identity, configuration, commands, IPC and appearance ownership. Use /aethersync or /aethsync. Requires a personal server secret key.",
     "ApplicableVersion": "any",
     "RepoUrl": "https://github.com/kaldigo/AetherSync",
@@ -16,13 +16,13 @@
     "LoadSync": false,
     "CanUnloadAsync": false,
     "LoadPriority": 0,
-    "IconUrl": "https://raw.githubusercontent.com/kaldigo/AetherSync/v3.3.3.6/aethersync/assets/icon.png",
+    "IconUrl": "https://raw.githubusercontent.com/kaldigo/AetherSync/v3.3.3.7/aethersync/assets/icon.png",
     "Punchline": "Private aether synchronization alongside Lightless.",
     "AcceptsFeedback": true,
-    "DownloadLinkInstall": "https://github.com/kaldigo/AetherSync/releases/download/v3.3.3.6/AetherSync.zip",
-    "DownloadLinkUpdate": "https://github.com/kaldigo/AetherSync/releases/download/v3.3.3.6/AetherSync.zip",
-    "DownloadLinkTesting": "https://github.com/kaldigo/AetherSync/releases/download/v3.3.3.6/AetherSync.zip",
-    "IsTestingExclusive": true,
-    "Changelog": "Adds optional XIV Sync Manager actor handoff while retaining official Lightless priority without a manager. Handoff requires the manager to verify official pause and visibility state. AetherSync branding and existing account settings are retained."
+    "DownloadLinkInstall": "https://github.com/kaldigo/AetherSync/releases/download/v3.3.3.7/AetherSync.zip",
+    "DownloadLinkUpdate": "https://github.com/kaldigo/AetherSync/releases/download/v3.3.3.7/AetherSync.zip",
+    "DownloadLinkTesting": "https://github.com/kaldigo/AetherSync/releases/download/v3.3.3.7/AetherSync.zip",
+    "IsTestingExclusive": false,
+    "Changelog": "Available through the normal plugin installation channel; testing builds are no longer required. Includes the existing XIV Sync Manager handoff, private-server defaults and AetherSync branding."
   }
 ]
