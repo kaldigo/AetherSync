@@ -13,8 +13,10 @@ def package(tag):
     assert manifest['AssemblyVersion']==version and manifest['InternalName']=='AetherSync'
     url=f'https://github.com/kaldigo/AetherSync/releases/download/{tag}/AetherSync.zip'
     manifest.update(DownloadLinkInstall=url,DownloadLinkUpdate=url,DownloadLinkTesting=url,
-        IsTestingExclusive=True,IconUrl=f'https://raw.githubusercontent.com/kaldigo/AetherSync/{tag}/aethersync/assets/icon.png',
-        Changelog='Adds optional XIV Sync Manager actor handoff while retaining official Lightless priority without a manager. Handoff requires the manager to verify official pause and visibility state. AetherSync branding and existing account settings are retained.')
+        IsTestingExclusive=False,IconUrl=f'https://raw.githubusercontent.com/kaldigo/AetherSync/{tag}/aethersync/assets/icon.png',
+        Changelog='Available through the normal plugin installation channel; testing builds are no longer required. Includes the existing XIV Sync Manager handoff, private-server defaults and AetherSync branding.')
+    for field in ('TestingAssemblyVersion','TestingDalamudApiLevel','TestingChangelog'):
+        manifest.pop(field,None)
     artifacts=ROOT/'artifacts';artifacts.mkdir(exist_ok=True)
     archive=artifacts/'AetherSync.zip'
     with zipfile.ZipFile(built/'AetherSync/latest.zip') as original,zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED) as target:

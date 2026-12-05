@@ -46,7 +46,7 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
-      - name: Plan an immutable testing release
+      - name: Plan an immutable stable release
         id: plan
         uses: kaldigo/DalamudPlugins/.github/actions/plan-release@062d19636439530cf7426b0b07a900819c3a7888
         env:
@@ -97,8 +97,9 @@ jobs:
           python aethersync/tools/package.py --tag '${{ steps.plan.outputs.tag }}'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Publish verified assets and repair the source feed
-        uses: kaldigo/DalamudPlugins/.github/actions/publish-release@062d19636439530cf7426b0b07a900819c3a7888
+        uses: kaldigo/DalamudPlugins/.github/actions/publish-release@b32bb968dc8c22794922c35b3f193e61d4f8a45c
         env:
           GH_TOKEN: ${{ github.token }}
         with:
           default-branch: testing
+          prerelease: 'false'
