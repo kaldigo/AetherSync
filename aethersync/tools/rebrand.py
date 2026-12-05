@@ -48,8 +48,8 @@ def generate(destination):
     (project/'AetherSyncWireAliases.cs').write_text('global using API = global::LightlessSync.API;\n')
     replace_once(project/'Services/CommandManagerService.cs','"/lightless"','"/aethersync"')
     commands=project/'Services/CommandManagerService.cs'
-    value=commands.read_text().replace('"/light"','"/aethsync"').replace('/light ', '/aethersync ')
-    commands.write_text(value,newline='\n')
+    value=commands.read_text(encoding='utf-8-sig').replace('"/light"','"/aethsync"').replace('/light ', '/aethersync ')
+    commands.write_text(value,encoding='utf-8',newline='\n')
     api=project/'WebAPI/SignalR/ApiController.cs'
     replace_once(api,'"Follow the light (Official Central Server)"','"AetherSync (Kaldigo private server)"')
     replace_once(api,'"wss://sync.lightless-sync.org"','"wss://lightless.kaldigo.co.uk"')
@@ -58,8 +58,8 @@ def generate(destination):
     replace_once(project/'Interop/Ipc/IpcCallerGlamourer.cs','LockCode = 0x6D617265','LockCode = 0x4153594E')
     # ImageSharp 4.1.4 security fixes, retaining future upstream versions as supplied.
     csproj=project/'AetherSync.csproj'
-    value=csproj.read_text().replace('Include="SixLabors.ImageSharp" Version="4.1.3"','Include="SixLabors.ImageSharp" Version="4.1.4"')
-    csproj.write_text(value,newline='\n')
+    value=csproj.read_text(encoding='utf-8-sig').replace('Include="SixLabors.ImageSharp" Version="4.1.3"','Include="SixLabors.ImageSharp" Version="4.1.4"')
+    csproj.write_text(value,encoding='utf-8',newline='\n')
     # Configure ownership checks before native handlers start; no changes to the official plugin.
     replace_once(project/'Plugin.cs','        return _lifecycle.LoadAsync(cancellationToken);',
         '        AetherSync.Interop.AetherSyncCoexistence.Initialize(pluginInterface);\n        return _lifecycle.LoadAsync(cancellationToken);')
@@ -74,7 +74,7 @@ def generate(destination):
     replace_once(owned,'    private bool ValidateCleanupTargetOnFrameworkThread(PairTarget target)\n    {',
         '    private bool ValidateCleanupTargetOnFrameworkThread(PairTarget target)\n    {\n        if (AetherSync.Interop.AetherSyncCoexistence.IsOfficialOwner(target.Address)) return false;')
     shutil.copyfile(ROOT/'aethersync/overlays/AetherSyncCoexistence.cs',project/'Interop/AetherSyncCoexistence.cs')
-    manifest=json.loads((project/'AetherSync.json').read_text())
+    manifest=json.loads((project/'AetherSync.json').read_text(encoding='utf-8-sig'))
     manifest.update(InternalName='AetherSync',Name='AetherSync',Author='kaldigo; Lightless Team',
         RepoUrl='https://github.com/kaldigo/AetherSync',
         IconUrl='https://raw.githubusercontent.com/kaldigo/AetherSync/testing/aethersync/assets/icon.png',

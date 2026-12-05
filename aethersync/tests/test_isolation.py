@@ -26,6 +26,7 @@ class IsolationTests(unittest.TestCase):
         self.assertIn('"AetherSync.GetHandledAddresses"',ipc);self.assertNotIn('"LightlessSync.LoadMcdf"',ipc)
         self.assertIn('LightlessSync.GetHandledAddresses',(PROJECT/'Interop/AetherSyncCoexistence.cs').read_text(encoding='utf-8-sig'))
         self.assertIn('AetherSyncCoexistence.IsOfficialOwner(target.Address)',(PROJECT/'PlayerData/Handlers/PairHandler.cs').read_text(encoding='utf-8-sig'))
+        self.assertEqual((PROJECT/'PlayerData/Pairs/PairOwnedObjectHandler.cs').read_text(encoding='utf-8-sig').count('AetherSyncCoexistence.IsOfficialOwner(target.Address)'),2)
     def test_window_ids_do_not_collide(self):
         for file in (PROJECT/'UI').rglob('*.cs'):
             self.assertNotRegex(file.read_text(encoding='utf-8-sig'),r'#{2,3}Lightless',str(file))

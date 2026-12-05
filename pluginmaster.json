@@ -1,0 +1,28 @@
+[
+  {
+    "Author": "kaldigo; Lightless Team",
+    "Name": "AetherSync",
+    "InternalName": "AetherSync",
+    "AssemblyVersion": "3.3.3.1",
+    "Description": "A side-by-side Lightless client for the Kaldigo private server. Separate identity, configuration, commands, IPC and appearance ownership. Use /aethersync or /aethsync. Requires a personal server secret key.",
+    "ApplicableVersion": "any",
+    "RepoUrl": "https://github.com/kaldigo/AetherSync",
+    "Tags": [
+      "customization",
+      "sync"
+    ],
+    "DalamudApiLevel": 15,
+    "LoadRequiredState": 0,
+    "LoadSync": false,
+    "CanUnloadAsync": false,
+    "LoadPriority": 0,
+    "IconUrl": "https://raw.githubusercontent.com/kaldigo/AetherSync/v3.3.3.1/aethersync/assets/icon.png",
+    "Punchline": "Private aether synchronization alongside Lightless.",
+    "AcceptsFeedback": true,
+    "DownloadLinkInstall": "https://github.com/kaldigo/AetherSync/releases/download/v3.3.3.1/AetherSync.zip",
+    "DownloadLinkUpdate": "https://github.com/kaldigo/AetherSync/releases/download/v3.3.3.1/AetherSync.zip",
+    "DownloadLinkTesting": "https://github.com/kaldigo/AetherSync/releases/download/v3.3.3.1/AetherSync.zip",
+    "IsTestingExclusive": true,
+    "Changelog": "AetherSync testing release: isolated identity, private server default, native secret-key login and official Lightless actor priority. Automated builds do not replace one-time in-game coexistence acceptance."
+  }
+]
