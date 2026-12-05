@@ -25,7 +25,7 @@ def package(tag):
         target.writestr('LICENSE',(ROOT/'LICENSE').read_bytes())
         target.writestr('images/icon.png',(ROOT/'aethersync/assets/icon.png').read_bytes())
         target.writestr('aethersync-build.json',(ROOT/'.aethersync-build/aethersync-report.json').read_bytes())
-    (artifacts/'pluginmaster.json').write_text(json.dumps([manifest],indent=2)+'\n')
+    (artifacts/'pluginmaster.json').write_text(json.dumps([manifest],indent=2)+'\n',encoding='utf-8')
     (artifacts/'SHA256SUMS.txt').write_text(hashlib.sha256(archive.read_bytes()).hexdigest()+'  AetherSync.zip\n')
     print(archive)
 if __name__=='__main__':

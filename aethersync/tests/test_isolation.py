@@ -7,35 +7,35 @@ PROJECT=BUILD/'AetherSync'
 
 class IsolationTests(unittest.TestCase):
     def test_distinct_manifest(self):
-        value=json.loads((PROJECT/'AetherSync.json').read_text())
+        value=json.loads((PROJECT/'AetherSync.json').read_text(encoding='utf-8-sig'))
         self.assertEqual(value['InternalName'],'AetherSync')
         self.assertEqual(value['Name'],'AetherSync')
     def test_default_server_and_native_key_login(self):
-        self.assertIn('"wss://lightless.kaldigo.co.uk"',(PROJECT/'WebAPI/SignalR/ApiController.cs').read_text())
-        self.assertIn('UseOAuth2 = false, AuthProvider = AuthProvider.SecretKey',(PROJECT/'LightlessConfiguration/Configurations/ServerConfig.cs').read_text())
+        self.assertIn('"wss://lightless.kaldigo.co.uk"',(PROJECT/'WebAPI/SignalR/ApiController.cs').read_text(encoding='utf-8-sig'))
+        self.assertIn('UseOAuth2 = false, AuthProvider = AuthProvider.SecretKey',(PROJECT/'LightlessConfiguration/Configurations/ServerConfig.cs').read_text(encoding='utf-8-sig'))
     def test_commands_and_appearance_ownership(self):
-        commands=(PROJECT/'Services/CommandManagerService.cs').read_text()
+        commands=(PROJECT/'Services/CommandManagerService.cs').read_text(encoding='utf-8-sig')
         self.assertIn('"/aethersync"',commands);self.assertIn('"/aethsync"',commands)
         self.assertNotIn('"/light"',commands);self.assertNotIn('"/lightless"',commands)
-        glamourer=(PROJECT/'Interop/Ipc/IpcCallerGlamourer.cs').read_text()
+        glamourer=(PROJECT/'Interop/Ipc/IpcCallerGlamourer.cs').read_text(encoding='utf-8-sig')
         self.assertIn('LockCode = 0x4153594E',glamourer);self.assertNotIn('0x6D617265',glamourer)
-        penumbra=(PROJECT/'Interop/Ipc/Penumbra/PenumbraCollections.cs').read_text()
+        penumbra=(PROJECT/'Interop/Ipc/Penumbra/PenumbraCollections.cs').read_text(encoding='utf-8-sig')
         self.assertIn('AetherSync_{uid}',penumbra);self.assertNotIn('"LightlessChara"',penumbra)
     def test_ipc_names_and_official_priority(self):
-        ipc=(PROJECT/'Interop/Ipc/IpcProvider.cs').read_text()
+        ipc=(PROJECT/'Interop/Ipc/IpcProvider.cs').read_text(encoding='utf-8-sig')
         self.assertIn('"AetherSync.GetHandledAddresses"',ipc);self.assertNotIn('"LightlessSync.LoadMcdf"',ipc)
-        self.assertIn('LightlessSync.GetHandledAddresses',(PROJECT/'Interop/AetherSyncCoexistence.cs').read_text())
-        self.assertIn('AetherSyncCoexistence.IsOfficialOwner(target.Address)',(PROJECT/'PlayerData/Handlers/PairHandler.cs').read_text())
+        self.assertIn('LightlessSync.GetHandledAddresses',(PROJECT/'Interop/AetherSyncCoexistence.cs').read_text(encoding='utf-8-sig'))
+        self.assertIn('AetherSyncCoexistence.IsOfficialOwner(target.Address)',(PROJECT/'PlayerData/Handlers/PairHandler.cs').read_text(encoding='utf-8-sig'))
     def test_window_ids_do_not_collide(self):
         for file in (PROJECT/'UI').rglob('*.cs'):
-            self.assertNotRegex(file.read_text(),r'#{2,3}Lightless',str(file))
+            self.assertNotRegex(file.read_text(encoding='utf-8-sig'),r'#{2,3}Lightless',str(file))
     def test_wire_api_is_unchanged(self):
-        report=json.loads((BUILD/'aethersync-report.json').read_text())
+        report=json.loads((BUILD/'aethersync-report.json').read_text(encoding='utf-8-sig'))
         self.assertTrue(report['wire_api_hashes'])
         for file,digest in report['wire_api_hashes'].items():
             self.assertEqual(hashlib.sha256((BUILD/file).read_bytes()).hexdigest(),digest,file)
     def test_separate_storage(self):
-        lifecycle=(PROJECT/'PluginLifecycle.cs').read_text()
+        lifecycle=(PROJECT/'PluginLifecycle.cs').read_text(encoding='utf-8-sig')
         self.assertIn('PluginInterface.ConfigDirectory.FullName',lifecycle)
         self.assertIn('"cache"',lifecycle)
 
