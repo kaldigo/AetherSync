@@ -8,6 +8,8 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../../$(AppearanceBuild)/AetherSync/AppearancePolicy.cs" Link="AppearancePolicy.cs" />
+    <Compile Include="../../../$(AppearanceBuild)/AetherSync/LocalAppearanceCatalog.cs" Link="LocalAppearanceCatalog.cs" />
+    <Compile Include="../../../$(AppearanceBuild)/AetherSync/RefitIndex.cs" Link="RefitIndex.cs" />
     <Compile Include="../../../$(AppearanceBuild)/AetherSync/Utils/PairRedrawPathRules.cs" Link="PairRedrawPathRules.cs" />
   </ItemGroup>
 </Project>

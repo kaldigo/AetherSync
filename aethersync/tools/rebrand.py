@@ -86,6 +86,8 @@ def generate(destination):
     appearance_trace.install(project, replace_once)
     import appearance_apply
     appearance_apply.install(project, replace_once)
+    import appearance_reuse
+    appearance_reuse.install(project, replace_once)
     # Keep support attribution accurate while linking the private service and fork.
     for relative in ['UI/IntroUi.Account.cs','UI/IntroUi.Pages.cs','UI/SettingsUi.cs']:
         path=project/relative

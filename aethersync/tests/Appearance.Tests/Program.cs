@@ -33,3 +33,4 @@ Check(Observe("old", "other").Count == 0 && Observe("old", "C:/NEW.mdl").Count =
 Check(!AppearancePolicy.Confirmed(Observe("old"), Observe("other")), "transient mismatch");
 Check(AppearancePolicy.Confirmed(Observe("old"), Observe("OLD")), "persistent mismatch");
 Console.WriteLine("Appearance capture, redraw and verification tests passed.");
+ReuseTests.Run();

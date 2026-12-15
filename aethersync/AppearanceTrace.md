@@ -1,6 +1,45 @@
 # Two-client appearance diagnostics
 
 Use local builds containing the trace hooks. No server change is required.
+
+## Local resources and clothing
+
+Open **Settings → General → Aetherform**. The three switches default to on.
+Native integration controls Aetherform readiness and the two additional lookups.
+The ordinary Penumbra file index, transfer restrictions and managed cache remain
+in force when integration is off.
+
+* **Reuse matching local Aetherform files** looks for missing player assets in
+  directories provided by local Aetherform through `Aetherform.GetSyncResourceRoots.V1`.
+  The body mod and installed skeletons already participate through Penumbra.
+  The extra directories cover the current appearance catalogue, generated files,
+  physics, geometry morphs, shapes and both refit caches. The client never uses a
+  peer path to locate files on disk. SHA-1 or BLAKE3 must match the incoming hash.
+  A filename based on SHA-256 is insufficient. File swaps, other object kinds,
+  unsupported extensions and forbidden hashes are excluded. On a miss, sync
+  continues with normal downloads. No solver or reconstruction is invoked.
+* **Remember received clothing models** stores up to 4096 hash associations in
+  `refit-index-v1.json` under the AetherSync config folder. No model data or paths
+  are copied. The index lets a later request for the same equipment path and
+  content use another supported hash algorithm. The managed original is rechecked
+  against the requested hash before reuse. Eviction leaves a harmless hint that
+  is removed on a subsequent miss. The protocol does not identify a model's
+  creator. Other compatible torso, glove, leg and footwear models qualify too.
+
+Inventory is incremental. One pass considers up to 128 additional files and
+64 MiB of hashing, with a 16,384-file inventory limit and one-minute refresh.
+A cold lookup may download an asset before its local copy is indexed. Existing
+texture and model optimization settings still apply to verified originals.
+
+To test, record a first encounter, change outfits, then switch back and repeat
+after restarting. Check `reuse` records for `local-af`, `learned-refit`,
+`indexed-refit`, `managed-refit` and `fallback`. Compare the UI transfer counts
+and logs with local lookup disabled. Session counts include all pairs and the
+local byte count is uncompressed source size, not measured network savings.
+Verify that an altered or removed local file falls back to ordinary resolution.
+Neither side needs another installation repository or a protocol update.
+
+## Capture and redraw behaviour
 Tracing is optional and never exchanges log files. The following behaviour runs even
 when logging is disabled.
 
