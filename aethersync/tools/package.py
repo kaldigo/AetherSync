@@ -14,7 +14,7 @@ def package(tag):
     url=f'https://github.com/kaldigo/AetherSync/releases/download/{tag}/AetherSync.zip'
     manifest.update(DownloadLinkInstall=url,DownloadLinkUpdate=url,DownloadLinkTesting=url,
         IsTestingExclusive=False,IconUrl=f'https://raw.githubusercontent.com/kaldigo/AetherSync/{tag}/aethersync/assets/icon.png',
-        Changelog='Reuses exact matches from local Aetherform resources and remembers received clothing models across sessions. Includes controls and session statistics under Settings > General > Aetherform. Ordinary downloads remain available when a match is missing.')
+        Changelog='Groups incoming appearance changes before redrawing to reduce black or frozen bodies during outfit changes. Checks body and face materials and retries the redraw once if a mismatch persists.')
     for field in ('TestingAssemblyVersion','TestingDalamudApiLevel','TestingChangelog'):
         manifest.pop(field,None)
     artifacts=ROOT/'artifacts';artifacts.mkdir(exist_ok=True)
