@@ -14,7 +14,7 @@ def package(tag):
     url=f'https://github.com/kaldigo/AetherSync/releases/download/{tag}/AetherSync.zip'
     manifest.update(DownloadLinkInstall=url,DownloadLinkUpdate=url,DownloadLinkTesting=url,
         IsTestingExclusive=False,IconUrl=f'https://raw.githubusercontent.com/kaldigo/AetherSync/{tag}/aethersync/assets/icon.png',
-        Changelog='Available through the normal plugin installation channel; testing builds are no longer required. Includes the existing XIV Sync Manager handoff, private-server defaults and AetherSync branding.')
+        Changelog='Improves redraw timing for skin shaders, models, skeletons and physics. Checks for stale resources after redraw, coordinates capture with compatible Aetherform versions and adds optional appearance diagnostics.')
     for field in ('TestingAssemblyVersion','TestingDalamudApiLevel','TestingChangelog'):
         manifest.pop(field,None)
     artifacts=ROOT/'artifacts';artifacts.mkdir(exist_ok=True)
