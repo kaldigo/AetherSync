@@ -5,10 +5,31 @@ import shutil
 
 def install(project, replace):
     overlays = Path(__file__).resolve().parents[1]/'overlays'
-    for name in ['AppearancePolicy.cs', 'AppearanceReadiness.cs', 'PairRedrawManager.Appearance.cs']:
+    for name in ['Pair.Appearance.cs', 'AppearancePolicy.cs', 'AppearanceReadiness.cs', 'PairRedrawManager.Appearance.cs']:
         shutil.copyfile(overlays/name, project/name)
 
     player = project/'PlayerData'
+    pair = player/'Pairs/Pair.cs'
+    replace(pair, 'public class Pair : IPairRuntimeOwner', 'public partial class Pair : IPairRuntimeOwner')
+    replace(pair, '''        }
+
+        Interlocked.Exchange(ref _lastDataReceivedTicks, DateTime.UtcNow.Ticks);
+        ApplyCurrentState();''', '''            Interlocked.Exchange(ref _lastDataReceivedTicks, DateTime.UtcNow.Ticks);
+            if (QueueAppearanceLocked(update)) return;
+        }
+
+        ApplyCurrentState();''')
+    replace(pair, '            _inboundDesiredState = _inboundDesiredStateReducer.Clear();',
+            '''            _pendingAppearance = null;
+            _inboundDesiredState = _inboundDesiredStateReducer.Clear();''')
+    # Activation and replay can otherwise read an intermediate snapshot.
+    replace(pair, 'bool TryCaptureReceivedState(out InboundDesiredState state)',
+            'bool TryCaptureReceivedState(out InboundDesiredState state, bool forApply = false)')
+    replace(pair, '            state = _inboundDesiredState;\n            return _inboundDesiredState.HasState;',
+            '''            state = _inboundDesiredState;
+            return (!forApply || _pendingAppearance == null) && state.HasState;''')
+    replace(player/'Handlers/PairHandler.cs', '_pair.TryCaptureReceivedState(out var received)',
+            '_pair.TryCaptureReceivedState(out var received, forApply: true)')
     capture = player/'Integrations/Character/PenumbraCapture.cs'
     runner = player/'Handlers/PairPlayerRealizationRunner.cs'
     manager = player/'Pairs/Apply/PairRedrawManager.cs'

@@ -34,3 +34,36 @@ Check(!AppearancePolicy.Confirmed(Observe("old"), Observe("other")), "transient 
 Check(AppearancePolicy.Confirmed(Observe("old"), Observe("OLD")), "persistent mismatch");
 Console.WriteLine("Appearance capture, redraw and verification tests passed.");
 ReuseTests.Run();
+
+var burst = new AppearanceBatch(100);
+burst.Include(100, true);
+Check(burst.Remaining(679) == 171, "wait for observed 579ms Glamourer gap");
+burst.Include(679, true);
+burst.Include(900, false);
+Check(burst.Remaining(1429) == 0 && burst.Count == 3, "unrelated changes do not postpone flush");
+var busy = new AppearanceBatch(0);
+foreach (var time in new[] {0, 700, 1250, 1499}) busy.Include(time, true);
+Check(busy.Remaining(1499) == 1 && busy.Remaining(1501) == 0, "bounded burst");
+const string part = "chara/human/c0201/obj/body/b0001/";
+const string model = part + "model/test.mdl";
+const string skin = part + "material/v0001/mt_c0201b0001_bibo.mtrl";
+Check(AppearancePolicy.Verify(skin) && !AppearancePolicy.Verify("item.mtrl"), "skin material policy");
+expected.Clear();
+expected[model] = "body";
+expected[skin] = "skin";
+var loaded = new Dictionary<string,HashSet<string>> { ["body"] = [model] };
+Check(AppearancePolicy.Conflicts(expected, null).Count == 0 &&
+    AppearancePolicy.Conflicts(expected, loaded).Count == 0, "unavailable material inventory");
+loaded["hair"] = ["hair.mtrl"];
+var absent = AppearancePolicy.Conflicts(expected, loaded);
+Check(absent.ContainsKey(skin) && AppearancePolicy.Confirmed(absent,
+    AppearancePolicy.Conflicts(expected, loaded)), "confirmed absent material on active body");
+loaded["variant"] = [part + "material/v0002/alternate.mtrl"];
+Check(AppearancePolicy.Conflicts(expected, loaded).Count == 0, "unused variant");
+loaded["old"] = [skin];
+Check(AppearancePolicy.Conflicts(expected, loaded)[skin] == "old", "wrong material binding");
+loaded.Remove("old");
+loaded.Remove("body");
+loaded.Remove("variant");
+Check(AppearancePolicy.Conflicts(expected, loaded).Count == 0, "inactive body");
+Console.WriteLine("Appearance batching and material recovery tests passed.");

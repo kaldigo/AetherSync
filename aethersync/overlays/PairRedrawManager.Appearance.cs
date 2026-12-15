@@ -41,7 +41,9 @@ internal sealed partial class PairRedrawManager
             var conflicts = AppearancePolicy.Conflicts(expected, loaded);
             if (AppearanceTrace.Enabled)
                 AppearanceTrace.Record("verify", () => new { operation, available = loaded != null,
-                    conflicts = conflicts.Keys.Select(AppearanceTrace.Game).ToArray() });
+                    conflicts = conflicts.Keys.Select(AppearanceTrace.Game).ToArray(),
+                    missing = conflicts.Where(x => x.Value == "<missing>")
+                        .Select(x => AppearanceTrace.Game(x.Key)).ToArray() });
             return conflicts;
         }
 
@@ -51,7 +53,9 @@ internal sealed partial class PairRedrawManager
             "Actor changed during appearance verification", token);
 
         var first = await SampleAsync().ConfigureAwait(false);
-        if (first.Count == 0 || !AppearancePolicy.Confirmed(first, await SampleAsync().ConfigureAwait(false)))
+        if (first.Count == 0) return;
+        await Task.Delay(250, token).ConfigureAwait(false);
+        if (!AppearancePolicy.Confirmed(first, await SampleAsync().ConfigureAwait(false)))
             return;
 
         // The planned redraw consumed the baseline. Re-enter only the guarded IPC
@@ -59,6 +63,7 @@ internal sealed partial class PairRedrawManager
         AppearanceTrace.Record("corrective-redraw", () => new { operation });
         await ExecutePlayerRedrawAsync(handler, context, PairRedrawDecision.HardRedraw, operation, token)
             .ConfigureAwait(false);
+        await Task.Delay(250, token).ConfigureAwait(false);
         var remaining = await SampleAsync().ConfigureAwait(false);
         if (remaining.Count > 0)
             logger.LogDebug("Appearance still has {Count} conflicting resources after one correction", remaining.Count);
