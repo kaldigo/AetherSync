@@ -3,7 +3,7 @@
     "Author": "kaldigo; Lightless Team",
     "Name": "AetherSync",
     "InternalName": "AetherSync",
-    "AssemblyVersion": "3.3.3.9",
+    "AssemblyVersion": "3.3.3.10",
     "Description": "A side-by-side Lightless client for the Kaldigo private server. Separate identity, configuration, commands, IPC and appearance ownership. Use /aethersync or /aethsync. Requires a personal server secret key.",
     "ApplicableVersion": "any",
     "RepoUrl": "https://github.com/kaldigo/AetherSync",
@@ -16,13 +16,13 @@
     "LoadSync": false,
     "CanUnloadAsync": false,
     "LoadPriority": 0,
-    "IconUrl": "https://raw.githubusercontent.com/kaldigo/AetherSync/v3.3.3.9/aethersync/assets/icon.png",
+    "IconUrl": "https://raw.githubusercontent.com/kaldigo/AetherSync/v3.3.3.10/aethersync/assets/icon.png",
     "Punchline": "Private aether synchronization alongside Lightless.",
     "AcceptsFeedback": true,
-    "DownloadLinkInstall": "https://github.com/kaldigo/AetherSync/releases/download/v3.3.3.9/AetherSync.zip",
-    "DownloadLinkUpdate": "https://github.com/kaldigo/AetherSync/releases/download/v3.3.3.9/AetherSync.zip",
-    "DownloadLinkTesting": "https://github.com/kaldigo/AetherSync/releases/download/v3.3.3.9/AetherSync.zip",
+    "DownloadLinkInstall": "https://github.com/kaldigo/AetherSync/releases/download/v3.3.3.10/AetherSync.zip",
+    "DownloadLinkUpdate": "https://github.com/kaldigo/AetherSync/releases/download/v3.3.3.10/AetherSync.zip",
+    "DownloadLinkTesting": "https://github.com/kaldigo/AetherSync/releases/download/v3.3.3.10/AetherSync.zip",
     "IsTestingExclusive": false,
-    "Changelog": "Reuses exact matches from local Aetherform resources and remembers received clothing models across sessions. Includes controls and session statistics under Settings > General > Aetherform. Ordinary downloads remain available when a match is missing."
+    "Changelog": "Groups incoming appearance changes before redrawing to reduce black or frozen bodies during outfit changes. Checks body and face materials and retries the redraw once if a mismatch persists."
   }
 ]
