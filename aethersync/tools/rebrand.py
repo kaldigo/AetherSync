@@ -82,12 +82,6 @@ def generate(destination):
     replace_once(owned,'    private bool ValidateCleanupTargetOnFrameworkThread(PairTarget target)\n    {',
         '    private bool ValidateCleanupTargetOnFrameworkThread(PairTarget target)\n    {\n        if (AetherSync.Interop.AetherSyncCoexistence.IsOfficialOwner(target.Address)) return false;')
     shutil.copyfile(ROOT/'aethersync/overlays/AetherSyncCoexistence.cs',project/'Interop/AetherSyncCoexistence.cs')
-    import appearance_trace
-    appearance_trace.install(project, replace_once)
-    import appearance_apply
-    appearance_apply.install(project, replace_once)
-    import appearance_reuse
-    appearance_reuse.install(project, replace_once)
     # Keep support attribution accurate while linking the private service and fork.
     for relative in ['UI/IntroUi.Account.cs','UI/IntroUi.Pages.cs','UI/SettingsUi.cs']:
         path=project/relative

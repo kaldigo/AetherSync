@@ -1,8 +1,5 @@
 # AetherSync
 
-See [two-client appearance diagnostics](aethersync/AppearanceTrace.md) for opt-in
-Aetherform tracing, local log comparison and privacy considerations.
-
 A separate, automatically rebuilt Lightless client for `lightless.kaldigo.co.uk`.
 Install from kaldigo/DalamudPlugins through the normal plugin installation channel.
 Testing builds are not required. Commands are
